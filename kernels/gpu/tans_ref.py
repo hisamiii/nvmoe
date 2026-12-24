@@ -85,8 +85,12 @@ class TansTable:
         self.sym_at = sym_at
 
         # Build decode LUT (1024 x u32) and inverse encode lookup (s, y) -> state
-        # MXFP4 format: (sym << 24) | (nb << 10) | base
-        # BF16  format: (sym << 23) | (nb << 10) | base (pre-shifted to FP32 exp position!)
+        # Bit layout (table_log=10, min_freq>=4 -> nb_bits <= 8 -> mask fits in 8 bits!):
+        #   bits [ 9: 0] = new_state_base (0..1023)
+        #   bits [13:10] = nb_bits (0..8)
+        #   bits [21:14] = mask = (1 << nb_bits) - 1 (0..255)
+        # MXFP4 format: bits [31:24] = signed int8 kvalues_mxfp4[s] (-12..+12)
+        # BF16  format: bits [30:23] = 8-bit BF16 exponent (pre-shifted to FP32 exp position!)
         lut = np.empty(TABLE_SIZE, dtype=np.uint32)
         lut_bf16 = np.empty(TABLE_SIZE, dtype=np.uint32)
         occ = freqs.copy()
@@ -98,10 +102,12 @@ class TansTable:
             nb_bits = TABLE_LOG - (y.bit_length() - 1)
             new_state_base = (y << nb_bits) - TABLE_SIZE
             assert 0 <= s <= 255
-            assert 0 <= nb_bits <= TABLE_LOG
+            assert 0 <= nb_bits <= 8, f"nb_bits={nb_bits} > 8 (requires min_freq>=4)"
             assert 0 <= new_state_base < TABLE_SIZE
-            lut[x] = np.uint32((s << 24) | (nb_bits << 10) | new_state_base)
-            lut_bf16[x] = np.uint32((s << 23) | (nb_bits << 10) | new_state_base)
+            mask = (1 << nb_bits) - 1
+            kval_u8 = (int(KVALUES_MXFP4[s]) & 0xFF) if s < 16 else s
+            lut[x] = np.uint32((kval_u8 << 24) | (mask << 14) | (nb_bits << 10) | new_state_base)
+            lut_bf16[x] = np.uint32((s << 23) | (mask << 14) | (nb_bits << 10) | new_state_base)
             enc_state[(s, y)] = x
 
         self.lut = lut
@@ -369,6 +375,40 @@ def pack_tans_mxfp4_rows(
     row_offsets, stream_u32 = _interleave_wave64_u32(row_words)
     row_meta = np.stack([p01, p23, row_offsets], axis=-1).astype(np.int32)
     return table.lut.view(np.int32), row_meta, stream_u32.view(np.int32), table
+
+
+def pack_tans_mxfp4_w2_ksplit(
+    nibbles: np.ndarray,
+    scales_e8m0: np.ndarray,
+    base_e8m0: int = 120,
+    table: TansTable | None = None,
+    k_split: int = 4,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, TansTable]:
+    """Pack MXFP4 w2 matrix [N, n_blocks, 32] with K-split checkpoints for nc16_tans_mxfp4_w2_slot."""
+    n, n_blocks, _ = nibbles.shape
+    if table is None:
+        table = TansTable.from_symbols(nibbles, alphabet_size=16)
+
+    bps = (n_blocks + k_split - 1) // k_split
+    meta_parts: list[np.ndarray] = []
+    stream_parts: list[np.ndarray] = []
+    cur_off = 0
+    for ks in range(k_split):
+        b0 = ks * bps
+        b1 = min(b0 + bps, n_blocks)
+        if b0 < b1:
+            _, m_ks, s_ks, _ = pack_tans_mxfp4_rows(
+                nibbles[:, b0:b1, :], scales_e8m0[:, b0:b1], base_e8m0=base_e8m0, table=table
+            )
+            m_ks[:, 2] += cur_off
+            meta_parts.append(m_ks)
+            stream_parts.append(s_ks)
+            cur_off += len(s_ks)
+        else:
+            meta_parts.append(np.zeros((n, 3), dtype=np.int32))
+    w2_meta = np.concatenate(meta_parts, axis=0)
+    w2_stream = np.concatenate(stream_parts, axis=0) if stream_parts else np.zeros(4, dtype=np.int32)
+    return table.lut.view(np.int32), w2_meta, w2_stream, table
 
 
 def dequant_mxfp4_ref(nibbles: np.ndarray, scales_e8m0: np.ndarray) -> np.ndarray:

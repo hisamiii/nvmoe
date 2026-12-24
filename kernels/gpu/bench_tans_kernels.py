@@ -102,7 +102,7 @@ def _build_bf16_bench_loom(n: int = 12288, k: int = 3072, nb_bits: int = 3) -> s
     stream_len = n * words_per_row + 4
     n_grp = (n + 63) // 64
     k4 = k // 4
-    lut_entry = (127 << 23) | (nb_bits << 10) | 0
+    lut_entry = (127 << 23) | (((1 << nb_bits) - 1) << 14) | (nb_bits << 10) | 0
 
     harness = f"""
 kernel.def target(@nc16_bf16_w64) @bench_init_bf16_meta(%n_rows: index) {{
@@ -172,11 +172,13 @@ def _build_mxfp4_bench_loom(n_slots: int = 10, n_alive: int = 4096, nb_bits: int
     w1_stream_len = w1_meta_rows * w1_words_per_row + 4
 
     nb2 = (n_alive + 31) // 32
-    w2_words_per_row = (nb2 * (1 + 32 * nb_bits) + 31) // 32 + 2
-    w2_meta_rows = n_slots * 768
+    w2_ksplit = 4
+    bps = (nb2 + w2_ksplit - 1) // w2_ksplit
+    w2_words_per_row = (bps * (1 + 32 * nb_bits) + 31) // 32 + 2
+    w2_meta_rows = n_slots * w2_ksplit * 768
     w2_stream_len = w2_meta_rows * w2_words_per_row + 4
 
-    lut_entry = (3 << 24) | (nb_bits << 10) | 0
+    lut_entry = (3 << 24) | (((1 << nb_bits) - 1) << 14) | (nb_bits << 10) | 0
 
     harness = f"""
 kernel.def target(@nc16_mxfp4_w64) @bench_init_mx_meta(%n_rows: index) {{
@@ -240,9 +242,9 @@ kernel.def target(@nc16_mxfp4_w64) @bench_init_desc(%n_exp: index) {{
     view.store %e32, %iv[%e] : i32, view<[%n_exp_arg]xi32>
     %z = scalar.constant 0 : i32
     %b120 = scalar.constant 120 : i32
-    %c768 = scalar.constant 768 : i32
+    %c3072 = scalar.constant 3072 : i32
     %m1_off = scalar.muli %e32, %na_i32 : i32
-    %m2_off = scalar.muli %e32, %c768 : i32
+    %m2_off = scalar.muli %e32, %c3072 : i32
     view.store %na_i32, %dv[%e, %c0] : i32, view<[%n_exp_arg]x8xi32>
     view.store %m1_off, %dv[%e, %c1] : i32, view<[%n_exp_arg]x8xi32>
     view.store %z, %dv[%e, %c2] : i32, view<[%n_exp_arg]x8xi32>
@@ -290,11 +292,11 @@ check.case public @mxfp4_w2_case {{
   %lut = check.generate.fill value({lut_entry}) : tensor<1024xi32>
   %meta = check.generate.fill value(0) : tensor<{w2_meta_rows}x3xi32>
   %stream = check.generate.fill value(0) : tensor<{w2_stream_len}xi32>
-  %out = check.generate.fill value(0.0) : tensor<{n_slots * 768}xf32>
+  %out = check.generate.fill value(0.0) : tensor<{n_slots * 4 * 768}xf32>
   kernel.launch @bench_init_desc[%ns](%ns, %na, %ids, %desc) : [index](index, i32, tensor<{n_slots}xi32>, tensor<{n_slots}x8xi32>)
   kernel.launch @bench_init_mx_meta[%mr](%mr, %st, %meta) : [index](index, i32, tensor<{w2_meta_rows}x3xi32>)
   kernel.launch @nc16_tans_mxfp4_w2_slot[%ns, %nt](%ns, %mr, %sl, %h, %ids, %tw, %desc, %lut, %meta, %stream, %out)
-      : [index, index](index, index, index, tensor<{n_slots * 4096}xf32>, tensor<{n_slots}xi32>, tensor<{n_slots}xf32>, tensor<{n_slots}x8xi32>, tensor<1024xi32>, tensor<{w2_meta_rows}x3xi32>, tensor<{w2_stream_len}xi32>, tensor<{n_slots * 768}xf32>)
+      : [index, index](index, index, index, tensor<{n_slots * 4096}xf32>, tensor<{n_slots}xi32>, tensor<{n_slots}xf32>, tensor<{n_slots}x8xi32>, tensor<1024xi32>, tensor<{w2_meta_rows}x3xi32>, tensor<{w2_stream_len}xi32>, tensor<{n_slots * 4 * 768}xf32>)
   check.return
 }}
 
@@ -328,7 +330,7 @@ check.benchmark<@ablit_case> @bench_abliterate
     return src + "\n" + harness
 
 
-def _run_bench(loom_text: str, bench_sym: str, batch_size: int = 16, max_batches: int = 25) -> tuple[float, float]:
+def _run_bench(loom_text: str, bench_sym: str, batch_size: int = 32, max_batches: int = 30) -> tuple[float, float]:
     """Run dispatch_complete benchmark and return (p50_us, min_us) per logical op."""
     with tempfile.TemporaryDirectory(prefix="nc16_bench_") as tmp:
         loom_path = Path(tmp) / "bench.loom"

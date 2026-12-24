@@ -173,7 +173,7 @@ def test_compile_all_kernels_gfx1151() -> None:
                     if "tans_bf16" in fn:
                         assert lds == 4096, f"{fn}: expected 4096B LDS LUT, got {lds}"
                     elif "tans_mxfp4" in fn and "combine" not in fn:
-                        assert lds == 4160, f"{fn}: expected 4160B LDS (4096+64), got {lds}"
+                        assert lds == 4096, f"{fn}: expected 4096B LDS LUT (kval embedded), got {lds}"
                     found.add(fn)
             assert set(exports).issubset(found), f"{fname}: missing exports {set(exports) - found}"
     print("[PASS] test_compile_all_kernels_gfx1151")
@@ -224,7 +224,7 @@ def test_tans_bf16_gemv_parity() -> None:
     x = rng.normal(0.0, 0.5, size=(n_tokens, k)).astype(np.float32)
 
     lut_i32, row_meta, stream_i32, sm_i8, _ = ref.pack_tans_bf16_matrix(w_bf16)
-    wg_x = (n + 127) // 128
+    wg_x = (n + 63) // 64
 
     for add_flag in (0, 1):
         y_init = rng.normal(0.0, 1.0, size=(n_tokens, n)).astype(np.float32)
@@ -316,10 +316,10 @@ def test_tans_mxfp4_moe_10expert_variable_nalive() -> None:
         _, m1, s1, _ = ref.pack_tans_mxfp4_rows(nibs1, sc1, base_e8m0=base_e8m0, table=shared_table)
         w1_ref_mats.append(ref.dequant_mxfp4_ref(nibs1, sc1).reshape(na, 768))
 
-        # w2: [768, nb2, 32]
+        # w2: [768, nb2, 32] packed with 4-way K-split checkpoints
         nibs2 = rng.integers(0, 16, size=(768, nb2, 32), dtype=np.uint8)
         sc2 = rng.choice([120, 121, 122], size=(768, nb2), p=[0.55, 0.40, 0.05]).astype(np.uint8)
-        _, m2, s2, _ = ref.pack_tans_mxfp4_rows(nibs2, sc2, base_e8m0=base_e8m0, table=shared_table)
+        _, m2, s2, _ = ref.pack_tans_mxfp4_w2_ksplit(nibs2, sc2, base_e8m0=base_e8m0, table=shared_table, k_split=4)
         w2_ref_mats.append(ref.dequant_mxfp4_ref(nibs2, sc2).reshape(768, nb2 * 32)[:, :na])
 
         exp_desc[e] = [na, w1_meta_off, w1_stream_off, base_e8m0, w2_meta_off, w2_stream_off, base_e8m0, 0]
@@ -372,12 +372,13 @@ def test_tans_mxfp4_moe_10expert_variable_nalive() -> None:
     w1_err = float(np.max(np.abs(h_got - h_ref)))
     assert w1_err <= 1e-3, f"MoE w1_act max_err={w1_err} > 1e-3"
 
-    # 2) Run w2_slot on rdna:// (coalesced 10-expert launch: 12 x 10 x 1 WGs)
-    slot_out_init = np.zeros((n_tokens, n_slots, 768), dtype=np.float32)
+    # 2) Run w2_slot on rdna:// (coalesced 10-expert x 4-way K-split launch: 12 x 40 x 1 WGs)
+    k_split = 4
+    slot_out_init = np.zeros((n_tokens, n_slots * k_split, 768), dtype=np.float32)
     slot_out_got = _run_loom(
         KERNELS_DIR / "nc16_tans_mxfp4.loom",
         root="nc16_tans_mxfp4_w2_slot",
-        wg_count=(12, n_slots, n_tokens),
+        wg_count=(12, n_slots * k_split, n_tokens),
         input_values=[f"i32={n_experts}", f"i32={len(w2_meta)}", f"i32={len(w2_stream)}"],
         input_buffers=[
             (f"{h_got.size}xf32", h_got),
@@ -391,15 +392,15 @@ def test_tans_mxfp4_moe_10expert_variable_nalive() -> None:
         ],
         output_binding=7,
         output_count=slot_out_init.size,
-    ).reshape(n_tokens, n_slots, 768)
+    ).reshape(n_tokens, n_slots * k_split, 768)
 
-    # 3) Run w2_combine on rdna://
+    # 3) Run w2_combine on rdna:// (reduces n_slots * k_split partials deterministically)
     lat_out_init = np.zeros((n_tokens, 768), dtype=np.float32)
     lat_out_got = _run_loom(
         KERNELS_DIR / "nc16_tans_mxfp4.loom",
         root="nc16_tans_mxfp4_w2_combine",
         wg_count=(3, n_tokens, 1),
-        input_values=[f"i32={n_slots}"],
+        input_values=[f"i32={n_slots * k_split}"],
         input_buffers=[
             (f"{slot_out_got.size}xf32", slot_out_got),
             (f"{lat_out_init.size}xf32", lat_out_init),
