@@ -1,0 +1,11 @@
+build/
+*.o
+*.so
+*.loombc
+*.nc16
+*.bin
+*.npy
+*.npz
+__pycache__/
+.pytest_cache/
+upstream/
