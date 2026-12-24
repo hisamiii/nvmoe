@@ -32,51 +32,55 @@ def check_no_other_gpu_procs() -> None:
 
 def _build_raw_bf16_bench_loom(n: int = 12288, k: int = 3072) -> str:
     n_grp = (n + 63) // 64
-    k4 = k // 4
+    k8 = k // 8
     return f"""
 amdgpu.target<gfx11-generic> @raw_w64 {{subgroup_size = 64}}
 kernel.def target(@raw_w64) export("raw_bf16_gemv") @raw_bf16_gemv(%n_out: index) {{
   %c1 = index.constant 1 : index
-  %c127 = index.constant 127 : index
-  %c128 = index.constant 128 : index
-  %np = index.add %n_out, %c127 : index
-  %wg = index.div %np, %c128 : index
-  kernel.launch.config workgroups(%wg, %c1, %c1) workgroup_size(%c128, %c1, %c1) : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %np = index.add %n_out, %c63 : index
+  %wg = index.div %np, %c64 : index
+  kernel.launch.config workgroups(%wg, %c1, %c1) workgroup_size(%c64, %c1, %c1) : index
 }} launch(%n_arg: index, %k_arg: index, %x_arg: buffer, %w_arg: buffer, %y_arg: buffer) {{
   %x_b, %w_b, %y_b = buffer.assume.noalias %x_arg, %w_arg, %y_arg : buffer, buffer, buffer
   %wg_x = kernel.workgroup.id<x> : index
   %tid_r = kernel.workitem.id<x> : index
-  %tid = index.assume %tid_r [range(%tid_r, 0, 127)] : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 63)] : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
-  %c4 = index.constant 4 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
   %c63 = index.constant 63 : index
   %c64 = index.constant 64 : index
-  %c128 = index.constant 128 : index
   %o0 = index.constant 0 : offset
   %n_dim = index.assume %n_arg [range(%n_arg, 1, 262144)] : index
-  %k_dim = index.assume %k_arg [range(%k_arg, 4, 32768)] : index
-  %k4 = index.div %k_dim, %c4 : index
+  %k_dim = index.assume %k_arg [range(%k_arg, 16, 32768)] : index
+  %k8 = index.div %k_dim, %c8 : index
   %np63 = index.add %n_dim, %c63 : index
   %n_grp = index.div %np63, %c64 : index
-  %row = index.madd %wg_x, %c128, %tid : index
+  %row = index.madd %wg_x, %c64, %tid : index
   %ok = index.cmp ult, %row, %n_dim : index
   scf.if %ok {{
     %row_ok = index.assume %row [ge(%row, 0), lt(%row, %n_dim)] : index
-    %grp_r = index.div %row_ok, %c64 : index
-    %grp = index.assume %grp_r [ge(%grp_r, 0), lt(%grp_r, %n_grp)] : index
-    %lane_r = index.rem %row_ok, %c64 : index
-    %lane = index.assume %lane_r [range(%lane_r, 0, 63)] : index
-    %xv = buffer.view %x_b[%o0] : buffer -> view<[%k4]x4xf32>
-    %wv = buffer.view %w_b[%o0] : buffer -> view<[%n_grp]x[%k4]x64x4xbf16>
+    %grp = index.assume %wg_x [ge(%wg_x, 0), lt(%wg_x, %n_grp)] : index
+    %xv = buffer.view %x_b[%o0] : buffer -> view<[%k8]x8xf32>
+    %wv = buffer.view %w_b[%o0] : buffer -> view<[%n_grp]x[%k8]x64x8xbf16>
     %yv = buffer.view %y_b[%o0] : buffer -> view<[%n_dim]xf32>
     %z0 = scalar.constant 0.0 : f32
-    %acc = scf.for %j = [%c0 to %k4 step %c1](%a = %z0 : f32) -> (f32) {{
-      %x4 = vector.load %xv[%j, %c0] : view<[%k4]x4xf32> -> vector<4xf32>
-      %w4bf = vector.load %wv[%grp, %j, %lane, %c0] : view<[%n_grp]x[%k4]x64x4xbf16> -> vector<4xbf16>
-      %w4 = vector.extf %w4bf : vector<4xbf16> to vector<4xf32>
-      %an = vector.dotf<reassoc|contract> %w4, %x4, %a : vector<4xf32>, vector<4xf32>, f32
-      scf.yield %an : f32
+    %acc = scf.for %j = [%c0 to %k8 step %c2](%a = %z0 : f32) -> (f32) {{
+      %j0 = index.assume %j [ge(%j, 0), lt(%j, %k8)] : index
+      %j1_r = index.add %j0, %c1 : index
+      %j1 = index.assume %j1_r [ge(%j1_r, 0), lt(%j1_r, %k8)] : index
+      %x0 = vector.load %xv[%j0, %c0] : view<[%k8]x8xf32> -> vector<8xf32>
+      %w0bf = vector.load %wv[%grp, %j0, %tid, %c0] : view<[%n_grp]x[%k8]x64x8xbf16> -> vector<8xbf16>
+      %x1 = vector.load %xv[%j1, %c0] : view<[%k8]x8xf32> -> vector<8xf32>
+      %w1bf = vector.load %wv[%grp, %j1, %tid, %c0] : view<[%n_grp]x[%k8]x64x8xbf16> -> vector<8xbf16>
+      %w0 = vector.extf %w0bf : vector<8xbf16> to vector<8xf32>
+      %a1 = vector.dotf<reassoc|contract> %w0, %x0, %a : vector<8xf32>, vector<8xf32>, f32
+      %w1 = vector.extf %w1bf : vector<8xbf16> to vector<8xf32>
+      %a2 = vector.dotf<reassoc|contract> %w1, %x1, %a1 : vector<8xf32>, vector<8xf32>, f32
+      scf.yield %a2 : f32
     }}
     view.store %acc, %yv[%row_ok] : f32, view<[%n_dim]xf32>
   }}
@@ -86,10 +90,10 @@ check.case public @raw_bf16_case {{
   %n = check.literal value({n}) : index
   %k = check.literal value({k}) : index
   %x = check.generate.fill value(0.25) : tensor<{k}xf32>
-  %w = check.generate.fill value(0.5) : tensor<{n_grp * k4 * 64 * 4}xbf16>
+  %w = check.generate.fill value(0.5) : tensor<{n_grp * k8 * 64 * 8}xbf16>
   %y = check.generate.fill value(0.0) : tensor<{n}xf32>
   kernel.launch @raw_bf16_gemv[%n](%n, %k, %x, %w, %y)
-      : [index](index, index, tensor<{k}xf32>, tensor<{n_grp * k4 * 64 * 4}xbf16>, tensor<{n}xf32>)
+      : [index](index, index, tensor<{k}xf32>, tensor<{n_grp * k8 * 64 * 8}xbf16>, tensor<{n}xf32>)
   check.return
 }}
 check.benchmark<@raw_bf16_case> @bench_raw_bf16
@@ -306,6 +310,190 @@ check.benchmark<@mxfp4_w2_case> @bench_mxfp4_w2
     return src + "\n" + harness
 
 
+def _build_zskip_bench_looms(nb_bits: int = 3) -> tuple[str, str]:
+    """Build exact ReLU^2 zero-skip benchmarks:
+      1) MXFP4 w2_zskip (10x768x4096, 84% zero sparsity: 5/32 nonzero cols per block)
+      2) BF16  w2_zskip (3072x12288, 80% zero sparsity: 1/5 nonzero cols)
+    """
+    mx_src = (KERNELS_DIR / "nc16_tans_mxfp4.loom").read_text()
+    n_slots = 10
+    n_blocks_exp = 128
+    total_blocks = n_slots * n_blocks_exp
+    total_cols = n_slots * 4096
+    words_per_col_lane = (20 + 12 * nb_bits + 31) // 32 + 2  # +2 sentinel rows
+    col_words = words_per_col_lane * 64
+    stream_len = total_cols * col_words + 64
+    lut_mx = (3 << 24) | (((1 << nb_bits) - 1) << 14) | (nb_bits << 10) | 0
+
+    mx_harness = f"""
+kernel.def target(@nc16_mxfp4_w64) @init_zskip_mx(%n_cols: index) {{
+  %c1 = index.constant 1 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %np = index.add %n_cols, %c255 : index
+  %wg = index.div %np, %c256 : index
+  kernel.launch.config workgroups(%wg, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+}} launch(%n_cols_arg: index, %h_arg: buffer, %ids_arg: buffer, %desc_arg: buffer, %coff_arg: buffer) {{
+  %wg_x = kernel.workgroup.id<x> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 255)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c10 = index.constant 10 : index
+  %c256 = index.constant 256 : index
+  %o0 = index.constant 0 : offset
+  %col = index.madd %wg_x, %c256, %tid : index
+  %ok = index.cmp ult, %col, %n_cols_arg : index
+  scf.if %ok {{
+    %col_ok = index.assume %col [ge(%col, 0), lt(%col, %n_cols_arg)] : index
+    %hv = buffer.view %h_arg[%o0] : buffer -> view<[%n_cols_arg]xf32>
+    %cv = buffer.view %coff_arg[%o0] : buffer -> view<[%n_cols_arg]xi32>
+    %c32_i = scalar.constant 32 : i32
+    %c5_i = scalar.constant 5 : i32
+    %col_i = index.cast %col_ok : index to i32
+    %in_blk = scalar.remsi %col_i, %c32_i : i32
+    %is_nz = scalar.cmpi slt, %in_blk, %c5_i : i32
+    %f0 = scalar.constant 0.0 : f32
+    %f1 = scalar.constant 0.25 : f32
+    %hv_val = scf.select %is_nz, %f1, %f0 : f32
+    view.store %hv_val, %hv[%col_ok] : f32, view<[%n_cols_arg]xf32>
+    %c_cw = scalar.constant {col_words} : i32
+    %off = scalar.muli %col_i, %c_cw : i32
+    view.store %off, %cv[%col_ok] : i32, view<[%n_cols_arg]xi32>
+  }}
+  %is_e = index.cmp ult, %col, %c10 : index
+  scf.if %is_e {{
+    %e = index.assume %col [range(%col, 0, 9)] : index
+    %iv = buffer.view %ids_arg[%o0] : buffer -> view<10xi32>
+    %dv = buffer.view %desc_arg[%o0] : buffer -> view<10x8xi32>
+    %e32 = index.cast %e : index to i32
+    view.store %e32, %iv[%e] : i32, view<10xi32>
+    %c4096_i = scalar.constant 4096 : i32
+    %c128_i = scalar.constant 128 : i32
+    %z = scalar.constant 0 : i32
+    %cb = scalar.muli %e32, %c4096_i : i32
+    %sb = scalar.muli %e32, %c128_i : i32
+    view.store %c4096_i, %dv[%e, %c0] : i32, view<10x8xi32>
+    view.store %cb, %dv[%e, %c4] : i32, view<10x8xi32>
+    view.store %z, %dv[%e, %c5] : i32, view<10x8xi32>
+    view.store %sb, %dv[%e, %c6] : i32, view<10x8xi32>
+  }}
+  kernel.return
+}}
+
+check.case public @mxfp4_w2_zskip_case {{
+  %ns = check.literal value({n_slots}) : index
+  %nt = check.literal value(1) : index
+  %tb = check.literal value({total_blocks}) : index
+  %tc = check.literal value({total_cols}) : index
+  %sl = check.literal value({stream_len}) : index
+  %ns32 = check.literal value({n_slots * 32}) : index
+  %h = check.generate.fill value(0.0) : tensor<{total_cols}xf32>
+  %ids = check.generate.fill value(0) : tensor<{n_slots}xi32>
+  %tw = check.generate.fill value(0.1) : tensor<{n_slots}xf32>
+  %desc = check.generate.fill value(0) : tensor<{n_slots}x8xi32>
+  %lut = check.generate.fill value({lut_mx}) : tensor<1024xi32>
+  %sc = check.generate.fill value(120) : tensor<{total_blocks * 768}xi8>
+  %coff = check.generate.fill value(0) : tensor<{total_cols}xi32>
+  %stream = check.generate.fill value(0) : tensor<{stream_len}xi32>
+  %sout = check.generate.fill value(0.0) : tensor<{n_slots * 32 * 768}xf32>
+  %lout = check.generate.fill value(0.0) : tensor<768xf32>
+  kernel.launch @init_zskip_mx[%tc](%tc, %h, %ids, %desc, %coff)
+      : [index](index, tensor<{total_cols}xf32>, tensor<{n_slots}xi32>, tensor<{n_slots}x8xi32>, tensor<{total_cols}xi32>)
+  kernel.launch @nc16_tans_mxfp4_w2_zskip[%ns, %nt](%ns, %tb, %tc, %sl, %h, %ids, %tw, %desc, %lut, %sc, %coff, %stream, %sout)
+      : [index, index](index, index, index, index, tensor<{total_cols}xf32>, tensor<{n_slots}xi32>, tensor<{n_slots}xf32>, tensor<{n_slots}x8xi32>, tensor<1024xi32>, tensor<{total_blocks * 768}xi8>, tensor<{total_cols}xi32>, tensor<{stream_len}xi32>, tensor<{n_slots * 32 * 768}xf32>)
+  kernel.launch @nc16_tans_mxfp4_w2_combine[%nt](%ns32, %sout, %lout)
+      : [index](index, tensor<{n_slots * 32 * 768}xf32>, tensor<768xf32>)
+  check.return
+}}
+check.benchmark<@mxfp4_w2_zskip_case> @bench_mxfp4_w2_zskip
+"""
+
+    bf_src = (KERNELS_DIR / "nc16_tans_bf16.loom").read_text()
+    n_bf, k_bf = 3072, 12288
+    n_tiles = n_bf // 768  # 4
+    k_split = 32
+    bf_stream_len = k_bf * n_tiles * col_words + 64
+    lut_bf = (127 << 23) | (((1 << nb_bits) - 1) << 14) | (nb_bits << 10) | 0
+
+    bf_harness = f"""
+kernel.def target(@nc16_bf16_w64) @init_zskip_bf(%k_dim: index) {{
+  %c1 = index.constant 1 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %np = index.add %k_dim, %c255 : index
+  %wg = index.div %np, %c256 : index
+  kernel.launch.config workgroups(%wg, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+}} launch(%k_arg: index, %x_arg: buffer, %coff_arg: buffer) {{
+  %wg_x = kernel.workgroup.id<x> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 255)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c256 = index.constant 256 : index
+  %o0 = index.constant 0 : offset
+  %col = index.madd %wg_x, %c256, %tid : index
+  %ok = index.cmp ult, %col, %k_arg : index
+  scf.if %ok {{
+    %col_ok = index.assume %col [ge(%col, 0), lt(%col, %k_arg)] : index
+    %xv = buffer.view %x_arg[%o0] : buffer -> view<[%k_arg]xf32>
+    %cv = buffer.view %coff_arg[%o0] : buffer -> view<[%k_arg]x4xi32>
+    %c5_i = scalar.constant 5 : i32
+    %z_i = scalar.constant 0 : i32
+    %col_i = index.cast %col_ok : index to i32
+    %rem5 = scalar.remsi %col_i, %c5_i : i32
+    %is_nz = scalar.cmpi eq, %rem5, %z_i : i32
+    %f0 = scalar.constant 0.0 : f32
+    %f1 = scalar.constant 0.25 : f32
+    %xv_val = scf.select %is_nz, %f1, %f0 : f32
+    view.store %xv_val, %xv[%col_ok] : f32, view<[%k_arg]xf32>
+    %c_cw = scalar.constant {col_words} : i32
+    %c4_i = scalar.constant 4 : i32
+    %base = scalar.muli %col_i, %c4_i : i32
+    %o_0 = scalar.muli %base, %c_cw : i32
+    %o_1 = scalar.addi %o_0, %c_cw : i32
+    %o_2 = scalar.addi %o_1, %c_cw : i32
+    %o_3 = scalar.addi %o_2, %c_cw : i32
+    view.store %o_0, %cv[%col_ok, %c0] : i32, view<[%k_arg]x4xi32>
+    view.store %o_1, %cv[%col_ok, %c1] : i32, view<[%k_arg]x4xi32>
+    view.store %o_2, %cv[%col_ok, %c2] : i32, view<[%k_arg]x4xi32>
+    view.store %o_3, %cv[%col_ok, %c3] : i32, view<[%k_arg]x4xi32>
+  }}
+  kernel.return
+}}
+
+check.case public @bf16_w2_zskip_case {{
+  %nt = check.literal value({n_tiles}) : index
+  %ks = check.literal value({k_split}) : index
+  %t1 = check.literal value(1) : index
+  %nb = check.literal value({n_bf}) : index
+  %kb = check.literal value({k_bf}) : index
+  %sl = check.literal value({bf_stream_len}) : index
+  %add0 = check.literal value(0) : i32
+  %x = check.generate.fill value(0.0) : tensor<{k_bf}xf32>
+  %lut = check.generate.fill value({lut_bf}) : tensor<1024xi32>
+  %coff = check.generate.fill value(0) : tensor<{k_bf * n_tiles}xi32>
+  %stream = check.generate.fill value(0) : tensor<{bf_stream_len}xi32>
+  %sm = check.generate.fill value(0) : tensor<{k_bf * n_tiles * 64 * 3}xi32>
+  %part = check.generate.fill value(0.0) : tensor<{k_split * n_bf}xf32>
+  %y = check.generate.fill value(0.0) : tensor<{n_bf}xf32>
+  kernel.launch @init_zskip_bf[%kb](%kb, %x, %coff) : [index](index, tensor<{k_bf}xf32>, tensor<{k_bf * n_tiles}xi32>)
+  kernel.launch @nc16_tans_bf16_w2_zskip[%nt, %ks, %t1](%kb, %sl, %x, %lut, %coff, %stream, %sm, %part)
+      : [index, index, index](index, index, tensor<{k_bf}xf32>, tensor<1024xi32>, tensor<{k_bf * n_tiles}xi32>, tensor<{bf_stream_len}xi32>, tensor<{k_bf * n_tiles * 64 * 3}xi32>, tensor<{k_split * n_bf}xf32>)
+  kernel.launch @nc16_tans_bf16_w2_zskip_combine[%nb, %t1](%nb, %ks, %add0, %part, %y)
+      : [index, index](index, index, i32, tensor<{k_split * n_bf}xf32>, tensor<{n_bf}xf32>)
+  check.return
+}}
+check.benchmark<@bf16_w2_zskip_case> @bench_bf16_w2_zskip
+"""
+    return mx_src + "\n" + mx_harness, bf_src + "\n" + bf_harness
+
+
 def _build_abliterate_bench_loom() -> str:
     src = (KERNELS_DIR / "nc16_abliterate.loom").read_text()
     harness = """
@@ -400,7 +588,20 @@ def main() -> int:
         f"phys_p50={comp_w2_bytes / 1e3 / w2_p50:6.1f} GB/s"
     )
 
-    # 4. Abliteration hook
+    # 4. Exact ReLU^2 zero-skip K-major w2 benchmarks (84% MXFP4, 80% BF16)
+    mx_zs_loom, bf_zs_loom = _build_zskip_bench_looms(nb_bits=3)
+    mx_zs_p50, mx_zs_min = _run_bench(mx_zs_loom, "@bench_mxfp4_w2_zskip")
+    print(
+        f"nc16_tans_mxfp4_w2_zskip(10x768x4096 84%z): p50={mx_zs_p50:7.1f} us (min={mx_zs_min:6.1f} us) | "
+        f"eff_p50={raw_mx_bytes / 1e3 / mx_zs_p50:6.1f} GB/s (peak={raw_mx_bytes / 1e3 / mx_zs_min:6.1f} GB/s)"
+    )
+    bf_zs_p50, bf_zs_min = _run_bench(bf_zs_loom, "@bench_bf16_w2_zskip")
+    print(
+        f"nc16_tans_bf16_w2_zskip (3072x12288  80%z): p50={bf_zs_p50:7.1f} us (min={bf_zs_min:6.1f} us) | "
+        f"eff_p50={raw_bf16_bytes / 1e3 / bf_zs_p50:6.1f} GB/s (peak={raw_bf16_bytes / 1e3 / bf_zs_min:6.1f} GB/s)"
+    )
+
+    # 5. Abliteration hook
     ab_p50, ab_min = _run_bench(_build_abliterate_bench_loom(), "@bench_abliterate", batch_size=64, max_batches=25)
     print(f"nc16_abliterate         (3x3072 r=4):  p50={ab_p50:7.1f} us (min={ab_min:6.1f} us)")
     return 0

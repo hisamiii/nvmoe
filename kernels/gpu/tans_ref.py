@@ -273,17 +273,17 @@ def pack_tans_bf16_matrix(
     w_bf16_u16: np.ndarray,
     table: TansTable | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, TansTable]:
-    """Pack BF16 weight matrix [N, K] (K multiple of 4) for nc16_tans_bf16.loom.
+    """Pack BF16 weight matrix [N, K] (K multiple of 16) for nc16_tans_bf16.loom.
 
     Returns:
       lut_i32:    [1024] int32 (4 KiB LDS LUT)
-      row_meta:   [N, 2] int32 = [init_state, wave64_interleaved_u32_offset]
+      row_meta:   [N, 3] int32 = [(st1<<16)|st0, (st3<<16)|st2, wave64_interleaved_u32_offset]
       stream_i32: [stream_len] int32 (wave64-interleaved u32 words, stride 64)
-      sign_mant:  [ceil(N/64), K/4, 64, 4] int8 (wave64-coalesced)
+      sign_mant:  [ceil(N/64), K/16, 64, 16] int8 (wave64 128-bit coalesced)
       table:      TansTable
     """
     n, k = w_bf16_u16.shape
-    assert k % 4 == 0
+    assert k % 16 == 0
     exps = ((w_bf16_u16 >> np.uint16(7)) & np.uint16(0xFF)).astype(np.uint8)
     sign = ((w_bf16_u16 >> np.uint16(15)) & np.uint16(1)).astype(np.uint8)
     mant = (w_bf16_u16 & np.uint16(0x7F)).astype(np.uint8)
@@ -315,11 +315,11 @@ def pack_tans_bf16_matrix(
     row_offsets, stream_u32 = _interleave_wave64_u32(row_words)
     row_meta = np.stack([p01, p23, row_offsets], axis=-1).astype(np.int32)
 
-    # Wave64-coalesced sign+mantissa layout: [ceil(N/64), K/4, 64, 4]
+    # Wave64 128-bit coalesced sign+mantissa layout: [ceil(N/64), K/16, 64, 16] i8 (= [..., 64, 4] i32)
     n_grp = (n + 63) // 64
     sm_pad = np.zeros((n_grp * 64, k), dtype=np.uint8)
     sm_pad[:n, :] = sm
-    sm_coalesced = sm_pad.reshape(n_grp, 64, k // 4, 4).transpose(0, 2, 1, 3).copy()
+    sm_coalesced = sm_pad.reshape(n_grp, 64, k // 16, 16).transpose(0, 2, 1, 3).copy()
 
     return (
         table.lut_bf16.view(np.int32),
@@ -409,6 +409,106 @@ def pack_tans_mxfp4_w2_ksplit(
     w2_meta = np.concatenate(meta_parts, axis=0)
     w2_stream = np.concatenate(stream_parts, axis=0) if stream_parts else np.zeros(4, dtype=np.int32)
     return table.lut.view(np.int32), w2_meta, w2_stream, table
+
+
+def _pack_kmajor_col_wave64_u32(col_syms_12x64: np.ndarray, table: TansTable) -> np.ndarray:
+    """Pack a single K-column [12, 64] symbols into wave64-interleaved u32 tile [max_len+2, 64].
+    2-way interleaved tANS states (even/odd rows):
+      word 0 bits [9:0]   = init_st0 (rows 0,2,4,6,8,10)
+      word 0 bits [19:10] = init_st1 (rows 1,3,5,7,9,11)
+      word 0 bits [31:20] = first 12 bits of interleaved (ops0[p], ops1[p]) for p=0..5
+    +2 sentinel rows guarantee branchless Word 1/2/3 loads are always in-bounds.
+    """
+    lane_words: list[np.ndarray] = []
+    for l in range(64):
+        col = col_syms_12x64[:, l]
+        st0, ops0 = table.encode_row_ops(col[0::2])
+        st1, ops1 = table.encode_row_ops(col[1::2])
+        interleaved: list[tuple[int, int]] = [(st0, 10), (st1, 10)]
+        for p in range(6):
+            interleaved.append(ops0[p])
+            interleaved.append(ops1[p])
+        lane_words.append(pack_bit_ops_u32(interleaved))
+    max_len = max((len(w) for w in lane_words), default=1)
+    tile = np.zeros((max(max_len, 2) + 2, 64), dtype=np.uint32)
+    for l, w in enumerate(lane_words):
+        tile[: len(w), l] = w
+    return tile.reshape(-1)
+
+
+def pack_tans_mxfp4_w2_zskip(
+    nibbles: np.ndarray,
+    scales_e8m0: np.ndarray,
+    table: TansTable | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, TansTable]:
+    """Pack MXFP4 w2 [768, n_blocks, 32] in K-major zero-skip tANS format.
+
+    Returns:
+      lut_i32:    [1024] int32
+      scales_i8:  [n_blocks, 12, 64] int8 (raw E8M0 scales, layout [kb, r, tid])
+      col_off:    [n_blocks * 32] int32 (stream word offset per column k)
+      stream_i32: [stream_len] int32 (wave64-interleaved per-column u32 tiles)
+      table:      TansTable
+    """
+    n, n_blocks, blk_sz = nibbles.shape
+    assert n == 768 and blk_sz == 32
+    if table is None:
+        table = TansTable.from_symbols(nibbles, alphabet_size=16)
+
+    scales_km = scales_e8m0.T.reshape(n_blocks, 12, 64).astype(np.uint8).view(np.int8).copy()
+    n_cols = n_blocks * 32
+    nibs_km = nibbles.reshape(12, 64, n_cols)
+    col_off = np.empty(n_cols, dtype=np.int32)
+    chunks: list[np.ndarray] = []
+    cur = 0
+    for k in range(n_cols):
+        col_off[k] = cur
+        tile = _pack_kmajor_col_wave64_u32(nibs_km[:, :, k], table)
+        chunks.append(tile)
+        cur += tile.size
+    stream_u32 = np.concatenate(chunks)
+    return table.lut.view(np.int32), scales_km, col_off, stream_u32.view(np.int32), table
+
+
+def pack_tans_bf16_w2_zskip(
+    w_bf16_u16: np.ndarray,
+    table: TansTable | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, TansTable]:
+    """Pack BF16 w2 [N, K] (N multiple of 768) in K-major zero-skip tANS format.
+
+    Returns:
+      lut_i32:    [1024] int32
+      col_off:    [K, N/768] int32 (stream word offset per (k, n_tile))
+      stream_i32: [stream_len] int32 (wave64-interleaved per-(k, n_tile) u32 tiles)
+      sm_i32:     [K, N/768, 64, 3] int32 (packed 12 bytes/lane = 3 x i32)
+      table:      TansTable
+    """
+    n, k = w_bf16_u16.shape
+    assert n % 768 == 0
+    n_tiles = n // 768
+    exps = ((w_bf16_u16 >> np.uint16(7)) & np.uint16(0xFF)).astype(np.uint8)
+    sign = ((w_bf16_u16 >> np.uint16(15)) & np.uint16(1)).astype(np.uint8)
+    mant = (w_bf16_u16 & np.uint16(0x7F)).astype(np.uint8)
+    sm = ((sign << np.uint8(7)) | mant).astype(np.uint8)
+
+    if table is None:
+        table = TansTable.from_symbols(exps, alphabet_size=256)
+
+    exps_km = exps.reshape(n_tiles, 12, 64, k)
+    sm_km = sm.reshape(n_tiles, 12, 64, k).transpose(3, 0, 2, 1).copy()  # [K, n_tiles, 64, 12] u8
+    sm_i32 = sm_km.view(np.int32).reshape(k, n_tiles, 64, 3)
+
+    col_off = np.empty((k, n_tiles), dtype=np.int32)
+    chunks: list[np.ndarray] = []
+    cur = 0
+    for ki in range(k):
+        for nt in range(n_tiles):
+            col_off[ki, nt] = cur
+            tile = _pack_kmajor_col_wave64_u32(exps_km[nt, :, :, ki], table)
+            chunks.append(tile)
+            cur += tile.size
+    stream_u32 = np.concatenate(chunks)
+    return table.lut_bf16.view(np.int32), col_off, stream_u32.view(np.int32), sm_i32, table
 
 
 def dequant_mxfp4_ref(nibbles: np.ndarray, scales_e8m0: np.ndarray) -> np.ndarray:

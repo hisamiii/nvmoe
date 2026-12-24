@@ -130,12 +130,18 @@ def _run_loom_expect_exact(
 def test_compile_all_kernels_gfx1151() -> None:
     """Verify all 3 .loom files compile cleanly to gfx1151 with 0 spills, <=192 VGPR, wave64."""
     expected_kernels = {
-        "nc16_tans_bf16.loom": ("nc16_tans_bf16_decode", "nc16_tans_bf16_gemv"),
+        "nc16_tans_bf16.loom": (
+            "nc16_tans_bf16_decode",
+            "nc16_tans_bf16_gemv",
+            "nc16_tans_bf16_w2_zskip",
+            "nc16_tans_bf16_w2_zskip_combine",
+        ),
         "nc16_tans_mxfp4.loom": (
             "nc16_tans_mxfp4_decode",
             "nc16_tans_mxfp4_w1_act",
             "nc16_tans_mxfp4_w2_slot",
             "nc16_tans_mxfp4_w2_combine",
+            "nc16_tans_mxfp4_w2_zskip",
         ),
         "nc16_abliterate.loom": ("nc16_abliterate",),
     }
@@ -170,7 +176,7 @@ def test_compile_all_kernels_gfx1151() -> None:
                     assert sg == 64, f"{fn}: expected wave64, got {sg}"
                     assert spills == 0, f"{fn}: expected 0 spills, got {spills}"
                     assert vgpr <= 192, f"{fn}: VGPR {vgpr} > 192"
-                    if "tans_bf16" in fn:
+                    if "tans_bf16" in fn and "combine" not in fn:
                         assert lds == 4096, f"{fn}: expected 4096B LDS LUT, got {lds}"
                     elif "tans_mxfp4" in fn and "combine" not in fn:
                         assert lds == 4096, f"{fn}: expected 4096B LDS LUT (kval embedded), got {lds}"
@@ -482,6 +488,144 @@ def test_abliterate_gated_and_norm_preserving() -> None:
         print(f"[PASS] test_abliterate_gated_and_norm_preserving (rank={rank}, exact 0.0 below tau, err<=1e-4)")
 
 
+def test_tans_mxfp4_w2_zskip_exact() -> None:
+    """Verify K-major exact ReLU^2 zero-skip MXFP4 w2 at 84% zero sparsity matches dense w2."""
+    rng = np.random.default_rng(777)
+    n_experts = 10
+    n_slots = 10
+    n_tokens = 1
+    k_split = 32
+    n_alives = [256, 320, 192, 288, 256, 384, 224, 320, 256, 352]
+
+    sample_nibs = rng.integers(0, 16, size=8192, dtype=np.uint8)
+    shared_table = ref.TansTable.from_symbols(sample_nibs, alphabet_size=16)
+    lut_i32 = shared_table.lut.view(np.int32)
+
+    exp_desc = np.zeros((n_experts, 8), dtype=np.int32)
+    scales_list, coff_list, stream_list, w2_refs = [], [], [], []
+    col_off_base, stream_base, scales_base = 0, 0, 0
+
+    for e in range(n_experts):
+        na = n_alives[e]
+        nb2 = (na + 31) // 32
+        nibs2 = rng.integers(0, 16, size=(768, nb2, 32), dtype=np.uint8)
+        sc2 = rng.choice([120, 121, 118, 125], size=(768, nb2), p=[0.5, 0.4, 0.05, 0.05]).astype(np.uint8)
+        _, sc_km, coff, st_i32, _ = ref.pack_tans_mxfp4_w2_zskip(nibs2, sc2, table=shared_table)
+        w2_refs.append(ref.dequant_mxfp4_ref(nibs2, sc2).reshape(768, nb2 * 32))
+        exp_desc[e] = [na, 0, 0, 0, col_off_base, stream_base, scales_base, 0]
+        scales_list.append(sc_km)
+        coff_list.append(coff)
+        stream_list.append(st_i32)
+        col_off_base += len(coff)
+        stream_base += len(st_i32)
+        scales_base += nb2
+
+    w2_scales = np.concatenate(scales_list, axis=0)
+    w2_col_off = np.concatenate(coff_list, axis=0)
+    w2_stream = np.concatenate(stream_list, axis=0)
+
+    # 84% exact zeros (ReLU^2 distribution)
+    h_in = np.zeros((n_tokens, n_slots, 4096), dtype=np.float32)
+    top_ids = np.arange(n_slots, dtype=np.int32).reshape(1, n_slots)
+    top_w = rng.uniform(0.05, 0.2, size=(n_tokens, n_slots)).astype(np.float32)
+    top_w /= top_w.sum(axis=-1, keepdims=True)
+    for s in range(n_slots):
+        na = n_alives[s]
+        mask = rng.random(na) >= 0.84
+        vals = rng.uniform(0.1, 4.0, size=na).astype(np.float32)
+        h_in[0, s, :na] = np.where(mask, vals, 0.0)
+
+    slot_out_init = np.zeros((n_tokens, n_slots * k_split, 768), dtype=np.float32)
+    slot_out = _run_loom(
+        KERNELS_DIR / "nc16_tans_mxfp4.loom",
+        root="nc16_tans_mxfp4_w2_zskip",
+        wg_count=(k_split, n_slots, n_tokens),
+        input_values=[f"i32={n_experts}", f"i32={scales_base}", f"i32={col_off_base}", f"i32={len(w2_stream)}"],
+        input_buffers=[
+            (f"{h_in.size}xf32", h_in),
+            (f"{top_ids.size}xi32", top_ids),
+            (f"{top_w.size}xf32", top_w),
+            (f"{exp_desc.size}xi32", exp_desc),
+            ("1024xi32", lut_i32),
+            (f"{w2_scales.size}xi8", w2_scales),
+            (f"{w2_col_off.size}xi32", w2_col_off),
+            (f"{w2_stream.size}xi32", w2_stream),
+            (f"{slot_out_init.size}xf32", slot_out_init),
+        ],
+        output_binding=8,
+        output_count=slot_out_init.size,
+    ).reshape(n_tokens, n_slots * k_split, 768)
+
+    lat_out_init = np.zeros((n_tokens, 768), dtype=np.float32)
+    got = _run_loom(
+        KERNELS_DIR / "nc16_tans_mxfp4.loom",
+        root="nc16_tans_mxfp4_w2_combine",
+        wg_count=(3, n_tokens, 1),
+        input_values=[f"i32={n_slots * k_split}"],
+        input_buffers=[(f"{slot_out.size}xf32", slot_out), (f"{lat_out_init.size}xf32", lat_out_init)],
+        output_binding=1,
+        output_count=lat_out_init.size,
+    ).reshape(n_tokens, 768)
+
+    expected = np.zeros((n_tokens, 768), dtype=np.float32)
+    for s in range(n_slots):
+        na = n_alives[s]
+        nb2 = (na + 31) // 32
+        expected[0] += top_w[0, s] * (w2_refs[s] @ h_in[0, s, : nb2 * 32])
+
+    err = float(np.max(np.abs(got - expected)))
+    assert err <= 1e-3, f"MXFP4 w2_zskip max_err={err} > 1e-3"
+    print(f"[PASS] test_tans_mxfp4_w2_zskip_exact (84% zero sparsity, max_err={err:.3e})")
+
+
+def test_tans_bf16_w2_zskip_exact() -> None:
+    """Verify K-major exact ReLU^2 zero-skip BF16 w2 at 80% zero sparsity matches dense w2."""
+    rng = np.random.default_rng(888)
+    n, k, n_tokens = 1536, 256, 1  # n_tiles = 2
+    n_tiles = n // 768
+    k_split = 8
+    w_bf16 = ref.f32_to_bf16_u16(rng.normal(0.0, 0.1, size=(n, k)).astype(np.float32))
+    w_exact = ref.bf16_u16_to_f32(w_bf16)
+
+    lut_i32, col_off, stream_i32, sm_i32, _ = ref.pack_tans_bf16_w2_zskip(w_bf16)
+    mask = rng.random((n_tokens, k)) >= 0.80
+    x = np.where(mask, rng.uniform(0.1, 3.0, size=(n_tokens, k)).astype(np.float32), 0.0).astype(np.float32)
+
+    partial_init = np.zeros((n_tokens, k_split, n), dtype=np.float32)
+    partial = _run_loom(
+        KERNELS_DIR / "nc16_tans_bf16.loom",
+        root="nc16_tans_bf16_w2_zskip",
+        wg_count=(n_tiles, k_split, n_tokens),
+        input_values=[f"i32={k}", f"i32={len(stream_i32)}"],
+        input_buffers=[
+            (f"{x.size}xf32", x),
+            ("1024xi32", lut_i32),
+            (f"{col_off.size}xi32", col_off),
+            (f"{len(stream_i32)}xi32", stream_i32),
+            (f"{sm_i32.size}xi32", sm_i32),
+            (f"{partial_init.size}xf32", partial_init),
+        ],
+        output_binding=5,
+        output_count=partial_init.size,
+    ).reshape(n_tokens, k_split, n)
+
+    y_init = np.zeros((n_tokens, n), dtype=np.float32)
+    got = _run_loom(
+        KERNELS_DIR / "nc16_tans_bf16.loom",
+        root="nc16_tans_bf16_w2_zskip_combine",
+        wg_count=((n + 255) // 256, n_tokens, 1),
+        input_values=[f"i32={n}", f"i32={k_split}", "i32=0"],
+        input_buffers=[(f"{partial.size}xf32", partial), (f"{y_init.size}xf32", y_init)],
+        output_binding=1,
+        output_count=y_init.size,
+    ).reshape(n_tokens, n)
+
+    expected = x @ w_exact.T
+    err = float(np.max(np.abs(got - expected)))
+    assert err <= 1e-3, f"BF16 w2_zskip max_err={err} > 1e-3"
+    print(f"[PASS] test_tans_bf16_w2_zskip_exact (80% zero sparsity, max_err={err:.3e})")
+
+
 def main() -> int:
     tests = [
         test_compile_all_kernels_gfx1151,
@@ -490,6 +634,8 @@ def main() -> int:
         test_tans_mxfp4_decode_bit_exact,
         test_tans_mxfp4_moe_10expert_variable_nalive,
         test_abliterate_gated_and_norm_preserving,
+        test_tans_mxfp4_w2_zskip_exact,
+        test_tans_bf16_w2_zskip_exact,
     ]
     for fn in tests:
         fn()
