@@ -1,0 +1,132 @@
+// =========================================================================
+// NemoChonk-Nano-95B-A7B 16 GiB Engine: Gated Residual Abliteration Hook
+// Target: AMD Strix Halo (gfx1151, RDNA3.5, wave64, hrx-loom 0.3.0)
+//
+// Operation (in-place on h[T, n_streams, D] f32):
+//   If enable == 0: immediate return (0 writes, exact 0.0 perturbation).
+//   For each (tok, stream) independently, for k = 0 .. rank - 1 (rank in 1..4):
+//     p = dot(h, r_k)
+//     if p > tau:
+//       h <- h - alpha * (p - tau) * r_k
+//   If NO k had p > tau: 0 writes to h (exact 0.0 bit-for-bit perturbation).
+//   If any k modified h AND norm_preserve != 0:
+//     h <- h * sqrt(norm2_orig / norm2_new)   (norm-preserving projection)
+//
+// Memory footprint:
+//   Direction vectors R[n_streams, rank, D] stored in BF16 (e.g. 3 x 1 x 3072
+//   = 18 KB per layer; <= 400 KB across selected layers).
+// =========================================================================
+
+amdgpu.target<gfx11-generic> @nc16_ablit_w64 {subgroup_size = 64}
+
+kernel.def target(@nc16_ablit_w64) export("nc16_abliterate") @nc16_abliterate(
+    %n_streams: index, %n_tokens: index) {
+  %c256 = index.constant 256 : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%n_streams, %n_tokens, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(
+    %dim_arg: index, %rank_arg: index, %enable: i32, %norm_preserve: i32,
+    %alpha: f32, %tau: f32, %h_arg: buffer, %r_arg: buffer) {
+  %h_b, %r_b = buffer.assume.noalias %h_arg, %r_arg : buffer, buffer
+
+  %c0_i = scalar.constant 0 : i32
+  %is_enabled = scalar.cmpi ne, %enable, %c0_i : i32
+
+  scf.if %is_enabled {
+    %stream_raw = kernel.workgroup.id<x> : index
+    %n_streams = kernel.workgroup.count<x> : index
+    %tok_raw = kernel.workgroup.id<y> : index
+    %n_tokens = kernel.workgroup.count<y> : index
+    %tid_raw = kernel.workitem.id<x> : index
+
+    %stream = index.assume %stream_raw [ge(%stream_raw, 0), lt(%stream_raw, %n_streams)] : index
+    %tok = index.assume %tok_raw [ge(%tok_raw, 0), lt(%tok_raw, %n_tokens)] : index
+    %tid = index.assume %tid_raw [range(%tid_raw, 0, 255)] : index
+    %dim = index.assume %dim_arg [range(%dim_arg, 256, 16384)] : index
+    %rank = index.assume %rank_arg [range(%rank_arg, 1, 4)] : index
+
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c256 = index.constant 256 : index
+    %o0 = index.constant 0 : offset
+    %z0_f = scalar.constant 0.0 : f32
+    %c1_i = scalar.constant 1 : i32
+
+    %h_v = buffer.view %h_b[%o0] : buffer -> view<[%n_tokens]x[%n_streams]x[%dim]xf32>
+    %r_v = buffer.view %r_b[%o0] : buffer -> view<[%n_streams]x[%rank]x[%dim]xbf16>
+
+    // Compute original squared norm if norm_preserve != 0.
+    %do_norm = scalar.cmpi ne, %norm_preserve, %c0_i : i32
+    %norm2_orig = scf.if %do_norm -> (f32) {
+      %n2_loc = scf.for %d = [%tid to %dim step %c256](%acc = %z0_f : f32) -> (f32) {
+        %d_ok = index.assume %d [ge(%d, 0), lt(%d, %dim)] : index
+        %hv = view.load %h_v[%tok, %stream, %d_ok] : view<[%n_tokens]x[%n_streams]x[%dim]xf32> -> f32
+        %na = scalar.fmaf %hv, %hv, %acc : f32
+        scf.yield %na : f32
+      }
+      %n2 = kernel.workgroup.reduce<addf> %n2_loc : f32
+      scf.yield %n2 : f32
+    } else {
+      scf.yield %z0_f : f32
+    }
+
+    // Sequential rank 1..4 gated projection: h <- h - alpha * max(0, dot(h, r_k) - tau) * r_k
+    %any_mod = scf.for %k = [%c0 to %rank step %c1](%mod = %c0_i : i32) -> (i32) {
+      %k_ok = index.assume %k [ge(%k, 0), lt(%k, %rank)] : index
+      %dot_loc = scf.for %d = [%tid to %dim step %c256](%acc = %z0_f : f32) -> (f32) {
+        %d_ok = index.assume %d [ge(%d, 0), lt(%d, %dim)] : index
+        %hv = view.load %h_v[%tok, %stream, %d_ok] : view<[%n_tokens]x[%n_streams]x[%dim]xf32> -> f32
+        %rbf = view.load %r_v[%stream, %k_ok, %d_ok] : view<[%n_streams]x[%rank]x[%dim]xbf16> -> bf16
+        %rf = scalar.extf %rbf : bf16 to f32
+        %na = scalar.fmaf %hv, %rf, %acc : f32
+        scf.yield %na : f32
+      }
+      %proj = kernel.workgroup.reduce<addf> %dot_loc : f32
+      %excess = scalar.subf %proj, %tau : f32
+      %triggered = scalar.cmpf ogt, %excess, %z0_f : f32
+      %mod_next = scf.if %triggered -> (i32) {
+        %coeff = scalar.mulf %alpha, %excess : f32
+        %neg_coeff = scalar.negf %coeff : f32
+        scf.for %d = [%tid to %dim step %c256] {
+          %d_ok = index.assume %d [ge(%d, 0), lt(%d, %dim)] : index
+          %hv = view.load %h_v[%tok, %stream, %d_ok] : view<[%n_tokens]x[%n_streams]x[%dim]xf32> -> f32
+          %rbf = view.load %r_v[%stream, %k_ok, %d_ok] : view<[%n_streams]x[%rank]x[%dim]xbf16> -> bf16
+          %rf = scalar.extf %rbf : bf16 to f32
+          %h_new = scalar.fmaf %neg_coeff, %rf, %hv : f32
+          view.store %h_new, %h_v[%tok, %stream, %d_ok] : f32, view<[%n_tokens]x[%n_streams]x[%dim]xf32>
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        scf.yield %c1_i : i32
+      } else {
+        scf.yield %mod : i32
+      }
+      scf.yield %mod_next : i32
+    }
+
+    // Norm-preserving rescale ONLY if at least one direction triggered AND norm_preserve != 0.
+    %was_mod = scalar.cmpi ne, %any_mod, %c0_i : i32
+    %do_rescale = scalar.andi %was_mod, %do_norm : i1
+    scf.if %do_rescale {
+      %n2_new_loc = scf.for %d = [%tid to %dim step %c256](%acc = %z0_f : f32) -> (f32) {
+        %d_ok = index.assume %d [ge(%d, 0), lt(%d, %dim)] : index
+        %hv = view.load %h_v[%tok, %stream, %d_ok] : view<[%n_tokens]x[%n_streams]x[%dim]xf32> -> f32
+        %na = scalar.fmaf %hv, %hv, %acc : f32
+        scf.yield %na : f32
+      }
+      %norm2_new = kernel.workgroup.reduce<addf> %n2_new_loc : f32
+      %eps = scalar.constant 1.0e-12 : f32
+      %safe = scalar.cmpf ogt, %norm2_new, %eps : f32
+      scf.if %safe {
+        %ratio = scalar.divf %norm2_orig, %norm2_new : f32
+        %scale = scalar.sqrtf %ratio : f32
+        scf.for %d = [%tid to %dim step %c256] {
+          %d_ok = index.assume %d [ge(%d, 0), lt(%d, %dim)] : index
+          %hv = view.load %h_v[%tok, %stream, %d_ok] : view<[%n_tokens]x[%n_streams]x[%dim]xf32> -> f32
+          %hs = scalar.mulf %hv, %scale : f32
+          view.store %hs, %h_v[%tok, %stream, %d_ok] : f32, view<[%n_tokens]x[%n_streams]x[%dim]xf32>
+        }
+      }
+    }
+  }
+  kernel.return
+}

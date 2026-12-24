@@ -1,0 +1,423 @@
+"""Reference tANS (table_log=10, 4 KiB LUT) encoder/decoder and bit-exact
+reference implementations for NemoChonk-16G Day 1 T1.3 GPU kernels.
+
+Matches:
+  - kernels/gpu/nc16_tans_bf16.loom
+  - kernels/gpu/nc16_tans_mxfp4.loom
+  - kernels/gpu/nc16_abliterate.loom
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Sequence
+
+import numpy as np
+
+TABLE_LOG = 10
+TABLE_SIZE = 1 << TABLE_LOG  # 1024 entries * 4B = 4096 B (exact 4 KiB LDS LUT)
+SPREAD_STEP = (TABLE_SIZE >> 1) + (TABLE_SIZE >> 3) + 3  # 643, coprime to 1024
+
+KVALUES_MXFP4 = np.array(
+    [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12],
+    dtype=np.float32,
+)
+
+
+def normalize_frequencies(
+    counts: np.ndarray, table_size: int = TABLE_SIZE, min_freq: int = 4
+) -> np.ndarray:
+    """Normalize symbol counts to sum to table_size with >= min_freq for every active symbol.
+    min_freq=4 with table_size=1024 guarantees nb_bits <= 8 so 4 symbols consume <= 32 bits
+    (1 amortized u32 refill per 4 weights).
+    """
+    counts = np.asarray(counts, dtype=np.int64)
+    active = np.nonzero(counts > 0)[0]
+    if len(active) == 0:
+        raise ValueError("counts must have at least one active symbol")
+    if len(active) * min_freq > table_size:
+        min_freq = 1
+    if len(active) > table_size:
+        raise ValueError(f"too many active symbols ({len(active)} > {table_size})")
+
+    total = int(counts[active].sum())
+    scaled = np.maximum(min_freq, np.round(counts[active] * (table_size / total)).astype(np.int64))
+    diff = int(table_size - scaled.sum())
+
+    if diff > 0:
+        # Add to most frequent symbols
+        order = np.argsort(-counts[active])
+        for i in range(diff):
+            scaled[order[i % len(order)]] += 1
+    elif diff < 0:
+        # Subtract from symbols with scaled > min_freq
+        order = np.argsort(-scaled)
+        rem = -diff
+        idx = 0
+        while rem > 0:
+            pos = order[idx % len(order)]
+            if scaled[pos] > min_freq:
+                scaled[pos] -= 1
+                rem -= 1
+            idx += 1
+
+    freqs = np.zeros_like(counts, dtype=np.int64)
+    freqs[active] = scaled
+    assert int(freqs.sum()) == table_size
+    return freqs
+
+
+class TansTable:
+    """Unified 4 KiB tANS table (table_log=10, 1024 x u32)."""
+
+    def __init__(self, freqs: np.ndarray):
+        freqs = np.asarray(freqs, dtype=np.int64)
+        assert int(freqs.sum()) == TABLE_SIZE
+        self.freqs = freqs
+
+        # Spread symbols deterministically across [0, TABLE_SIZE - 1]
+        sym_at = np.empty(TABLE_SIZE, dtype=np.int32)
+        pos = 0
+        for s, f in enumerate(freqs):
+            for _ in range(int(f)):
+                sym_at[pos] = s
+                pos = (pos + SPREAD_STEP) & (TABLE_SIZE - 1)
+        self.sym_at = sym_at
+
+        # Build decode LUT (1024 x u32) and inverse encode lookup (s, y) -> state
+        # MXFP4 format: (sym << 24) | (nb << 10) | base
+        # BF16  format: (sym << 23) | (nb << 10) | base (pre-shifted to FP32 exp position!)
+        lut = np.empty(TABLE_SIZE, dtype=np.uint32)
+        lut_bf16 = np.empty(TABLE_SIZE, dtype=np.uint32)
+        occ = freqs.copy()
+        enc_state: dict[tuple[int, int], int] = {}
+        for x in range(TABLE_SIZE):
+            s = int(sym_at[x])
+            y = int(occ[s])
+            occ[s] += 1
+            nb_bits = TABLE_LOG - (y.bit_length() - 1)
+            new_state_base = (y << nb_bits) - TABLE_SIZE
+            assert 0 <= s <= 255
+            assert 0 <= nb_bits <= TABLE_LOG
+            assert 0 <= new_state_base < TABLE_SIZE
+            lut[x] = np.uint32((s << 24) | (nb_bits << 10) | new_state_base)
+            lut_bf16[x] = np.uint32((s << 23) | (nb_bits << 10) | new_state_base)
+            enc_state[(s, y)] = x
+
+        self.lut = lut
+        self.lut_bf16 = lut_bf16
+        self.enc_state = enc_state
+
+    @classmethod
+    def from_symbols(cls, symbols: np.ndarray, alphabet_size: int = 256) -> "TansTable":
+        counts = np.bincount(np.asarray(symbols, dtype=np.int64).ravel(), minlength=alphabet_size)
+        return cls(normalize_frequencies(counts))
+
+    def encode_row_ops(self, symbols: Sequence[int]) -> tuple[int, list[tuple[int, int]]]:
+        """Encode a sequence of symbols into (init_state, forward_bit_ops).
+        Each op in forward_bit_ops is (bits_value, nb_bits) in decoder read order.
+        """
+        state = 0
+        rev_ops: list[tuple[int, int]] = []
+        freqs = self.freqs
+        enc_state = self.enc_state
+        for s in reversed(symbols):
+            s_int = int(s)
+            f = int(freqs[s_int])
+            x_full = state + TABLE_SIZE
+            # Choose nb such that y = x_full >> nb is in [f, 2*f - 1]
+            nb = TABLE_LOG - (f.bit_length() - 1)
+            y = x_full >> nb
+            if y >= 2 * f:
+                nb += 1
+                y = x_full >> nb
+            elif y < f:
+                nb -= 1
+                y = x_full >> nb
+            bits = x_full & ((1 << nb) - 1)
+            state = enc_state[(s_int, y)]
+            rev_ops.append((bits, nb))
+        rev_ops.reverse()
+        return state, rev_ops
+
+
+def pack_bit_ops_u16(ops: Sequence[tuple[int, int]]) -> np.ndarray:
+    """Pack a sequence of (val, nbits) LSB-first into little-endian uint16 words."""
+    words: list[int] = []
+    bitbuf = 0
+    bits_avail = 0
+    for val, nb in ops:
+        if nb == 0:
+            continue
+        bitbuf |= (val & ((1 << nb) - 1)) << bits_avail
+        bits_avail += nb
+        while bits_avail >= 16:
+            words.append(bitbuf & 0xFFFF)
+            bitbuf >>= 16
+            bits_avail -= 16
+    if bits_avail > 0:
+        words.append(bitbuf & 0xFFFF)
+    return np.array(words, dtype=np.uint16)
+
+
+def e8m0_to_fp32_half(e: int) -> float:
+    """Bit-exact GGML_E8M0_TO_FP32_HALF(e)."""
+    e = int(e) & 0xFF
+    if e < 2:
+        bits = np.uint32(0x00200000 << e)
+    else:
+        bits = np.uint32((e - 1) << 23)
+    return float(bits.view(np.float32))
+
+
+def e8m0_prefix_ops(e: int, base_e8m0: int) -> list[tuple[int, int]]:
+    """Bit-exact 1-bit+escape E8M0 prefix code:
+      0          -> base_e8m0
+      10         -> base_e8m0 + 1
+      11xxxxxxxx -> raw 8-bit E8M0
+    """
+    e = int(e) & 0xFF
+    if e == base_e8m0:
+        return [(0, 1)]
+    if e == ((base_e8m0 + 1) & 0xFF):
+        return [(1, 1), (0, 1)]
+    return [(1, 1), (1, 1), (e, 8)]
+
+
+def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    """Round-to-nearest-even FP32 -> BF16 uint16."""
+    u32 = np.asarray(arr, dtype=np.float32).view(np.uint32)
+    rounding = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    return ((u32 + rounding) >> np.uint32(16)).astype(np.uint16)
+
+
+def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
+    """Exact BF16 uint16 -> FP32."""
+    u32 = u16.astype(np.uint32) << np.uint32(16)
+    return u32.view(np.float32)
+
+
+def _interleave_wave64_u16(row_words: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Pack per-row u16 streams into wave64-interleaved 128-byte coalesced tiles.
+
+    For each group of 64 rows: layout is [max_len + 2, 64] uint16 so lane l reads
+    at (grp_base + l) with stride +64 (100% coalesced 128-byte cache-line loads).
+    Returns (row_offsets_i32[N], stream_u16).
+    """
+    n = len(row_words)
+    n_grp = (n + 63) // 64
+    row_offsets = np.empty(n, dtype=np.int32)
+    chunks: list[np.ndarray] = []
+    cur_base = 0
+    for g in range(n_grp):
+        r0 = g * 64
+        r1 = min(r0 + 64, n)
+        max_len = max((len(row_words[r]) for r in range(r0, r1)), default=0)
+        tile = np.zeros((max_len + 2, 64), dtype=np.uint16)  # +2 sentinel rows
+        for l, r in enumerate(range(r0, r1)):
+            w = row_words[r]
+            tile[: len(w), l] = w
+            row_offsets[r] = cur_base + l
+        chunks.append(tile.reshape(-1))
+        cur_base += tile.size
+    return row_offsets, np.concatenate(chunks)
+
+
+def pack_bit_ops_u32(ops: Sequence[tuple[int, int]]) -> np.ndarray:
+    """Pack a sequence of (val, nbits) LSB-first into little-endian uint32 words."""
+    words: list[int] = []
+    bitbuf = 0
+    bits_avail = 0
+    for val, nb in ops:
+        if nb == 0:
+            continue
+        bitbuf |= (val & ((1 << nb) - 1)) << bits_avail
+        bits_avail += nb
+        while bits_avail >= 32:
+            words.append(bitbuf & 0xFFFFFFFF)
+            bitbuf >>= 32
+            bits_avail -= 32
+    if bits_avail > 0:
+        words.append(bitbuf & 0xFFFFFFFF)
+    return np.array(words, dtype=np.uint32)
+
+
+def _interleave_wave64_u32(row_words: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Pack per-row u32 streams into wave64-interleaved 256-byte coalesced tiles."""
+    n = len(row_words)
+    n_grp = (n + 63) // 64
+    row_offsets = np.empty(n, dtype=np.int32)
+    chunks: list[np.ndarray] = []
+    cur_base = 0
+    for g in range(n_grp):
+        r0 = g * 64
+        r1 = min(r0 + 64, n)
+        max_len = max((len(row_words[r]) for r in range(r0, r1)), default=0)
+        tile = np.zeros((max_len + 2, 64), dtype=np.uint32)  # +2 sentinel rows
+        for l, r in enumerate(range(r0, r1)):
+            w = row_words[r]
+            tile[: len(w), l] = w
+            row_offsets[r] = cur_base + l
+        chunks.append(tile.reshape(-1))
+        cur_base += tile.size
+    return row_offsets, np.concatenate(chunks)
+
+
+def pack_tans_bf16_matrix(
+    w_bf16_u16: np.ndarray,
+    table: TansTable | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, TansTable]:
+    """Pack BF16 weight matrix [N, K] (K multiple of 4) for nc16_tans_bf16.loom.
+
+    Returns:
+      lut_i32:    [1024] int32 (4 KiB LDS LUT)
+      row_meta:   [N, 2] int32 = [init_state, wave64_interleaved_u32_offset]
+      stream_i32: [stream_len] int32 (wave64-interleaved u32 words, stride 64)
+      sign_mant:  [ceil(N/64), K/4, 64, 4] int8 (wave64-coalesced)
+      table:      TansTable
+    """
+    n, k = w_bf16_u16.shape
+    assert k % 4 == 0
+    exps = ((w_bf16_u16 >> np.uint16(7)) & np.uint16(0xFF)).astype(np.uint8)
+    sign = ((w_bf16_u16 >> np.uint16(15)) & np.uint16(1)).astype(np.uint8)
+    mant = (w_bf16_u16 & np.uint16(0x7F)).astype(np.uint8)
+    sm = ((sign << np.uint8(7)) | mant).astype(np.uint8)
+
+    if table is None:
+        table = TansTable.from_symbols(exps, alphabet_size=256)
+
+    p01 = np.empty(n, dtype=np.int32)
+    p23 = np.empty(n, dtype=np.int32)
+    row_words: list[np.ndarray] = []
+    for r in range(n):
+        row_e = exps[r]
+        st0, ops0 = table.encode_row_ops(row_e[0::4])
+        st1, ops1 = table.encode_row_ops(row_e[1::4])
+        st2, ops2 = table.encode_row_ops(row_e[2::4])
+        st3, ops3 = table.encode_row_ops(row_e[3::4])
+        p01[r] = (st1 << 16) | st0
+        p23[r] = (st3 << 16) | st2
+        # Interleave bit ops in exact decoder consumption order: (0, 1, 2, 3) per k4 step
+        interleaved: list[tuple[int, int]] = []
+        for j in range(k // 4):
+            interleaved.append(ops0[j])
+            interleaved.append(ops1[j])
+            interleaved.append(ops2[j])
+            interleaved.append(ops3[j])
+        row_words.append(pack_bit_ops_u32(interleaved))
+
+    row_offsets, stream_u32 = _interleave_wave64_u32(row_words)
+    row_meta = np.stack([p01, p23, row_offsets], axis=-1).astype(np.int32)
+
+    # Wave64-coalesced sign+mantissa layout: [ceil(N/64), K/4, 64, 4]
+    n_grp = (n + 63) // 64
+    sm_pad = np.zeros((n_grp * 64, k), dtype=np.uint8)
+    sm_pad[:n, :] = sm
+    sm_coalesced = sm_pad.reshape(n_grp, 64, k // 4, 4).transpose(0, 2, 1, 3).copy()
+
+    return (
+        table.lut_bf16.view(np.int32),
+        row_meta,
+        stream_u32.view(np.int32),
+        sm_coalesced.view(np.int8),
+        table,
+    )
+
+
+def pack_tans_mxfp4_rows(
+    nibbles: np.ndarray,
+    scales_e8m0: np.ndarray,
+    base_e8m0: int = 120,
+    table: TansTable | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, TansTable]:
+    """Pack MXFP4 rows [N, n_blocks, 32] nibbles + [N, n_blocks] E8M0 scales.
+
+    Interleaves 1-bit+escape E8M0 scale bits before each 32-nibble block's tANS bits
+    inside the same u16 lane bitstream.
+    """
+    n, n_blocks, blk_sz = nibbles.shape
+    assert blk_sz == 32
+    assert scales_e8m0.shape == (n, n_blocks)
+
+    if table is None:
+        table = TansTable.from_symbols(nibbles, alphabet_size=16)
+
+    p01 = np.empty(n, dtype=np.int32)
+    p23 = np.empty(n, dtype=np.int32)
+    row_words: list[np.ndarray] = []
+
+    for r in range(n):
+        flat_nibs = nibbles[r].reshape(-1)
+        st0, ops0 = table.encode_row_ops(flat_nibs[0::4])
+        st1, ops1 = table.encode_row_ops(flat_nibs[1::4])
+        st2, ops2 = table.encode_row_ops(flat_nibs[2::4])
+        st3, ops3 = table.encode_row_ops(flat_nibs[3::4])
+        p01[r] = (st1 << 16) | st0
+        p23[r] = (st3 << 16) | st2
+        # Interleave E8M0 prefix code before each block's 8 quads of 4-way tANS ops
+        combined_ops: list[tuple[int, int]] = []
+        for b in range(n_blocks):
+            combined_ops.extend(e8m0_prefix_ops(int(scales_e8m0[r, b]), base_e8m0))
+            for q in range(8):
+                qi = b * 8 + q
+                combined_ops.append(ops0[qi])
+                combined_ops.append(ops1[qi])
+                combined_ops.append(ops2[qi])
+                combined_ops.append(ops3[qi])
+        row_words.append(pack_bit_ops_u32(combined_ops))
+
+    row_offsets, stream_u32 = _interleave_wave64_u32(row_words)
+    row_meta = np.stack([p01, p23, row_offsets], axis=-1).astype(np.int32)
+    return table.lut.view(np.int32), row_meta, stream_u32.view(np.int32), table
+
+
+def dequant_mxfp4_ref(nibbles: np.ndarray, scales_e8m0: np.ndarray) -> np.ndarray:
+    """Bit-exact FP32 reference dequantization of MXFP4 [N, n_blocks, 32]."""
+    n, n_blocks, _ = nibbles.shape
+    out = np.empty((n, n_blocks, 32), dtype=np.float32)
+    for r in range(n):
+        for b in range(n_blocks):
+            d = np.float32(e8m0_to_fp32_half(int(scales_e8m0[r, b])))
+            out[r, b, :] = KVALUES_MXFP4[nibbles[r, b]] * d
+    return out
+
+
+def clamped_relu2_ref(u: np.ndarray) -> np.ndarray:
+    u = np.asarray(u, dtype=np.float32)
+    pos = np.maximum(0.0, 16.0 * np.tanh(u / 16.0))
+    return (pos * pos).astype(np.float32)
+
+
+def abliterate_ref(
+    h: np.ndarray,
+    r_bf16_u16: np.ndarray,
+    enable: int,
+    norm_preserve: int,
+    alpha: float,
+    tau: float,
+) -> np.ndarray:
+    """Exact reference for nc16_abliterate.loom on h[T, S, D] and R[S, rank, D] bf16."""
+    out = h.astype(np.float32).copy()
+    if enable == 0:
+        return out
+    r_f32 = bf16_u16_to_f32(r_bf16_u16)
+    t_dim, s_dim, _ = out.shape
+    rank = r_f32.shape[1]
+    for t in range(t_dim):
+        for s in range(s_dim):
+            vec = out[t, s].copy()
+            norm2_orig = float(np.dot(vec, vec))
+            modified = False
+            for k in range(rank):
+                rk = r_f32[s, k]
+                proj = float(np.dot(vec, rk))
+                excess = proj - tau
+                if excess > 0.0:
+                    vec = vec - np.float32(alpha * excess) * rk
+                    modified = True
+            if modified and norm_preserve != 0:
+                norm2_new = float(np.dot(vec, vec))
+                if norm2_new > 1e-12:
+                    vec = vec * np.float32(math.sqrt(norm2_orig / norm2_new))
+            out[t, s] = vec
+    return out
