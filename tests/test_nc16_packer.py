@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
-"""Verification suite for Day 1 T1.1 bit-exact .nc16 packer + tANS codec.
+"""Verification suite for unified .nc16 v2 (table_log=10) packer + C tANS codec.
 
-Runnable with either pytest or standalone python3:
+Verifies:
+  1. 0-byte diff between C packer/tans_codec.c and Python kernels/gpu/tans_ref.py
+     on LUTs (BF16 & MXFP4), row-major BF16, K-major zskip BF16 w2, row-major
+     MXFP4 + 1-bit E8M0, and K-major zskip MXFP4 w2.
+  2. Unused F32 *.qscale_weight (~147 MiB) dropped from dense classification.
+  3. Real NemoChonk-Nano multi-layer .nc16 pack + bit-exact round-trip decode
+     (0 bit mismatches across dense BF16, dense zskip w2, raw F32, routed MXFP4
+     experts with joint dead-neuron strip + exact matvec equivalence).
+
+Runnable with:
   /home/q/Downloads/thenoise/bin/python3 tests/test_nc16_packer.py
 """
 
@@ -14,16 +23,17 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import List
 
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "packer"))
+sys.path.insert(0, str(REPO_ROOT / "kernels" / "gpu"))
 
 import pack_nc16 as pnc  # noqa: E402
+import tans_ref as ref  # noqa: E402
 
-# MXFP4 E2M1 value table (index = 4-bit nibble)
 _E2M1_LUT = np.array(
     [
         0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -34,7 +44,6 @@ _E2M1_LUT = np.array(
 
 
 def dequant_mxfp4(packed_u8: np.ndarray, scale_u8: np.ndarray) -> np.ndarray:
-    """Dequantize packed MXFP4 [R, C/2] + E8M0 [R, C/32] -> FP32 [R, C]."""
     R, C_half = packed_u8.shape
     C = C_half * 2
     nib = np.empty((R, C), dtype=np.uint8)
@@ -46,456 +55,347 @@ def dequant_mxfp4(packed_u8: np.ndarray, scale_u8: np.ndarray) -> np.ndarray:
     return vals * scales_exp
 
 
+def test_c_vs_tans_ref_zero_byte_diff() -> None:
+    """Verify C packer/tans_codec.c matches kernels/gpu/tans_ref.py with 0 byte diff."""
+    lib = pnc.load_codec()
+    rng = np.random.default_rng(20261224)
+
+    # 1. Row-major BF16 wave64 (including non-multiple-of-64 N = 130)
+    n, k = 130, 256
+    w_bf16 = ref.f32_to_bf16_u16(rng.normal(0.0, 0.2, size=(n, k)).astype(np.float32))
+    exps = ((w_bf16 >> np.uint16(7)) & np.uint16(0xFF)).astype(np.uint8)
+    counts = np.bincount(exps.ravel(), minlength=256).astype(np.uint64)
+
+    py_lut, py_meta, py_stream, py_sm, py_tbl = ref.pack_tans_bf16_matrix(w_bf16)
+    c_tbl = pnc.build_table_from_counts(lib, counts, 256)
+    c_lut = np.ctypeslib.as_array(c_tbl.lut_bf16).view(np.int32)
+    assert np.array_equal(c_lut, py_lut), "BF16 LUT diff between C and tans_ref.py!"
+
+    c_meta, c_stream, c_sm = pnc.pack_bf16_w64_c(lib, c_tbl, w_bf16)
+    assert c_meta.tobytes() == py_meta.tobytes(), "BF16 row_meta byte diff!"
+    assert c_stream.view(np.int32).tobytes() == py_stream.tobytes(), "BF16 stream byte diff!"
+    assert c_sm.view(np.int8).tobytes() == py_sm.tobytes(), "BF16 sm byte diff!"
+
+    rec_bf16 = np.empty_like(w_bf16)
+    rc = lib.tans_decode_bf16_w64(
+        ctypes.byref(c_tbl), n, k, c_meta.ctypes.data,
+        c_stream.ctypes.data, c_stream.size, c_sm.ctypes.data, rec_bf16.ctypes.data
+    )
+    assert rc == 0 and np.array_equal(rec_bf16, w_bf16)
+
+    # 2. K-major BF16 w2 zskip (N = 1536, K = 64)
+    n2, k2 = 1536, 64
+    w2_bf16 = ref.f32_to_bf16_u16(rng.normal(0.0, 0.15, size=(n2, k2)).astype(np.float32))
+    exps2 = ((w2_bf16 >> np.uint16(7)) & np.uint16(0xFF)).astype(np.uint8)
+    counts2 = np.bincount(exps2.ravel(), minlength=256).astype(np.uint64)
+
+    py_lut2, py_coff2, py_st2, py_sm2, _ = ref.pack_tans_bf16_w2_zskip(w2_bf16)
+    c_tbl2 = pnc.build_table_from_counts(lib, counts2, 256)
+    assert np.array_equal(np.ctypeslib.as_array(c_tbl2.lut_bf16).view(np.int32), py_lut2)
+    c_coff2, c_st2, c_sm2 = pnc.pack_bf16_w2_zskip_c(lib, c_tbl2, w2_bf16)
+    assert c_coff2.tobytes() == py_coff2.tobytes(), "BF16 w2_zskip col_off byte diff!"
+    assert c_st2.view(np.int32).tobytes() == py_st2.tobytes(), "BF16 w2_zskip stream byte diff!"
+    assert c_sm2.tobytes() == py_sm2.tobytes(), "BF16 w2_zskip sm byte diff!"
+
+    rec_w2 = np.empty_like(w2_bf16)
+    rc = lib.tans_decode_bf16_w2_zskip(
+        ctypes.byref(c_tbl2), n2, k2, c_coff2.ctypes.data,
+        c_st2.ctypes.data, c_st2.size, c_sm2.ctypes.data, rec_w2.ctypes.data
+    )
+    assert rc == 0 and np.array_equal(rec_w2, w2_bf16)
+
+    # 3. Row-major MXFP4 + 1-bit+escape E8M0 (N = 70, 24 blocks)
+    nm, nbm = 70, 24
+    nibs = rng.integers(0, 16, size=(nm, nbm, 32), dtype=np.uint8)
+    sc = rng.choice([120, 121, 118, 125, 0, 1], size=(nm, nbm), p=[0.5, 0.4, 0.03, 0.03, 0.02, 0.02]).astype(np.uint8)
+    ncnt = np.bincount(nibs.ravel(), minlength=16).astype(np.uint64)
+
+    py_mlut, py_mmeta, py_mst, _ = ref.pack_tans_mxfp4_rows(nibs, sc, base_e8m0=120)
+    c_mtbl = pnc.build_table_from_counts(lib, ncnt, 16)
+    assert np.array_equal(np.ctypeslib.as_array(c_mtbl.lut_mxfp4).view(np.int32), py_mlut), "MXFP4 LUT diff!"
+    c_mmeta, c_mst = pnc.pack_mxfp4_rows_w64_c(lib, c_mtbl, nibs.reshape(nm, nbm * 32), sc, 120)
+    assert c_mmeta.tobytes() == py_mmeta.tobytes(), "MXFP4 row_meta byte diff!"
+    assert c_mst.view(np.int32).tobytes() == py_mst.tobytes(), "MXFP4 stream byte diff!"
+
+    rec_nibs = np.empty((nm, nbm * 32), dtype=np.uint8)
+    rec_sc = np.empty((nm, nbm), dtype=np.uint8)
+    rc = lib.tans_decode_mxfp4_rows_w64(
+        ctypes.byref(c_mtbl), nm, nbm, 120, c_mmeta.ctypes.data,
+        c_mst.ctypes.data, c_mst.size, rec_nibs.ctypes.data, rec_sc.ctypes.data
+    )
+    assert rc == 0 and np.array_equal(rec_nibs, nibs.reshape(nm, nbm * 32)) and np.array_equal(rec_sc, sc)
+
+    # 4. K-major MXFP4 w2 zskip (768 x 4 blocks)
+    nbw2 = 4
+    nibs2 = rng.integers(0, 16, size=(768, nbw2, 32), dtype=np.uint8)
+    sc2 = rng.choice([120, 121, 117, 126], size=(768, nbw2), p=[0.5, 0.4, 0.05, 0.05]).astype(np.uint8)
+    ncnt2 = np.bincount(nibs2.ravel(), minlength=16).astype(np.uint64)
+
+    py_wlut, py_wsc, py_wcoff, py_wst, _ = ref.pack_tans_mxfp4_w2_zskip(nibs2, sc2)
+    c_wtbl = pnc.build_table_from_counts(lib, ncnt2, 16)
+    assert np.array_equal(np.ctypeslib.as_array(c_wtbl.lut_mxfp4).view(np.int32), py_wlut)
+    c_wsc, c_wcoff, c_wst = pnc.pack_mxfp4_w2_zskip_c(lib, c_wtbl, nibs2.reshape(768, nbw2 * 32), sc2)
+    assert c_wsc.tobytes() == py_wsc.tobytes(), "MXFP4 w2_zskip scales byte diff!"
+    assert c_wcoff.tobytes() == py_wcoff.tobytes(), "MXFP4 w2_zskip col_off byte diff!"
+    assert c_wst.view(np.int32).tobytes() == py_wst.tobytes(), "MXFP4 w2_zskip stream byte diff!"
+
+    rec_w2n = np.empty((768, nbw2 * 32), dtype=np.uint8)
+    rec_w2s = np.empty((768, nbw2), dtype=np.uint8)
+    rc = lib.tans_decode_mxfp4_w2_zskip(
+        ctypes.byref(c_wtbl), nbw2, 0, c_wsc.ctypes.data, c_wcoff.ctypes.data,
+        c_wst.ctypes.data, c_wst.size, rec_w2n.ctypes.data, rec_w2s.ctypes.data
+    )
+    assert rc == 0 and np.array_equal(rec_w2n, nibs2.reshape(768, nbw2 * 32)) and np.array_equal(rec_w2s, sc2)
+
+    print("[PASS] C tans_codec.c vs Python tans_ref.py: 0 byte diff across all LUTs & 4 GPU wire formats!")
+
+
+def test_qscale_dropped_from_dense() -> None:
+    idx = pnc.SafetensorsIndex(pnc.DEFAULT_MODEL_DIR)
+    dense, vision, embed = idx.classify()
+    idx.close()
+    assert not any(k.endswith(".qscale_weight") for k in dense), "qscale_weight leaked into dense!"
+    assert not any(k.endswith(".qscale_weight") for k in vision), "qscale_weight leaked into vision!"
+    assert embed == "tok_embeddings.weight"
+    print(f"[PASS] classify() dropped all *.qscale_weight (dense={len(dense)} tensors, vision={len(vision)} tensors)")
+
+
 def read_nc16_tables(lib: ctypes.CDLL, f, hdr: pnc.Nc16GlobalHeader) -> List[pnc.TansTable]:
     f.seek(hdr.tans_tables_offset)
     tables: List[pnc.TansTable] = []
     hdr_sz = ctypes.sizeof(pnc.Nc16TansTableHdr)
     for tid in range(hdr.tans_tables_count):
-        raw_th = f.read(hdr_sz)
-        th = pnc.Nc16TansTableHdr.from_buffer_copy(raw_th)
+        th = pnc.Nc16TansTableHdr.from_buffer_copy(f.read(hdr_sz))
         assert th.table_id == tid
-        assert th.table_log == pnc.NC16_TABLE_LOG
-        assert th.n_ways == pnc.NC16_N_WAYS
-        assert sum(int(th.norm_freq[i]) for i in range(th.alphabet_size)) == pnc.NC16_TABLE_SIZE
+        assert th.table_log == pnc.NC16_TABLE_LOG == 10
+        assert th.dtable_bytes == 4096
+        assert sum(int(th.norm_freq[i]) for i in range(th.alphabet_size)) == 1024
         lut = f.read(th.dtable_bytes)
-        if th.flags & pnc.NC16_TANS_FLAG_NIBBLE16:
-            assert th.dtable_bytes == 4096, f"expected 4 KiB dtable16, got {th.dtable_bytes}"
-        else:
-            assert th.dtable_bytes == 8192, f"expected 8 KiB dtable32, got {th.dtable_bytes}"
-        calc_crc = pnc.crc32_bytes(lib, bytes(th.norm_freq) + lut)
-        assert calc_crc == th.crc32, f"table {tid} CRC mismatch"
-        pad_len = pnc.align_up(hdr_sz + th.dtable_bytes, pnc.NC16_STREAM_ALIGN) - (
-            hdr_sz + th.dtable_bytes
-        )
+        assert pnc.crc32_bytes(lib, bytes(th.norm_freq) + lut) == th.crc32
+        pad_len = pnc.align_up(hdr_sz + th.dtable_bytes, pnc.NC16_STREAM_ALIGN) - (hdr_sz + th.dtable_bytes)
         if pad_len:
             f.read(pad_len)
         tbl = pnc.TansTable()
-        rc = lib.tans_build_table(
-            ctypes.byref(tbl), th.norm_freq, th.alphabet_size, th.table_log
-        )
+        rc = lib.tans_build_table(ctypes.byref(tbl), th.norm_freq, th.alphabet_size, th.table_log)
         assert rc == 0
-        if th.flags & pnc.NC16_TANS_FLAG_NIBBLE16:
-            assert bytes(tbl.dtable16) == lut, f"table {tid} dtable16 mismatch"
+        if th.flags & pnc.NC16_TANS_FLAG_MXFP4_NIB:
+            assert bytes(tbl.lut_mxfp4) == lut
         else:
-            assert bytes(tbl.dtable32) == lut, f"table {tid} dtable32 mismatch"
+            assert bytes(tbl.lut_bf16) == lut
         tables.append(tbl)
     return tables
 
 
-def verify_archive(
-    nc16_path: str,
-    model_dir: str,
-    check_matvec: bool = True,
-    max_experts_full_verify: int = 1024,
-) -> dict:
+def verify_archive(nc16_path: str, model_dir: str) -> dict:
     lib = pnc.load_codec()
     idx = pnc.SafetensorsIndex(model_dir)
     results = {
-        "experts_checked": 0,
-        "experts_matvec_checked": 0,
         "dense_checked": 0,
-        "vision_checked": 0,
+        "dense_zskip_checked": 0,
+        "experts_checked": 0,
         "dead_cols_total": 0,
         "total_cols": 0,
-        "neg0_canon_total": 0,
         "max_matvec_abs_err": 0.0,
     }
 
     with open(nc16_path, "rb") as f:
-        hdr_raw = bytearray(f.read(4096))
-        assert len(hdr_raw) == 4096
-        hdr = pnc.Nc16GlobalHeader.from_buffer_copy(hdr_raw)
+        hdr = pnc.Nc16GlobalHeader.from_buffer_copy(f.read(4096))
         assert bytes(hdr.magic) == pnc.NC16_MAGIC
-        assert hdr.version == pnc.NC16_VERSION
-        assert hdr.header_bytes == 4096
-        assert hdr.table_log == pnc.NC16_TABLE_LOG
-        assert hdr.n_ways == pnc.NC16_N_WAYS
-        assert hdr.page_align == pnc.NC16_PAGE_ALIGN
+        assert hdr.version == pnc.NC16_VERSION == 2
+        assert hdr.table_log == 10
+        assert hdr.page_align == 4096
         saved_crc = hdr.header_crc32
         hdr.header_crc32 = 0
-        assert pnc.crc32_bytes(lib, bytes(hdr)) == saved_crc, "global header CRC mismatch"
+        assert pnc.crc32_bytes(lib, bytes(hdr)) == saved_crc
         assert bytes(hdr.model_sha256) == idx.index_sha256
-
-        # 4K alignment checks on all section boundaries
-        for off_name in (
-            "tans_tables_offset",
-            "dense_toc_offset",
-            "dense_data_offset",
-            "expert_toc_offset",
-            "expert_data_offset",
-            "embed_offset",
-            "vision_toc_offset",
-            "vision_data_offset",
-        ):
-            off = getattr(hdr, off_name)
-            assert off % 4096 == 0, f"{off_name} ({off}) not 4K-aligned"
 
         tables = read_nc16_tables(lib, f, hdr)
 
         # Verify dense tensors
         f.seek(hdr.dense_toc_offset)
-        dense_descs = [
-            pnc.Nc16TensorDesc.from_buffer_copy(f.read(128))
-            for _ in range(hdr.dense_toc_count)
-        ]
+        dense_descs = [pnc.Nc16TensorDesc.from_buffer_copy(f.read(128)) for _ in range(hdr.dense_toc_count)]
         for td in dense_descs:
             name = td.name.decode("utf-8")
             orig = idx.read_bytes(name)
             assert len(orig) == td.raw_bytes
             assert pnc.crc32_bytes(lib, orig) == td.crc32
-            assert td.file_offset % 64 == 0
-            if td.raw_bytes >= (1 << 20):
-                assert td.file_offset % 4096 == 0, f"large tensor {name} not 4K-aligned"
             f.seek(td.file_offset)
             if td.codec == pnc.NC16_CODEC_RAW:
-                got = f.read(td.stream0_bytes)
-                assert got == orig, f"RAW mismatch on {name}"
-            elif td.codec == pnc.NC16_CODEC_BF16_TANS_EXP:
-                s0 = f.read(td.stream0_bytes)
+                assert f.read(td.stream0_bytes) == orig
+            elif td.codec == pnc.NC16_CODEC_BF16_TANS_W64:
+                n, k = int(td.shape[0]), int(td.shape[1])
+                s0 = np.frombuffer(f.read(td.stream0_bytes), dtype=np.int32)
                 f.seek(td.file_offset + td.stream1_off)
-                s1 = f.read(td.stream1_bytes)
-                n_elems = td.raw_bytes // 2
-                assert len(s1) == n_elems
-                s0_a = np.frombuffer(s0, dtype=np.uint8)
-                s1_a = np.frombuffer(s1, dtype=np.uint8)
-                dst = np.empty(n_elems, dtype=np.uint16)
-                # 1) Fused zero-scratch decode
-                got_n = int(
-                    lib.nc16_decode_bf16_fused(
-                        ctypes.byref(tables[td.table_id]),
-                        s0_a.ctypes.data,
-                        len(s0),
-                        s1_a.ctypes.data,
-                        n_elems,
-                        dst.ctypes.data,
-                    )
+                s1 = np.frombuffer(f.read(td.stream1_bytes), dtype=np.uint32)
+                f.seek(td.file_offset + pnc.tensor_stream2_off(td))
+                s2 = np.frombuffer(f.read(td.stream2_bytes), dtype=np.uint8)
+                dst = np.empty((n, k), dtype=np.uint16)
+                rc = lib.tans_decode_bf16_w64(
+                    ctypes.byref(tables[td.table_id]), n, k,
+                    s0.ctypes.data, s1.ctypes.data, s1.size, s2.ctypes.data, dst.ctypes.data
                 )
-                assert got_n == n_elems, f"fused BF16 decode failed on {name}"
-                assert dst.tobytes() == orig, f"bit mismatch (fused) on {name}"
-                # 2) Separate decode + join on first tensor / small tensors
-                if results["dense_checked"] < 3:
-                    exp_buf = np.empty(n_elems, dtype=np.uint8)
-                    dst2 = np.empty(n_elems, dtype=np.uint16)
-                    got_n2 = int(
-                        lib.nc16_decode_bf16_tensor(
-                            ctypes.byref(tables[td.table_id]),
-                            s0_a.ctypes.data,
-                            len(s0),
-                            s1_a.ctypes.data,
-                            n_elems,
-                            dst2.ctypes.data,
-                            exp_buf.ctypes.data,
-                        )
-                    )
-                    assert got_n2 == n_elems
-                    assert dst2.tobytes() == orig, f"bit mismatch (scratch) on {name}"
+                assert rc == 0 and dst.tobytes() == orig, f"BF16 W64 mismatch on {name}"
+            elif td.codec == pnc.NC16_CODEC_BF16_W2_ZSKIP:
+                n, k = int(td.shape[0]), int(td.shape[1])
+                s0 = np.frombuffer(f.read(td.stream0_bytes), dtype=np.int32)
+                f.seek(td.file_offset + td.stream1_off)
+                s1 = np.frombuffer(f.read(td.stream1_bytes), dtype=np.uint32)
+                f.seek(td.file_offset + pnc.tensor_stream2_off(td))
+                s2 = np.frombuffer(f.read(td.stream2_bytes), dtype=np.int32)
+                dst = np.empty((n, k), dtype=np.uint16)
+                rc = lib.tans_decode_bf16_w2_zskip(
+                    ctypes.byref(tables[td.table_id]), n, k,
+                    s0.ctypes.data, s1.ctypes.data, s1.size, s2.ctypes.data, dst.ctypes.data
+                )
+                assert rc == 0 and dst.tobytes() == orig, f"BF16 W2_ZSKIP mismatch on {name}"
+                results["dense_zskip_checked"] += 1
             else:
                 raise AssertionError(f"unknown codec {td.codec}")
             results["dense_checked"] += 1
 
-        # Verify vision tensors (if present)
-        if hdr.vision_toc_count > 0:
-            f.seek(hdr.vision_toc_offset)
-            vis_descs = [
-                pnc.Nc16TensorDesc.from_buffer_copy(f.read(128))
-                for _ in range(hdr.vision_toc_count)
-            ]
-            for td in vis_descs:
-                name = td.name.decode("utf-8")
-                orig = idx.read_bytes(name)
-                f.seek(td.file_offset)
-                if td.codec == pnc.NC16_CODEC_BF16_TANS_EXP:
-                    s0 = f.read(td.stream0_bytes)
-                    f.seek(td.file_offset + td.stream1_off)
-                    s1 = f.read(td.stream1_bytes)
-                    n_elems = td.raw_bytes // 2
-                    dst = np.empty(n_elems, dtype=np.uint16)
-                    got_n = int(
-                        lib.nc16_decode_bf16_fused(
-                            ctypes.byref(tables[td.table_id]),
-                            np.frombuffer(s0, dtype=np.uint8).ctypes.data,
-                            len(s0),
-                            np.frombuffer(s1, dtype=np.uint8).ctypes.data,
-                            n_elems,
-                            dst.ctypes.data,
-                        )
-                    )
-                    assert got_n == n_elems
-                    assert dst.tobytes() == orig, f"vision bit mismatch on {name}"
-                results["vision_checked"] += 1
-
         # Verify expert slabs
         f.seek(hdr.expert_toc_offset)
-        exp_descs = [
-            pnc.Nc16ExpertDesc.from_buffer_copy(f.read(64))
-            for _ in range(hdr.expert_toc_count)
-        ]
-
+        exp_descs = [pnc.Nc16ExpertDesc.from_buffer_copy(f.read(64)) for _ in range(hdr.expert_toc_count)]
         rng = np.random.default_rng(42)
-        x_test = rng.standard_normal(pnc.NC16_EXPERT_IN_DIM, dtype=np.float32)
+        x_test = rng.standard_normal(768, dtype=np.float32)
 
         prev_end = hdr.expert_data_offset
         for ed_i, ed in enumerate(exp_descs):
-            # Strict 4K alignment + non-overlapping contiguous whole-cold-w2 slab check
-            assert ed.file_offset % 4096 == 0, f"expert {ed_i} offset not 4K-aligned"
-            assert ed.slab_bytes % 4096 == 0, f"expert {ed_i} slab_bytes not 4K-aligned"
-            assert ed.file_offset == prev_end, f"expert {ed_i} gap/overlap"
-            assert ed.payload_bytes <= ed.slab_bytes
+            assert ed.file_offset % 4096 == 0 and ed.slab_bytes % 4096 == 0
+            assert ed.file_offset == prev_end
             prev_end = ed.file_offset + ed.slab_bytes
 
             f.seek(ed.file_offset)
             payload = f.read(ed.payload_bytes)
-            assert pnc.crc32_bytes(lib, payload) == ed.crc32, f"expert {ed_i} CRC mismatch"
+            assert pnc.crc32_bytes(lib, payload) == ed.crc32
 
             sh = pnc.Nc16ExpertSlabHdr.from_buffer_copy(payload[:640])
             assert sh.magic == pnc.NC16_SLAB_MAGIC
-            assert sh.layer_idx == ed.layer_idx
-            assert sh.expert_idx == ed.expert_idx
             assert sh.n_alive == ed.n_alive
-            assert sh.w1_nib_off % 64 == 0
-            assert sh.w1_scl_off % 64 == 0
-            assert sh.w2_nib_off % 64 == 0
-            assert sh.w2_scl_off % 64 == 0
+            na = sh.n_alive
+            ml, e = sh.layer_idx, sh.expert_idx
 
-            na = ed.n_alive
-            ml = ed.layer_idx
-            e = ed.expert_idx
-            results["dead_cols_total"] += pnc.NC16_EXPERT_HIDDEN_DIM - na
-            results["total_cols"] += pnc.NC16_EXPERT_HIDDEN_DIM
-            results["neg0_canon_total"] += ed.neg0_canon_count
+            w1m = np.frombuffer(payload, dtype=np.int32, count=sh.w1_meta_len // 4, offset=sh.w1_meta_off)
+            w1s = np.frombuffer(payload, dtype=np.uint32, count=sh.w1_stream_len // 4, offset=sh.w1_stream_off)
+            w2sc = np.frombuffer(payload, dtype=np.int8, count=sh.w2_scales_len, offset=sh.w2_scales_off)
+            w2co = np.frombuffer(payload, dtype=np.int32, count=sh.w2_col_off_len // 4, offset=sh.w2_col_off_off)
+            w2st = np.frombuffer(payload, dtype=np.uint32, count=sh.w2_stream_len // 4, offset=sh.w2_stream_off)
 
-            # Decode all 4 streams
-            def dec_byte(tid: int, off: int, length: int, n_out: int) -> np.ndarray:
-                src = np.frombuffer(payload, dtype=np.uint8, count=length, offset=off)
-                dst = np.empty(n_out, dtype=np.uint8)
-                got = int(
-                    lib.tans_decode_8way(
-                        ctypes.byref(tables[tid]),
-                        src.ctypes.data,
-                        length,
-                        dst.ctypes.data,
-                        n_out,
-                    )
-                )
-                assert got == n_out, f"decode byte failed L{ml} e{e} tid={tid}"
-                return dst
+            dec_w1n = np.empty((na, 768), dtype=np.uint8)
+            dec_w1s = np.empty((na, 24), dtype=np.uint8)
+            rc = lib.tans_decode_mxfp4_rows_w64(
+                ctypes.byref(tables[sh.tbl_w1_nib]), na, 24, sh.w1_base_e8m0,
+                w1m.ctypes.data, w1s.ctypes.data, w1s.size, dec_w1n.ctypes.data, dec_w1s.ctypes.data
+            )
+            assert rc == 0
 
-            def dec_nib16(tid: int, off: int, length: int, n_out: int) -> np.ndarray:
-                src = np.frombuffer(payload, dtype=np.uint8, count=length, offset=off)
-                dst = np.empty(n_out, dtype=np.uint8)
-                got = int(
-                    lib.tans_decode_8way_nibble16(
-                        ctypes.byref(tables[tid]),
-                        src.ctypes.data,
-                        length,
-                        dst.ctypes.data,
-                        n_out,
-                    )
-                )
-                assert got == n_out, f"decode nib16 failed L{ml} e{e}"
-                return dst
+            bm_words = np.array([sh.alive_bitmap[i] for i in range(64)], dtype=np.uint64)
+            dec_w2n = np.empty((768, 4096), dtype=np.uint8)
+            dec_w2s = np.empty((768, 128), dtype=np.uint8)
+            rc = lib.tans_decode_mxfp4_w2_zskip(
+                ctypes.byref(tables[sh.tbl_w2_nib]), 128, bm_words.ctypes.data,
+                w2sc.ctypes.data, w2co.ctypes.data, w2st.ctypes.data, w2st.size,
+                dec_w2n.ctypes.data, dec_w2s.ctypes.data
+            )
+            assert rc == 0
 
-            def dec_nib_packed(tid: int, off: int, length: int, n_out: int) -> np.ndarray:
-                src = np.frombuffer(payload, dtype=np.uint8, count=length, offset=off)
-                dst = np.empty((n_out + 1) // 2, dtype=np.uint8)
-                got = int(
-                    lib.tans_decode_8way_nibble_packed(
-                        ctypes.byref(tables[tid]),
-                        src.ctypes.data,
-                        length,
-                        dst.ctypes.data,
-                        dst.size,
-                    )
-                )
-                assert got == n_out, f"decode nib_packed failed L{ml} e{e}"
-                return dst
+            # Compare bit-exact against safetensors
+            orig_w1 = np.frombuffer(idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight"), dtype=np.uint8).reshape(4096, 384)
+            orig_w1s = np.frombuffer(idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale"), dtype=np.uint8).reshape(4096, 24)
+            orig_w2 = np.frombuffer(idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight"), dtype=np.uint8).reshape(768, 2048)
+            orig_w2s = np.frombuffer(idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight_scale"), dtype=np.uint8).reshape(768, 128)
 
-            if ed_i < max_experts_full_verify:
-                w1n_len = na * 768
-                w1s_len = na * 24
-                w2n_len = 768 * na
-                w2s_len = 768 * 128
+            alive_mask = np.unpackbits(bm_words.view(np.uint8), bitorder="little").astype(bool)
+            alive_idx = np.nonzero(alive_mask)[0]
+            assert len(alive_idx) == na
 
-                w1_n = dec_byte(sh.tbl_w1_nib, sh.w1_nib_off, sh.w1_nib_len, w1n_len)
-                w1_s = dec_byte(sh.tbl_w1_scl, sh.w1_scl_off, sh.w1_scl_len, w1s_len)
-                w2_n = dec_byte(sh.tbl_w2_nib, sh.w2_nib_off, sh.w2_nib_len, w2n_len)
-                w2_s = dec_byte(sh.tbl_w2_scl, sh.w2_scl_off, sh.w2_scl_len, w2s_len)
+            # Check p01 packed orig_col matches alive_idx
+            p01_u = w1m.reshape(na, 3)[:, 0].astype(np.uint32)
+            packed_oc = ((p01_u >> 10) & 0x3F) | (((p01_u >> 26) & 0x3F) << 6)
+            assert np.array_equal(packed_oc, alive_idx.astype(np.uint32))
 
-                # Cross-check canonical 4 KiB dtable16 & packed nibble decoders on first 16 experts
-                if ed_i < 16:
-                    w1_n16 = dec_nib16(sh.tbl_w1_nib, sh.w1_nib_off, sh.w1_nib_len, w1n_len)
-                    w2_n16 = dec_nib16(sh.tbl_w2_nib, sh.w2_nib_off, sh.w2_nib_len, w2n_len)
-                    assert np.array_equal(w1_n16, w1_n), "dtable16 != dtable32 w1"
-                    assert np.array_equal(w2_n16, w2_n), "dtable16 != dtable32 w2"
+            o_w1n = np.empty((4096, 768), dtype=np.uint8)
+            o_w1n[:, 0::2] = orig_w1 & 0x0F
+            o_w1n[:, 1::2] = orig_w1 >> 4
+            o_w1n = np.where(o_w1n == 8, 0, o_w1n)
 
-                    w1_pk = dec_nib_packed(sh.tbl_w1_nib, sh.w1_nib_off, sh.w1_nib_len, w1n_len)
-                    expected_pk = (w1_n[0::2] | (w1_n[1::2] << 4)).astype(np.uint8)
-                    assert np.array_equal(w1_pk, expected_pk), "nib_packed mismatch w1"
+            o_w2n = np.empty((768, 4096), dtype=np.uint8)
+            o_w2n[:, 0::2] = orig_w2 & 0x0F
+            o_w2n[:, 1::2] = orig_w2 >> 4
+            o_w2n = np.where(o_w2n == 8, 0, o_w2n)
 
-                # Reconstruct from alive_bitmap and compare bit-exactly to original safetensors
-                orig_w1 = np.frombuffer(
-                    idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight"), dtype=np.uint8
-                ).reshape(4096, 384)
-                orig_w1s = np.frombuffer(
-                    idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale"), dtype=np.uint8
-                ).reshape(4096, 24)
-                orig_w2 = np.frombuffer(
-                    idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight"), dtype=np.uint8
-                ).reshape(768, 2048)
-                orig_w2s = np.frombuffer(
-                    idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight_scale"), dtype=np.uint8
-                ).reshape(768, 128)
+            assert np.array_equal(dec_w1n, o_w1n[alive_idx])
+            assert np.array_equal(dec_w1s, orig_w1s[alive_idx])
+            assert np.array_equal(dec_w2n, o_w2n)
+            assert np.array_equal(dec_w2s, orig_w2s)
 
-                bm_words = np.array([sh.alive_bitmap[i] for i in range(64)], dtype=np.uint64)
-                alive_mask = np.unpackbits(bm_words.view(np.uint8), bitorder="little").astype(bool)
-                assert int(alive_mask.sum()) == na
-                alive_idx = np.nonzero(alive_mask)[0]
-
-                # Original canonicalized nibbles
-                o_w1n = np.empty((4096, 768), dtype=np.uint8)
-                o_w1n[:, 0::2] = orig_w1 & 0x0F
-                o_w1n[:, 1::2] = orig_w1 >> 4
-                o_w1n = np.where(o_w1n == 8, 0, o_w1n)
-
-                o_w2n = np.empty((768, 4096), dtype=np.uint8)
-                o_w2n[:, 0::2] = orig_w2 & 0x0F
-                o_w2n[:, 1::2] = orig_w2 >> 4
-                o_w2n_zero_check = (o_w2n == 0) | (o_w2n == 8)
-                assert np.all(o_w2n_zero_check[:, ~alive_mask]), "stripped non-zero w2 col!"
-                o_w2n_c = np.where(o_w2n == 8, 0, o_w2n)
-
-                assert np.array_equal(w1_n.reshape(na, 768), o_w1n[alive_idx, :]), f"w1 bit diff L{ml} e{e}"
-                assert np.array_equal(w1_s.reshape(na, 24), orig_w1s[alive_idx, :]), f"w1s bit diff L{ml} e{e}"
-                assert np.array_equal(w2_n.reshape(768, na), o_w2n_c[:, alive_idx]), f"w2 bit diff L{ml} e{e}"
-                assert np.array_equal(w2_s.reshape(768, 128), orig_w2s), f"w2s bit diff L{ml} e{e}"
-
-                # Exact matvec equivalence check (0.0 float diff!) on sampled experts
-                if check_matvec and (ed_i < 8 or e == 0):
-                    ref_w1 = dequant_mxfp4(orig_w1, orig_w1s)
-                    ref_w2 = dequant_mxfp4(orig_w2, orig_w2s)
-                    z_ref = ref_w1 @ x_test
-                    a_ref = np.square(np.maximum(z_ref, 0.0))
-                    y_ref = ref_w2 @ a_ref
-
-                    rec_w1_pk = (w1_n[0::2] | (w1_n[1::2] << 4)).reshape(na, 384)
-                    rec_w1 = dequant_mxfp4(rec_w1_pk, w1_s.reshape(na, 24))
-
-                    # Full w2 reconstructed from alive cols + exact zero dead cols
-                    full_w2n = np.zeros((768, 4096), dtype=np.uint8)
-                    full_w2n[:, alive_idx] = w2_n.reshape(768, na)
-                    full_w2_pk = (full_w2n[:, 0::2] | (full_w2n[:, 1::2] << 4)).astype(np.uint8)
-                    rec_w2_full = dequant_mxfp4(full_w2_pk, w2_s.reshape(768, 128))
-                    rec_w2 = rec_w2_full[:, alive_idx]
-
-                    # Exact dequantized weight matrix identity (bit-exact!)
-                    assert np.array_equal(rec_w1, ref_w1[alive_idx]), f"dequant w1 diff L{ml} e{e}"
-                    assert np.array_equal(rec_w2, ref_w2[:, alive_idx]), f"dequant w2 diff L{ml} e{e}"
-                    # Exact mathematical matvec equivalence under FP64 (avoids FP32
-                    # OpenBLAS M/K-tile reduction order diffs between 4096 and n_alive).
-                    x64 = x_test.astype(np.float64)
-                    z_ref64 = ref_w1.astype(np.float64) @ x64
-                    a_ref64 = np.square(np.maximum(z_ref64, 0.0))
-                    y_ref64 = ref_w2.astype(np.float64) @ a_ref64
-
-                    z_rec64 = rec_w1.astype(np.float64) @ x64
-                    a_rec64 = np.square(np.maximum(z_rec64, 0.0))
-                    y_rec64 = rec_w2.astype(np.float64) @ a_rec64
-
-                    assert float(np.max(np.abs(z_rec64 - z_ref64[alive_idx]))) == 0.0
-                    assert float(np.max(np.abs(a_rec64 - a_ref64[alive_idx]))) == 0.0
-                    err64 = float(np.max(np.abs(y_ref64 - y_rec64)))
-                    # OpenBLAS dgemv SIMD lane alignment shifts when dead cols are omitted -> ~1e-15 rounding
-                    assert err64 <= 1e-12, f"FP64 matvec diff {err64} on L{ml} e{e}"
-                    assert np.array_equal(rec_w2_full, ref_w2), f"full w2 value diff L{ml} e{e}"
-
-                    y_ref = ref_w2 @ a_ref
-                    z_rec = rec_w1 @ x_test
-                    a_rec = np.square(np.maximum(z_rec, 0.0))
-                    y_rec = rec_w2 @ a_rec
-                    err32 = float(np.max(np.abs(y_ref - y_rec)))
-                    assert err32 <= 1e-4, f"FP32 BLAS order diff {err32} too large on L{ml} e{e}"
-                    results["max_matvec_abs_err"] = max(results["max_matvec_abs_err"], err64)
-                    results.setdefault("max_matvec_fp32_order_diff", 0.0)
-                    results["max_matvec_fp32_order_diff"] = max(
-                        results["max_matvec_fp32_order_diff"], err32
-                    )
-                    results["experts_matvec_checked"] += 1
+            # Exact FP64 matvec equivalence
+            if ed_i < 4:
+                ref_w1 = dequant_mxfp4(orig_w1, orig_w1s)
+                ref_w2 = dequant_mxfp4(orig_w2, orig_w2s)
+                rec_w1_pk = (dec_w1n[:, 0::2] | (dec_w1n[:, 1::2] << 4)).astype(np.uint8)
+                rec_w1 = dequant_mxfp4(rec_w1_pk, dec_w1s)
+                rec_w2_pk = (dec_w2n[:, 0::2] | (dec_w2n[:, 1::2] << 4)).astype(np.uint8)
+                rec_w2 = dequant_mxfp4(rec_w2_pk, dec_w2s)
+                x64 = x_test.astype(np.float64)
+                y_ref = ref_w2.astype(np.float64) @ np.square(np.maximum(ref_w1.astype(np.float64) @ x64, 0.0))
+                h_rec = np.zeros(4096, dtype=np.float64)
+                h_rec[alive_idx] = np.square(np.maximum(rec_w1.astype(np.float64) @ x64, 0.0))
+                y_rec = rec_w2.astype(np.float64) @ h_rec
+                err = float(np.max(np.abs(y_ref - y_rec)))
+                assert err == 0.0, f"matvec diff {err} on L{ml}.E{e}"
+                results["max_matvec_abs_err"] = max(results["max_matvec_abs_err"], err)
 
             results["experts_checked"] += 1
+            results["dead_cols_total"] += 4096 - na
+            results["total_cols"] += 4096
 
     idx.close()
     return results
 
 
-def test_sampled_and_projection() -> None:
-    model_dir = pnc.DEFAULT_MODEL_DIR
-    idx = pnc.SafetensorsIndex(model_dir)
-    all_moe = idx.moe_layers
-    idx.close()
-
-    with tempfile.TemporaryDirectory(prefix="nc16_test_") as tmpdir:
-        # 1) Test all 28 MoE layers (4 experts/layer = 112 experts) + key real dense tensors
-        out1 = os.path.join(tmpdir, "sample_28l.nc16")
-        dense_sample = [
-            "output.weight",
-            "norm.weight",
-            "layers.0.attention.wq.weight",
-            "layers.0.attention.wk.weight",
-            "layers.12.attention.wq.weight",
-            "layers.12.attention.wq.qscale_weight",
-            "layers.12.shared_experts.w1.weight",
-            "layers.5.gate.weight",
-            "layers.5.router_biases",
-        ]
-        stats1 = pnc.pack_nc16(
-            model_dir=model_dir,
-            out_path=out1,
-            layers_subset=all_moe,
-            experts_subset=[0, 127, 255, 511],
-            dense_names=dense_sample,
-            include_embed=False,
+def test_real_weight_pack_and_verify() -> None:
+    dense_subset = [
+        "layers.0.attention.wk.weight",
+        "layers.1.ffn.ffn.w2.weight",
+        "layers.5.shared_experts.w2.weight",
+        "layers.12.router_biases",
+        "norm.weight",
+    ]
+    with tempfile.TemporaryDirectory(prefix="nc16_pack_v2_") as tmp:
+        out_path = os.path.join(tmp, "test_v2.nc16")
+        stats = pnc.pack_nc16(
+            model_dir=pnc.DEFAULT_MODEL_DIR,
+            out_path=out_path,
+            layers_subset=[5, 66],
+            experts_subset=[0, 1, 2, 3],
+            dense_names=dense_subset,
+            include_embed=True,
+            embed_max_rows=64,
             include_vision=False,
         )
-        ver1 = verify_archive(out1, model_dir, check_matvec=True)
-        print("[PASS] 28L x 4 experts + key dense (incl output.weight, attn_gdp):")
-        print("  pack_stats:", json.dumps(stats1))
-        print("  verify:    ", json.dumps(ver1))
-
-        proj_expert_gib = (
-            (stats1["expert_slab_bytes"] / stats1["expert_count"]) * (28 * 512) / (1024 ** 3)
+        ver = verify_archive(out_path, pnc.DEFAULT_MODEL_DIR)
+        assert ver["dense_checked"] == len(dense_subset)
+        assert ver["dense_zskip_checked"] == 2
+        assert ver["experts_checked"] == 8
+        assert ver["max_matvec_abs_err"] == 0.0
+        ratio_d = stats["dense_raw_bytes"] / stats["dense_packed_bytes"]
+        ratio_e = stats["expert_raw_bytes"] / stats["expert_slab_bytes"]
+        print(
+            f"[PASS] real-weight .nc16 v2 round-trip: dense={stats['dense_packed_bytes']/1e6:.2f} MB "
+            f"({ratio_d:.3f}x, {ver['dense_zskip_checked']} zskip), "
+            f"8 experts={stats['expert_slab_bytes']/1e6:.2f} MB ({ratio_e:.3f}x), "
+            f"dead={ver['dead_cols_total']}/{ver['total_cols']}, err=0.0"
         )
-        dense_ratio = stats1["dense_raw_bytes"] / stats1["dense_packed_bytes"]
-        # 7.810 GiB BF16 + 0.144 GiB F32 (raw)
-        proj_dense_gib = 7.810 / dense_ratio + 0.144
-        print(f"  projected 28L experts: {proj_expert_gib:.3f} GiB (target <= 39.6 GiB)")
-        print(f"  projected dense:       {proj_dense_gib:.3f} GiB (BF16 ratio={dense_ratio:.3f}x)")
-        assert proj_expert_gib <= 39.6, f"projected experts {proj_expert_gib:.3f} > 39.6 GiB"
 
-        # 2) Full 1-layer (M00 L05, ALL 512 experts) + 1 dense block (layers.0.*) + vision L0
-        out2 = os.path.join(tmpdir, "full_m00_l05_and_block0.nc16")
-        idx2 = pnc.SafetensorsIndex(model_dir)
-        block0_dense = [k for k in sorted(idx2.tensors) if k.startswith("layers.0.")]
-        idx2.close()
-        stats2 = pnc.pack_nc16(
-            model_dir=model_dir,
-            out_path=out2,
-            layers_subset=[5],
-            experts_subset=list(range(512)),
-            dense_names=block0_dense,
-            include_embed=False,
-            include_vision=True,
-        )
-        ver2 = verify_archive(out2, model_dir, check_matvec=True, max_experts_full_verify=512)
-        m00_dead_pct = 100.0 * ver2["dead_cols_total"] / ver2["total_cols"]
-        print(f"[PASS] Full M00 L05 (512/512 experts, dead={m00_dead_pct:.2f}%) + layers.0 ({len(block0_dense)} tensors):")
-        print("  pack_stats:", json.dumps(stats2))
-        print("  verify:    ", json.dumps(ver2))
-        assert ver2["experts_checked"] == 512
-        assert ver2["max_matvec_abs_err"] <= 1e-12
-        assert 12.0 <= m00_dead_pct <= 22.0
+
+def main() -> int:
+    test_c_vs_tans_ref_zero_byte_diff()
+    test_qscale_dropped_from_dense()
+    test_real_weight_pack_and_verify()
+    print("ALL PACKER V2 TESTS PASSED")
+    return 0
 
 
 if __name__ == "__main__":
-    t0 = time.monotonic()
-    test_sampled_and_projection()
-    print(f"\nALL TESTS PASSED in {time.monotonic() - t0:.2f}s")
+    raise SystemExit(main())

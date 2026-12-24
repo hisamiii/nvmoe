@@ -508,6 +508,66 @@ int UringWeightProvider::ReadEmbeddingRow(uint64_t table_base_offset,
   return 0;
 }
 
+int UringWeightProvider::ReadEmbeddingRowFromNc16(
+    const nc16_global_header_t& hdr, uint32_t token_id, void* out_bf16_row) {
+  if (token_id >= hdr.embed_rows || hdr.embed_cols == 0 ||
+      hdr.embed_row_stride == 0) {
+    return -ERANGE;
+  }
+  const uint64_t row_bytes = static_cast<uint64_t>(hdr.embed_cols) * 2ULL;
+  return ReadEmbeddingRow(hdr.embed_offset, token_id, hdr.embed_row_stride,
+                          row_bytes, out_bf16_row);
+}
+
+int UringWeightProvider::ReadAlignedToBuffer(uint64_t file_offset,
+                                             uint64_t byte_len, void* out_buf) {
+  if (!IsOpen() || out_buf == nullptr || byte_len == 0 ||
+      byte_len > (1ULL << 34)) {
+    return -EINVAL;
+  }
+  const uint64_t aligned_off = file_offset & ~(kNc16Alignment - 1);
+  const uint64_t intra_off = file_offset - aligned_off;
+  const uint64_t aligned_len = nc16_align_up(intra_off + byte_len, kNc16Alignment);
+
+  void* tmp = nullptr;
+  if (posix_memalign(&tmp, kNc16Alignment, aligned_len) != 0 || tmp == nullptr) {
+    return -ENOMEM;
+  }
+
+  // Chunk into <= 64 MiB reads so large tensors (e.g. output.weight) stream cleanly
+  constexpr uint64_t kChunkBytes = 64ULL * 1024 * 1024;
+  std::vector<SlabReadRequest> reqs;
+  uint64_t done = 0;
+  uint64_t tag = 0;
+  while (done < aligned_len) {
+    uint64_t chunk = std::min(aligned_len - done, kChunkBytes);
+    SlabReadRequest req;
+    req.file_offset = aligned_off + done;
+    req.length = chunk;
+    req.dst = static_cast<uint8_t*>(tmp) + done;
+    req.user_tag = tag++;
+    req.is_prefetch = false;
+    reqs.push_back(req);
+    done += chunk;
+  }
+
+  std::vector<SlabReadCompletion> comps;
+  int rc = ReadBatchBlocking(reqs, &comps);
+  if (rc == 0) {
+    for (const auto& c : comps) {
+      if (c.res < 0) {
+        rc = c.res;
+        break;
+      }
+    }
+  }
+  if (rc == 0) {
+    std::memcpy(out_buf, static_cast<const uint8_t*>(tmp) + intra_off, byte_len);
+  }
+  free(tmp);
+  return rc;
+}
+
 #ifdef NC16_WITH_LOOM_HEADERS
 namespace {
 
@@ -568,3 +628,59 @@ iree_status_t nc16_uring_parameter_provider_create(
 #endif  // NC16_WITH_LOOM_HEADERS
 
 }  // namespace nc16
+
+// ============================================================================
+// C ABI exports for Python E2E verification (tests/test_e2e_real_weights.py)
+// ============================================================================
+extern "C" {
+
+void* nc16_uring_open(const char* path, int use_o_direct, uint32_t queue_depth) {
+  if (!path) return nullptr;
+  auto* prov = new nc16::UringWeightProvider();
+  nc16::UringProviderConfig cfg;
+  cfg.use_o_direct = (use_o_direct != 0);
+  cfg.queue_depth = (queue_depth > 0) ? queue_depth : 32;
+  cfg.ring_slots = 8;
+  cfg.ring_slot_bytes = 4 * 1024 * 1024;
+  if (prov->Open(path, cfg) != 0) {
+    delete prov;
+    return nullptr;
+  }
+  return prov;
+}
+
+void nc16_uring_close(void* handle) {
+  if (!handle) return;
+  auto* prov = static_cast<nc16::UringWeightProvider*>(handle);
+  prov->Close();
+  delete prov;
+}
+
+int nc16_uring_read_aligned(void* handle, uint64_t file_offset,
+                            uint64_t byte_len, void* out_buf) {
+  if (!handle) return -EINVAL;
+  auto* prov = static_cast<nc16::UringWeightProvider*>(handle);
+  return prov->ReadAlignedToBuffer(file_offset, byte_len, out_buf);
+}
+
+int nc16_uring_read_embed_row(void* handle, uint64_t table_base_offset,
+                              uint64_t row_index, uint64_t row_stride_bytes,
+                              uint64_t row_bytes, void* out_row) {
+  if (!handle) return -EINVAL;
+  auto* prov = static_cast<nc16::UringWeightProvider*>(handle);
+  return prov->ReadEmbeddingRow(table_base_offset, row_index, row_stride_bytes,
+                                row_bytes, out_row);
+}
+
+void nc16_uring_get_stats(void* handle, uint64_t* demand_reads,
+                          uint64_t* demand_bytes, uint64_t* wait_cqe_calls,
+                          uint64_t* io_errors) {
+  if (!handle) return;
+  const auto& st = static_cast<nc16::UringWeightProvider*>(handle)->Stats();
+  if (demand_reads) *demand_reads = st.demand_reads;
+  if (demand_bytes) *demand_bytes = st.demand_bytes;
+  if (wait_cqe_calls) *wait_cqe_calls = st.wait_cqe_calls;
+  if (io_errors) *io_errors = st.io_errors;
+}
+
+}  // extern "C"

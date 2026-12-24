@@ -372,6 +372,10 @@ kernel.def target(@nc16_mxfp4_w64) export("nc16_tans_mxfp4_w1_act") @nc16_tans_m
 
     %row = index.add %wg_row0, %tid : index
     %h_v = buffer.view %h_out[%o0] : buffer -> view<[%n_tokens]x[%n_slots]x4096xf32>
+    %c7 = index.constant 7 : index
+    %slab_flags = view.load %desc_v[%eid, %c7] : view<[%n_experts_arg]x8xi32> -> i32
+    %z0_fl = scalar.constant 0 : i32
+    %do_scatter = scalar.cmpi ne, %slab_flags, %z0_fl : i32
     %row_alive = index.cmp ult, %row, %n_alive : index
     scf.if %row_alive {
       %row_ok = index.assume %row [range(%row, 0, 4095)] : index
@@ -400,6 +404,21 @@ kernel.def target(@nc16_mxfp4_w64) export("nc16_tans_mxfp4_w1_act") @nc16_tans_m
       %ist2 = scalar.andi %p23, %m1023 : i32
       %ist3_s = scalar.shrui %p23, %c16_i : i32
       %ist3 = scalar.andi %ist3_s, %m1023 : i32
+
+      // Optional original column index packed in p01 bits [15:10] (lo 6) & [31:26] (hi 6)
+      %c10_sc = scalar.constant 10 : i32
+      %c26_sc = scalar.constant 26 : i32
+      %c6_sc = scalar.constant 6 : i32
+      %m63_sc = scalar.constant 63 : i32
+      %oc_lo_s = scalar.shrui %p01, %c10_sc : i32
+      %oc_lo = scalar.andi %oc_lo_s, %m63_sc : i32
+      %oc_hi_s = scalar.shrui %p01, %c26_sc : i32
+      %oc_hi = scalar.andi %oc_hi_s, %m63_sc : i32
+      %oc_hi_sh = scalar.shli %oc_hi, %c6_sc : i32
+      %oc_i32 = scalar.ori %oc_lo, %oc_hi_sh : i32
+      %oc_idx = index.cast %oc_i32 : i32 to index
+      %dst_col_r = scf.select %do_scatter, %oc_idx, %row_ok : index
+      %dst_col = index.assume %dst_col_r [range(%dst_col_r, 0, 4095)] : index
 
       %x_v = buffer.view %lat_in[%o0] : buffer -> view<[%n_tokens]x24x8x4xf32>
       %stream_v = buffer.view %w1_stream[%o0] : buffer -> view<[%stream_len_arg]xi32>
@@ -506,10 +525,12 @@ kernel.def target(@nc16_mxfp4_w64) export("nc16_tans_mxfp4_w1_act") @nc16_tans_m
         scf.yield %acc_n, %e0s, %e1s, %e2s, %e3s, %bb_e, %ba_e, %p_e : f32, i32, i32, i32, i32, i64, i32, index
       }
       %act = func.call @nc16_clamped_relu2(%acc_final) : (f32) -> (f32)
-      view.store %act, %h_v[%tok, %slot, %row_ok] : f32, view<[%n_tokens]x[%n_slots]x4096xf32>
+      view.store %act, %h_v[%tok, %slot, %dst_col] : f32, view<[%n_tokens]x[%n_slots]x4096xf32>
     } else {
+      %no_scatter = scalar.cmpi eq, %slab_flags, %z0_fl : i32
       %row_tail = index.cmp ult, %row, %na_pad : index
-      scf.if %row_tail {
+      %do_zero = scalar.andi %no_scatter, %row_tail : i1
+      scf.if %do_zero {
         %row_ok = index.assume %row [range(%row, 0, 4095)] : index
         %z0_f = scalar.constant 0.0 : f32
         view.store %z0_f, %h_v[%tok, %slot, %row_ok] : f32, view<[%n_tokens]x[%n_slots]x4096xf32>

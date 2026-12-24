@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "nc16_format.h"
+#include "prefix_ckpt.h"
 #include "rls_cache.h"
 #include "ssd_kv_pager.h"
 #include "uring_provider.h"
@@ -131,10 +132,33 @@ void TestUringDirectThroughputAndPrefetch(const std::string& scratch_dir) {
   }
   gather_dst.Release();
 
-  // Test O_DIRECT tok_embeddings row lookup (6144 B logical, 8192 B stride)
-  std::vector<uint8_t> embed_row(6144, 0);
-  rc = prov.ReadEmbeddingRow(0, 5, 8192, 6144, embed_row.data());
-  assert(rc == 0 && "ReadEmbeddingRow failed");
+  // Test O_DIRECT tok_embeddings row lookup (both 6144 B unpadded & 8192 B padded stride)
+  {
+    std::vector<uint8_t> embed_row(6144, 0);
+    // Test odd row_index=5 with 6144 B raw stride (offset = 30720 -> intra_off = 2048, exact 8 KiB O_DIRECT read!)
+    rc = prov.ReadEmbeddingRow(0, 5, 6144, 6144, embed_row.data());
+    assert(rc == 0 && "ReadEmbeddingRow(6144 stride) failed");
+    // Verify exact bytes against direct pread reference
+    std::vector<uint8_t> ref_row(6144, 0);
+    int rfd = ::open(slab_file.c_str(), O_RDONLY | O_CLOEXEC);
+    assert(rfd >= 0);
+    assert(::pread(rfd, ref_row.data(), 6144, 5 * 6144) == 6144);
+    ::close(rfd);
+    assert(std::memcmp(embed_row.data(), ref_row.data(), 6144) == 0);
+
+    // Test ReadEmbeddingRowFromNc16 convenience wrapper
+    nc16_global_header_t fake_hdr{};
+    fake_hdr.embed_offset = 4096;
+    fake_hdr.embed_rows = 128;
+    fake_hdr.embed_cols = 3072;
+    fake_hdr.embed_row_stride = 6144;
+    rc = prov.ReadEmbeddingRowFromNc16(fake_hdr, 3, embed_row.data());
+    assert(rc == 0 && "ReadEmbeddingRowFromNc16 failed");
+    rfd = ::open(slab_file.c_str(), O_RDONLY | O_CLOEXEC);
+    assert(::pread(rfd, ref_row.data(), 6144, 4096 + 3 * 6144) == 6144);
+    ::close(rfd);
+    assert(std::memcmp(embed_row.data(), ref_row.data(), 6144) == 0);
+  }
 
   // Test confidence-gated cross-layer async prefetch queue
   std::vector<nc16::PrefetchCandidate> cands;
@@ -226,13 +250,14 @@ void TestRlsRamBudgetAndOverhead() {
   cfg.lambda = 10.0f;
   cfg.update_every = 128;
   cfg.num_threads = 16;
+  cfg.async_background_solve = true;
   cfg.compact_fp16_state = true;
 
   nc16::OnlineGeometricRls rls(cfg);
   assert(rls.PersistentStateBytes() == expected_b);
 
-  // Measure real C++ per-token CPU overhead (PredictAllLayers + ObserveToken
-  // including amortized 128-tok parallel Cholesky updates + UnifiedExpertCache).
+  // Measure real C++ critical-path per-token CPU overhead (PredictAllLayers +
+  // ObserveToken with background std::thread Cholesky offload + UnifiedExpertCache).
   constexpr uint32_t kTokens = 256;
   constexpr uint32_t kTopK = 10;
   std::mt19937 rng(42);
@@ -268,8 +293,11 @@ void TestRlsRamBudgetAndOverhead() {
   rls.PredictAllLayers(h_tok.data(), pred_buf.data());
 
   auto t0 = Clock::now();
+  double pred_ns = 0.0, cache_ns = 0.0, obs_ns = 0.0;
   for (uint32_t t = 0; t < kTokens; ++t) {
+    auto tp0 = Clock::now();
     rls.PredictAllLayers(h_tok.data(), pred_buf.data());
+    auto tp1 = Clock::now();
     cache.BeginToken(static_cast<int32_t>(t), pred_buf.data());
     for (uint32_t l = 0; l < 28; ++l) {
       for (uint32_t k = 0; k < kTopK; ++k) {
@@ -278,22 +306,34 @@ void TestRlsRamBudgetAndOverhead() {
         cache.Access(item);
       }
     }
+    auto tp2 = Clock::now();
     rls.ObserveToken(h_tok.data(), active.data(), kTopK);
+    auto tp3 = Clock::now();
+    pred_ns += std::chrono::duration<double, std::nano>(tp1 - tp0).count();
+    cache_ns += std::chrono::duration<double, std::nano>(tp2 - tp1).count();
+    obs_ns += std::chrono::duration<double, std::nano>(tp3 - tp2).count();
   }
   auto t1 = Clock::now();
-  double ms_per_tok =
+  rls.WaitForBackgroundSolve();
+  auto t2 = Clock::now();
+
+  double crit_ms_per_tok =
       std::chrono::duration<double, std::milli>(t1 - t0).count() / kTokens;
+  double bg_drain_ms =
+      std::chrono::duration<double, std::milli>(t2 - t1).count();
 
   std::printf(
-      "  compact RLS state=%.2f MiB (<= 37 MiB) | solves=%llu | "
-      "C++ overhead=%.3f ms/tok (< 0.5 ms/tok target) | cache_peak=%.2f MiB\n",
+      "  compact RLS state=%.2f MiB (<= 37 MiB) | async solves=%llu | "
+      "critical-path=%.3f ms/tok (pred=%.3f + cache=%.3f + obs=%.3f) | "
+      "bg_drain=%.1f ms | cache_peak=%.2f MiB\n",
       expected_mib, static_cast<unsigned long long>(rls.TotalSolveCount()),
-      ms_per_tok,
+      crit_ms_per_tok, (pred_ns / 1e6) / kTokens, (cache_ns / 1e6) / kTokens,
+      (obs_ns / 1e6) / kTokens, bg_drain_ms,
       static_cast<double>(cache.Stats().peak_resident_bytes) / (1024.0 * 1024.0));
 
   assert(rls.TotalSolveCount() == 2);
   assert(cache.Stats().peak_resident_bytes <= ccfg.capacity_bytes);
-  assert(ms_per_tok < 2.0);  // Strict target < 0.5 ms/tok reported in summary
+  assert(crit_ms_per_tok < 0.25);
 }
 
 void TestSsdKvPagerAndCheckpoints(const std::string& scratch_dir) {
@@ -401,6 +441,92 @@ void TestSsdKvPagerAndCheckpoints(const std::string& scratch_dir) {
   pager.Close();
 }
 
+void TestPrefixCkptStoreRoundTrip(const std::string& scratch_dir) {
+  std::printf("[TEST 4] PrefixCheckpointStore (128/256-tok GDP + DSA page table + reload)\n");
+  const std::string ckpt_path = scratch_dir + "/_nc16_prefix_ckpt_store.bin";
+  ScopedUnlink cleanup{ckpt_path};
+
+  std::vector<int32_t> tokens(384);
+  for (uint32_t i = 0; i < 384; ++i) tokens[i] = static_cast<int32_t>(5000 + i * 7);
+
+  // Realistic 1 MiB GDP state + 64 DSA page table entries + 8 KiB indexer tail
+  std::vector<uint8_t> gdp_128(1024 * 1024);
+  std::vector<uint8_t> gdp_256(1024 * 1024);
+  for (size_t i = 0; i < gdp_128.size(); ++i) {
+    gdp_128[i] = static_cast<uint8_t>((i * 13 + 3) & 0xFF);
+    gdp_256[i] = static_cast<uint8_t>((i * 29 + 11) & 0xFF);
+  }
+  std::vector<nc16::DsaPageTableEntry> pt_128, pt_256;
+  for (uint32_t l = 0; l < 8; ++l) {
+    for (uint32_t p = 0; p < 4; ++p) {
+      pt_128.push_back({l, p, (l * 4ULL + p) * 32768ULL, 64, 1});
+      pt_256.push_back({l, p, (l * 4ULL + p) * 32768ULL, 64, 1});
+      pt_256.push_back({l, p + 4, (32ULL + l * 4ULL + p) * 32768ULL, 64, 1});
+    }
+  }
+  std::vector<uint8_t> idx_tail_256(8192);
+  for (size_t i = 0; i < idx_tail_256.size(); ++i) {
+    idx_tail_256[i] = static_cast<uint8_t>((i * 7 + 42) & 0xFF);
+  }
+
+  // Save checkpoints at 128 and 256 tokens, then close store
+  {
+    nc16::PrefixCkptConfig cfg;
+    cfg.stride_tokens = 128;
+    cfg.use_o_direct = true;
+    cfg.truncate_on_open = true;
+    nc16::PrefixCheckpointStore store;
+    assert(store.Open(ckpt_path, cfg) == 0);
+    assert(store.SaveCheckpoint(tokens.data(), 128, gdp_128.data(),
+                                gdp_128.size(), pt_128) == 0);
+    assert(store.SaveCheckpoint(tokens.data(), 256, gdp_256.data(),
+                                gdp_256.size(), pt_256, idx_tail_256.data(),
+                                idx_tail_256.size()) == 0);
+    assert(store.NumCheckpoints() == 2);
+    store.Close();
+  }
+
+  // Reopen without truncating -> must reload both checkpoints from NVMe!
+  {
+    nc16::PrefixCkptConfig cfg;
+    cfg.stride_tokens = 128;
+    cfg.use_o_direct = true;
+    cfg.truncate_on_open = false;
+    nc16::PrefixCheckpointStore store;
+    assert(store.Open(ckpt_path, cfg) == 0);
+    assert(store.NumCheckpoints() == 2);
+
+    // Diverge at token 300 -> must match 256-tok checkpoint
+    std::vector<int32_t> q256 = tokens;
+    q256[300] = -1;
+    nc16::PrefixCkptMeta meta{};
+    assert(store.MatchLongestPrefix(q256.data(), 384, &meta));
+    assert(meta.token_count == 256);
+
+    nc16::PrefixCkptPayload payload{};
+    assert(store.RestoreCheckpoint(meta, &payload) == 0);
+    assert(payload.gdp_state == gdp_256);
+    assert(payload.dsa_page_table == pt_256);
+    assert(payload.indexer_tail == idx_tail_256);
+
+    // Diverge at token 200 -> must match 128-tok checkpoint
+    std::vector<int32_t> q128 = tokens;
+    q128[200] = -1;
+    assert(store.MatchLongestPrefix(q128.data(), 384, &meta));
+    assert(meta.token_count == 128);
+    assert(store.RestoreCheckpoint(meta, &payload) == 0);
+    assert(payload.gdp_state == gdp_128);
+    assert(payload.dsa_page_table == pt_128);
+    assert(payload.indexer_tail.empty());
+
+    std::printf(
+        "  PrefixCheckpointStore OK: reloaded %zu ckpts | bit-exact 128 & 256-tok "
+        "GDP + DSA page table (%zu entries) + indexer tail restore\n",
+        store.NumCheckpoints(), pt_256.size());
+    store.Close();
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -410,9 +536,10 @@ int main(int argc, char** argv) {
   TestUringDirectThroughputAndPrefetch(scratch_dir);
   TestRlsRamBudgetAndOverhead();
   TestSsdKvPagerAndCheckpoints(scratch_dir);
+  TestPrefixCkptStoreRoundTrip(scratch_dir);
 
   const double peak_rss = PeakRssGib();
-  std::printf("[PASS] All C++ T1.2 tests passed | peak_rss=%.3f GiB (<= 16.00 GiB)\n",
+  std::printf("[PASS] All C++ runtime tests passed | peak_rss=%.3f GiB (<= 16.00 GiB)\n",
               peak_rss);
   assert(peak_rss <= 16.0);
   return 0;

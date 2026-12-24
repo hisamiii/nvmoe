@@ -14,7 +14,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "nc16_format.h"
@@ -42,7 +47,12 @@ struct RlsPredictorConfig {
   float forget = 0.999f;                             // 0.999 or 0.9995
   float lambda = 10.0f;                              // Ridge regularization scale
   uint32_t update_every = 128;                       // Update cadence in tokens
-  uint32_t num_threads = 16;                         // Worker threads for 128-tok Cholesky update
+  uint32_t num_threads = 16;                         // Worker threads for sync / causal-trace solve
+  uint32_t predict_threads = 8;                      // Parallel threads for PredictAllLayers
+  uint32_t bg_solve_threads = 4;                     // Threads for async background Cholesky solve
+  // When true, offloads the 128-tok Cholesky solve to a background std::thread
+  // with per-layer double-buffered W_fp16 pointer swaps (< 0.25 ms/tok critical path).
+  bool async_background_solve = true;
   // When true, stores persistent state strictly in fp16 (W_fp16 + G_fp16_tri + xbar_fp16 = 36.81 MiB).
   // When false, keeps fp32 G/C accumulators for bit-exact parity check against numpy/f32 reference.
   bool compact_fp16_state = true;
@@ -131,6 +141,9 @@ class OnlineGeometricRls {
   // Force a batched RLS solve across all layers on any buffered tokens.
   void FlushUpdates();
 
+  // Wait for any in-flight asynchronous background Cholesky solve to finish.
+  void WaitForBackgroundSolve();
+
   // Compute full offline-equivalent causal trace predictions for parity testing:
   // H_all: [n_layers][n_tok][latent_dim] float32,
   // Y_idx: [n_layers][n_tok][topk] int32,
@@ -139,19 +152,34 @@ class OnlineGeometricRls {
                       const int32_t* idx_by_layer, float* out_pred);
 
   const RlsPredictorConfig& Config() const { return cfg_; }
-  uint64_t TotalSolveCount() const { return solve_count_; }
+  uint64_t TotalSolveCount() const { return solve_count_.load(std::memory_order_acquire); }
 
  private:
-  void UpdateLayerBlock(uint32_t layer, uint32_t block_len);
+  struct SolveBatch {
+    uint32_t block_len = 0;
+    std::vector<float> x;
+    std::vector<float> xbar;
+    std::vector<int32_t> idx;
+    std::vector<uint8_t> topk;
+  };
+
+  void UpdateLayerBlockFromBatch(uint32_t layer, const SolveBatch& batch,
+                                 uint32_t block_len);
+  void ExecuteBatchSolve(const SolveBatch& batch, uint32_t n_threads);
+  void EnqueueBackgroundBatch(SolveBatch&& batch);
+  void BackgroundWorkerLoop();
+  void PredictWorkerLoop(uint32_t tid);
 
   RlsPredictorConfig cfg_;
   uint64_t tri_elems_ = 0;  // d*(d+1)/2
-  uint64_t solve_count_ = 0;
+  std::atomic<uint64_t> solve_count_{0};
 
   // Persistent state (compact fp16: W_fp16 + G_fp16_tri + xbar_fp16 = 36.81 MiB).
-  // W is stored as [n_layers][n_experts][d] in uint16_t (IEEE fp16) for fast
-  // contiguous dot products h_t . W[l][e] during PredictLayer.
-  std::vector<uint16_t> w_fp16_;
+  // W is stored per-layer as [n_experts][d] in uint16_t (IEEE fp16) behind
+  // per-layer unique_ptr + mutex so background Cholesky updates perform an
+  // O(1) tear-free double-buffered pointer swap without holding extra persistent RAM.
+  std::vector<std::unique_ptr<uint16_t[]>> w_layer_ptrs_;
+  mutable std::deque<std::mutex> w_layer_mu_;
   std::vector<uint16_t> g_fp16_tri_;
   std::vector<uint16_t> xbar_fp16_;
   std::vector<float> g_fp16_scale_;  // Per-layer dynamic scale (112 B total)
@@ -168,11 +196,29 @@ class OnlineGeometricRls {
   std::vector<uint32_t> layer_step_;
 
   // Mini-batch buffer (update_every tokens) for batched GEMM + Cholesky solve.
-  std::vector<float> batch_x_;      // [n_layers][update_every][d]
-  std::vector<float> batch_xbar_;   // [n_layers][update_every][d]
-  std::vector<int32_t> batch_idx_;  // [n_layers][update_every][16] (up to top-16)
-  std::vector<uint8_t> batch_topk_;
+  SolveBatch front_batch_;
   uint32_t batch_len_ = 0;
+
+  // Clean background Cholesky solve thread (double-buffered batch handoff).
+  std::thread bg_thread_;
+  std::mutex bg_mu_;
+  std::condition_variable bg_cv_;
+  std::condition_variable bg_done_cv_;
+  std::deque<SolveBatch> bg_queue_;
+  std::deque<SolveBatch> bg_free_batches_;
+  bool bg_busy_ = false;
+  bool bg_stop_ = false;
+
+  // Event-driven persistent worker pool for PredictAllLayers (zero busy-spin).
+  mutable std::mutex pred_mu_;
+  mutable std::condition_variable pred_cv_;
+  mutable std::condition_variable pred_done_cv_;
+  std::vector<std::thread> pred_threads_;
+  mutable uint64_t pred_gen_ = 0;
+  mutable uint32_t pred_remaining_ = 0;
+  mutable const float* pred_h_all_ = nullptr;
+  mutable float* pred_out_ = nullptr;
+  bool pred_stop_ = false;
 };
 
 // Unified 28-layer byte-budgeted expert cache supporting both U-S3-FIFO and
@@ -211,6 +257,23 @@ class UnifiedExpertCache {
   CacheAccessResult AccessS3Fifo(int32_t x, std::vector<int32_t>* out_evicted);
   CacheAccessResult AccessEmaRls(int32_t x, std::vector<int32_t>* out_evicted);
   double ComputeItemScore(int32_t x, double td) const;
+  inline bool HeapLess(int32_t i, int32_t j) const {
+    return (cscore_[i] < cscore_[j]) ||
+           (cscore_[i] == cscore_[j] &&
+            last_req_[clist_[i]] < last_req_[clist_[j]]);
+  }
+  inline void HeapSwap(int32_t i, int32_t j) {
+    const int32_t ai = clist_[i], aj = clist_[j];
+    clist_[i] = aj;
+    clist_[j] = ai;
+    const double si = cscore_[i];
+    cscore_[i] = cscore_[j];
+    cscore_[j] = si;
+    pos_[aj] = i;
+    pos_[ai] = j;
+  }
+  void HeapSiftUp(int32_t i);
+  void HeapSiftDown(int32_t i);
 
   UnifiedCacheConfig cfg_;
   std::vector<double> item_size_;

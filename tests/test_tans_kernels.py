@@ -144,6 +144,13 @@ def test_compile_all_kernels_gfx1151() -> None:
             "nc16_tans_mxfp4_w2_zskip",
         ),
         "nc16_abliterate.loom": ("nc16_abliterate",),
+        "nc16_lm_head_cs.loom": (
+            "nc16_lm_head_cs_prep",
+            "nc16_lm_head_cs_screen",
+            "nc16_lm_head_cs_tans_eval_ids",
+            "nc16_lm_head_cs_collect",
+            "nc16_lm_head_cs_shard_tau",
+        ),
     }
     with tempfile.TemporaryDirectory(prefix="nc16_cmp_") as tmp:
         for fname, exports in expected_kernels.items():
@@ -626,6 +633,225 @@ def test_tans_bf16_w2_zskip_exact() -> None:
     print(f"[PASS] test_tans_bf16_w2_zskip_exact (80% zero sparsity, max_err={err:.3e})")
 
 
+def _parse_binding_i32(stdout: str, binding_idx: int, count: int) -> np.ndarray:
+    """Parse binding[binding_idx] int32 values from loom-run stdout."""
+    marker = f"binding[{binding_idx}]: hal.buffer_view"
+    idx = stdout.find(marker)
+    assert idx != -1, f"Missing {marker} in loom-run output:\n{stdout[:500]}"
+    rest = stdout[idx + len(marker) :].lstrip()
+    end_idx = rest.find("binding[")
+    chunk = rest if end_idx == -1 else rest[:end_idx]
+    eq_pos = chunk.find("=")
+    assert eq_pos != -1, f"Missing '=' in binding chunk: {chunk[:200]}"
+    vals_str = chunk[eq_pos + 1 :].replace("...", " ").replace("[", " ").replace("]", " ")
+    vals = np.fromstring(vals_str, sep=" ", dtype=np.int32)
+    assert len(vals) == count, f"Expected {count} ints, got {len(vals)} (chunk={chunk[:200]})"
+    return vals
+
+
+def _run_loom_multi(
+    loom_file: Path,
+    root: str,
+    wg_count: tuple[int, int, int],
+    input_values: list[str],
+    input_buffers: list[tuple[str, np.ndarray]],
+    output_specs: list[tuple[int, int, str]],
+    sanitizer: str = "all",
+) -> list[np.ndarray]:
+    max_el = max(c for _, c, _ in output_specs)
+    with tempfile.TemporaryDirectory(prefix="nc16_multi_") as tmp:
+        tmp_path = Path(tmp)
+        cmd = [
+            str(LOOM_RUN),
+            str(loom_file),
+            "--device=rdna",
+            f"--root={root}",
+            f"--sanitizer={sanitizer}",
+            f"--workgroup-count={wg_count[0]},{wg_count[1]},{wg_count[2]}",
+            f"--output-max-element-count={max(max_el + 16, 1024)}",
+        ]
+        for iv in input_values:
+            cmd.append(f"--kernel-input-value={iv}")
+        for bi, (spec, arr) in enumerate(input_buffers):
+            bin_path = tmp_path / f"b{bi}.bin"
+            np.ascontiguousarray(arr).tofile(bin_path)
+            cmd.append(f"--kernel-input-buffer={spec}=@{bin_path}")
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"loom-run failed (rc={proc.returncode}) for {root}:\n"
+                f"STDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}"
+            )
+        outs = []
+        for bi, cnt, kind in output_specs:
+            if kind == "i32":
+                outs.append(_parse_binding_i32(proc.stdout, bi, cnt))
+            else:
+                outs.append(_parse_binding_f32(proc.stdout, bi, cnt))
+        return outs
+
+
+def test_lm_head_cs_real_weights_exact_topk() -> None:
+    """Verify exact 0.0 top-1 & top-5 parity of nc16_lm_head_cs.loom on real
+    NemoChonk-Nano output.weight rows on live gfx1151 (--sanitizer=all).
+    """
+    import json, struct
+
+    model_dir = Path(
+        "/home/q/Downloads/NemoChonk-Nano-95B-A7B-MXFP4/"
+        "NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL"
+    )
+    v_sub, k = 4096, 3072
+    w_bf16 = None
+    for fn in sorted(os.listdir(model_dir)):
+        if not fn.endswith(".safetensors"):
+            continue
+        p = model_dir / fn
+        with open(p, "rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen))
+        if "output.weight" in hdr:
+            o0, _ = hdr["output.weight"]["data_offsets"]
+            with open(p, "rb") as f:
+                f.seek(8 + hlen + o0)
+                raw = f.read(v_sub * k * 2)
+            w_bf16 = np.frombuffer(raw, dtype=np.uint16).reshape(v_sub, k).copy()
+            break
+    assert w_bf16 is not None, "output.weight not found"
+    w_f32 = ref.bf16_u16_to_f32(w_bf16)
+
+    # Pack BOTH Q4_G128 screen buffers AND exact tANS-BF16 output.weight buffers
+    q4_nib, q4_scale, rad_f32 = ref.pack_lm_head_cs_q4(w_bf16)
+    lut_i32, row_meta, stream_i32, sm_i8, _ = ref.pack_tans_bf16_matrix(w_bf16)
+
+    # Construct a realistic hidden state aligned with 5 distinct rows (top-5 margin)
+    rng = np.random.default_rng(2026)
+    x = rng.normal(0.0, 1.0, size=(1, k)).astype(np.float32)
+    x /= np.linalg.norm(x)
+    # Plant clear top-5 winners so realistic pruning (>95%) and exact top-5 are verified
+    planted = [137, 1029, 2411, 3100, 3997]
+    for rank_i, r_idx in enumerate(planted):
+        w_unit = w_f32[r_idx] / np.linalg.norm(w_f32[r_idx])
+        x[0] += (0.55 - 0.04 * rank_i) * w_unit
+    x = (x / np.linalg.norm(x) * 45.0).astype(np.float32)
+
+    exact_logits = (x @ w_f32.T)[0]
+    exact_top5_ids = np.argsort(-exact_logits)[:5]
+    exact_top5_vals = exact_logits[exact_top5_ids]
+
+    n_shards = 32  # 4096 / 64 = 64 wave64 groups -> 2 groups/WG
+    max_surv = 2048
+    cs_loom = KERNELS_DIR / "nc16_lm_head_cs.loom"
+
+    # Stage 1: Fused prep + Q4_G128 Cauchy-Schwarz screen (inline ||x||_2 & zero surv_cnt)
+    ub_out, shard_ids, shard_q, sc_init, ov_init = _run_loom_multi(
+        cs_loom,
+        root="nc16_lm_head_cs_screen",
+        wg_count=(n_shards, 1, 1),
+        input_values=[f"i32={v_sub}", f"i32={k}"],
+        input_buffers=[
+            (f"{x.size}xf32", x),
+            (f"{q4_nib.size}xi32", q4_nib),
+            (f"{q4_scale.size}xf16", q4_scale),
+            (f"{rad_f32.size}xf32", rad_f32),
+            (f"{v_sub}xf32", np.zeros(v_sub, dtype=np.float32)),
+            (f"{n_shards}xi32", np.zeros(n_shards, dtype=np.int32)),
+            (f"{n_shards}xf32", np.zeros(n_shards, dtype=np.float32)),
+            ("1xi32", np.ones(1, dtype=np.int32)),
+            ("1xi32", np.ones(1, dtype=np.int32)),
+        ],
+        output_specs=[
+            (4, v_sub, "f32"),
+            (5, n_shards, "i32"),
+            (6, n_shards, "f32"),
+            (7, 1, "i32"),
+            (8, 1, "i32"),
+        ],
+    )
+    assert int(sc_init[0]) == 0 and int(ov_init[0]) == 0
+    # Mathematical Cauchy-Schwarz soundness check on EVERY row: ub[r] >= exact_logits[r]!
+    assert np.all(ub_out >= exact_logits - 1e-4), (
+        f"Cauchy-Schwarz upper bound violated! min(ub-exact)={float(np.min(ub_out - exact_logits)):.3e}"
+    )
+
+    # Stage 2: Fused 1-WG exact tANS-BF16 eval of best <=64 shard winners + top-1 tau
+    shard_logits64, tau_top1 = _run_loom_multi(
+        cs_loom,
+        root="nc16_lm_head_cs_eval_tau",
+        wg_count=(1, 1, 1),
+        input_values=[f"i32={v_sub}", f"i32={k}", f"i32={len(stream_i32)}", f"i32={n_shards}", "f32=-1e-4"],
+        input_buffers=[
+            (f"{x.size}xf32", x),
+            ("1024xi32", lut_i32),
+            (f"{v_sub}x3xi32", row_meta),
+            (f"{len(stream_i32)}xi32", stream_i32),
+            (f"{sm_i8.size}xi8", sm_i8),
+            (f"{n_shards}xi32", shard_ids),
+            (f"{n_shards}xf32", shard_q),
+            ("64xf32", np.zeros(64, dtype=np.float32)),
+            ("1xf32", np.zeros(1, dtype=np.float32)),
+        ],
+        output_specs=[(7, 64, "f32"), (8, 1, "f32")],
+    )
+
+    # Verify BOTH top-1 (fused tau_top1) AND top-5 (5th largest shard logit - 1e-4)
+    tau_top5 = np.array([float(np.sort(shard_logits64[: min(64, n_shards)])[-5]) - 1e-4], dtype=np.float32)
+
+    for mode_name, tau_arr, check_k in [("top-1", tau_top1, 1), ("top-5", tau_top5, 5)]:
+        surv_cnt, surv_ids, ov_flag = _run_loom_multi(
+            cs_loom,
+            root="nc16_lm_head_cs_collect",
+            wg_count=(64, 1, 1),
+            input_values=[f"i32={v_sub}", f"i32={max_surv}"],
+            input_buffers=[
+                (f"{v_sub}xf32", ub_out),
+                ("1xf32", tau_arr),
+                ("1xi32", np.zeros(1, dtype=np.int32)),
+                (f"{max_surv}xi32", np.zeros(max_surv, dtype=np.int32)),
+                ("1xi32", np.zeros(1, dtype=np.int32)),
+            ],
+            output_specs=[(2, 1, "i32"), (3, max_surv, "i32"), (4, 1, "i32")],
+        )
+        assert int(ov_flag[0]) == 0
+        ns = int(surv_cnt[0])
+        prune_pct = (1.0 - ns / v_sub) * 100.0
+        assert ns >= check_k and prune_pct >= 95.0, f"{mode_name}: ns={ns}, prune={prune_pct:.2f}%"
+
+        # Stage 4: Exact tANS-BF16 evaluation on surviving shortlist ONLY!
+        short_logits = _run_loom(
+            cs_loom,
+            root="nc16_lm_head_cs_tans_eval_ids",
+            wg_count=((max_surv + 63) // 64, 1, 1),
+            input_values=[f"i32={v_sub}", f"i32={k}", f"i32={len(stream_i32)}", f"i32={max_surv}"],
+            input_buffers=[
+                (f"{x.size}xf32", x),
+                ("1024xi32", lut_i32),
+                (f"{v_sub}x3xi32", row_meta),
+                (f"{len(stream_i32)}xi32", stream_i32),
+                (f"{sm_i8.size}xi8", sm_i8),
+                (f"{max_surv}xi32", surv_ids),
+                ("1xi32", surv_cnt),
+                (f"{max_surv}xf32", np.zeros(max_surv, dtype=np.float32)),
+            ],
+            output_binding=7,
+            output_count=max_surv,
+        )[:ns]
+        active_ids = surv_ids[:ns]
+        order = np.argsort(-short_logits)[:check_k]
+        got_ids = active_ids[order]
+        got_vals = short_logits[order]
+        assert np.array_equal(got_ids, exact_top5_ids[:check_k]), (
+            f"{mode_name} ID mismatch: got {got_ids} vs exact {exact_top5_ids[:check_k]}"
+        )
+        max_val_err = float(np.max(np.abs(got_vals - exact_top5_vals[:check_k])))
+        assert max_val_err <= 1e-4, f"{mode_name} logit err={max_val_err}"
+        print(
+            f"[PASS] test_lm_head_cs_real_weights ({mode_name}): "
+            f"survivors={ns}/{v_sub} (pruned {prune_pct:.2f}%), "
+            f"exact ID match=100%, logit_err={max_val_err:.3e}"
+        )
+
+
 def main() -> int:
     tests = [
         test_compile_all_kernels_gfx1151,
@@ -636,6 +862,7 @@ def main() -> int:
         test_abliterate_gated_and_norm_preserving,
         test_tans_mxfp4_w2_zskip_exact,
         test_tans_bf16_w2_zskip_exact,
+        test_lm_head_cs_real_weights_exact_topk,
     ]
     for fn in tests:
         fn()
