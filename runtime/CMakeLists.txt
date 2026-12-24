@@ -16,10 +16,12 @@ add_library(nc16_runtime STATIC
   uring_provider.cc
   rls_cache.cc
   ssd_kv_pager.cc
+  prefix_ckpt.cc
 )
 
 target_include_directories(nc16_runtime PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
 )
 
 target_compile_options(nc16_runtime PRIVATE
@@ -49,8 +51,12 @@ add_library(nc16_runtime_c SHARED
   uring_provider.cc
   rls_cache.cc
   ssd_kv_pager.cc
+  prefix_ckpt.cc
 )
-target_include_directories(nc16_runtime_c PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(nc16_runtime_c PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+)
 target_compile_options(nc16_runtime_c PRIVATE -O3 -march=native -Wall -Wextra)
 target_link_libraries(nc16_runtime_c PUBLIC PkgConfig::LIBURING Threads::Threads)
 

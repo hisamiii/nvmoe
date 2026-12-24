@@ -1,0 +1,289 @@
+/* Unified .nc16 binary wire format for NemoChonk-Nano-95B-A7B 16 GiB Engine.
+ * Shared single source of truth across packer/ (C11), runtime/ (C++20), and
+ * kernels/gpu/ (hrx-loom 0.3.0 gfx1151 wave64 .loom kernels).
+ *
+ * Wire format alignment (v2, GPU-verified table_log=10):
+ *   - table_log = 10 (1024 entries x u32 = exact 4096 B LDS LUT)
+ *   - min_freq  = 4  (guarantees nb_bits <= 8 -> 4 symbols <= 32 bits)
+ *   - spread_step = 643 ((1024 >> 1) + (1024 >> 3) + 3, coprime to 1024)
+ *   - LUT entry bit layout:
+ *       bits [ 9: 0] = new_state_base (0..1023)
+ *       bits [13:10] = nb_bits (0..8)
+ *       bits [21:14] = mask = (1 << nb_bits) - 1 (0..255)
+ *       MXFP4 LUT: bits [31:24] = signed int8 kvalues_mxfp4[nibble] (-12..+12)
+ *       BF16  LUT: bits [30:23] = 8-bit BF16 exponent (pre-shifted to FP32 exp)
+ *   - Wave64-interleaved u32 streams with +2 sentinel rows for branchless refill.
+ *   - K-major chunked w2 layout supporting exact ReLU^2 zero-skip for BOTH
+ *     routed MXFP4 w2 and dense BF16 shared_experts.w2 / ffn.ffn.w2.
+ */
+
+#ifndef NC16_FORMAT_H
+#define NC16_FORMAT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Magic: "NC16\0\0\0\1" (little-endian uint64_t) */
+#define NC16_MAGIC_BYTES   "NC16\0\0\0\1"
+#define NC16_VERSION       2U
+#define NC16_PAGE_ALIGN    4096U
+#define NC16_STREAM_ALIGN  64U
+
+#define NC16_TABLE_LOG     10U
+#define NC16_TABLE_SIZE    (1U << NC16_TABLE_LOG) /* 1024 entries */
+#define NC16_SPREAD_STEP   ((NC16_TABLE_SIZE >> 1) + (NC16_TABLE_SIZE >> 3) + 3U) /* 643 */
+#define NC16_MIN_FREQ      4U
+#define NC16_WAVE_SIZE     64U
+#define NC16_N_WAYS        4U
+#define NC16_LUT_BYTES     (NC16_TABLE_SIZE * 4U) /* exact 4096 B LDS LUT */
+#define NC16_MAX_ALPHA     256U
+#define NC16_MAX_TABLES    128U
+
+/* Model geometry constants (NemoChonk-Nano-95B-A7B-MXFP4) */
+#define NC16_N_LAYERS           72U
+#define NC16_N_MOE_LAYERS       28U
+#define NC16_N_EXPERTS          512U
+#define NC16_EXPERT_IN_DIM      768U
+#define NC16_EXPERT_HIDDEN_DIM  4096U
+#define NC16_MXFP4_BLK          32U
+#define NC16_W1_SCALES_PER_ROW  (NC16_EXPERT_IN_DIM / NC16_MXFP4_BLK)     /* 24 */
+#define NC16_W2_SCALES_PER_ROW  (NC16_EXPERT_HIDDEN_DIM / NC16_MXFP4_BLK) /* 128 */
+#define NC16_ALIVE_BITMAP_WORDS (NC16_EXPERT_HIDDEN_DIM / 64U)            /* 64 x u64 = 512 B */
+
+/* tANS table flags (every table stores an exact 4096 B 1024 x u32 GPU LDS LUT) */
+#define NC16_TANS_FLAG_MXFP4_NIB 1U /* bits[31:24]=kval_i8, [21:14]=mask, [13:10]=nb, [9:0]=base */
+#define NC16_TANS_FLAG_BF16_EXP  2U /* bits[30:23]=exp_u8,  [21:14]=mask, [13:10]=nb, [9:0]=base */
+
+/* Tensor dtypes */
+enum nc16_dtype {
+    NC16_DTYPE_BF16 = 1,
+    NC16_DTYPE_F32  = 2,
+    NC16_DTYPE_U8   = 3,
+};
+
+/* Tensor codecs */
+enum nc16_codec {
+    NC16_CODEC_RAW           = 0, /* raw contiguous bytes (1D norms, biases, small tensors) */
+    NC16_CODEC_BF16_TANS_W64 = 1, /* row-major 4-way wave64 tANS BF16: meta + stream + sm */
+    NC16_CODEC_BF16_W2_ZSKIP = 2, /* K-major 2-way wave64 zskip BF16: col_off + stream + sm_i32 */
+};
+
+/* Header flags */
+#define NC16_HDR_FLAG_PARTIAL_PACK  1U /* subset of layers/experts (e.g. unit test pack) */
+#define NC16_HDR_FLAG_EMBED_PAD8K   2U /* tok_embeddings rows padded to 8192 B */
+
+/* Expert slab flags */
+#define NC16_SLAB_FLAG_W1_SCATTER   1U /* w1_meta p01 encodes orig_col in bits [15:10] & [31:26] */
+#define NC16_SLAB_FLAG_W2_ZSKIP     2U /* w2 is K-major ReLU^2 zero-skip tANS */
+
+#define NC16_SLAB_MAGIC 0x3253434EU    /* "NCS2" */
+
+/* 4096-byte Global Header at offset 0 of .nc16 */
+typedef struct nc16_global_header {
+    char     magic[8];             /* "NC16\0\0\0\1" */
+    uint32_t version;              /* NC16_VERSION (2) */
+    uint32_t header_bytes;         /* 4096 */
+    uint8_t  model_sha256[32];     /* SHA-256 of consolidated.safetensors.index.json */
+
+    uint32_t n_layers;             /* 72 */
+    uint32_t n_moe_layers;         /* 28 */
+    uint32_t n_experts;            /* 512 */
+    uint32_t expert_in_dim;        /* 768 */
+    uint32_t expert_hidden_dim;    /* 4096 */
+    uint32_t table_log;            /* 10 */
+    uint32_t n_ways;               /* 4 */
+    uint32_t page_align;           /* 4096 */
+
+    /* Shared tANS decode LUTs section (4K-aligned) */
+    uint64_t tans_tables_offset;
+    uint64_t tans_tables_bytes;
+    uint32_t tans_tables_count;
+    uint32_t flags;
+
+    /* Dense backbone TOC & data (4K-aligned) */
+    uint64_t dense_toc_offset;
+    uint64_t dense_data_offset;
+    uint64_t dense_data_bytes;
+    uint32_t dense_toc_count;
+    uint32_t reserved0;
+
+    /* Routed MXFP4 experts TOC & 4K-aligned contiguous slabs */
+    uint64_t expert_toc_offset;
+    uint64_t expert_data_offset;
+    uint64_t expert_data_bytes;
+    uint32_t expert_toc_count;
+    uint32_t reserved1;
+
+    /* Zero-RAM tok_embeddings section (4K-aligned, O_DIRECT row lookup) */
+    uint64_t embed_offset;
+    uint64_t embed_bytes;
+    uint32_t embed_rows;           /* 262144 */
+    uint32_t embed_cols;           /* 3072 */
+    uint32_t embed_row_stride;     /* 6144 (raw BF16) or 8192 (8K-padded) */
+    uint32_t reserved2;
+
+    /* On-demand vision_mm section (4K-aligned, same BF16 tANS format) */
+    uint64_t vision_toc_offset;
+    uint64_t vision_data_offset;
+    uint64_t vision_data_bytes;
+    uint32_t vision_toc_count;
+    uint32_t reserved3;
+
+    /* Total file size and header CRC32 (computed with header_crc32 = 0) */
+    uint64_t total_file_bytes;
+    uint32_t header_crc32;
+    uint32_t reserved4;
+
+    /* Physical layer index for each logical MoE layer M00..M27 */
+    uint16_t moe_layer_map[NC16_N_MOE_LAYERS];
+
+    /* Pad to exact 4096 bytes */
+    uint8_t  pad[4096 - 304];
+} nc16_global_header_t;
+
+/* On-disk tANS table header (followed immediately by exact 4096 B uint32_t lut[1024]). */
+typedef struct nc16_tans_table_hdr {
+    uint32_t table_id;
+    uint16_t table_log;            /* 10 */
+    uint16_t alphabet_size;        /* 16 for MXFP4 nibbles, 256 for BF16 exp */
+    uint16_t n_ways;               /* 4 */
+    uint16_t flags;                /* NC16_TANS_FLAG_* */
+    uint32_t dtable_bytes;         /* exact 4096 B */
+    int16_t  norm_freq[NC16_MAX_ALPHA]; /* 512 B; sums strictly to 1024 */
+    uint32_t crc32;                /* CRC32 of norm_freq + lut[1024] */
+    uint32_t reserved[3];
+} nc16_tans_table_hdr_t;
+
+/* 64-byte Expert Slab TOC Descriptor */
+typedef struct nc16_expert_desc {
+    uint64_t file_offset;          /* 4K-aligned start of slab in .nc16 */
+    uint32_t slab_bytes;           /* 4K-aligned total read size (single O_DIRECT read) */
+    uint32_t payload_bytes;        /* exact header + streams bytes before 4K tail pad */
+    uint16_t layer_idx;            /* physical layer index (e.g. 5..66) */
+    uint16_t moe_idx;              /* logical MoE index 0..27 */
+    uint16_t expert_idx;           /* 0..511 */
+    uint16_t n_alive;              /* live neuron count after joint dead_w2+w1 strip */
+    uint16_t tbl_w1_nib;           /* tANS table index for w1 MXFP4 nibbles */
+    uint16_t tbl_w2_nib;           /* tANS table index for w2 MXFP4 nibbles */
+    uint16_t w1_base_e8m0;         /* base E8M0 scale for w1 1-bit+escape prefix code */
+    uint16_t flags;                /* NC16_SLAB_FLAG_* */
+    uint32_t w1_stream_bytes;      /* w1 wave64-interleaved u32 stream bytes */
+    uint32_t w2_stream_bytes;      /* w2 K-major zero-skip u32 stream bytes */
+    uint32_t neg0_canon_count;     /* audit count of -0.0 -> +0.0 canonicalized nibbles */
+    uint32_t crc32;                /* CRC32 of slab payload bytes */
+    uint32_t reserved[4];          /* pad to exact 64 bytes */
+} nc16_expert_desc_t;
+
+/* Per-slab header sitting at file_offset inside every 4K-aligned expert slab.
+ * Total size: 640 bytes (64B-aligned). GPU-ready buffers follow contiguously
+ * (each 64B-aligned, directly usable by nc16_tans_mxfp4.loom with 0 CPU unpack):
+ *   1. w1_meta    : [n_alive, 3] i32 (p01 carries orig_col when NC16_SLAB_FLAG_W1_SCATTER)
+ *   2. w1_stream  : wave64-interleaved u32 words (4-way tANS + 1-bit+escape E8M0)
+ *   3. w2_scales  : [128, 12, 64] i8 (K-major raw E8M0 scales)
+ *   4. w2_col_off : [4096] i32 (u32 offset in w2_stream per original col; 0 for dead)
+ *   5. w2_stream  : K-major wave64-interleaved u32 column tiles (n_alive cols + sentinel)
+ */
+typedef struct nc16_expert_slab_hdr {
+    uint32_t magic;                /* NC16_SLAB_MAGIC ("NCS2") */
+    uint16_t layer_idx;
+    uint16_t moe_idx;
+    uint16_t expert_idx;
+    uint16_t n_alive;
+    uint16_t tbl_w1_nib;
+    uint16_t tbl_w2_nib;
+    uint16_t w1_base_e8m0;
+    uint16_t flags;                /* NC16_SLAB_FLAG_* */
+    uint32_t w1_meta_off;          /* offset from start of slab (64B-aligned) */
+    uint32_t w1_meta_len;          /* bytes = n_alive * 12 */
+    uint32_t w1_stream_off;        /* 64B-aligned */
+    uint32_t w1_stream_len;        /* bytes = w1_stream_words * 4 */
+    uint32_t w2_scales_off;        /* 64B-aligned */
+    uint32_t w2_scales_len;        /* bytes = 128 * 12 * 64 = 98304 */
+    uint32_t w2_col_off_off;       /* 64B-aligned */
+    uint32_t w2_col_off_len;       /* bytes = 4096 * 4 = 16384 */
+    uint32_t w2_stream_off;        /* 64B-aligned */
+    uint32_t w2_stream_len;        /* bytes = w2_stream_words * 4 */
+    uint32_t neg0_canon_count;
+    uint32_t payload_bytes;
+    uint32_t reserved[15];         /* pad header fields to 128 B */
+    uint64_t alive_bitmap[NC16_ALIVE_BITMAP_WORDS]; /* 512 B: bit j = 1 iff col j alive */
+} nc16_expert_slab_hdr_t;
+
+/* 128-byte Dense / Vision Tensor TOC Descriptor.
+ * Payload layout starting at file_offset:
+ *   NC16_CODEC_RAW:
+ *     stream0_bytes = raw_bytes at offset 0 (stream1_bytes = stream2_bytes = 0)
+ *   NC16_CODEC_BF16_TANS_W64:
+ *     offset 0            : row_meta[N, 3] i32 (stream0_bytes)
+ *     offset stream1_off  : exp_stream u32     (stream1_bytes)
+ *     offset stream2_off  : sign_mant coalesced u8 (stream2_bytes)
+ *   NC16_CODEC_BF16_W2_ZSKIP:
+ *     offset 0            : col_off[K, N/768] i32 (stream0_bytes)
+ *     offset stream1_off  : exp_stream u32        (stream1_bytes)
+ *     offset stream2_off  : sm_i32[K, N/768, 64, 3] i32 (stream2_bytes)
+ * where stream2_off = nc16_align_up(stream1_off + stream1_bytes, NC16_STREAM_ALIGN).
+ */
+typedef struct nc16_tensor_desc {
+    char     name[64];             /* null-terminated safetensors key (max len 63) */
+    uint64_t file_offset;          /* 64B-aligned (4K-aligned if >= 1 MiB) */
+    uint64_t raw_bytes;            /* exact original byte size */
+    uint32_t stream0_bytes;        /* row_meta / col_off (or raw bytes if RAW) */
+    uint32_t stream1_bytes;        /* wave64-interleaved tANS u32 stream bytes */
+    uint32_t shape[4];
+    uint8_t  ndim;
+    uint8_t  dtype;                /* enum nc16_dtype */
+    uint8_t  codec;                /* enum nc16_codec */
+    uint8_t  reserved0;
+    uint16_t table_id;             /* tANS table index for stream1 */
+    uint16_t flags;
+    uint32_t crc32;                /* CRC32 of original raw tensor bytes */
+    uint32_t stream1_off;          /* offset from file_offset to stream1 (64B-aligned) */
+    uint32_t stream2_bytes;        /* coalesced sign|mant bytes (0 if RAW) */
+} nc16_tensor_desc_t;
+
+#ifdef __cplusplus
+static_assert(sizeof(nc16_global_header_t) == 4096, "nc16_global_header_t must be 4096 B");
+static_assert(sizeof(nc16_expert_desc_t) == 64, "nc16_expert_desc_t must be 64 B");
+static_assert(sizeof(nc16_expert_slab_hdr_t) == 640, "nc16_expert_slab_hdr_t must be 640 B");
+static_assert(sizeof(nc16_tensor_desc_t) == 128, "nc16_tensor_desc_t must be 128 B");
+#else
+_Static_assert(sizeof(nc16_global_header_t) == 4096, "nc16_global_header_t must be 4096 B");
+_Static_assert(sizeof(nc16_expert_desc_t) == 64, "nc16_expert_desc_t must be 64 B");
+_Static_assert(sizeof(nc16_expert_slab_hdr_t) == 640, "nc16_expert_slab_hdr_t must be 640 B");
+_Static_assert(sizeof(nc16_tensor_desc_t) == 128, "nc16_tensor_desc_t must be 128 B");
+#endif
+
+static inline uint64_t nc16_align_up(uint64_t x, uint64_t align) {
+    return (x + align - 1ULL) & ~(align - 1ULL);
+}
+
+static inline uint64_t nc16_tensor_stream2_off(const nc16_tensor_desc_t *td) {
+    return nc16_align_up((uint64_t)td->stream1_off + (uint64_t)td->stream1_bytes,
+                         NC16_STREAM_ALIGN);
+}
+
+#ifdef __cplusplus
+} /* extern "C" */
+
+/* C++ runtime constants & type aliases (zero duplication with C header) */
+static constexpr uint64_t kNc16Alignment = NC16_PAGE_ALIGN;
+static constexpr uint32_t kNc16DefaultMoeLayers = NC16_N_MOE_LAYERS;
+static constexpr uint32_t kNc16DefaultExpertsPerLayer = NC16_N_EXPERTS;
+static constexpr uint32_t kNc16DefaultTotalExperts =
+    kNc16DefaultMoeLayers * kNc16DefaultExpertsPerLayer; /* 14,336 */
+static constexpr uint32_t kNc16DefaultLatentDim = NC16_EXPERT_IN_DIM;
+static constexpr uint32_t kNc16DefaultTopK = 10;
+static constexpr uint32_t kNc16DefaultTansTableLog = NC16_TABLE_LOG; /* 10 */
+
+using Nc16GlobalHeader = nc16_global_header_t;
+using Nc16TansTableHeader = nc16_tans_table_hdr_t;
+using Nc16ExpertDescriptor = nc16_expert_desc_t;
+using Nc16ExpertSlabHeader = nc16_expert_slab_hdr_t;
+using Nc16TensorDescriptor = nc16_tensor_desc_t;
+#endif
+
+#endif /* NC16_FORMAT_H */

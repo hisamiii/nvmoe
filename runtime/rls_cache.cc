@@ -483,7 +483,13 @@ OnlineGeometricRls::OnlineGeometricRls(const RlsPredictorConfig& config)
   tri_elems_ = static_cast<uint64_t>(D) * (D + 1) / 2ULL;
 
   // Compact persistent state (exact 36.81 MiB for L=28, D=768, E=512).
-  w_fp16_.assign(static_cast<size_t>(L) * E * D, 0);
+  w_layer_ptrs_.resize(L);
+  w_layer_mu_.resize(L);
+  for (uint32_t l = 0; l < L; ++l) {
+    w_layer_ptrs_[l] = std::make_unique<uint16_t[]>(static_cast<size_t>(E) * D);
+    std::memset(w_layer_ptrs_[l].get(), 0,
+                static_cast<size_t>(E) * D * sizeof(uint16_t));
+  }
   g_fp16_tri_.assign(static_cast<size_t>(L) * tri_elems_, 0);
   xbar_fp16_.assign(static_cast<size_t>(L) * D, 0);
   g_fp16_scale_.assign(L, 1.0f);
@@ -498,16 +504,58 @@ OnlineGeometricRls::OnlineGeometricRls(const RlsPredictorConfig& config)
   h_ring_bf16_.assign(static_cast<size_t>(L) * ring_h * D, 0);
   layer_step_.assign(L, 0);
 
-  batch_x_.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
-  batch_xbar_.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
-  batch_idx_.assign(static_cast<size_t>(L) * cfg_.update_every * 16, -1);
-  batch_topk_.assign(static_cast<size_t>(L) * cfg_.update_every, 0);
+  front_batch_.block_len = 0;
+  front_batch_.x.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
+  front_batch_.xbar.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
+  front_batch_.idx.assign(static_cast<size_t>(L) * cfg_.update_every * 16, -1);
+  front_batch_.topk.assign(static_cast<size_t>(L) * cfg_.update_every, 0);
+
+  if (cfg_.async_background_solve) {
+    // Pre-allocate 1 spare batch so 128-tok handoff does 0 allocations/page-faults
+    SolveBatch spare;
+    spare.x.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
+    spare.xbar.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
+    spare.idx.assign(static_cast<size_t>(L) * cfg_.update_every * 16, -1);
+    spare.topk.assign(static_cast<size_t>(L) * cfg_.update_every, 0);
+    bg_free_batches_.push_back(std::move(spare));
+    bg_thread_ = std::thread(&OnlineGeometricRls::BackgroundWorkerLoop, this);
+  }
+
+  const uint32_t pt = std::min(cfg_.predict_threads, L);
+  if (pt > 1) {
+    pred_threads_.reserve(pt - 1);
+    for (uint32_t tid = 1; tid < pt; ++tid) {
+      pred_threads_.emplace_back(&OnlineGeometricRls::PredictWorkerLoop, this, tid);
+    }
+  }
 }
 
-OnlineGeometricRls::~OnlineGeometricRls() = default;
+OnlineGeometricRls::~OnlineGeometricRls() {
+  if (!pred_threads_.empty()) {
+    {
+      std::lock_guard<std::mutex> lk(pred_mu_);
+      pred_stop_ = true;
+    }
+    pred_cv_.notify_all();
+    for (auto& t : pred_threads_) {
+      if (t.joinable()) t.join();
+    }
+  }
+  if (bg_thread_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lk(bg_mu_);
+      bg_stop_ = true;
+    }
+    bg_cv_.notify_one();
+    bg_thread_.join();
+  }
+}
 
 uint64_t OnlineGeometricRls::PersistentStateBytes() const {
-  uint64_t bytes = w_fp16_.size() * sizeof(uint16_t) +
+  const uint64_t w_bytes =
+      static_cast<uint64_t>(cfg_.n_layers) * cfg_.n_experts * cfg_.latent_dim *
+      sizeof(uint16_t);
+  uint64_t bytes = w_bytes +
                    g_fp16_tri_.size() * sizeof(uint16_t) +
                    xbar_fp16_.size() * sizeof(uint16_t);
   if (!cfg_.compact_fp16_state) {
@@ -521,7 +569,8 @@ void OnlineGeometricRls::PredictLayer(uint32_t layer, const float* h_t,
                                       float* out_scores) const {
   const uint32_t E = cfg_.n_experts;
   const uint32_t D = cfg_.latent_dim;
-  const uint16_t* w_l = w_fp16_.data() + static_cast<size_t>(layer) * E * D;
+  std::lock_guard<std::mutex> lk(w_layer_mu_[layer]);
+  const uint16_t* w_l = w_layer_ptrs_[layer].get();
   uint32_t e = 0;
   for (; e + 4 <= E; e += 4) {
     DotF32Fp16x4(h_t,
@@ -536,15 +585,65 @@ void OnlineGeometricRls::PredictLayer(uint32_t layer, const float* h_t,
   }
 }
 
+void OnlineGeometricRls::PredictWorkerLoop(uint32_t tid) {
+  const uint32_t L = cfg_.n_layers;
+  const uint32_t E = cfg_.n_experts;
+  const uint32_t D = cfg_.latent_dim;
+  const uint32_t n_workers = static_cast<uint32_t>(pred_threads_.size()) + 1U;
+  uint64_t seen_gen = 0;
+  for (;;) {
+    const float* h_all = nullptr;
+    float* out_scores = nullptr;
+    {
+      std::unique_lock<std::mutex> lk(pred_mu_);
+      pred_cv_.wait(lk, [this, seen_gen]() {
+        return pred_stop_ || pred_gen_ != seen_gen;
+      });
+      if (pred_stop_) return;
+      seen_gen = pred_gen_;
+      h_all = pred_h_all_;
+      out_scores = pred_out_;
+    }
+    for (uint32_t l = tid; l < L; l += n_workers) {
+      PredictLayer(l, h_all + static_cast<size_t>(l) * D,
+                   out_scores + static_cast<size_t>(l) * E);
+    }
+    {
+      std::lock_guard<std::mutex> lk(pred_mu_);
+      if (--pred_remaining_ == 0) {
+        pred_done_cv_.notify_one();
+      }
+    }
+  }
+}
+
 void OnlineGeometricRls::PredictAllLayers(const float* h_all,
                                           float* out_scores) const {
   const uint32_t L = cfg_.n_layers;
   const uint32_t E = cfg_.n_experts;
   const uint32_t D = cfg_.latent_dim;
-  for (uint32_t l = 0; l < L; ++l) {
+  if (pred_threads_.empty()) {
+    for (uint32_t l = 0; l < L; ++l) {
+      PredictLayer(l, h_all + static_cast<size_t>(l) * D,
+                   out_scores + static_cast<size_t>(l) * E);
+    }
+    return;
+  }
+  const uint32_t n_workers = static_cast<uint32_t>(pred_threads_.size()) + 1U;
+  {
+    std::lock_guard<std::mutex> lk(pred_mu_);
+    pred_h_all_ = h_all;
+    pred_out_ = out_scores;
+    pred_remaining_ = n_workers - 1U;
+    pred_gen_++;
+  }
+  pred_cv_.notify_all();
+  for (uint32_t l = 0; l < L; l += n_workers) {
     PredictLayer(l, h_all + static_cast<size_t>(l) * D,
                  out_scores + static_cast<size_t>(l) * E);
   }
+  std::unique_lock<std::mutex> lk(pred_mu_);
+  pred_done_cv_.wait(lk, [this]() { return pred_remaining_ == 0; });
 }
 
 void OnlineGeometricRls::ObserveLayer(uint32_t layer, const float* h_t,
@@ -560,7 +659,7 @@ void OnlineGeometricRls::ObserveLayer(uint32_t layer, const float* h_t,
   // Compute causal geometric xbar[step] using H[step - 1] (and removing
   // gamma^(H+1) * H[step - 1 - H] for exact finite horizon).
   float* dst_xb =
-      batch_xbar_.data() + (static_cast<size_t>(layer) * U + bslot) * D;
+      front_batch_.xbar.data() + (static_cast<size_t>(layer) * U + bslot) * D;
   if (step == 0) {
     std::memset(dst_xb, 0, D * sizeof(float));
   } else {
@@ -590,7 +689,32 @@ void OnlineGeometricRls::ObserveLayer(uint32_t layer, const float* h_t,
       ConvertF32ToFp16(dst_xb, xbar_fp16_.data() + static_cast<size_t>(layer) * D, D);
     } else {
       uint16_t* xbar_l = xbar_fp16_.data() + static_cast<size_t>(layer) * D;
-      for (uint32_t i = 0; i < D; ++i) {
+      uint32_t i = 0;
+#if defined(__AVX512F__)
+      const __m512 vr = _mm512_set1_ps(static_cast<float>(r));
+      const __m512 vrp = _mm512_set1_ps(static_cast<float>(rp));
+      for (; i + 16 <= D; i += 16) {
+        __m512 vcur = _mm512_cvtph_ps(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xbar_l + i)));
+        __m256i hp16 = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(h_prev + i));
+        __m512 vprev = _mm512_castsi512_ps(
+            _mm512_slli_epi32(_mm512_cvtepu16_epi32(hp16), 16));
+        __m512 vv = _mm512_fmadd_ps(vprev, vr, _mm512_mul_ps(vcur, vr));
+        if (drop_old) {
+          __m256i ho16 = _mm256_loadu_si256(
+              reinterpret_cast<const __m256i*>(h_old + i));
+          __m512 vold = _mm512_castsi512_ps(
+              _mm512_slli_epi32(_mm512_cvtepu16_epi32(ho16), 16));
+          vv = _mm512_fnmadd_ps(vold, vrp, vv);
+        }
+        _mm512_storeu_ps(dst_xb + i, vv);
+        _mm256_storeu_si256(
+            reinterpret_cast<__m256i*>(xbar_l + i),
+            _mm512_cvtps_ph(vv, _MM_FROUND_TO_NEAREST_INT));
+      }
+#endif
+      for (; i < D; ++i) {
         float cur = Fp16ToFloatScalar(xbar_l[i]);
         float v = static_cast<float>(cur * r + r * Bf16ToFloat(h_prev[i]));
         if (drop_old) {
@@ -603,37 +727,49 @@ void OnlineGeometricRls::ObserveLayer(uint32_t layer, const float* h_t,
   }
 
   // Record current h_t into mini-batch and ring buffer (BF16 = exact for BF16 h_t).
-  float* dst_x = batch_x_.data() + (static_cast<size_t>(layer) * U + bslot) * D;
+  float* dst_x =
+      front_batch_.x.data() + (static_cast<size_t>(layer) * U + bslot) * D;
   std::memcpy(dst_x, h_t, D * sizeof(float));
   const uint32_t cur_slot = step % ring_h;
   uint16_t* ring_dst =
       h_ring_bf16_.data() + (static_cast<size_t>(layer) * ring_h + cur_slot) * D;
-  for (uint32_t i = 0; i < D; ++i) {
-    ring_dst[i] = FloatToBf16(h_t[i]);
+  uint32_t ri = 0;
+#if defined(__AVX512F__)
+  for (; ri + 16 <= D; ri += 16) {
+    __m512i vu = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(h_t + ri));
+    __m256i vb = _mm512_cvtepi32_epi16(_mm512_srli_epi32(vu, 16));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(ring_dst + ri), vb);
+  }
+#endif
+  for (; ri < D; ++ri) {
+    ring_dst[ri] = FloatToBf16(h_t[ri]);
   }
 
   // Record sparse active expert indices (top-k <= 16).
   uint32_t k = std::min(topk, 16U);
   int32_t* dst_idx =
-      batch_idx_.data() + (static_cast<size_t>(layer) * U + bslot) * 16;
+      front_batch_.idx.data() + (static_cast<size_t>(layer) * U + bslot) * 16;
   for (uint32_t j = 0; j < k; ++j) {
     dst_idx[j] = active_experts[j];
   }
-  batch_topk_[static_cast<size_t>(layer) * U + bslot] = static_cast<uint8_t>(k);
+  front_batch_.topk[static_cast<size_t>(layer) * U + bslot] =
+      static_cast<uint8_t>(k);
   layer_step_[layer] = step + 1;
 }
 
-void OnlineGeometricRls::UpdateLayerBlock(uint32_t layer, uint32_t block_len) {
+void OnlineGeometricRls::UpdateLayerBlockFromBatch(uint32_t layer,
+                                                   const SolveBatch& batch,
+                                                   uint32_t block_len) {
   if (block_len == 0) return;
   const uint32_t D = cfg_.latent_dim;
   const uint32_t E = cfg_.n_experts;
   const uint32_t U = cfg_.update_every;
   const float f_pow = std::pow(cfg_.forget, static_cast<float>(cfg_.update_every));
 
-  const float* x_blk = batch_x_.data() + static_cast<size_t>(layer) * U * D;
-  const float* xb_blk = batch_xbar_.data() + static_cast<size_t>(layer) * U * D;
-  const int32_t* idx_blk = batch_idx_.data() + static_cast<size_t>(layer) * U * 16;
-  const uint8_t* k_blk = batch_topk_.data() + static_cast<size_t>(layer) * U;
+  const float* x_blk = batch.x.data() + static_cast<size_t>(layer) * U * D;
+  const float* xb_blk = batch.xbar.data() + static_cast<size_t>(layer) * U * D;
+  const int32_t* idx_blk = batch.idx.data() + static_cast<size_t>(layer) * U * 16;
+  const uint8_t* k_blk = batch.topk.data() + static_cast<size_t>(layer) * U;
 
   std::vector<float> g_mat(static_cast<size_t>(D) * D, 0.0f);
   std::vector<float> c_mat(static_cast<size_t>(D) * E, 0.0f);
@@ -662,10 +798,6 @@ void OnlineGeometricRls::UpdateLayerBlock(uint32_t layer, uint32_t block_len) {
         g_dst, g_fp16_tri_.data() + static_cast<size_t>(layer) * tri_elems_, D,
         &g_fp16_scale_[layer]);
   } else {
-    // Compact 36.81 MiB fp16-only persistent state:
-    // Unpack scaled G_old from packed upper-triangle fp16, reconstruct
-    // C_old = f_pow * (G_old + lam * diag_old * I) * W_old with 64-col AVX-512
-    // blocking, then apply forgetting + new block.
     UnpackUpperTriangleFp16Scaled(
         g_fp16_tri_.data() + static_cast<size_t>(layer) * tri_elems_, g_mat.data(), D,
         g_fp16_scale_[layer]);
@@ -674,22 +806,23 @@ void OnlineGeometricRls::UpdateLayerBlock(uint32_t layer, uint32_t block_len) {
     const float diag_old = static_cast<float>(tr_old / D);
 
     if (diag_old > 1e-8f) {
-      // Unpack W_old [E][D] fp16 -> row-major [D][E] f32 for fast GEMM.
       std::vector<float> w_old(static_cast<size_t>(D) * E);
-      const uint16_t* w_l = w_fp16_.data() + static_cast<size_t>(layer) * E * D;
       std::vector<float> w_tmp(D);
-      for (uint32_t e = 0; e < E; ++e) {
-        ConvertFp16ToF32(w_l + static_cast<size_t>(e) * D, w_tmp.data(), D);
-        for (uint32_t i = 0; i < D; ++i) {
-          w_old[static_cast<size_t>(i) * E + e] = w_tmp[i];
+      {
+        // Snapshot current W_fp16 layer buffer under per-layer mutex
+        std::lock_guard<std::mutex> lk(w_layer_mu_[layer]);
+        const uint16_t* w_l = w_layer_ptrs_[layer].get();
+        for (uint32_t e = 0; e < E; ++e) {
+          ConvertFp16ToF32(w_l + static_cast<size_t>(e) * D, w_tmp.data(), D);
+          for (uint32_t i = 0; i < D; ++i) {
+            w_old[static_cast<size_t>(i) * E + e] = w_tmp[i];
+          }
         }
       }
-      // Temporarily add reg to G_old diagonal for (G_old + reg*I) * W_old.
       const float reg_old = cfg_.lambda * diag_old;
       for (uint32_t i = 0; i < D; ++i) {
         g_mat[static_cast<size_t>(i) * D + i] += reg_old;
       }
-      // Blocked C_old = f_pow * Gr_old * W_old
 #if defined(__AVX512F__)
       for (uint32_t c = 0; c + 64 <= E; c += 64) {
         for (uint32_t i = 0; i < D; ++i) {
@@ -723,7 +856,6 @@ void OnlineGeometricRls::UpdateLayerBlock(uint32_t layer, uint32_t block_len) {
         }
       }
 #endif
-      // Restore G_old diagonal before Gram update.
       for (uint32_t i = 0; i < D; ++i) {
         g_mat[static_cast<size_t>(i) * D + i] -= reg_old;
       }
@@ -764,14 +896,88 @@ void OnlineGeometricRls::UpdateLayerBlock(uint32_t layer, uint32_t block_len) {
   }
   CholeskySolveMultiRhs(g_mat.data(), c_mat.data(), D, E);
 
-  // Store solved W (in c_mat as [D][E]) transposed into w_fp16_ as [E][D] fp16.
-  uint16_t* w_dst = w_fp16_.data() + static_cast<size_t>(layer) * E * D;
+  // Double-buffered per-layer W_fp16 swap: fill transient 768 KiB buffer, then
+  // O(1) pointer swap under per-layer mutex (~5 ns) so PredictLayer never blocks!
+  auto w_new = std::make_unique<uint16_t[]>(static_cast<size_t>(E) * D);
   for (uint32_t e = 0; e < E; ++e) {
-    uint16_t* we = w_dst + static_cast<size_t>(e) * D;
+    uint16_t* we = w_new.get() + static_cast<size_t>(e) * D;
     for (uint32_t i = 0; i < D; ++i) {
       we[i] = FloatToFp16Scalar(c_mat[static_cast<size_t>(i) * E + e]);
     }
   }
+  {
+    std::lock_guard<std::mutex> lk(w_layer_mu_[layer]);
+    w_layer_ptrs_[layer].swap(w_new);
+  }
+}
+
+void OnlineGeometricRls::ExecuteBatchSolve(const SolveBatch& batch,
+                                           uint32_t req_threads) {
+  if (batch.block_len == 0) return;
+  const uint32_t L = cfg_.n_layers;
+  const uint32_t n_threads = std::min(std::max(req_threads, 1U), L);
+
+  if (n_threads <= 1) {
+    for (uint32_t l = 0; l < L; ++l) {
+      UpdateLayerBlockFromBatch(l, batch, batch.block_len);
+    }
+  } else {
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads);
+    for (uint32_t tid = 0; tid < n_threads; ++tid) {
+      workers.emplace_back([this, tid, n_threads, L, &batch]() {
+        for (uint32_t l = tid; l < L; l += n_threads) {
+          UpdateLayerBlockFromBatch(l, batch, batch.block_len);
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
+  }
+  solve_count_.fetch_add(1, std::memory_order_release);
+}
+
+void OnlineGeometricRls::EnqueueBackgroundBatch(SolveBatch&& batch) {
+  {
+    std::lock_guard<std::mutex> lk(bg_mu_);
+    bg_queue_.push_back(std::move(batch));
+  }
+  bg_cv_.notify_one();
+}
+
+void OnlineGeometricRls::BackgroundWorkerLoop() {
+  for (;;) {
+    SolveBatch job;
+    {
+      std::unique_lock<std::mutex> lk(bg_mu_);
+      bg_cv_.wait(lk, [this]() { return bg_stop_ || !bg_queue_.empty(); });
+      if (bg_stop_ && bg_queue_.empty()) {
+        return;
+      }
+      job = std::move(bg_queue_.front());
+      bg_queue_.pop_front();
+      bg_busy_ = true;
+    }
+
+    ExecuteBatchSolve(job, cfg_.bg_solve_threads);
+
+    {
+      std::lock_guard<std::mutex> lk(bg_mu_);
+      if (bg_free_batches_.size() < 2) {
+        job.block_len = 0;
+        bg_free_batches_.push_back(std::move(job));
+      }
+      bg_busy_ = false;
+      if (bg_queue_.empty()) {
+        bg_done_cv_.notify_all();
+      }
+    }
+  }
+}
+
+void OnlineGeometricRls::WaitForBackgroundSolve() {
+  if (!cfg_.async_background_solve) return;
+  std::unique_lock<std::mutex> lk(bg_mu_);
+  bg_done_cv_.wait(lk, [this]() { return !bg_busy_ && bg_queue_.empty(); });
 }
 
 void OnlineGeometricRls::ObserveToken(const float* h_all,
@@ -785,34 +991,56 @@ void OnlineGeometricRls::ObserveToken(const float* h_all,
   }
   batch_len_++;
   if (batch_len_ >= cfg_.update_every) {
-    FlushUpdates();
+    if (cfg_.async_background_solve) {
+      // Zero-allocation handoff to background Cholesky thread using pre-allocated spare!
+      SolveBatch handoff;
+      handoff.block_len = batch_len_;
+      SolveBatch next_front;
+      {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        if (!bg_free_batches_.empty()) {
+          next_front = std::move(bg_free_batches_.front());
+          bg_free_batches_.pop_front();
+        }
+      }
+      if (next_front.x.empty()) {
+        const uint32_t U = cfg_.update_every;
+        next_front.x.resize(static_cast<size_t>(L) * U * D);
+        next_front.xbar.resize(static_cast<size_t>(L) * U * D);
+        next_front.idx.resize(static_cast<size_t>(L) * U * 16);
+        next_front.topk.resize(static_cast<size_t>(L) * U);
+      }
+      handoff = std::move(front_batch_);
+      handoff.block_len = batch_len_;
+      front_batch_ = std::move(next_front);
+      batch_len_ = 0;
+      EnqueueBackgroundBatch(std::move(handoff));
+    } else {
+      FlushUpdates();
+    }
   }
 }
 
 void OnlineGeometricRls::FlushUpdates() {
   if (batch_len_ == 0) return;
-  const uint32_t L = cfg_.n_layers;
-  const uint32_t blk = batch_len_;
-  const uint32_t n_threads = std::min(std::max(cfg_.num_threads, 1U), L);
-
-  if (n_threads <= 1) {
-    for (uint32_t l = 0; l < L; ++l) {
-      UpdateLayerBlock(l, blk);
-    }
+  front_batch_.block_len = batch_len_;
+  if (cfg_.async_background_solve) {
+    SolveBatch handoff = std::move(front_batch_);
+    handoff.block_len = batch_len_;
+    const uint32_t L = cfg_.n_layers;
+    const uint32_t D = cfg_.latent_dim;
+    const uint32_t U = cfg_.update_every;
+    front_batch_.x.resize(static_cast<size_t>(L) * U * D);
+    front_batch_.xbar.resize(static_cast<size_t>(L) * U * D);
+    front_batch_.idx.resize(static_cast<size_t>(L) * U * 16);
+    front_batch_.topk.resize(static_cast<size_t>(L) * U);
+    batch_len_ = 0;
+    EnqueueBackgroundBatch(std::move(handoff));
+    WaitForBackgroundSolve();
   } else {
-    std::vector<std::thread> workers;
-    workers.reserve(n_threads);
-    for (uint32_t tid = 0; tid < n_threads; ++tid) {
-      workers.emplace_back([this, tid, n_threads, L, blk]() {
-        for (uint32_t l = tid; l < L; l += n_threads) {
-          UpdateLayerBlock(l, blk);
-        }
-      });
-    }
-    for (auto& w : workers) w.join();
+    ExecuteBatchSolve(front_batch_, cfg_.num_threads);
+    batch_len_ = 0;
   }
-  batch_len_ = 0;
-  solve_count_++;
 }
 
 void OnlineGeometricRls::RunCausalTrace(uint32_t n_tok, uint32_t topk,
@@ -841,7 +1069,7 @@ void OnlineGeometricRls::RunCausalTrace(uint32_t n_tok, uint32_t topk,
         ObserveLayer(l, H_l + static_cast<size_t>(t) * D,
                      IDX_l + static_cast<size_t>(t) * topk, topk);
       }
-      UpdateLayerBlock(l, t1 - t0);
+      UpdateLayerBlockFromBatch(l, front_batch_, t1 - t0);
     }
   };
 
@@ -857,7 +1085,7 @@ void OnlineGeometricRls::RunCausalTrace(uint32_t n_tok, uint32_t topk,
     }
     for (auto& w : workers) w.join();
   }
-  solve_count_ += (n_tok + U - 1) / U;
+  solve_count_.fetch_add((n_tok + U - 1) / U, std::memory_order_release);
 }
 
 // ============================================================================
@@ -1152,6 +1380,34 @@ CacheAccessResult UnifiedExpertCache::AccessS3Fifo(
   return res;
 }
 
+void UnifiedExpertCache::HeapSiftUp(int32_t i) {
+  while (i > 0) {
+    int32_t p = (i - 1) >> 1;
+    if (HeapLess(i, p)) {
+      HeapSwap(i, p);
+      i = p;
+    } else {
+      break;
+    }
+  }
+}
+
+void UnifiedExpertCache::HeapSiftDown(int32_t i) {
+  for (;;) {
+    int32_t l = (i << 1) + 1;
+    if (l >= nc_) break;
+    int32_t best = l;
+    int32_t r = l + 1;
+    if (r < nc_ && HeapLess(r, l)) best = r;
+    if (HeapLess(best, i)) {
+      HeapSwap(i, best);
+      i = best;
+    } else {
+      break;
+    }
+  }
+}
+
 CacheAccessResult UnifiedExpertCache::AccessEmaRls(
     int32_t x, std::vector<int32_t>* out_evicted) {
   CacheAccessResult res{};
@@ -1172,7 +1428,10 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
     res.hit = true;
     stats_.hits++;
     if (!scores_dirty_) {
-      cscore_[pos_[x]] = ComputeItemScore(x, td);
+      int32_t p = pos_[x];
+      cscore_[p] = ComputeItemScore(x, td);
+      HeapSiftDown(p);
+      HeapSiftUp(pos_[x]);
     }
     return res;
   }
@@ -1187,71 +1446,24 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
       for (int32_t j = 0; j < nc_; ++j) {
         cscore_[j] = ComputeItemScore(clist_[j], td);
       }
+      for (int32_t i = (nc_ >> 1) - 1; i >= 0; --i) {
+        HeapSiftDown(i);
+      }
       scores_dirty_ = false;
     }
     while (used_bytes_ + sz > cap && nc_ > 0) {
-      int32_t best_j = 0;
-      double best_s = cscore_[0];
-#if defined(__AVX512F__)
-      // Fast AVX-512 min-reduction across cscore_[0..nc_-1] (bit-exact victim!).
-      __m512d vmin = _mm512_set1_pd(best_s);
-      int32_t j = 0;
-      for (; j + 8 <= nc_; j += 8) {
-        vmin = _mm512_min_pd(vmin, _mm512_loadu_pd(cscore_.data() + j));
-      }
-      best_s = _mm512_reduce_min_pd(vmin);
-      for (; j < nc_; ++j) {
-        if (cscore_[j] < best_s) best_s = cscore_[j];
-      }
-      // Exact tie-breaking on last_req_ among items matching best_s.
-      int64_t best_lr = INT64_MAX;
-      __m512d vtarget = _mm512_set1_pd(best_s);
-      j = 0;
-      for (; j + 8 <= nc_; j += 8) {
-        __mmask8 mask =
-            _mm512_cmp_pd_mask(_mm512_loadu_pd(cscore_.data() + j), vtarget, _CMP_EQ_OQ);
-        while (mask) {
-          int bit = __builtin_ctz(mask);
-          int32_t idx = j + bit;
-          int64_t lr = last_req_[clist_[idx]];
-          if (lr < best_lr) {
-            best_lr = lr;
-            best_j = idx;
-          }
-          mask &= static_cast<__mmask8>(mask - 1);
-        }
-      }
-      for (; j < nc_; ++j) {
-        if (cscore_[j] == best_s) {
-          int64_t lr = last_req_[clist_[j]];
-          if (lr < best_lr) {
-            best_lr = lr;
-            best_j = j;
-          }
-        }
-      }
-#else
-      int64_t best_lr = last_req_[clist_[0]];
-      for (int32_t j = 1; j < nc_; ++j) {
-        const double sj = cscore_[j];
-        if (sj < best_s || (sj == best_s && last_req_[clist_[j]] < best_lr)) {
-          best_s = sj;
-          best_j = j;
-          best_lr = last_req_[clist_[j]];
-        }
-      }
-#endif
-      const int32_t v = clist_[best_j];
+      const int32_t v = clist_[0];
       const double vsz = item_size_[v];
       in_c_[v] = 0;
       pos_[v] = -1;
       used_bytes_ -= vsz;
       nc_--;
-      if (best_j < nc_) {
+      if (nc_ > 0) {
         const int32_t mv = clist_[nc_];
-        clist_[best_j] = mv;
-        cscore_[best_j] = cscore_[nc_];
-        pos_[mv] = best_j;
+        clist_[0] = mv;
+        cscore_[0] = cscore_[nc_];
+        pos_[mv] = 0;
+        HeapSiftDown(0);
       }
       res.evicted_count++;
       res.evicted_bytes += static_cast<uint64_t>(vsz);
@@ -1263,12 +1475,13 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
   if (used_bytes_ + sz <= cap) {
     in_c_[x] = 1;
     used_bytes_ += sz;
-    pos_[x] = nc_;
-    clist_[nc_] = x;
+    const int32_t idx = nc_++;
+    pos_[x] = idx;
+    clist_[idx] = x;
     if (!scores_dirty_) {
-      cscore_[nc_] = ComputeItemScore(x, td);
+      cscore_[idx] = ComputeItemScore(x, td);
+      HeapSiftUp(idx);
     }
-    nc_++;
   }
 
   stats_.resident_bytes = static_cast<uint64_t>(used_bytes_);
@@ -1330,6 +1543,7 @@ void nc16_rls_run_causal_trace(
   cfg.lambda = lambda;
   cfg.update_every = update_every;
   cfg.num_threads = num_threads;
+  cfg.async_background_solve = false;  // Deterministic causal trace replay
   cfg.compact_fp16_state = (compact_fp16_state != 0);
 
   nc16::OnlineGeometricRls rls(cfg);

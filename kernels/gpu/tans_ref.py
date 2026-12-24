@@ -430,7 +430,7 @@ def _pack_kmajor_col_wave64_u32(col_syms_12x64: np.ndarray, table: TansTable) ->
             interleaved.append(ops1[p])
         lane_words.append(pack_bit_ops_u32(interleaved))
     max_len = max((len(w) for w in lane_words), default=1)
-    tile = np.zeros((max(max_len, 2) + 2, 64), dtype=np.uint32)
+    tile = np.zeros((max(max_len, 2), 64), dtype=np.uint32)
     for l, w in enumerate(lane_words):
         tile[: len(w), l] = w
     return tile.reshape(-1)
@@ -447,7 +447,7 @@ def pack_tans_mxfp4_w2_zskip(
       lut_i32:    [1024] int32
       scales_i8:  [n_blocks, 12, 64] int8 (raw E8M0 scales, layout [kb, r, tid])
       col_off:    [n_blocks * 32] int32 (stream word offset per column k)
-      stream_i32: [stream_len] int32 (wave64-interleaved per-column u32 tiles)
+      stream_i32: [stream_len] int32 (wave64-interleaved per-column u32 tiles + 2 sentinel rows)
       table:      TansTable
     """
     n, n_blocks, blk_sz = nibbles.shape
@@ -466,6 +466,7 @@ def pack_tans_mxfp4_w2_zskip(
         tile = _pack_kmajor_col_wave64_u32(nibs_km[:, :, k], table)
         chunks.append(tile)
         cur += tile.size
+    chunks.append(np.zeros(128, dtype=np.uint32))  # +2 sentinel rows once at stream end
     stream_u32 = np.concatenate(chunks)
     return table.lut.view(np.int32), scales_km, col_off, stream_u32.view(np.int32), table
 
@@ -479,7 +480,7 @@ def pack_tans_bf16_w2_zskip(
     Returns:
       lut_i32:    [1024] int32
       col_off:    [K, N/768] int32 (stream word offset per (k, n_tile))
-      stream_i32: [stream_len] int32 (wave64-interleaved per-(k, n_tile) u32 tiles)
+      stream_i32: [stream_len] int32 (wave64-interleaved per-(k, n_tile) u32 tiles + 2 sentinel rows)
       sm_i32:     [K, N/768, 64, 3] int32 (packed 12 bytes/lane = 3 x i32)
       table:      TansTable
     """
@@ -507,6 +508,7 @@ def pack_tans_bf16_w2_zskip(
             tile = _pack_kmajor_col_wave64_u32(exps_km[nt, :, :, ki], table)
             chunks.append(tile)
             cur += tile.size
+    chunks.append(np.zeros(128, dtype=np.uint32))  # +2 sentinel rows once at stream end
     stream_u32 = np.concatenate(chunks)
     return table.lut_bf16.view(np.int32), col_off, stream_u32.view(np.int32), sm_i32, table
 
@@ -561,3 +563,85 @@ def abliterate_ref(
                     vec = vec * np.float32(math.sqrt(norm2_orig / norm2_new))
             out[t, s] = vec
     return out
+
+
+def pack_lm_head_cs_q4(
+    w_bf16_u16: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pack BF16 output.weight [V, K] (K multiple of 128) into coalesced wave64
+    Q4_G128 Cauchy-Schwarz screen buffers for kernels/gpu/nc16_lm_head_cs.loom.
+
+    Uses sign-flipped 2-pass LLSQ signed 4-bit quantization ([-8..+7] stored as
+    unsigned [0..15] = q + 8) with split-half nibble packing (lo=0..15, hi=16..31)
+    and true f16-dequantized residual L2 radius:
+      rad[r] = 1.0005 * ||W_r - Q_r||_2 + 0.0005 * ||W_r||_2 + 1e-6
+
+    Returns:
+      q4_nib:   [ceil(V/64), K/128, 4, 64, 4] int32 (128-bit coalesced, 32 nibs/load)
+      q4_scale: [ceil(V/64), K/128, 64] float16
+      rad_f32:  [V] float32
+    """
+    v, k = w_bf16_u16.shape
+    assert k % 128 == 0
+    n_blk = k // 128
+    n_grp = (v + 63) // 64
+
+    w_f32 = bf16_u16_to_f32(w_bf16_u16)
+    w_blk = w_f32.reshape(v, n_blk, 128)
+
+    wmax = np.max(w_blk, axis=2, keepdims=True)
+    wmin = np.min(w_blk, axis=2, keepdims=True)
+    flip = wmax > (-wmin)
+    sgn = np.where(flip, -1.0, 1.0).astype(np.float32)
+    ws = np.where(flip, -w_blk, w_blk)
+    s_hi = np.where(flip, -wmin, wmax) / 7.0
+    s_lo = np.where(flip, wmax, -wmin) / 8.0
+    s0 = np.maximum(np.maximum(s_hi, s_lo), 1e-12).astype(np.float32)
+
+    # 3-point clip grid x 2-pass LLSQ polish for tight Cauchy-Schwarz residual radius
+    best_err = np.full(s0.shape, np.inf, dtype=np.float32)
+    best_sh = np.zeros(s0.shape, dtype=np.float16)
+    for mult in (0.72, 0.86, 1.00):
+        s = s0 * np.float32(mult)
+        for _ in range(2):
+            q = np.clip(np.round(ws / np.maximum(s, 1e-12)), -8.0, 7.0)
+            qq = np.sum(q * q, axis=2, keepdims=True)
+            wq = np.sum(ws * q, axis=2, keepdims=True)
+            s = np.where((qq > 0.0) & (wq > 0.0), wq / np.maximum(qq, 1e-12), s)
+        sh_c = (s * sgn).astype(np.float16)
+        sf_c = sh_c.astype(np.float32)
+        sa_c = np.abs(sf_c)
+        q_c = np.clip(np.round(ws / np.maximum(sa_c, 1e-12)), -8.0, 7.0)
+        dq_c = q_c * sf_c
+        err_c = np.sum((w_blk - dq_c) ** 2, axis=2, keepdims=True)
+        better = err_c < best_err
+        best_err = np.where(better, err_c, best_err)
+        best_sh = np.where(better, sh_c, best_sh)
+
+    sf = best_sh.astype(np.float32)
+    sa = np.abs(sf)
+    qi = np.clip(np.round(ws / np.maximum(sa, 1e-12)), -8.0, 7.0).astype(np.int32)
+    dq = qi.astype(np.float32) * sf
+
+    rsq = np.sum((w_blk - dq) ** 2, axis=(1, 2), dtype=np.float64)
+    wsq = np.sum(w_blk * w_blk, axis=(1, 2), dtype=np.float64)
+    rad = (
+        1.0005 * np.sqrt(rsq) + 0.0005 * np.sqrt(wsq) + 1e-6
+    ).astype(np.float32)
+
+    # Pack unsigned nibbles [0..15] = qi + 8 in split-half chunks of 32:
+    # [V, n_blk, 4, 32] -> lo=0..15, hi=16..31 -> [V, n_blk, 4, 16] uint8
+    u = (qi + 8).astype(np.uint8).reshape(v, n_blk, 4, 32)
+    pk = (u[..., :16] | (u[..., 16:] << np.uint8(4))).astype(np.uint8)
+
+    # Pad to n_grp * 64 rows and transpose to coalesced wave64 layout
+    pk_pad = np.zeros((n_grp * 64, n_blk, 4, 16), dtype=np.uint8)
+    pk_pad[:v] = pk
+    q4_nib_u8 = pk_pad.reshape(n_grp, 64, n_blk, 4, 16).transpose(0, 2, 3, 1, 4).copy()
+    q4_nib_i32 = q4_nib_u8.view(np.int32).reshape(n_grp, n_blk, 4, 64, 4)
+
+    sc_pad = np.zeros((n_grp * 64, n_blk), dtype=np.float16)
+    sc_pad[:v] = best_sh.reshape(v, n_blk)
+    q4_scale = sc_pad.reshape(n_grp, 64, n_blk).transpose(0, 2, 1).copy()
+
+    return q4_nib_i32, q4_scale, rad

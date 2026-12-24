@@ -182,6 +182,14 @@ class UringWeightProvider {
                        uint64_t row_stride_bytes, uint64_t row_bytes,
                        void* out_row);
 
+  // Convenience overload reading directly from a parsed .nc16 global header.
+  int ReadEmbeddingRowFromNc16(const nc16_global_header_t& hdr,
+                               uint32_t token_id, void* out_bf16_row);
+
+  // Read an arbitrary 4K-aligned span from the open file via O_DIRECT io_uring
+  // into a caller buffer (which need not be 4K-aligned; uses aligned bounce).
+  int ReadAlignedToBuffer(uint64_t file_offset, uint64_t byte_len, void* out_buf);
+
   AlignedSlabPool& RingPool() { return ring_pool_; }
   const UringProviderConfig& Config() const { return config_; }
   const UringProviderStats& Stats() const { return stats_; }

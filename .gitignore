@@ -1,4 +1,5 @@
 build/
+packer/bench_tans
 *.o
 *.so
 *.loombc
