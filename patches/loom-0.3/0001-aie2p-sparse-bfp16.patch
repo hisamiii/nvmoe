@@ -1,0 +1,185 @@
+diff --git a/loom/py/loom/gen/target/arch/amd/xdna/aie2p/encoding_tables.py b/loom/py/loom/gen/target/arch/amd/xdna/aie2p/encoding_tables.py
+index fa98e453..97485a80 100644
+--- a/loom/py/loom/gen/target/arch/amd/xdna/aie2p/encoding_tables.py
++++ b/loom/py/loom/gen/target/arch/amd/xdna/aie2p/encoding_tables.py
+@@ -441,8 +441,8 @@ def _emit_register_tables() -> str:
+         required_schedule_class_names=AIE2P_NATIVE_MOVE_SCHEDULE_CLASS_NAMES,
+     )
+     moves = tuple((ordinal, descriptor) for ordinal, descriptor in enumerate(spec.descriptors) if DescriptorFlag.ALLOCATION_MOVE in descriptor.flags)
+-    if not moves or len(moves) > 8:
+-        raise ValueError("AIE2P allocation moves must fit nonempty uint8 route masks")
++    if not moves or len(moves) > 16:
++        raise ValueError("AIE2P allocation moves must fit nonempty uint16 route masks")
+     if moves[-1][0] > 0xFFFF:
+         raise ValueError("AIE2P allocation move ordinals exceed uint16")
+     register_ids = {register.name: ordinal for ordinal, register in enumerate(spec.physical_registers)}
+@@ -461,7 +461,7 @@ def _emit_register_tables() -> str:
+         "",
+     ]
+     for name, values in zip(("Destination", "Source"), masks, strict=True):
+-        lines.extend((f"static const uint8_t kMove{name}Masks[] = {{", *(f"    0x{value:02x}," for value in values), "};", ""))
++        lines.extend((f"static const uint16_t kMove{name}Masks[] = {{", *(f"    0x{value:04x}," for value in values), "};", ""))
+ 
+     def category_table(categories: tuple[tuple[str, ...], ...], name: str) -> list[int]:
+         values = [0xFF] * len(register_ids)
+diff --git a/loom/py/loom/target/arch/amd/xdna/aie2p/core_descriptor_specs.py b/loom/py/loom/target/arch/amd/xdna/aie2p/core_descriptor_specs.py
+index 8f0817c6..a25e1912 100644
+--- a/loom/py/loom/target/arch/amd/xdna/aie2p/core_descriptor_specs.py
++++ b/loom/py/loom/target/arch/amd/xdna/aie2p/core_descriptor_specs.py
+@@ -1239,6 +1239,15 @@ _BASE_DESCRIPTOR_SPECS = (
+         asm_mnemonic="vmov.bfp576",
+         allocation_move=True,
+     ),
++    _DescriptorSpec(
++        "VMOV_alu_mv_mv_qex",
++        f"{_TARGET_KEY}.move.qex704",
++        "register.move.qex704",
++        "II_VMOV_alu_mv_mv_qex",
++        storage_overrides=(("dst", "mQEXsa"), ("src", "mQEXsa")),
++        asm_mnemonic="vmov.qex704",
++        allocation_move=True,
++    ),
+     _DescriptorSpec(
+         "VMUL_f_vmul_bf_vmul_bf_core_Y_Y",
+         f"{_TARGET_KEY}.matrix.multiply.bf16bf16.m8n8k1.configured",
+@@ -1484,6 +1493,48 @@ _BASE_DESCRIPTOR_SPECS = (
+         ),
+         asm_mnemonic="mma.bfp16ebs8.m8n8k8",
+     ),
++    _DescriptorSpec(
++        "VMUL_f_vmul_bfp_vmul_bfp_core_EX_QEY",
++        f"{_TARGET_KEY}.matrix.multiply.bfp16ebs8.sparse.ex_qey",
++        "matrix.multiply.bfp16ebs8.sparse.ex_qey",
++        "II_VMUL_f_vmul_bfp_vmul_bfp_core_EX_QEY",
++        storage_overrides=(("dst", "mBMs"), ("s1", "mEXa"), ("s2", "mQEXsa")),
++        asm_mnemonic="mmul.bfp16ebs8.sparse.ex_qey",
++    ),
++    _DescriptorSpec(
++        "VMAC_f_vmac_bfp_vmul_bfp_core_EX_QEY",
++        f"{_TARGET_KEY}.matrix.accumulate.bfp16ebs8.sparse.ex_qey",
++        "matrix.accumulate.bfp16ebs8.sparse.ex_qey",
++        "II_VMAC_f_vmac_bfp_vmul_bfp_core_EX_QEY",
++        storage_overrides=(
++            ("dst", "mBMs"),
++            ("acc1", "mBMs"),
++            ("s1", "mEXa"),
++            ("s2", "mQEXsa"),
++        ),
++        asm_mnemonic="mma.bfp16ebs8.sparse.ex_qey",
++    ),
++    _DescriptorSpec(
++        "VMUL_f_vmul_bfp_vmul_bfp_core_EY_QEX",
++        f"{_TARGET_KEY}.matrix.multiply.bfp16ebs8.sparse.ey_qex",
++        "matrix.multiply.bfp16ebs8.sparse.ey_qex",
++        "II_VMUL_f_vmul_bfp_vmul_bfp_core_EY_QEX",
++        storage_overrides=(("dst", "mBMs"), ("s1", "mEXa"), ("s2", "mQEXsa")),
++        asm_mnemonic="mmul.bfp16ebs8.sparse.ey_qex",
++    ),
++    _DescriptorSpec(
++        "VMAC_f_vmac_bfp_vmul_bfp_core_EY_QEX",
++        f"{_TARGET_KEY}.matrix.accumulate.bfp16ebs8.sparse.ey_qex",
++        "matrix.accumulate.bfp16ebs8.sparse.ey_qex",
++        "II_VMAC_f_vmac_bfp_vmul_bfp_core_EY_QEX",
++        storage_overrides=(
++            ("dst", "mBMs"),
++            ("acc1", "mBMs"),
++            ("s1", "mEXa"),
++            ("s2", "mQEXsa"),
++        ),
++        asm_mnemonic="mma.bfp16ebs8.sparse.ey_qex",
++    ),
+     *_packed_dot_descriptor_specs(),
+     *_packed_i4_unpack_descriptor_specs(),
+     *_integer_conversion_descriptor_specs(),
+diff --git a/loom/py/loom/target/arch/amd/xdna/aie2p/core_descriptors.py b/loom/py/loom/target/arch/amd/xdna/aie2p/core_descriptors.py
+index f0d45b07..231e3224 100644
+--- a/loom/py/loom/target/arch/amd/xdna/aie2p/core_descriptors.py
++++ b/loom/py/loom/target/arch/amd/xdna/aie2p/core_descriptors.py
+@@ -646,7 +646,32 @@ def _reg_classes() -> tuple[RegClass, ...]:
+                 full_register_part_mask=full_part_masks.get(
+                     _low_register_class_name(machine_name), 0x1
+                 ),
+-                physical_registers=machine_class.candidates,
++                # Prefer ex4..ex11 (ey2..ey5) before ex0..ex3 (ey0..ey1) in pair
++                # order, and pair-order qex0..qex3, so dense EX/EY operands stay
++                # disjoint from qex0..qex3 and concat(ex,ex)->ey / concat(qex,qex)->qey
++                # coalesce without copies or spills in 2:4 sparse bfp16 kernels.
++                physical_registers=(
++                    (
++                        "ex4",
++                        "ex5",
++                        "ex6",
++                        "ex7",
++                        "ex8",
++                        "ex9",
++                        "ex10",
++                        "ex11",
++                        "ex0",
++                        "ex1",
++                        "ex2",
++                        "ex3",
++                    )
++                    if machine_name == "mEXa"
++                    else (
++                        ("qex0", "qex1", "qex2", "qex3")
++                        if machine_name == "mQEXsa"
++                        else machine_class.candidates
++                    )
++                ),
+             )
+         )
+     next_bank_id = len(result) + 1
+@@ -738,7 +763,15 @@ def _physical_register_views() -> tuple[PhysicalRegisterView, ...]:
+                         f"{register_name}: inconsistent aggregate register views "
+                         f"{previous.units} and {view.units}"
+                     )
+-    return tuple(views[key] for key in sorted(views))
++    def _view_sort_key(key: tuple[str, str]) -> tuple[int, str, str]:
++        reg_name, reg_class = key
++        # Place ey0/ey1 (which alias qex0..qex3) after ey2..ey5 so EY allocations
++        # stay disjoint from sparse QEX/QEY registers whenever possible.
++        if reg_class == "aie2p.mexa" and reg_name in ("ey0", "ey1"):
++            return (1, reg_name, reg_class)
++        return (0, reg_name, reg_class)
++
++    return tuple(views[key] for key in sorted(views, key=_view_sort_key))
+ 
+ 
+ def _register_packing_members(
+diff --git a/loom/py/loom/target/arch/amd/xdna/aie2p/core_fifo_descriptors.py b/loom/py/loom/target/arch/amd/xdna/aie2p/core_fifo_descriptors.py
+index a547c144..c1e1e31a 100644
+--- a/loom/py/loom/target/arch/amd/xdna/aie2p/core_fifo_descriptors.py
++++ b/loom/py/loom/target/arch/amd/xdna/aie2p/core_fifo_descriptors.py
+@@ -98,24 +98,30 @@ def _fifo_load_descriptor_specs(
+         *((f"{element}x{512 // bits}", 512) for element, bits in element_types),
+         ("bfp16ebs16", 544),
+         ("bfp16ebs8", 576),
++        ("bfp16ebs8.sparse", 704),
+     ):
+         mnemonic_shape = f"512.{shape}" if width_bits == 512 else shape
+         pop_keys = {
+             lane: f"{_TARGET_KEY}.load.{lane}.{shape}.fifo.pop" for lane in ("a", "b")
+         }
++        dst_storage = (
++            (("dst", "mQEXsa"),)
++            if width_bits == 704
++            else ((("dst", "mEXa"),) if width_bits != 512 else ())
++        )
+         for lane in ("a", "b"):
+             spec = _DescriptorSpec(
+                 f"VLD{lane.upper()}_POP_{width_bits}_normal_pop",
+                 pop_keys[lane],
+                 f"memory.load.fifo.pop.{shape}",
+                 f"II_VLD{lane.upper()}_POP_{width_bits}_normal_pop",
+-                storage_overrides=(("dst", "mEXa"),) if width_bits != 512 else (),
++                storage_overrides=dst_storage,
+                 asm_mnemonic=f"vld{lane}.pop.{mnemonic_shape}",
+                 schedule_alternatives=(pop_keys["b"],) if lane == "a" else (),
+                 memory_width_bits=512,
+             )
+             result.extend(_fifo_address_variants(spec, "pop"))
+-            if shape == "bfp16ebs8":
++            if shape in ("bfp16ebs16", "bfp16ebs8", "bfp16ebs8.sparse"):
+                 # At position 64 the pop consumes only the initialized low
+                 # FIFO half and its next 64-byte fetch. Later pops carry the
+                 # complete state produced here. Other positions require the
