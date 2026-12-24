@@ -1,0 +1,570 @@
+// Copyright 2026 NemoChonk-16G Contributors
+// Event-driven io_uring O_DIRECT weight streaming provider.
+
+#include "uring_provider.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <liburing.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstring>
+
+namespace nc16 {
+
+namespace {
+
+constexpr uint64_t kMaxFixedBufChunk = 1ULL << 30;  // 1 GiB Linux iovec cap
+
+// Tag encoding: bit 63 marks speculative prefetch; bits 0..62 carry user_tag.
+constexpr uint64_t kPrefetchTagBit = (1ULL << 63);
+
+inline uint64_t EncodeSqeData(uint64_t user_tag, bool is_prefetch) {
+  return (user_tag & ~kPrefetchTagBit) | (is_prefetch ? kPrefetchTagBit : 0ULL);
+}
+
+inline bool IsAligned4K(uint64_t v) { return (v & (kNc16Alignment - 1)) == 0; }
+inline bool IsPtrAligned4K(const void* p) {
+  return IsAligned4K(reinterpret_cast<uintptr_t>(p));
+}
+
+}  // namespace
+
+// ============================================================================
+// AlignedSlabPool
+// ============================================================================
+
+AlignedSlabPool::~AlignedSlabPool() { Release(); }
+
+bool AlignedSlabPool::Allocate(uint32_t num_slots, uint64_t slot_bytes) {
+  Release();
+  if (num_slots == 0 || slot_bytes == 0) return false;
+  const uint64_t aligned_slot = nc16_align_up(slot_bytes, kNc16Alignment);
+  const uint64_t total = static_cast<uint64_t>(num_slots) * aligned_slot;
+  void* ptr = nullptr;
+  if (posix_memalign(&ptr, kNc16Alignment, total) != 0 || ptr == nullptr) {
+    return false;
+  }
+  base_ = ptr;
+  num_slots_ = num_slots;
+  slot_bytes_ = aligned_slot;
+  total_bytes_ = total;
+  return true;
+}
+
+void AlignedSlabPool::Release() {
+  if (base_ != nullptr) {
+    free(base_);
+    base_ = nullptr;
+  }
+  num_slots_ = 0;
+  slot_bytes_ = 0;
+  total_bytes_ = 0;
+}
+
+void* AlignedSlabPool::SlotPtr(uint32_t slot) const {
+  if (base_ == nullptr || slot >= num_slots_) return nullptr;
+  return static_cast<uint8_t*>(base_) + static_cast<uint64_t>(slot) * slot_bytes_;
+}
+
+// ============================================================================
+// UringWeightProvider
+// ============================================================================
+
+UringWeightProvider::UringWeightProvider() : ring_(std::make_unique<io_uring>()) {}
+
+UringWeightProvider::~UringWeightProvider() { Close(); }
+
+int UringWeightProvider::InitRing() {
+  if (ring_initialized_) return 0;
+  uint32_t qd = std::clamp(config_.queue_depth, 8U, 256U);
+  io_uring_params params;
+  std::memset(&params, 0, sizeof(params));
+  // Strictly event-driven: SINGLE_ISSUER + COOP_TASKRUN, ZERO SQPOLL/IOPOLL!
+  params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+  int rc = io_uring_queue_init_params(qd, ring_.get(), &params);
+  if (rc < 0) {
+    std::memset(&params, 0, sizeof(params));
+    rc = io_uring_queue_init_params(qd, ring_.get(), &params);
+  }
+  if (rc < 0) return rc;
+  ring_initialized_ = true;
+  return 0;
+}
+
+void UringWeightProvider::DestroyRing() {
+  if (!ring_initialized_) return;
+  UnregisterPoolBuffers();
+  io_uring_queue_exit(ring_.get());
+  ring_initialized_ = false;
+  in_flight_ = 0;
+}
+
+int UringWeightProvider::Open(const std::string& path,
+                              const UringProviderConfig& config) {
+  Close();
+  config_ = config;
+  config_.max_prefetch_per_layer = std::min(config_.max_prefetch_per_layer, 4U);
+
+  int flags = O_RDONLY | O_CLOEXEC;
+  if (config_.use_o_direct) {
+    flags |= O_DIRECT;
+  }
+  fd_ = ::open(path.c_str(), flags);
+  if (fd_ < 0 && config_.use_o_direct && (errno == EINVAL || errno == EOPNOTSUPP)) {
+    // Filesystem does not support O_DIRECT; fail explicitly rather than hiding it
+    // unless caller disabled O_DIRECT.
+    return -errno;
+  }
+  if (fd_ < 0) {
+    return -errno;
+  }
+
+  int rc = InitRing();
+  if (rc < 0) {
+    ::close(fd_);
+    fd_ = -1;
+    return rc;
+  }
+
+  if (config_.ring_slots > 0 && config_.ring_slot_bytes > 0) {
+    if (!ring_pool_.Allocate(config_.ring_slots, config_.ring_slot_bytes)) {
+      Close();
+      return -ENOMEM;
+    }
+  }
+  // 16 KiB aligned bounce buffer for O_DIRECT tok_embeddings row lookup.
+  if (!embed_bounce_.Allocate(1, 16384)) {
+    Close();
+    return -ENOMEM;
+  }
+
+  stats_ = UringProviderStats{};
+  return 0;
+}
+
+void UringWeightProvider::Close() {
+  if (ring_initialized_ && in_flight_ > 0) {
+    DrainCompletions(nullptr);
+  }
+  DestroyRing();
+  if (fd_ >= 0) {
+    ::close(fd_);
+    fd_ = -1;
+  }
+  ring_pool_.Release();
+  embed_bounce_.Release();
+}
+
+int UringWeightProvider::RegisterPoolBuffer(void* base, uint64_t total_bytes) {
+  if (!ring_initialized_ || base == nullptr || total_bytes == 0) return -EINVAL;
+  if (!IsPtrAligned4K(base) || !IsAligned4K(total_bytes)) return -EINVAL;
+  UnregisterPoolBuffers();
+
+  std::vector<iovec> iovs;
+  uint64_t off = 0;
+  while (off < total_bytes) {
+    uint64_t chunk = std::min(total_bytes - off, kMaxFixedBufChunk);
+    iovec iv;
+    iv.iov_base = static_cast<uint8_t*>(base) + off;
+    iv.iov_len = static_cast<size_t>(chunk);
+    iovs.push_back(iv);
+    registered_chunks_.emplace_back(reinterpret_cast<uintptr_t>(iv.iov_base), chunk);
+    off += chunk;
+  }
+
+  int rc = io_uring_register_buffers(ring_.get(), iovs.data(),
+                                     static_cast<unsigned>(iovs.size()));
+  if (rc < 0) {
+    registered_chunks_.clear();
+    return rc;
+  }
+  fixed_buffers_registered_ = true;
+  return 0;
+}
+
+void UringWeightProvider::UnregisterPoolBuffers() {
+  if (ring_initialized_ && fixed_buffers_registered_) {
+    io_uring_unregister_buffers(ring_.get());
+  }
+  fixed_buffers_registered_ = false;
+  registered_chunks_.clear();
+}
+
+void UringWeightProvider::RegisterKey(const std::string& key,
+                                      uint64_t file_offset,
+                                      uint64_t slab_bytes) {
+  key_toc_[key] = {file_offset, slab_bytes};
+}
+
+bool UringWeightProvider::LookupKey(const std::string& key,
+                                    uint64_t* out_offset,
+                                    uint64_t* out_bytes) const {
+  auto it = key_toc_.find(key);
+  if (it == key_toc_.end()) return false;
+  if (out_offset) *out_offset = it->second.first;
+  if (out_bytes) *out_bytes = it->second.second;
+  return true;
+}
+
+bool UringWeightProvider::QuerySupport(const std::string& scope) const {
+  return scope == config_.scope;
+}
+
+int UringWeightProvider::Notify(ProviderSignal signal) {
+  if (signal == ProviderSignal::kSuspend || signal == ProviderSignal::kLowMemory) {
+    if (ring_initialized_ && in_flight_ > 0) {
+      DrainCompletions(nullptr);
+    }
+  }
+  return 0;
+}
+
+int UringWeightProvider::SubmitOneSqe(const SlabReadRequest& req) {
+  if (req.dst == nullptr || req.length == 0) return -EINVAL;
+  if (config_.use_o_direct) {
+    if (!IsAligned4K(req.file_offset) || !IsAligned4K(req.length) ||
+        !IsPtrAligned4K(req.dst)) {
+      return -EINVAL;
+    }
+  }
+
+  io_uring_sqe* sqe = io_uring_get_sqe(ring_.get());
+  if (sqe == nullptr) {
+    // Submit current SQ batch and retry once.
+    int s = io_uring_submit(ring_.get());
+    if (s < 0) return s;
+    sqe = io_uring_get_sqe(ring_.get());
+    if (sqe == nullptr) return -EAGAIN;
+  }
+
+  int32_t fixed_idx = req.buf_index;
+  if (fixed_idx < 0 && fixed_buffers_registered_) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(req.dst);
+    for (size_t i = 0; i < registered_chunks_.size(); ++i) {
+      if (addr >= registered_chunks_[i].first &&
+          addr + req.length <=
+              registered_chunks_[i].first + registered_chunks_[i].second) {
+        fixed_idx = static_cast<int32_t>(i);
+        break;
+      }
+    }
+  }
+
+  if (fixed_idx >= 0 && fixed_buffers_registered_) {
+    io_uring_prep_read_fixed(sqe, fd_, req.dst, static_cast<unsigned>(req.length),
+                             req.file_offset, fixed_idx);
+  } else {
+    io_uring_prep_read(sqe, fd_, req.dst, static_cast<unsigned>(req.length),
+                       req.file_offset);
+  }
+  io_uring_sqe_set_data64(sqe, EncodeSqeData(req.user_tag, req.is_prefetch));
+  in_flight_++;
+  return 0;
+}
+
+int UringWeightProvider::ReapOneCqe(bool blocking, SlabReadCompletion* out_cqe) {
+  io_uring_cqe* cqe = nullptr;
+  int rc = 0;
+  if (blocking) {
+    stats_.wait_cqe_calls++;
+    rc = io_uring_wait_cqe(ring_.get(), &cqe);
+  } else {
+    rc = io_uring_peek_cqe(ring_.get(), &cqe);
+  }
+  if (rc < 0) return rc;
+
+  const uint64_t data = io_uring_cqe_get_data64(cqe);
+  const bool is_prefetch = (data & kPrefetchTagBit) != 0;
+  const uint64_t tag = data & ~kPrefetchTagBit;
+  const int32_t res = cqe->res;
+  io_uring_cqe_seen(ring_.get(), cqe);
+
+  if (in_flight_ > 0) in_flight_--;
+  if (res < 0) {
+    stats_.io_errors++;
+  } else {
+    if (is_prefetch) {
+      stats_.prefetch_reads++;
+      stats_.prefetch_bytes += static_cast<uint64_t>(res);
+    } else {
+      stats_.demand_reads++;
+      stats_.demand_bytes += static_cast<uint64_t>(res);
+    }
+  }
+
+  if (out_cqe) {
+    out_cqe->user_tag = tag;
+    out_cqe->res = res;
+    out_cqe->is_prefetch = is_prefetch;
+  }
+  return 0;
+}
+
+int UringWeightProvider::SubmitAsync(const std::vector<SlabReadRequest>& requests) {
+  if (!IsOpen()) return -EBADF;
+  if (requests.empty()) return 0;
+
+  for (const auto& req : requests) {
+    while (in_flight_ >= config_.queue_depth) {
+      int rc = ReapOneCqe(/*blocking=*/true, nullptr);
+      if (rc < 0) return rc;
+    }
+    int rc = SubmitOneSqe(req);
+    if (rc < 0) return rc;
+  }
+  int submitted = io_uring_submit(ring_.get());
+  return (submitted < 0) ? submitted : 0;
+}
+
+int UringWeightProvider::WaitCompletions(
+    uint32_t min_complete, std::vector<SlabReadCompletion>* out_completions) {
+  if (!IsOpen()) return -EBADF;
+  uint32_t target = std::min(min_complete, in_flight_);
+  uint32_t reaped = 0;
+  int first_err = 0;
+  while (reaped < target) {
+    SlabReadCompletion comp;
+    int rc = ReapOneCqe(/*blocking=*/true, &comp);
+    if (rc < 0) return rc;
+    if (comp.res < 0 && first_err == 0) first_err = comp.res;
+    if (out_completions) out_completions->push_back(comp);
+    reaped++;
+    // Opportunistically drain already-ready CQEs without spinning.
+    while (in_flight_ > 0 && reaped < target) {
+      if (ReapOneCqe(/*blocking=*/false, &comp) < 0) break;
+      if (comp.res < 0 && first_err == 0) first_err = comp.res;
+      if (out_completions) out_completions->push_back(comp);
+      reaped++;
+    }
+  }
+  return first_err;
+}
+
+int UringWeightProvider::DrainCompletions(
+    std::vector<SlabReadCompletion>* out_completions) {
+  return WaitCompletions(in_flight_, out_completions);
+}
+
+int UringWeightProvider::ReadBatchBlocking(
+    const std::vector<SlabReadRequest>& requests,
+    std::vector<SlabReadCompletion>* out_completions) {
+  if (!IsOpen()) return -EBADF;
+  if (requests.empty()) return 0;
+
+  const uint32_t qd = config_.queue_depth;
+  size_t next_idx = 0;
+  int first_err = 0;
+
+  while (next_idx < requests.size() || in_flight_ > 0) {
+    uint32_t submitted_this_round = 0;
+    while (next_idx < requests.size() && in_flight_ < qd) {
+      int rc = SubmitOneSqe(requests[next_idx]);
+      if (rc < 0) return rc;
+      next_idx++;
+      submitted_this_round++;
+    }
+    if (submitted_this_round > 0) {
+      int s = io_uring_submit(ring_.get());
+      if (s < 0) return s;
+    }
+
+    if (in_flight_ > 0) {
+      // Event-driven wait for at least 1 CQE, then reap any other ready CQEs.
+      SlabReadCompletion comp;
+      int rc = ReapOneCqe(/*blocking=*/true, &comp);
+      if (rc < 0) return rc;
+      if (comp.res < 0 && first_err == 0) first_err = comp.res;
+      if (out_completions) out_completions->push_back(comp);
+
+      while (in_flight_ > 0) {
+        if (ReapOneCqe(/*blocking=*/false, &comp) < 0) break;
+        if (comp.res < 0 && first_err == 0) first_err = comp.res;
+        if (out_completions) out_completions->push_back(comp);
+      }
+    }
+  }
+  return first_err;
+}
+
+int UringWeightProvider::Gather(
+    const std::string& scope, void* target_buffer, uint64_t target_buffer_bytes,
+    const std::vector<std::pair<std::string, ParameterSpan>>& items) {
+  if (!QuerySupport(scope)) return -ENOENT;
+  if (!IsOpen()) return -EBADF;
+  if (items.empty()) return 0;
+  if (target_buffer == nullptr) return -EINVAL;
+
+  std::vector<SlabReadRequest> reqs;
+  reqs.reserve(items.size());
+  for (size_t i = 0; i < items.size(); ++i) {
+    uint64_t base_off = 0, slab_len = 0;
+    if (!LookupKey(items[i].first, &base_off, &slab_len)) {
+      return -ENOENT;
+    }
+    const ParameterSpan& sp = items[i].second;
+    if (sp.parameter_offset + sp.length > slab_len ||
+        sp.buffer_offset + sp.length > target_buffer_bytes) {
+      return -ERANGE;
+    }
+    SlabReadRequest r;
+    r.file_offset = base_off + sp.parameter_offset;
+    r.length = sp.length;
+    r.dst = static_cast<uint8_t*>(target_buffer) + sp.buffer_offset;
+    r.user_tag = static_cast<uint64_t>(i);
+    r.is_prefetch = false;
+    reqs.push_back(r);
+  }
+  return ReadBatchBlocking(reqs, nullptr);
+}
+
+int UringWeightProvider::EnqueuePrefetch(
+    uint32_t layer_id, const std::vector<PrefetchCandidate>& candidates,
+    std::vector<uint32_t>* out_ring_slots) {
+  if (!IsOpen() || ring_pool_.NumSlots() == 0) return -EINVAL;
+
+  // Sort a copy by descending confidence so we prefetch the highest-value misses.
+  std::vector<PrefetchCandidate> sorted = candidates;
+  std::sort(sorted.begin(), sorted.end(),
+            [](const PrefetchCandidate& a, const PrefetchCandidate& b) {
+              return a.p_miss > b.p_miss;
+            });
+
+  const uint32_t cap = std::min(config_.max_prefetch_per_layer, 4U);
+  uint32_t queued = 0;
+  std::vector<SlabReadRequest> batch;
+  batch.reserve(cap);
+
+  for (const auto& c : sorted) {
+    if (c.p_miss < config_.prefetch_confidence_theta) {
+      stats_.prefetch_dropped_gate++;
+      continue;
+    }
+    if (queued >= cap) {
+      stats_.prefetch_dropped_cap++;
+      continue;
+    }
+    if (c.slab_bytes > ring_pool_.SlotBytes()) {
+      stats_.prefetch_dropped_cap++;
+      continue;
+    }
+    // Never crowd out demand reads: keep headroom in the SQ/CQ ring.
+    if (in_flight_ + batch.size() >= config_.queue_depth / 2) {
+      stats_.prefetch_dropped_cap++;
+      continue;
+    }
+    const uint32_t slot = next_ring_slot_ % ring_pool_.NumSlots();
+    next_ring_slot_++;
+
+    SlabReadRequest req;
+    req.file_offset = c.file_offset;
+    req.length = c.slab_bytes;
+    req.dst = ring_pool_.SlotPtr(slot);
+    req.user_tag =
+        (static_cast<uint64_t>(layer_id) << 32) | static_cast<uint64_t>(c.expert_id);
+    req.is_prefetch = true;
+    batch.push_back(req);
+    if (out_ring_slots) out_ring_slots->push_back(slot);
+    queued++;
+  }
+
+  if (!batch.empty()) {
+    int rc = SubmitAsync(batch);
+    if (rc < 0) return rc;
+  }
+  return static_cast<int>(queued);
+}
+
+int UringWeightProvider::ReadEmbeddingRow(uint64_t table_base_offset,
+                                          uint64_t row_index,
+                                          uint64_t row_stride_bytes,
+                                          uint64_t row_bytes, void* out_row) {
+  if (!IsOpen() || out_row == nullptr || row_bytes == 0) return -EINVAL;
+  const uint64_t exact_off = table_base_offset + row_index * row_stride_bytes;
+  const uint64_t aligned_off = exact_off & ~(kNc16Alignment - 1);
+  const uint64_t intra_off = exact_off - aligned_off;
+  const uint64_t read_len = nc16_align_up(intra_off + row_bytes, kNc16Alignment);
+  if (read_len > embed_bounce_.SlotBytes()) return -E2BIG;
+
+  SlabReadRequest req;
+  req.file_offset = aligned_off;
+  req.length = read_len;
+  req.dst = embed_bounce_.SlotPtr(0);
+  req.user_tag = row_index;
+  req.is_prefetch = false;
+
+  std::vector<SlabReadCompletion> comps;
+  int rc = ReadBatchBlocking({req}, &comps);
+  if (rc < 0) return rc;
+  if (comps.empty() || comps[0].res < static_cast<int32_t>(intra_off + row_bytes)) {
+    return -EIO;
+  }
+  std::memcpy(out_row, static_cast<const uint8_t*>(req.dst) + intra_off, row_bytes);
+  return 0;
+}
+
+#ifdef NC16_WITH_LOOM_HEADERS
+namespace {
+
+struct Nc16LoomProvider {
+  iree_io_parameter_provider_t base;
+  iree_allocator_t host_allocator;
+  UringWeightProvider* impl;  // Borrowed
+};
+
+void nc16_loom_provider_destroy(iree_io_parameter_provider_t* base_provider) {
+  auto* provider = reinterpret_cast<Nc16LoomProvider*>(base_provider);
+  iree_allocator_free(provider->host_allocator, provider);
+}
+
+iree_status_t nc16_loom_provider_notify(
+    iree_io_parameter_provider_t* base_provider,
+    iree_io_parameter_provider_signal_t signal) {
+  auto* provider = reinterpret_cast<Nc16LoomProvider*>(base_provider);
+  provider->impl->Notify(static_cast<ProviderSignal>(signal));
+  return iree_ok_status();
+}
+
+bool nc16_loom_provider_query_support(
+    iree_io_parameter_provider_t* base_provider, iree_string_view_t scope) {
+  auto* provider = reinterpret_cast<Nc16LoomProvider*>(base_provider);
+  return provider->impl->QuerySupport(std::string(scope.data, scope.size));
+}
+
+static const iree_io_parameter_provider_vtable_t kNc16LoomProviderVtable = {
+    /*.destroy=*/nc16_loom_provider_destroy,
+    /*.notify=*/nc16_loom_provider_notify,
+    /*.query_support=*/nc16_loom_provider_query_support,
+    /*.load=*/nullptr,
+    /*.gather=*/nullptr,
+    /*.gather_batch=*/nullptr,
+    /*.scatter=*/nullptr,
+    /*.scatter_batch=*/nullptr,
+};
+
+}  // namespace
+
+iree_status_t nc16_uring_parameter_provider_create(
+    UringWeightProvider* impl, iree_allocator_t host_allocator,
+    iree_io_parameter_provider_t** out_provider) {
+  if (!impl || !out_provider) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "null argument");
+  }
+  Nc16LoomProvider* provider = nullptr;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc(
+      host_allocator, sizeof(Nc16LoomProvider), reinterpret_cast<void**>(&provider)));
+  iree_atomic_ref_count_init(&provider->base.ref_count);
+  provider->base.vtable = &kNc16LoomProviderVtable;
+  provider->host_allocator = host_allocator;
+  provider->impl = impl;
+  *out_provider = &provider->base;
+  return iree_ok_status();
+}
+#endif  // NC16_WITH_LOOM_HEADERS
+
+}  // namespace nc16

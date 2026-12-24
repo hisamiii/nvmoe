@@ -1,0 +1,265 @@
+// Copyright 2026 NemoChonk-16G Contributors
+// Unified 28-layer tANS-in-RAM expert cache pool + 36.8 MiB online
+// geometric-hazard RLS predictor + O(1) U-S3-FIFO fallback.
+//
+// Exact RAM budget of compact online RLS (d=768, 28 layers, 512 experts):
+//   W_fp16     : 28 * 768 * 512 * 2          = 22,020,096 B (21.00 MiB)
+//   G_fp16_tri : 28 * (768 * 769 / 2) * 2    = 16,536,576 B (15.77 MiB)
+//   xbar_fp16  : 28 * 768 * 2                =     43,008 B ( 0.04 MiB)
+//   Total      :                             = 38,599,680 B (36.81 MiB <= 37 MiB)
+
+#ifndef NC16_RUNTIME_RLS_CACHE_H_
+#define NC16_RUNTIME_RLS_CACHE_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <memory>
+#include <vector>
+
+#include "nc16_format.h"
+
+namespace nc16 {
+
+enum class EvictionPolicy : uint8_t {
+  kUS3Fifo = 0,       // O(1) byte-aware unified S3-FIFO fallback
+  kEmaRlsHazard = 1,  // Winning EMA + online geometric-hazard RLS
+};
+
+enum class BlendMode : int32_t {
+  kLinearAdd = 0,  // (ema_eff + alpha_l * max(p, 0)) / sz^beta
+  kLogAdd = 1,     // (log_s_eff + alpha_l * p) - beta * log2(sz_mib)
+  kMultBoost = 4,  // (ema_eff * (1 + alpha_l * max(p, 0))) / sz^beta
+  kPurePred = 5,   // (max(p, 0) + 1e-6 * ema_eff) / sz^beta
+};
+
+struct RlsPredictorConfig {
+  uint32_t n_layers = kNc16DefaultMoeLayers;         // 28
+  uint32_t n_experts = kNc16DefaultExpertsPerLayer;  // 512
+  uint32_t latent_dim = kNc16DefaultLatentDim;       // 768
+  uint32_t horizon = 16;                             // H=16
+  float gamma = 0.50f;                               // 0.50 (best eval) or 0.70 (best tune)
+  float forget = 0.999f;                             // 0.999 or 0.9995
+  float lambda = 10.0f;                              // Ridge regularization scale
+  uint32_t update_every = 128;                       // Update cadence in tokens
+  uint32_t num_threads = 16;                         // Worker threads for 128-tok Cholesky update
+  // When true, stores persistent state strictly in fp16 (W_fp16 + G_fp16_tri + xbar_fp16 = 36.81 MiB).
+  // When false, keeps fp32 G/C accumulators for bit-exact parity check against numpy/f32 reference.
+  bool compact_fp16_state = true;
+};
+
+struct UnifiedCacheConfig {
+  EvictionPolicy policy = EvictionPolicy::kEmaRlsHazard;
+  uint64_t capacity_bytes = static_cast<uint64_t>(10.3 * 1024.0 * 1024.0 * 1024.0);
+  uint32_t n_layers = kNc16DefaultMoeLayers;
+  uint32_t n_experts = kNc16DefaultExpertsPerLayer;
+  uint32_t n_items = kNc16DefaultTotalExperts;  // 14,336 (whole-cold-w2) or 28,672 (split w1/w2)
+
+  // EMA + RLS parameters
+  double default_half_life = 16.0;
+  double default_alpha = 32.0;  // 32.0 for gamma=0.50, 16.0 for gamma=0.70
+  double sz_beta = 0.5;
+  double w_slow = 0.0;
+  double slow_mult = 4.0;
+  BlendMode blend_mode = BlendMode::kLinearAdd;
+  int32_t pred_lag = 0;         // 0 (current h_t) or 1 (paranoid h_{t-1})
+  int32_t start_pred_tok = 0;
+
+  // U-S3-FIFO parameters
+  double s3_small_frac = 0.1;
+  int32_t s3_promo_thresh = 1;
+  double s3_ghost_mult = 1.0;
+  bool s3_keep_freq = false;
+};
+
+struct CacheAccessResult {
+  bool hit = false;
+  uint32_t evicted_count = 0;
+  uint64_t evicted_bytes = 0;
+};
+
+struct UnifiedCacheStats {
+  uint64_t total_requests = 0;
+  uint64_t hits = 0;
+  uint64_t misses = 0;
+  uint64_t miss_bytes = 0;
+  uint64_t evictions = 0;
+  uint64_t resident_bytes = 0;
+  uint32_t resident_items = 0;
+  uint64_t peak_resident_bytes = 0;
+};
+
+// Exact byte formula for compact fp16 geometric-hazard RLS state.
+inline uint64_t ComputeCompactRlsRamBytes(uint32_t n_layers, uint32_t d,
+                                          uint32_t n_experts) {
+  const uint64_t w_fp16 = static_cast<uint64_t>(n_layers) * d * n_experts * 2ULL;
+  const uint64_t g_fp16_tri =
+      static_cast<uint64_t>(n_layers) * (static_cast<uint64_t>(d) * (d + 1) / 2ULL) * 2ULL;
+  const uint64_t xbar_fp16 = static_cast<uint64_t>(n_layers) * d * 2ULL;
+  return w_fp16 + g_fp16_tri + xbar_fp16;
+}
+
+// Online geometric-hazard RLS predictor across all 28 MoE layers.
+// Predicts y_t = sum_{k=1..H} gamma^k I(e in E_{t+k}) from hidden state h_t.
+class OnlineGeometricRls {
+ public:
+  explicit OnlineGeometricRls(const RlsPredictorConfig& config);
+  ~OnlineGeometricRls();
+
+  // Exact persistent state RAM in bytes (36.81 MiB in compact_fp16_state mode).
+  uint64_t PersistentStateBytes() const;
+
+  // Predict near-term hazard scores for one layer: out_scores[0..n_experts-1].
+  // h_t is float32[latent_dim].
+  void PredictLayer(uint32_t layer, const float* h_t, float* out_scores) const;
+
+  // Predict all layers for token t: h_all is [n_layers][latent_dim],
+  // out_scores is [n_layers * n_experts].
+  void PredictAllLayers(const float* h_all, float* out_scores) const;
+
+  // Observe token t's hidden state h_t[latent_dim] and active top-k experts for
+  // one layer. Buffers into the 128-token mini-batch and updates W/G when
+  // update_every tokens accumulate.
+  void ObserveLayer(uint32_t layer, const float* h_t,
+                    const int32_t* active_experts, uint32_t topk);
+
+  // Observe all layers for token t and trigger parallel Cholesky solve when
+  // step reaches update_every.
+  void ObserveToken(const float* h_all, const int32_t* active_experts_all,
+                    uint32_t topk);
+
+  // Force a batched RLS solve across all layers on any buffered tokens.
+  void FlushUpdates();
+
+  // Compute full offline-equivalent causal trace predictions for parity testing:
+  // H_all: [n_layers][n_tok][latent_dim] float32,
+  // Y_idx: [n_layers][n_tok][topk] int32,
+  // out_pred: [n_tok][n_layers * n_experts] float32.
+  void RunCausalTrace(uint32_t n_tok, uint32_t topk, const float* h_by_layer,
+                      const int32_t* idx_by_layer, float* out_pred);
+
+  const RlsPredictorConfig& Config() const { return cfg_; }
+  uint64_t TotalSolveCount() const { return solve_count_; }
+
+ private:
+  void UpdateLayerBlock(uint32_t layer, uint32_t block_len);
+
+  RlsPredictorConfig cfg_;
+  uint64_t tri_elems_ = 0;  // d*(d+1)/2
+  uint64_t solve_count_ = 0;
+
+  // Persistent state (compact fp16: W_fp16 + G_fp16_tri + xbar_fp16 = 36.81 MiB).
+  // W is stored as [n_layers][n_experts][d] in uint16_t (IEEE fp16) for fast
+  // contiguous dot products h_t . W[l][e] during PredictLayer.
+  std::vector<uint16_t> w_fp16_;
+  std::vector<uint16_t> g_fp16_tri_;
+  std::vector<uint16_t> xbar_fp16_;
+  std::vector<float> g_fp16_scale_;  // Per-layer dynamic scale (112 B total)
+
+  // Optional fp32 accumulators used only when compact_fp16_state == false
+  // (for bit-exact parity verification against numpy float32 reference).
+  std::vector<float> g_fp32_;
+  std::vector<float> c_fp32_;
+  std::vector<double> xbar_cur_f64_;
+
+  // Ring buffer of last H+1 hidden states per layer for exact finite-horizon
+  // truncation (-gamma^(H+1) * H[s-1-H]). Stored in bf16 (exact for BF16 h_t).
+  std::vector<uint16_t> h_ring_bf16_;
+  std::vector<uint32_t> layer_step_;
+
+  // Mini-batch buffer (update_every tokens) for batched GEMM + Cholesky solve.
+  std::vector<float> batch_x_;      // [n_layers][update_every][d]
+  std::vector<float> batch_xbar_;   // [n_layers][update_every][d]
+  std::vector<int32_t> batch_idx_;  // [n_layers][update_every][16] (up to top-16)
+  std::vector<uint8_t> batch_topk_;
+  uint32_t batch_len_ = 0;
+};
+
+// Unified 28-layer byte-budgeted expert cache supporting both U-S3-FIFO and
+// EMA + online geometric-hazard RLS eviction.
+class UnifiedExpertCache {
+ public:
+  UnifiedExpertCache(const UnifiedCacheConfig& config,
+                     const std::vector<double>& item_sizes,
+                     const std::vector<int32_t>& item_exp,
+                     const std::vector<int32_t>& item_layer);
+  ~UnifiedExpertCache();
+
+  void SetPerLayerParams(const std::vector<double>& half_life_l,
+                         const std::vector<double>& alpha_l);
+
+  // Advance token counter and attach current token's RLS predictions
+  // (length = n_layers * n_experts, or nullptr to disable predictor).
+  void BeginToken(int32_t tok, const float* pred_scores);
+
+  // Access one item (expert slab or split w1/w2 item). Enforces strict
+  // resident_bytes <= capacity_bytes invariant on every insertion.
+  CacheAccessResult Access(int32_t item_id,
+                           std::vector<int32_t>* out_evicted = nullptr);
+
+  bool IsResident(int32_t item_id) const;
+  uint64_t ResidentBytes() const { return static_cast<uint64_t>(used_bytes_); }
+  uint64_t CapacityBytes() const { return cfg_.capacity_bytes; }
+  const UnifiedCacheStats& Stats() const { return stats_; }
+
+  // Batch trace evaluation helper (exact parity with belady28_kernels.c
+  // b28_ema_pred_adv and dyn28_kernels.c d28_s3fifo).
+  void RunTrace(int64_t n_reqs, const int32_t* items, const int32_t* tok_of_req,
+                int32_t n_tok, const float* pred_all, uint8_t* out_miss);
+
+ private:
+  CacheAccessResult AccessS3Fifo(int32_t x, std::vector<int32_t>* out_evicted);
+  CacheAccessResult AccessEmaRls(int32_t x, std::vector<int32_t>* out_evicted);
+  double ComputeItemScore(int32_t x, double td) const;
+
+  UnifiedCacheConfig cfg_;
+  std::vector<double> item_size_;
+  std::vector<int32_t> item_exp_;
+  std::vector<int32_t> item_layer_;
+  std::vector<double> inv_h_;
+  std::vector<double> inv_h2_;
+  std::vector<double> alpha_l_;
+  std::vector<double> inv_sz_pow_;
+  std::vector<double> log_sz_pen_;
+
+  // EMA + RLS state
+  std::vector<uint8_t> in_c_;
+  std::vector<int32_t> pos_;
+  std::vector<int32_t> clist_;
+  std::vector<double> log_s_;
+  std::vector<double> log_s2_;
+  std::vector<int64_t> last_req_;
+  std::vector<double> cscore_;
+  int32_t nc_ = 0;
+  double used_bytes_ = 0.0;
+  int64_t req_seq_ = 0;
+  int32_t cur_tok_ = -1;
+  const float* cur_pred_ = nullptr;
+  bool scores_dirty_ = true;
+  bool use_slow_ = false;
+
+  // U-S3-FIFO state (O(1) array-backed doubly-linked lists S, M, G)
+  struct Dll {
+    std::vector<int32_t> prev;
+    std::vector<int32_t> next;
+    int32_t head = -1;
+    int32_t tail = -1;
+    double used = 0.0;
+    int32_t count = 0;
+    void Init(int32_t n);
+    void PushHead(int32_t x, double sz);
+    void Remove(int32_t x, double sz);
+  };
+  std::vector<uint8_t> s3_loc_;   // 0=none, 1=S, 2=M, 3=G
+  std::vector<uint8_t> s3_freq_;  // 0..3
+  Dll s3_s_, s3_m_, s3_g_;
+  double s3_s_cap_ = 0.0;
+  double s3_m_cap_ = 0.0;
+  double s3_g_cap_ = 0.0;
+
+  UnifiedCacheStats stats_;
+};
+
+}  // namespace nc16
+
+#endif  // NC16_RUNTIME_RLS_CACHE_H_
