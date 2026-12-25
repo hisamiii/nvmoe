@@ -1,0 +1,55 @@
+# Standalone Makefile for libnc16_xdna_hal.so (loom-main XDNA2 HAL + dmabuf_bridge C ABI).
+# Zero edits to runtime/CMakeLists.txt -> zero merge conflicts with sibling branches.
+
+CXX ?= g++
+LOOM_MAIN_ROOT ?= /home/q/Development/Scratch/loom-main/hrx-system
+LOOM_MAIN_BUILD ?= /home/q/Development/Scratch/loom-main/build
+BUILD_DIR ?= runtime/build
+SO_TARGET := $(BUILD_DIR)/libnc16_xdna_hal.so
+
+LOOM_HAL_ARCHIVES := $(shell find \
+	$(LOOM_MAIN_BUILD)/runtime/src/iree/hal \
+	$(LOOM_MAIN_BUILD)/runtime/src/iree/async \
+	$(LOOM_MAIN_BUILD)/runtime/src/iree/base \
+	$(LOOM_MAIN_BUILD)/runtime/src/iree/io \
+	-name '*.a' \
+	| grep -v -E '(test|cts|mock|benchmark|empty_external_driver_registry|empty_pdi)' \
+	| sort)
+
+LOOM_EXTRA_ARCHIVES := \
+	$(LOOM_MAIN_BUILD)/runtime/src/iree/tooling/libiree_tooling_device_flags.a \
+	$(LOOM_MAIN_BUILD)/runtime/src/iree/tooling/libiree_tooling_device_util.a \
+	$(LOOM_MAIN_BUILD)/loom/src/loom/tooling/execution/hal/libloom_tooling_execution_hal_runtime.a \
+	$(LOOM_MAIN_BUILD)/runtime/src/iree/hal/driver/libiree_hal_driver_empty_external_driver_registry.a \
+	$(LOOM_MAIN_BUILD)/runtime/src/iree/hal/driver/amd/xdna/image/aie2p/libiree_hal_driver_amd_xdna_image_aie2p_empty_pdi.a \
+	$(LOOM_MAIN_BUILD)/runtime/src/iree/schemas/libiree_schemas_xdna_executable.a \
+	$(LOOM_MAIN_BUILD)/runtime/src/iree/task/libiree_task_api.a \
+	$(LOOM_MAIN_BUILD)/runtime/src/iree/task/libiree_task_task.a \
+	$(LOOM_MAIN_BUILD)/libamdf/libamdf_static.a
+
+CXXFLAGS := -std=c++20 -O3 -march=native -fPIC -Wall -Wextra -Wno-missing-field-initializers \
+	-DIREE_ALLOCATOR_SYSTEM_CTL=iree_allocator_libc_ctl \
+	-Iruntime \
+	-Iinclude \
+	-I$(LOOM_MAIN_ROOT)/runtime/src \
+	-I$(LOOM_MAIN_ROOT)/loom/src \
+	-I$(LOOM_MAIN_ROOT)/libamdf/include \
+	-I$(LOOM_MAIN_BUILD)/runtime/src \
+	-I$(LOOM_MAIN_BUILD)/loom/src
+
+.PHONY: all clean
+
+all: $(SO_TARGET)
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(SO_TARGET): runtime/loom_npu_hal.h runtime/loom_npu_hal.cc runtime/dmabuf_bridge.h runtime/dmabuf_bridge.cc | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -shared \
+		runtime/loom_npu_hal.cc runtime/dmabuf_bridge.cc \
+		-Wl,--start-group $(LOOM_HAL_ARCHIVES) $(LOOM_EXTRA_ARCHIVES) -Wl,--end-group \
+		-lpthread -ldl -lrt -lm -luring \
+		-o $(SO_TARGET)
+
+clean:
+	rm -f $(SO_TARGET)
