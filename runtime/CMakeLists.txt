@@ -20,6 +20,8 @@ add_library(nc16_runtime STATIC
   dsa_exact_prune.cc
   ssd_kv_pager.cc
   prefix_ckpt.cc
+  ready_first_moe.cc
+  mode_pool.cc
 )
 
 target_include_directories(nc16_runtime PUBLIC
@@ -57,6 +59,8 @@ add_library(nc16_runtime_c SHARED
   ssd_kv_pager.cc
   prefix_ckpt.cc
   k1_repack.cc
+  ready_first_moe.cc
+  mode_pool.cc
   nc16_c_api.cc
 )
 target_include_directories(nc16_runtime_c PUBLIC
@@ -266,6 +270,22 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_decode_ssd_overlap.cc")
   )
   target_compile_options(bench_decode_ssd_overlap PRIVATE -O3 -march=native -Wall -Wextra)
   target_link_libraries(bench_decode_ssd_overlap PRIVATE nc16_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_ready_first_moe.cc")
+  add_executable(test_ready_first_moe
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_ready_first_moe.cc
+  )
+  target_compile_options(test_ready_first_moe PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra)
+  target_link_libraries(test_ready_first_moe PRIVATE nc16_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_ready_first_moe.cc")
+  add_executable(bench_ready_first_moe
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_ready_first_moe.cc
+  )
+  target_compile_options(bench_ready_first_moe PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra)
+  target_link_libraries(bench_ready_first_moe PRIVATE nc16_runtime)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_penumbra_lmhead.cc")

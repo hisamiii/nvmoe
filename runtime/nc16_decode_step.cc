@@ -29,6 +29,7 @@
 #include "loom_gpu_hal.h"
 #include "nc16_format.h"
 #include "penumbra_lmhead.h"
+#include "ready_first_moe.h"
 #include "rls_cache.h"
 #include "ssd_kv_pager.h"
 #include "suffix_trie.h"
@@ -604,6 +605,13 @@ struct DecodeContext {
   bool spec_enable_prologue_prefetch = true;  // TokenExpertTable M00..M02 during ~4ms prologue
   bool spec_defer_on_miss = true;
   bool spec_backfill_qd = true;   // Demand-first QD=4 backfill + userspace priority staging
+  // Ready-first out-of-order MoE execution (NC16_READY_FIRST_MOE=1, default
+  // off): tracks demand-miss completions incrementally so each miss slab
+  // header is materialized the moment its own read completes instead of
+  // stalling the whole layer on the slowest tag. See runtime/ready_first_moe.h
+  // and results/READY_FIRST_MOE_REPORT.md.
+  bool ready_first_moe = false;
+  nc16::ReadyFirstMissTracker rf_tracker;
   int32_t spec_cand_b_idx[kSpecMaxDepth] = {-1, -1, -1, -1};
   uint32_t spec_cand_count = 0;
   uint32_t consec_zero_miss_layers = 0;
@@ -886,7 +894,11 @@ struct DecodeContext {
 
   void ProcessCqeCompletions(
       const std::vector<nc16::SlabReadCompletion>& comps) {
-    if (comps.empty() || active_prefetches.empty()) return;
+    if (comps.empty()) return;
+    if (ready_first_moe) {
+      for (const auto& comp : comps) rf_tracker.MarkCompleted(comp.user_tag);
+    }
+    if (active_prefetches.empty()) return;
     for (const auto& comp : comps) {
       for (size_t i = 0; i < active_prefetches.size(); ++i) {
         if (active_prefetches[i].submitted &&
@@ -901,6 +913,72 @@ struct DecodeContext {
         }
       }
     }
+  }
+
+  // Materializes every demand miss whose own O_DIRECT read has completed (or
+  // all of them when force_all). Ready-first path only. Returns 0, or -1
+  // after SetDecodeError on corrupt slab magic.
+  int MaterializeReadyMisses(const MissReqInfo* miss_reqs, uint32_t n_miss,
+                             SlotDispatchInfo* miss_slots, bool* rf_done,
+                             bool force_all = false) {
+    for (uint32_t i = 0; i < n_miss; ++i) {
+      if (rf_done[i]) continue;
+      const auto& mr = miss_reqs[i];
+      if (!force_all && !rf_tracker.IsCompleted(mr.slot_k)) continue;
+      uint8_t* dst_slot = slab_pool_host + SlotBaseOff(mr.slab_slot);
+      if (!slab_direct_io_safe) {
+        std::memcpy(dst_slot, fallback_bounce.SlotPtr(i), mr.slab_bytes);
+      }
+      nc16_expert_slab_hdr_t sh;
+      std::memcpy(&sh, dst_slot, sizeof(sh));
+      if (sh.magic != NC16_SLAB_MAGIC) {
+        SetDecodeError("corrupt expert slab magic after O_DIRECT read");
+        return -1;
+      }
+      slot_hdrs[static_cast<size_t>(mr.slab_slot)] = sh;
+      miss_slots[i] = {mr.slot_k, mr.slab_slot, mr.item_id, sh};
+      rf_done[i] = true;
+    }
+    return 0;
+  }
+
+  // Ready-first incremental demand wait (NC16_READY_FIRST_MOE=1, default
+  // off). Reaps demand CQEs one at a time and materializes each miss slab
+  // header the moment its own read completes, overlapping CPU
+  // materialization with the remaining NVMe latency instead of stalling the
+  // whole layer on the slowest tag via WaitForTags(ALL). GPU miss-compute
+  // dispatch is unchanged (descriptor-bank layout constraint); per-miss
+  // early GPU dispatch is the integration seam proven live in
+  // tests/bench_ready_first_moe.cc. Falls back to the classic wait-all path
+  // for any untracked straggler and force-materializes the rest: never
+  // hangs (exits when in-flight drains) and never changes results vs the
+  // default path. Returns 0 or -errno.
+  int ReadyFirstWaitDemand(const uint64_t* demand_tags, uint32_t n_demand_tags,
+                           const MissReqInfo* miss_reqs, uint32_t n_miss,
+                           SlotDispatchInfo* miss_slots, bool* rf_done) {
+    uint32_t guard = 0;
+    while (!rf_tracker.AllCompleted() && uring->InFlight() > 0 &&
+           guard++ < 65536u) {
+      uring_comps_scratch.clear();
+      int rc = uring->WaitCompletions(1, &uring_comps_scratch);
+      if (rc != 0) return rc;
+      ProcessCqeCompletions(uring_comps_scratch);
+      if (MaterializeReadyMisses(miss_reqs, n_miss, miss_slots, rf_done) != 0) {
+        return -1;
+      }
+    }
+    if (!rf_tracker.AllCompleted()) {
+      // Defensive fallback: classic wait-all for untracked stragglers.
+      uring_comps_scratch.clear();
+      int rc = enable_spec_prefetch
+                   ? uring->WaitForTags(demand_tags, n_demand_tags,
+                                        &uring_comps_scratch)
+                   : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+      if (rc != 0) return rc;
+      ProcessCqeCompletions(uring_comps_scratch);
+    }
+    return MaterializeReadyMisses(miss_reqs, n_miss, miss_slots, rf_done,
+                                 /*force_all=*/true);
   }
 
   uint32_t InFlightPrefetchCount() const {
@@ -4195,6 +4273,7 @@ struct DecodeContext {
                              bool ms_prelaunched = false,
                              bool* out_next_ms_prelaunched = nullptr) {
     if (out_next_ms_prelaunched) *out_next_ms_prelaunched = false;
+    if (ready_first_moe) rf_tracker.Reset();
     const auto& b = blocks[b_idx];
     const uint64_t t_route0 = NowUs();
 
@@ -4423,6 +4502,10 @@ struct DecodeContext {
       for (uint32_t i = 0; i < n_miss; ++i) {
         const auto& mr = miss_reqs[i];
         demand_tags[n_demand_tags++] = mr.io_tag;
+        if (ready_first_moe) {
+          rf_tracker.RegisterMiss(mr.io_tag, static_cast<uint32_t>(mr.slot_k),
+                                  static_cast<uint32_t>(mr.slab_slot));
+        }
         if (mr.already_submitted) continue;
         nc16::SlabReadRequest req;
         req.file_offset = mr.file_offset;
@@ -4659,17 +4742,25 @@ struct DecodeContext {
         rls->ObserveLayer(moe_idx, h_lat_loc, top10, topk);
 
         const uint64_t t_io0 = NowUs();
-        uring_comps_scratch.clear();
-        int rc = enable_spec_prefetch
-                     ? uring->WaitForTags(demand_tags, n_demand_tags,
-                                          &uring_comps_scratch)
-                     : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+        SlotDispatchInfo miss_slots[16];
+        bool rf_done[16] = {};
+        int rc = 0;
+        if (ready_first_moe) {
+          rc = ReadyFirstWaitDemand(demand_tags, n_demand_tags, miss_reqs,
+                                    n_miss, miss_slots, rf_done);
+        } else {
+          uring_comps_scratch.clear();
+          rc = enable_spec_prefetch
+                   ? uring->WaitForTags(demand_tags, n_demand_tags,
+                                        &uring_comps_scratch)
+                   : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+          if (rc == 0) ProcessCqeCompletions(uring_comps_scratch);
+        }
         perf.uring_wait_us += (NowUs() - t_io0);
         if (rc != 0) {
           SetDecodeError("uring wait failed rc=" + std::to_string(rc));
           return -1;
         }
-        ProcessCqeCompletions(uring_comps_scratch);
 
         // Immediately promote staged L+1..L+D prefetches to refill NVMe to QD=4
         // during Batch 2 + Merge + L+1 Step A!
@@ -4690,8 +4781,8 @@ struct DecodeContext {
           }
         }
 
-        SlotDispatchInfo miss_slots[16];
         for (uint32_t i = 0; i < n_miss; ++i) {
+          if (ready_first_moe && rf_done[i]) continue;
           const auto& mr = miss_reqs[i];
           uint8_t* dst_slot = slab_pool_host + SlotBaseOff(mr.slab_slot);
           if (!slab_direct_io_safe) {
@@ -4791,20 +4882,28 @@ struct DecodeContext {
           rls->ObserveLayer(moe_idx, h_lat_loc, top10, topk);
 
           const uint64_t t_io0 = NowUs();
-          uring_comps_scratch.clear();
-          int rc = enable_spec_prefetch
-                       ? uring->WaitForTags(demand_tags, n_demand_tags,
-                                            &uring_comps_scratch)
-                       : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+          SlotDispatchInfo miss_slots[16];
+          bool rf_done[16] = {};
+          int rc = 0;
+          if (ready_first_moe) {
+            rc = ReadyFirstWaitDemand(demand_tags, n_demand_tags, miss_reqs,
+                                      n_miss, miss_slots, rf_done);
+          } else {
+            uring_comps_scratch.clear();
+            rc = enable_spec_prefetch
+                     ? uring->WaitForTags(demand_tags, n_demand_tags,
+                                          &uring_comps_scratch)
+                     : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+            if (rc == 0) ProcessCqeCompletions(uring_comps_scratch);
+          }
           perf.uring_wait_us += (NowUs() - t_io0);
           if (rc != 0) {
             SetDecodeError("uring wait failed rc=" + std::to_string(rc));
             return -1;
           }
-          ProcessCqeCompletions(uring_comps_scratch);
 
-          SlotDispatchInfo miss_slots[16];
           for (uint32_t i = 0; i < n_miss; ++i) {
+            if (ready_first_moe && rf_done[i]) continue;
             const auto& mr = miss_reqs[i];
             uint8_t* dst_slot = slab_pool_host + SlotBaseOff(mr.slab_slot);
             if (!slab_direct_io_safe) {
@@ -4942,20 +5041,28 @@ struct DecodeContext {
           rls->ObserveLayer(moe_idx, h_lat_loc, top10, topk);
 
           const uint64_t t_io0 = NowUs();
-          uring_comps_scratch.clear();
-          int rc = enable_spec_prefetch
-                       ? uring->WaitForTags(demand_tags, n_demand_tags,
-                                            &uring_comps_scratch)
-                       : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+          SlotDispatchInfo miss_slots[16];
+          bool rf_done[16] = {};
+          int rc = 0;
+          if (ready_first_moe) {
+            rc = ReadyFirstWaitDemand(demand_tags, n_demand_tags, miss_reqs,
+                                      n_miss, miss_slots, rf_done);
+          } else {
+            uring_comps_scratch.clear();
+            rc = enable_spec_prefetch
+                     ? uring->WaitForTags(demand_tags, n_demand_tags,
+                                          &uring_comps_scratch)
+                     : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+            if (rc == 0) ProcessCqeCompletions(uring_comps_scratch);
+          }
           perf.uring_wait_us += (NowUs() - t_io0);
           if (rc != 0) {
             SetDecodeError("uring wait failed rc=" + std::to_string(rc));
             return -1;
           }
-          ProcessCqeCompletions(uring_comps_scratch);
 
-          SlotDispatchInfo miss_slots[16];
           for (uint32_t i = 0; i < n_miss; ++i) {
+            if (ready_first_moe && rf_done[i]) continue;
             const auto& mr = miss_reqs[i];
             uint8_t* dst_slot = slab_pool_host + SlotBaseOff(mr.slab_slot);
             if (!slab_direct_io_safe) {
@@ -7896,6 +8003,9 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
   }
   if (const char* ev = std::getenv("NC16_SPEC_BACKFILL_QD")) {
     ctx->spec_backfill_qd = (std::atoi(ev) != 0);
+  }
+  if (const char* ev = std::getenv("NC16_READY_FIRST_MOE")) {
+    ctx->ready_first_moe = (std::atoi(ev) != 0);
   }
   if (const char* ev = std::getenv("NC16_SPEC_MIN_SCORE")) {
     ctx->spec_prefetch_min_score = static_cast<float>(std::atof(ev));
