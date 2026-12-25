@@ -377,3 +377,56 @@ measured post-pack with `filefrag` (see report).
   decode with decompressed scales, exact prealloc size match
 - C++ loader test (`-Wall -Wextra -Werror`, C++20, 0 warnings) validates
   W2V6 magic/alignment/page-table-length/stream-bounds and scale table ids
+
+## A.8 Full 95B pack — measured results (2026-12-25, flowz13)
+
+Output: `/home/q/Development/Projects/nemochonk-16g/models/nemochonk-nano-95b-mxfp4-v6.nc16`
+(same models dir as v5; v5.nc16, .penumbra sidecars and raw safetensors untouched;
+the .nc16 is gitignored and was never `git add`ed).
+
+| metric | v6 (measured) | v5 (measured) | delta |
+|---|---:|---:|---:|
+| total file | 50.0702 GiB (53,762,457,600 B) | 48.3000 GiB | **+1.7702 GiB (+3.7%)** |
+| dense_data | 5.7667 GiB | 5.2062 GiB | +0.56 |
+| expert_data | 39.6918 GiB | 39.5113 GiB | +0.18 |
+| embed | 1.5000 GiB | 1.5000 GiB | 0 |
+| vision | 3.1099 GiB (RAW) | 2.0809 GiB (packed) | +1.03 |
+| E8M0 scales (all experts) | 0.325 GiB packed | (compressed in v5 too) | 2.60 GiB raw -> 0.325 GiB (ratio 0.125, **-2.27 GiB vs ec282b8 raw-scale design**) |
+| DWZ-48 dense/shared w2 | 32 tensors, 744,757,504 B | n/a | byte-identical total to 1bfdee4's audited 32-tensor figure |
+
+Pack: two passes (exact sizing + write), 1418.7 s wall total,
+`HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" nice -n 10 ionice -c 2 -n 7`,
+peak observed VmHWM 700200 kB (~684 MiB, sampled every ~55 s; hard cap 2.0 GiB),
+0 GPU/NPU fds at every sample, 0 stray processes after exit.
+
+Layout/IO: **21 XFS extents** (v5: 14,956) via exact two-pass posix_fallocate;
+O_DIRECT sequential read 5.7 GB/s (2 GiB in 0.376 s).
+
+Verification (all on the real generated file):
+- C++ loader (`-Wall -Wextra -Werror`): header CRC32C OK, 145 tables, 1055 dense,
+  14336 experts, every W2V6 header valid, ALL CHECKS PASSED.
+- 185 spot checks passed: 145 table-record CRC32Cs; 13 dense tensors decoded
+  from file and memcmp'd vs raw safetensors (SHK2 CONST x3, SHK2 ROW x3,
+  DWZ-48 x5 incl. early/mid/late, output.weight RAW via streamed crc + 4x64 MiB
+  range memcmps, small RAW, embed via streamed crc both sides); 24 routed
+  experts across layers 5/36/66 (early/mid/late) with w1 + w2 nibbles,
+  compressed w1/w2 E8M0 scales, and 4 KiB page table all bit-exact vs
+  in-memory reference re-packs, page tables verified against independent
+  python recomputation.
+
+Size regression drivers vs v5 (honest breakdown):
+1. vision stored RAW (+1.03 GiB): pre-existing ec282b8 design; v5 packed vision
+   to 2.08 GiB. SHK2-izing the vision section is an obvious ~1 GiB follow-up.
+2. output.weight stored RAW (+0.50 GiB): forced by the 2.0 GiB peak-RSS hard
+   cap — SHK2/DWZ whole-tensor paths need >= 2.2 GiB for this 1.5 GiB tensor
+   (raw + sm6 alone exceed the cap). v5 packed it to 1.0 GiB.
+3. DWZ-48 on dense/shared w2 (+~0.1 GiB vs SHK2 on disk): required integration;
+   buys column-granular zero-skip reads (-15.7% w2 read traffic per 1bfdee4).
+4. experts +0.18 GiB: HUF_PAIR layer tables are sampled from 16/512 experts;
+   all-expert count gathering (v5 style) is a follow-up that may recover size.
+
+Not exercised in the full file: SHK2 COL shift mode (no tensor uses it — all
+w2 went DWZ-48; covered by unit tests only), cluC_allH permutation and
+Zipf/CoAct-TSP ordering (no real trace in 9dc5e0c; perm_mode=0 + identity
+order table), penumbra lm_head integration (sidecar still used), full-file
+decode of every tensor (spot checks: 13/1055 dense, 24/14336 experts).
