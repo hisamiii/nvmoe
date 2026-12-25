@@ -48,12 +48,27 @@ class DsaPageHandle:
     flags: int = 0
 
 
+RADIX_COMPRESS_NONE = 0
+RADIX_COMPRESS_FP32_PLANE = 1
+RADIX_COMPRESS_BF16_PLANE = 2
+RADIX_COMPRESS_AUTO = 3
+
+RADIX_EVICT_COST_AWARE = 0
+RADIX_EVICT_LRU = 1
+
+
 @dataclasses.dataclass
 class RadixPrefixConfig:
     chunk_tokens: int = 512
     max_ram_bytes: int = DEFAULT_RADIX_MAX_RAM_BYTES
     max_slots: int = 0
     verify_crc_on_restore: bool = True
+    compression_mode: int = RADIX_COMPRESS_NONE
+    eviction_policy: int = RADIX_EVICT_LRU
+    spill_path: str = ""
+    max_spill_bytes: int = 512 * 1024 * 1024
+    spill_use_o_direct: bool = True
+    promote_on_spill_restore: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,6 +118,45 @@ def _bind_radix_abi(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_int,
     ]
     lib.nc16_radix_create.restype = ctypes.c_void_p
+
+    lib.nc16_radix_create_v2.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_uint64,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.nc16_radix_create_v2.restype = ctypes.c_void_p
+
+    lib.nc16_radix_pin.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int]
+    lib.nc16_radix_pin.restype = ctypes.c_int
+
+    lib.nc16_radix_delete.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    lib.nc16_radix_delete.restype = ctypes.c_int
+
+    lib.nc16_radix_get_kv_refcount.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+    ]
+    lib.nc16_radix_get_kv_refcount.restype = ctypes.c_uint32
+
+    lib.nc16_radix_live_kv_pages.argtypes = [ctypes.c_void_p]
+    lib.nc16_radix_live_kv_pages.restype = ctypes.c_uint64
+
+    lib.nc16_radix_stats_ext.argtypes = (
+        [ctypes.c_void_p]
+        + [ctypes.POINTER(ctypes.c_uint64)] * 6
+        + [ctypes.POINTER(ctypes.c_uint32)]
+        + [ctypes.POINTER(ctypes.c_uint64)] * 6
+        + [ctypes.POINTER(ctypes.c_double)] * 4
+    )
+    lib.nc16_radix_stats_ext.restype = None
 
     lib.nc16_radix_destroy.argtypes = [ctypes.c_void_p]
     lib.nc16_radix_destroy.restype = None
@@ -171,12 +225,30 @@ class RadixPrefixCache:
     ):
         self.cfg = config or RadixPrefixConfig()
         self._lib = _bind_radix_abi(load_suffix_radix_lib(so_path))
-        self._handle = self._lib.nc16_radix_create(
-            ctypes.c_uint32(self.cfg.chunk_tokens),
-            ctypes.c_uint64(self.cfg.max_ram_bytes),
-            ctypes.c_uint32(self.cfg.max_slots),
-            ctypes.c_int(1 if self.cfg.verify_crc_on_restore else 0),
-        )
+        if (
+            self.cfg.compression_mode != RADIX_COMPRESS_NONE
+            or self.cfg.eviction_policy != RADIX_EVICT_LRU
+            or self.cfg.spill_path
+        ):
+            self._handle = self._lib.nc16_radix_create_v2(
+                ctypes.c_uint32(self.cfg.chunk_tokens),
+                ctypes.c_uint64(self.cfg.max_ram_bytes),
+                ctypes.c_uint32(self.cfg.max_slots),
+                ctypes.c_int(1 if self.cfg.verify_crc_on_restore else 0),
+                ctypes.c_uint32(self.cfg.compression_mode),
+                ctypes.c_uint32(self.cfg.eviction_policy),
+                self.cfg.spill_path.encode("utf-8") if self.cfg.spill_path else None,
+                ctypes.c_uint64(self.cfg.max_spill_bytes),
+                ctypes.c_int(1 if self.cfg.spill_use_o_direct else 0),
+                ctypes.c_int(1 if self.cfg.promote_on_spill_restore else 0),
+            )
+        else:
+            self._handle = self._lib.nc16_radix_create(
+                ctypes.c_uint32(self.cfg.chunk_tokens),
+                ctypes.c_uint64(self.cfg.max_ram_bytes),
+                ctypes.c_uint32(self.cfg.max_slots),
+                ctypes.c_int(1 if self.cfg.verify_crc_on_restore else 0),
+            )
         if not self._handle:
             raise RuntimeError("nc16_radix_create failed")
 
@@ -368,3 +440,55 @@ class RadixPrefixCache:
             cached_checkpoints=int(u32s[0].value),
             total_nodes=int(u32s[1].value),
         )
+
+    def pin_checkpoint(self, node_id: int, pinned: bool = True) -> None:
+        rc = int(self._lib.nc16_radix_pin(self._handle, ctypes.c_uint64(node_id), 1 if pinned else 0))
+        if rc != 0:
+            raise OSError(-rc, f"nc16_radix_pin failed (rc={rc})")
+
+    def delete_checkpoint(self, node_id: int) -> None:
+        rc = int(self._lib.nc16_radix_delete(self._handle, ctypes.c_uint64(node_id)))
+        if rc != 0:
+            raise OSError(-rc, f"nc16_radix_delete failed (rc={rc})")
+
+    def get_kv_refcount(self, layer_id: int, ssd_offset: int) -> int:
+        return int(
+            self._lib.nc16_radix_get_kv_refcount(
+                self._handle, ctypes.c_uint32(layer_id), ctypes.c_uint64(ssd_offset)
+            )
+        )
+
+    def live_kv_pages(self) -> int:
+        return int(self._lib.nc16_radix_live_kv_pages(self._handle))
+
+    def stats_ext(self) -> dict:
+        u64_a = [ctypes.c_uint64(0) for _ in range(6)]
+        u32_sp = ctypes.c_uint32(0)
+        u64_b = [ctypes.c_uint64(0) for _ in range(6)]
+        f64_c = [ctypes.c_double(0.0) for _ in range(4)]
+        self._lib.nc16_radix_stats_ext(
+            self._handle,
+            *[ctypes.byref(v) for v in u64_a],
+            ctypes.byref(u32_sp),
+            *[ctypes.byref(v) for v in u64_b],
+            *[ctypes.byref(v) for v in f64_c],
+        )
+        return {
+            "ram_hits": int(u64_a[0].value),
+            "ssd_spill_hits": int(u64_a[1].value),
+            "spills_to_ssd": int(u64_a[2].value),
+            "ssd_restores": int(u64_a[3].value),
+            "ssd_evictions": int(u64_a[4].value),
+            "ssd_bytes_used": int(u64_a[5].value),
+            "spilled_checkpoints": int(u32_sp.value),
+            "raw_gdp_bytes_resident": int(u64_b[0].value),
+            "stored_gdp_bytes_resident": int(u64_b[1].value),
+            "edge_splits": int(u64_b[2].value),
+            "zero_copy_forks": int(u64_b[3].value),
+            "kv_cow_copies": int(u64_b[4].value),
+            "kv_pages_freed": int(u64_b[5].value),
+            "compress_ms_total": float(f64_c[0].value),
+            "decompress_ms_total": float(f64_c[1].value),
+            "spill_write_ms_total": float(f64_c[2].value),
+            "spill_read_ms_total": float(f64_c[3].value),
+        }

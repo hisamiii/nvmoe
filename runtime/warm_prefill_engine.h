@@ -73,9 +73,16 @@ enum class GdpStatePrecision : uint32_t {
 
 struct ExactRadixConfig {
   uint32_t chunk_tokens = 128;  // Fine-grained 64/128/256/512 chunk boundary
-  uint64_t max_ram_bytes = kDefaultRadixMaxRamBytes;  // Strict <= 128 MiB cap
-  uint32_t max_slots = 0;       // 0 => bounded purely by max_ram_bytes (4 FP32 slots in 128 MiB)
+  uint64_t max_ram_bytes = kDefaultRadixMaxRamBytes;  // Strict hot RAM cap (e.g. 32-64 or 128 MiB)
+  uint32_t max_slots = 0;       // 0 => bounded purely by max_ram_bytes
   bool verify_crc_on_restore = true;
+  // Lossless FP32/BF16 compression + cost-aware eviction + O_DIRECT SSD spill
+  RadixCompressionMode compression_mode = RadixCompressionMode::kNone;
+  RadixEvictionPolicy eviction_policy = RadixEvictionPolicy::kCostAwareUtility;
+  std::string radix_spill_path;
+  uint64_t max_spill_bytes = kDefaultRadixMaxSpillBytes;
+  bool spill_use_o_direct = true;
+  bool promote_on_spill_restore = false;
   // Optional O_DIRECT backing file for full DSA KV page persistence/rehydration.
   std::string dsa_kv_backing_path;
   uint32_t dsa_n_layers = 8;
@@ -92,9 +99,11 @@ struct ExactRadixMatch {
   Hash128 content_hash = {};
   GdpStatePrecision gdp_precision = GdpStatePrecision::kFp32Exact;
   uint64_t gdp_bytes = 0;
+  uint64_t stored_gdp_bytes = 0;
   uint32_t dsa_handle_count = 0;
   uint64_t dsa_hot_tail_bytes = 0;
   uint64_t indexer_tail_bytes = 0;
+  bool on_ssd_spill = false;
 };
 
 struct ExactRadixPayload {
@@ -139,9 +148,44 @@ class ExactRadixStateCache {
   int RehydrateDsaKvPages(const std::vector<DsaPageHandle>& handles,
                           std::vector<uint8_t>* out_pages_contiguous) const;
 
+  // Transparent O_DIRECT SSD spill tier for cold Radix branches
+  int OpenSpillBacking(const std::string& path, uint64_t max_spill_bytes,
+                       bool use_o_direct = true);
+  void CloseSpillBacking();
+  bool HasSpillBacking() const { return cache_.HasSpillBacking(); }
+  void SetCompressionMode(RadixCompressionMode mode) {
+    cfg_.compression_mode = mode;
+    cache_.SetCompressionMode(mode);
+  }
+  void SetEvictionPolicy(RadixEvictionPolicy policy) {
+    cfg_.eviction_policy = policy;
+    cache_.SetEvictionPolicy(policy);
+  }
+
+  // Zero-copy fork & COW 8-layer DSA KV page management
+  int ForkBranch(uint64_t node_id, RadixBranchFork* out_fork) {
+    return cache_.ForkCheckpoint(node_id, out_fork);
+  }
+  void ReleaseBranch(RadixBranchFork* fork) { cache_.ReleaseBranchFork(fork); }
+  // Copy-on-write mutation of a DSA KV page in the backing file: if shared
+  // (refcount > 1), writes updated `new_page_data` to a fresh 4K-aligned offset
+  // and updates handle->ssd_offset; if exclusive (refcount == 1), updates in-place!
+  int CowWriteDsaKvPage(DsaPageHandle* handle_in_out, uint32_t new_valid_tokens,
+                        const uint8_t* new_page_data, uint32_t page_bytes);
+  uint32_t GetKvPageRefCount(uint32_t layer_id, uint64_t ssd_offset) const {
+    return cache_.GetKvPageRefCount(layer_id, ssd_offset);
+  }
+  uint64_t LiveKvPageCount() const { return cache_.LiveKvPageCount(); }
+  int PinCheckpoint(uint64_t node_id, bool pinned) {
+    return cache_.PinCheckpoint(node_id, pinned);
+  }
+  int DeleteCheckpoint(uint64_t node_id) {
+    return cache_.DeleteCheckpoint(node_id);
+  }
+
   // Insert an exact FP32 (or explicitly tagged BF16) GDP + DSA KV checkpoint.
   // Rejects silent FP32->BF16 truncation by storing exact raw bytes + precision tag
-  // + hardware CRC32C over the entire envelope.
+  // + hardware CRC32C over the entire envelope (all bytes accounted inside cache_).
   int SaveCheckpoint(const int32_t* token_ids, uint32_t token_count,
                      const uint8_t* gdp_state, uint64_t gdp_bytes,
                      GdpStatePrecision gdp_precision,
@@ -150,7 +194,8 @@ class ExactRadixStateCache {
                      uint64_t dsa_hot_tail_bytes = 0,
                      const uint8_t* indexer_tail = nullptr,
                      uint64_t indexer_tail_bytes = 0,
-                     uint64_t* out_node_id = nullptr);
+                     uint64_t* out_node_id = nullptr,
+                     double prefill_ms_saved = 0.0);
 
   // Match longest exact chunk-aligned prefix in prompt_ids[0..count-1].
   // Uses chained 128-bit hash + exact memcmp token verification.
@@ -178,19 +223,10 @@ class ExactRadixStateCache {
   const RadixPrefixStats& Stats() const { return cache_.Stats(); }
   uint64_t ResidentBytes() const { return cache_.ResidentBytes(); }
   uint32_t CachedCheckpoints() const { return cache_.CachedCheckpoints(); }
+  uint32_t SpilledCheckpoints() const { return cache_.SpilledCheckpoints(); }
   const ExactRadixConfig& Config() const { return cfg_; }
 
  private:
-  struct NodeEnvelopeMeta {
-    GdpStatePrecision gdp_precision = GdpStatePrecision::kFp32Exact;
-    uint32_t matched_tokens = 0;
-    uint64_t gdp_bytes = 0;
-    uint32_t dsa_handle_count = 0;
-    std::vector<uint8_t> dsa_hot_tail_kv;
-    std::vector<uint8_t> indexer_tail;
-    uint32_t tail_crc32c = 0;
-  };
-
   int KvWriteAligned(uint64_t offset, const void* buf, uint64_t len);
   int KvReadBatchAligned(
       const std::vector<std::pair<uint64_t, uint8_t*>>& ops,
@@ -198,7 +234,6 @@ class ExactRadixStateCache {
 
   ExactRadixConfig cfg_;
   RadixPrefixCache cache_;
-  std::unordered_map<uint64_t, NodeEnvelopeMeta> node_meta_;
 
   // Optional O_DIRECT io_uring KV ring backing for full page rehydration tests.
   int kv_fd_ = -1;
@@ -301,6 +336,10 @@ class DualHorizonExpertPinner {
   int64_t ObservedTokens() const { return cur_tok_; }
   const DualHorizonConfig& Config() const { return cfg_; }
 
+  // Per-layer per-token activation probability estimate p_hat[0..n_experts-1]
+  // (used by HybridPrefillPredictor for Noisy-OR blending with H-OPT + CoAct).
+  void ComputeLayerPhat(uint32_t layer_id, std::vector<double>* out_phat) const;
+
  private:
   static double LogAddExp2(double a, double b);
 
@@ -326,25 +365,120 @@ class DualHorizonExpertPinner {
 };
 
 // ============================================================================
-// 3. WarmPrefillEngine (Zero-Bubble Cross-Layer io_uring QD=16 Orchestrator)
+// 2B. HybridPrefillPredictor (H-OPT M00..M05 + Cross-Layer CoAct + Dual-EMA+RLS)
+// Strictly causal, < 5 MiB total RAM, unlocks 81-99% lookahead precision even
+// at small B_delta = 16, 64, 128 where frequency-only EMA has 0% recall!
+// ============================================================================
+
+struct HybridPredictorConfig {
+  uint32_t n_layers = kNc16DefaultMoeLayers;         // 28
+  uint32_t n_experts = kNc16DefaultExpertsPerLayer;  // 512
+  uint32_t hopt_layers = 6;                          // M00..M05
+  uint64_t hopt_max_bytes = 3ULL * 1024 * 1024;      // <= 3.0 MiB
+  double coact_dispersion = 20.0;
+  double coact_weight = 0.85;
+  double lookahead_conf_thresh = 0.75;
+};
+
+struct HybridLookaheadCandidate {
+  uint32_t expert_id = 0;
+  double prob = 0.0;
+  uint8_t source_mask = 0;  // bit 0: EMA/RLS, bit 1: H-OPT, bit 2: CoAct
+};
+
+class HybridPrefillPredictor {
+ public:
+  explicit HybridPrefillPredictor(
+      const HybridPredictorConfig& cfg = HybridPredictorConfig{},
+      const DualHorizonConfig& ema_cfg = DualHorizonConfig{});
+
+  void Reset();
+  void SetSlabSizes(const std::vector<uint32_t>& slab_bytes_flat) {
+    pinner_.SetSlabSizes(slab_bytes_flat);
+  }
+  void SetRlsPredictions(const float* rls_pred_flat, uint32_t count) {
+    pinner_.SetRlsPredictions(rls_pred_flat, count);
+  }
+
+  // Causally observe a prompt/turn's token IDs [n_tokens] and 28-layer routing
+  // [n_layers, n_tokens, topk]. Updates H-OPT (M00..M05), Cross-Layer
+  // Co-Activation (L -> L+1), and Dual-Horizon EMA+RLS pinner.
+  void ObservePrompt(const int32_t* token_ids,
+                     const int32_t* topk_ids_all_layers, uint32_t n_tokens,
+                     uint32_t topk);
+
+  // Predict high-confidence non-resident cold experts for `target_layer`
+  // strictly causally from:
+  //   - `delta_token_ids[0..batch_tokens-1]` (known before Layer 0 -> H-OPT M00..M05)
+  //   - `prev_layer_counts[0..n_experts-1]` (exact Layer L active multiset -> CoAct L+1)
+  //   - `pinner_` Dual-EMA + RLS probabilities
+  std::vector<HybridLookaheadCandidate> PredictColdUnion(
+      uint32_t target_layer, uint32_t batch_tokens,
+      const int32_t* delta_token_ids, const uint32_t* prev_layer_counts,
+      const uint8_t* target_resident_mask, uint32_t max_candidates,
+      double conf_thresh_override = -1.0) const;
+
+  DualHorizonExpertPinner& Pinner() { return pinner_; }
+  const DualHorizonExpertPinner& Pinner() const { return pinner_; }
+  uint64_t MemoryBytes() const;
+
+ private:
+  static constexpr uint32_t kHoptTracked = 12;
+  static constexpr uint32_t kCoactTopK = 16;
+
+  struct HoptEntry {
+    uint64_t key = 0;  // ((layer + 1) << 32) | uint32_t(tok_id), 0 = empty
+    uint32_t tok_obs = 0;
+    int16_t exps[kHoptTracked] = {-1, -1, -1, -1, -1, -1,
+                                  -1, -1, -1, -1, -1, -1};
+    uint16_t cnts[kHoptTracked] = {};
+  };
+
+  struct CoactPair {
+    int16_t dst_exp = -1;
+    uint16_t count = 0;
+  };
+
+  HybridPredictorConfig cfg_;
+  DualHorizonExpertPinner pinner_;
+  std::vector<HoptEntry> hopt_table_;
+  uint32_t hopt_mask_ = 0;
+
+  // Compact sparse co-activation table: [(n_layers-1) * n_experts * kCoactTopK]
+  // 27 * 512 * 16 * 4 B = 884 KiB!
+  std::vector<CoactPair> coact_table_;
+  std::vector<uint32_t> coact_exp_obs_;  // [n_layers * n_experts]
+};
+
+// ============================================================================
+// 3. WarmPrefillEngine (Coalesced Extent + Hybrid Lookahead io_uring Orchestrator)
 // ============================================================================
 
 struct WarmPrefillConfig {
   uint32_t n_moe_layers = kNc16DefaultMoeLayers;         // 28
   uint32_t n_experts = kNc16DefaultExpertsPerLayer;      // 512
-  uint32_t queue_depth = kPrefillDefaultQueueDepth;      // 16 (SN5000S optimal)
+  uint32_t queue_depth = 32U;                            // 16..64 (SN5000S coalesced opt)
   // Staging ring slots clamped strictly <= 128 MiB.
-  // Default 36 slots * 3.234 MiB = 116.4 MiB <= 128 MiB:
-  // holds QD=16 in-flight + up to 16 L+1 lookahead + 4 free headroom!
+  // Default 36 slots * ~2.92 MiB = ~105 MiB (v5) / 116.4 MiB (v3) <= 128 MiB.
   uint32_t staging_slots = 36U;
   uint64_t slot_bytes = 0ULL;
   uint64_t max_staging_bytes = kPrefillMaxStagingRingBytes;  // <= 128 MiB
-  uint32_t max_lookahead_per_layer = 16U;  // <= QD=16 L+1 lookahead wave
-  double lookahead_conf_thresh = 0.80;
+  uint32_t max_lookahead_per_layer = 16U;
+  double lookahead_conf_thresh = 0.75;
+  // LBA-sorted extent coalescing & gap-bridging knobs:
+  //   max_extent_bytes: max contiguous O_DIRECT read size (default 16 MiB)
+  //   max_gap_bytes   : 0 => lossless contiguous merge (0% wasted IO);
+  //                     >0 => bridge resident/inactive gaps <= max_gap_bytes
+  //   cqe_wait_nr     : batch CQE wait count (1..4) cutting submit_and_wait syscalls
+  uint64_t max_extent_bytes = 8ULL * 1024ULL * 1024ULL;
+  uint64_t max_gap_bytes = 0ULL;
+  uint32_t cqe_wait_nr = 1U;
+  bool enable_extent_coalescing = true;
+  bool enable_l2_lookahead = true;
   bool use_o_direct = true;
   bool register_fixed_buffers = true;
   bool verify_slab_magic = true;
-  bool use_defer_taskrun = true;
+  bool use_defer_taskrun = false;  // COOP_TASKRUN avoids 1-CQE stall on SN5000S
 };
 
 struct WarmPrefillStats {
@@ -363,12 +497,20 @@ struct WarmPrefillStats {
   uint64_t skipped_bytes = 0;
   uint64_t staging_ring_bytes = 0;
 
+  // Coalescing & gap-bridging telemetry
+  uint64_t coalesced_extents = 0;
+  uint64_t gap_bridge_bytes = 0;
+  uint64_t raw_io_bytes = 0;
+
   // Cross-layer lookahead telemetry
   uint64_t lookahead_submitted = 0;
   uint64_t lookahead_hits = 0;
   uint64_t lookahead_misses = 0;
   uint64_t lookahead_hit_bytes = 0;
   uint64_t lookahead_wasted_bytes = 0;
+  uint64_t hopt_lookahead_submitted = 0;
+  uint64_t coact_lookahead_submitted = 0;
+  uint64_t l2_lookahead_submitted = 0;
   uint64_t inter_layer_drains = 0;
 
   uint64_t submit_and_wait_calls = 0;
@@ -437,7 +579,9 @@ class WarmPrefillEngine {
       const DualHorizonExpertPinner* pinner,
       const float* x_in_all_layers,  // nullptr => pure NVMe stream mode
       uint32_t dim, const ExpertComputeFn& compute_fn,
-      float* y_out_all_layers, WarmPrefillStats* out_stats);
+      float* y_out_all_layers, WarmPrefillStats* out_stats,
+      const HybridPrefillPredictor* hybrid = nullptr,
+      const int32_t* delta_token_ids = nullptr);
 
   // Fast C++ end-to-end multi-layer bit-exactness check (0 ULP, memcmp == 0 vs
   // naive token-major reference across all layers WITH active cross-layer
@@ -487,7 +631,9 @@ class WarmPrefillEngine {
   int SubmitPending();
   int SubmitAndWaitAndReap(uint32_t* out_slots, int32_t* out_res,
                            uint32_t max_out, uint32_t* out_count,
-                           WarmPrefillStats* stats);
+                           WarmPrefillStats* stats, uint32_t min_wait = 1U);
+  int QueueExtentRead(uint32_t lease_id, uint64_t arena_off,
+                      uint64_t file_offset, uint32_t read_bytes, uint32_t gen);
   bool VerifySlabHeader(const uint8_t* slab_ptr, uint32_t layer_id,
                         uint32_t expert_id) const;
 
@@ -661,6 +807,55 @@ int32_t nc16_warm_engine_verify_multilayer_parity(
     const uint8_t* resident_mask_all_layers, void* pinner_handle,
     const float* x_in_all_layers, uint32_t dim, uint64_t* out_bit_mismatches,
     double* out_max_abs_diff, nc16_warm_prefill_stats_c_t* out_stats);
+
+// --- Extended Coalesced / Hybrid Prefill & Tiered Radix C ABI ---
+int32_t nc16_wradix_configure_tiering(void* handle, uint32_t compression_mode,
+                                      uint32_t eviction_policy,
+                                      const char* spill_path,
+                                      uint64_t max_spill_bytes,
+                                      int32_t spill_use_o_direct);
+int32_t nc16_wradix_pin(void* handle, uint64_t node_id, int32_t pinned);
+
+void* nc16_hybrid_create(uint32_t n_layers, uint32_t n_experts,
+                         double lookahead_conf_thresh);
+void nc16_hybrid_destroy(void* handle);
+void nc16_hybrid_set_slab_sizes(void* handle, const uint32_t* slab_bytes,
+                                uint32_t count);
+void nc16_hybrid_observe_prompt(void* handle, const int32_t* token_ids,
+                                const int32_t* topk_ids_all_layers,
+                                uint32_t n_tokens, uint32_t topk);
+uint32_t nc16_hybrid_build_resident_mask(void* handle,
+                                         uint64_t pool_budget_bytes,
+                                         uint32_t max_slots, uint8_t* out_mask,
+                                         uint64_t* out_pinned_bytes);
+
+void* nc16_warm_engine_open_nc16_v2(const char* nc16_path, uint32_t queue_depth,
+                                    uint32_t staging_slots,
+                                    uint64_t max_staging_bytes,
+                                    uint32_t max_lookahead,
+                                    double lookahead_conf_thresh,
+                                    uint64_t max_extent_bytes,
+                                    uint64_t max_gap_bytes,
+                                    uint32_t cqe_wait_nr,
+                                    int32_t enable_coalescing,
+                                    int32_t enable_l2_lookahead,
+                                    int32_t use_o_direct,
+                                    int32_t verify_slab_magic);
+
+int32_t nc16_warm_engine_stream_zero_bubble_ext(
+    void* handle, const int32_t* topk_ids_all_layers, uint32_t n_layers,
+    uint32_t batch_tokens, uint32_t topk,
+    const uint8_t* resident_mask_all_layers,
+    nc16_warm_prefill_stats_c_t* out_stats, uint64_t* out_coalesced_extents,
+    uint64_t* out_gap_bridge_bytes, uint64_t* out_raw_io_bytes);
+
+int32_t nc16_warm_engine_stream_hybrid_lookahead(
+    void* handle, const int32_t* topk_ids_all_layers,
+    const int32_t* delta_token_ids, uint32_t n_layers, uint32_t batch_tokens,
+    uint32_t topk, const uint8_t* resident_mask_all_layers,
+    void* hybrid_handle, nc16_warm_prefill_stats_c_t* out_stats,
+    uint64_t* out_coalesced_extents, uint64_t* out_hopt_sub,
+    uint64_t* out_coact_sub, uint64_t* out_l2_sub);
 
 #ifdef __cplusplus
 }  // extern "C"

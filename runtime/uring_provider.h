@@ -158,6 +158,14 @@ class UringWeightProvider {
   int ReadBatchBlocking(const std::vector<SlabReadRequest>& requests,
                         std::vector<SlabReadCompletion>* out_completions = nullptr);
 
+  // LBA-sorted contiguous extent coalescing batch read (merges requests whose
+  // file offsets AND destination buffer addresses are contiguous up to
+  // `max_extent_bytes`, cutting SQE/CQE IOPS with 0% extra bytes read).
+  int ReadBatchCoalescedBlocking(
+      const std::vector<SlabReadRequest>& requests, uint64_t max_extent_bytes,
+      uint32_t* out_coalesced_ops = nullptr,
+      std::vector<SlabReadCompletion>* out_completions = nullptr);
+
   // Async submission for overlapped demand + prefetch I/O.
   int SubmitAsync(const std::vector<SlabReadRequest>& requests);
 

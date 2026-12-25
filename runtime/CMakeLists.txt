@@ -11,6 +11,8 @@ set(LOOM_ROOT "/home/q/Development/Scratch/loom-0.3/hrx-system" CACHE PATH "Path
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing)
+pkg_check_modules(LIBLZ4 REQUIRED IMPORTED_TARGET liblz4)
+pkg_check_modules(LIBZSTD REQUIRED IMPORTED_TARGET libzstd)
 
 add_library(nc16_runtime STATIC
   uring_provider.cc
@@ -84,7 +86,7 @@ target_include_directories(nc16_suffix_radix PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../include
 )
 target_compile_options(nc16_suffix_radix PRIVATE -O3 -march=native -Wall -Wextra -Wpedantic)
-target_link_libraries(nc16_suffix_radix PUBLIC Threads::Threads m)
+target_link_libraries(nc16_suffix_radix PUBLIC PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
 
 # Bit-exact WarmPrefillEngine (FP32 RadixPrefix + DSA KV + Dual-EMA pinner + zero-bubble io_uring, #886)
 add_library(nc16_warm_prefill SHARED
@@ -98,7 +100,7 @@ target_include_directories(nc16_warm_prefill PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../include
 )
 target_compile_options(nc16_warm_prefill PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra)
-target_link_libraries(nc16_warm_prefill PUBLIC PkgConfig::LIBURING Threads::Threads m)
+target_link_libraries(nc16_warm_prefill PUBLIC PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
 
 # Multi-threaded C++20 O_DIRECT v3 & v5 (MXFP4_QUAD8 + BF16_SHIFT_K2) -> AIE2P bfp16ebs8/16 repacker
 add_library(nc16_npu_repack SHARED
@@ -275,7 +277,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_suffix_radix.cc")
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
   )
   target_compile_options(test_suffix_radix PRIVATE -O3 -march=native -Wall -Wextra -Wpedantic)
-  target_link_libraries(test_suffix_radix PRIVATE nc16_suffix_radix Threads::Threads m)
+  target_link_libraries(test_suffix_radix PRIVATE nc16_suffix_radix PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_warm_prefill_minmax.cc")
@@ -288,4 +290,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_warm_prefill_minmax.cc")
   )
   target_compile_options(test_warm_prefill_minmax PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra)
   target_link_libraries(test_warm_prefill_minmax PRIVATE nc16_warm_prefill PkgConfig::LIBURING Threads::Threads m)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_radix_prefill_floor.cc")
+  add_executable(test_radix_prefill_floor
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_radix_prefill_floor.cc
+  )
+  target_include_directories(test_radix_prefill_floor PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(test_radix_prefill_floor PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra)
+  target_link_libraries(test_radix_prefill_floor PRIVATE nc16_warm_prefill nc16_npu_repack PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
 endif()

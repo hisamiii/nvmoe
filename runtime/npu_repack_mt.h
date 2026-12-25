@@ -93,6 +93,47 @@ int nc16_unpack_large_m_c_f32_mt(void* ctx, const float* c_raw, uint32_t M,
 int nc16_pack_dense_64xk_f32_mt(void* ctx, const float* A, uint32_t K,
                                 uint8_t* out_u8);
 
+// ---------------------------------------------------------------------------
+// True 3-Stage Bounded-Ring Pipeline:
+//   Stage 1: LBA-sorted coalesced O_DIRECT io_uring NVMe Producer (<= 48 MiB)
+//   Stage 2: Barrier-free MT AVX-512 v5 Repack Workers -> NPU Ring (<= 68 MiB)
+//   Stage 3: NPU Consumer Callback (0 decode cache evictions, <= 128 MiB total)
+// ---------------------------------------------------------------------------
+typedef struct nc16_repack_pipeline_stats {
+  uint64_t active_experts;
+  uint64_t resident_experts;
+  uint64_t cold_experts;
+  uint64_t skipped_experts;
+  uint64_t coalesced_extents;
+  uint64_t cold_bytes_read;
+  uint64_t raw_io_bytes;
+  uint64_t staging_ring_bytes;
+  uint64_t slab_magic_verified;
+  uint64_t io_errors;
+  uint64_t decode_cache_evictions_delta;
+  double wall_sec;
+  double nvme_thread_sec;
+  double repack_cpu_sum_sec;
+  double consumer_sec;
+  double effective_gbps;
+  double raw_io_gbps;
+  double effective_repack_ms_per_slab;
+} nc16_repack_pipeline_stats_t;
+
+typedef void (*nc16_repack_npu_cb_t)(uint32_t moe_layer, uint32_t expert_id,
+                                     const uint8_t* w1_ebs8,
+                                     const uint8_t* w2_ebs16,
+                                     uint32_t bucket_tokens, void* user_ctx);
+
+int nc16_repack_pipeline_stream_prompt(
+    void* ctx, const int32_t* topk_ids_all_layers, uint32_t n_layers,
+    uint32_t batch_tokens, uint32_t topk,
+    const uint8_t* resident_mask_all_layers, uint32_t queue_depth,
+    uint64_t max_extent_bytes, uint64_t max_gap_bytes,
+    uint64_t max_staging_bytes, int verify_slab_magic,
+    nc16_repack_npu_cb_t consumer_cb, void* consumer_ctx,
+    nc16_repack_pipeline_stats_t* out_stats);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

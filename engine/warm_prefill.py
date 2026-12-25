@@ -350,6 +350,8 @@ def build_warm_prefill_lib(
         f"-I{REPO_ROOT / 'runtime'}",
         *[str(s) for s in srcs],
         "-luring",
+        "-llz4",
+        "-lzstd",
         "-lpthread",
         "-o",
         str(so_path),
@@ -496,6 +498,51 @@ def load_warm_prefill_lib(so_path: Path = WARM_PREFILL_SO) -> ctypes.CDLL:
         u64_p, f64_p, stats_p,
     ]
     lib.nc16_warm_engine_verify_multilayer_parity.restype = ctypes.c_int32
+
+    # Extended Tiered Radix / Coalescing / Hybrid Predictor C ABI
+    lib.nc16_wradix_configure_tiering.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p,
+        ctypes.c_uint64, ctypes.c_int32,
+    ]
+    lib.nc16_wradix_configure_tiering.restype = ctypes.c_int32
+    lib.nc16_wradix_pin.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32]
+    lib.nc16_wradix_pin.restype = ctypes.c_int32
+
+    lib.nc16_hybrid_create.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_double]
+    lib.nc16_hybrid_create.restype = ctypes.c_void_p
+    lib.nc16_hybrid_destroy.argtypes = [ctypes.c_void_p]
+    lib.nc16_hybrid_destroy.restype = None
+    lib.nc16_hybrid_set_slab_sizes.argtypes = [ctypes.c_void_p, u32_p, ctypes.c_uint32]
+    lib.nc16_hybrid_set_slab_sizes.restype = None
+    lib.nc16_hybrid_observe_prompt.argtypes = [
+        ctypes.c_void_p, i32_p, i32_p, ctypes.c_uint32, ctypes.c_uint32,
+    ]
+    lib.nc16_hybrid_observe_prompt.restype = None
+    lib.nc16_hybrid_build_resident_mask.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32, u8_p, u64_p,
+    ]
+    lib.nc16_hybrid_build_resident_mask.restype = ctypes.c_uint32
+
+    lib.nc16_warm_engine_open_nc16_v2.argtypes = [
+        ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64,
+        ctypes.c_uint32, ctypes.c_double, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.nc16_warm_engine_open_nc16_v2.restype = ctypes.c_void_p
+
+    lib.nc16_warm_engine_stream_zero_bubble_ext.argtypes = [
+        ctypes.c_void_p, i32_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_uint32, u8_p, stats_p, u64_p, u64_p, u64_p,
+    ]
+    lib.nc16_warm_engine_stream_zero_bubble_ext.restype = ctypes.c_int32
+
+    lib.nc16_warm_engine_stream_hybrid_lookahead.argtypes = [
+        ctypes.c_void_p, i32_p, i32_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_uint32, u8_p, ctypes.c_void_p, stats_p, u64_p, u64_p, u64_p,
+        u64_p,
+    ]
+    lib.nc16_warm_engine_stream_hybrid_lookahead.restype = ctypes.c_int32
 
     if so_path == WARM_PREFILL_SO:
         _LIB = lib
