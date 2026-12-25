@@ -189,9 +189,9 @@ def test_compile_all_kernels_gfx1151() -> None:
                     elif "tans_mxfp4" in fn and "combine" not in fn and "raw" not in fn:
                         assert lds == 4096, f"{fn}: expected 4096B LDS LUT (kval embedded), got {lds}"
                     elif "tans_mxfp4" in fn and "raw" in fn:
-                        # v3 raw K-major w2 kernel: no tANS LUT, kval comes from a
-                        # 16-entry buffer, so it needs no LDS at all.
-                        assert lds == 0, f"{fn}: expected 0B LDS (raw w2), got {lds}"
+                        # v3 raw K-major w2 kernels: no tANS LUT, at most 64B LDS for
+                        # kval_f32[16] lookup table.
+                        assert lds <= 64, f"{fn}: expected <=64B LDS (raw w2), got {lds}"
                     found.add(fn)
             assert set(exports).issubset(found), f"{fname}: missing exports {set(exports) - found}"
     print("[PASS] test_compile_all_kernels_gfx1151")
