@@ -72,6 +72,7 @@ from .npu_prefill import (
     MockNpuPrefillDriver,
     NpuPrefillDriver,
     PrefillResult,
+    UnifiedThpHandoffBuffer,
     XdnaNpuPrefillDriver,
 )
 from .runtime_bridge import (
@@ -582,6 +583,8 @@ class NemoChonkEngine:
         if self._closed:
             return
         self._closed = True
+        if getattr(self, "npu_driver", None) is not None:
+            self.npu_driver.close()
         if self.decode_step is not None:
             self.decode_step.close()
             self.decode_step = None
@@ -2724,6 +2727,16 @@ class NemoChonkEngine:
         probs /= s
         return int(rng.choice(len(probs), p=probs))
 
+    def ingest_npu_handoff(
+        self, handoff: UnifiedThpHandoffBuffer, token_ids: Sequence[int]
+    ) -> str:
+        """Ingests zero-copy UnifiedThpHandoffBuffer state from XdnaNpuPrefillDriver
+        straight into decode buffers (final streams, 32L FP32 GDP states, 8L DSA KV)."""
+        mode = handoff.handoff_to_decode_engine(self)
+        self.token_history = list(token_ids)
+        self.seq_len = len(token_ids)
+        return mode
+
     def generate_stream(
         self,
         prompt_ids: Sequence[int],
@@ -2758,14 +2771,37 @@ class NemoChonkEngine:
         ablit = bool(params.abliterate and self.abliteration is not None)
         prefill_ids = list(prompt_ids[:-1])
         if len(prefill_ids) > start_pos:
-            def _prefill_step(tid: int, pos: int) -> np.ndarray:
-                if self.backend == "cpu_mock":
-                    return self._step_cpu_mock(tid, pos, abliterate=ablit)
-                self.forward_token(tid, pos, abliterate=ablit, compute_logits=False)
-                st_off, _ = self._ws["streams"]
-                return self._ws_buf.f32(st_off, 3 * self.cfg.dim).reshape(3, self.cfg.dim).copy()
+            if isinstance(self.npu_driver, XdnaNpuPrefillDriver):
+                # Real /dev/accel/accel0 NPU prefill: NEVER calls self.forward_token() on GPU!
+                pf: PrefillResult = self.npu_driver.prefill(prefill_ids, start_pos, step_fn=None)
+                if pf.handoff is not None:
+                    self.ingest_npu_handoff(pf.handoff, prefill_ids)
+                else:
+                    if self.backend == "loom_gpu" and self._ws_buf is not None:
+                        st_off, _ = self._ws["streams"]
+                        self._ws_buf.f32(st_off, 3 * self.cfg.dim)[:] = pf.final_streams.ravel()
+                    else:
+                        self._cpu_streams[:] = pf.final_streams
+                assert pf.gpu_dispatches == 0, "XdnaNpuPrefillDriver must have 0 GPU dispatches"
+            else:
+                gpu_steps = 0
 
-            pf: PrefillResult = self.npu_driver.prefill(prefill_ids, start_pos, _prefill_step)
+                def _prefill_step(tid: int, pos: int) -> np.ndarray:
+                    nonlocal gpu_steps
+                    if self.backend == "cpu_mock":
+                        return self._step_cpu_mock(tid, pos, abliterate=ablit)
+                    # Explicit mock-only fallback on loom_gpu: honestly count GPU dispatches!
+                    gpu_steps += 1
+                    self.forward_token(tid, pos, abliterate=ablit, compute_logits=False)
+                    st_off, _ = self._ws["streams"]
+                    return self._ws_buf.f32(st_off, 3 * self.cfg.dim).reshape(3, self.cfg.dim).copy()
+
+                if self.backend == "cpu_mock":
+                    _prefill_step._nc16_cpu_only = True  # type: ignore[attr-defined]
+                pf = self.npu_driver.prefill(prefill_ids, start_pos, _prefill_step)
+                if gpu_steps > 0:
+                    pf.gpu_dispatches = gpu_steps
+
             stats.prefill_sec = pf.elapsed_sec
             stats.prefill_mode = pf.driver_mode
             stats.prefill_gpu_dispatches = pf.gpu_dispatches

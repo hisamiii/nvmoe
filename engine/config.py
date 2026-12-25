@@ -262,15 +262,73 @@ def check_gpu_available_for_live_run() -> Tuple[bool, str]:
     return True, "ok"
 
 
-def check_npu_available() -> Tuple[bool, str]:
-    """Checks if /dev/accel/accel0 is free (never disturb sibling nemochonk-npu-4k)."""
-    if not Path("/dev/accel/accel0").exists():
+def check_npu_available(require_gpu_idle: bool = True) -> Tuple[bool, str]:
+    """Checks if /dev/accel/accel0 is free (fuser) and GPU is idle (gpu_busy == 0%, DPM == auto)."""
+    accel = Path("/dev/accel/accel0")
+    if not accel.exists():
         return False, "/dev/accel/accel0 not present"
+    if not os.access(accel, os.R_OK | os.W_OK):
+        return False, "/dev/accel/accel0 not readable/writable"
+
     my_pid = str(os.getpid())
-    proc = subprocess.run(["ps", "-ef"], capture_output=True, text=True, check=False)
-    for line in proc.stdout.splitlines():
-        if any(k in line for k in ("nemochonk-npu", "test_npu", "xdna://")):
-            parts = line.split()
-            if len(parts) > 1 and parts[1] != my_pid and "grep" not in line:
-                return False, f"conflicting NPU process active: {line.strip()[:120]}"
+    fuser_r = subprocess.run(
+        ["fuser", str(accel)], capture_output=True, text=True, check=False
+    )
+    holders = [
+        p.strip()
+        for p in fuser_r.stdout.split()
+        if p.strip() and p.strip().isdigit() and p.strip() != my_pid
+    ]
+    if holders:
+        return False, f"/dev/accel/accel0 held by PIDs: {','.join(holders)}"
+
+    # Also avoid racing sibling NPU surveys (e.g. #879 npuvk cts_mustpass_survey / deqp-vk)
+    # that briefly release /dev/accel/accel0 between chunks.
+    proc = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True, check=False)
+    for line in proc.stdout.splitlines()[1:]:
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2:
+            continue
+        pid_s, cmdline = parts[0], parts[1]
+        if pid_s == my_pid:
+            continue
+        if any(k in cmdline for k in ("cts_mustpass_survey", "deqp-vk", "loom-test", "loom-benchmark")):
+            if "pgrep" not in cmdline and "grep" not in cmdline:
+                return False, f"sibling NPU job active (pid {pid_s}): {cmdline[:100]}"
+
+    if require_gpu_idle:
+        kfd = Path("/dev/kfd")
+        if kfd.exists():
+            kfd_r = subprocess.run(["fuser", "/dev/kfd"], capture_output=True, text=True, check=False)
+            kfd_pids = [
+                p.strip()
+                for p in kfd_r.stdout.split()
+                if p.strip() and p.strip().isdigit() and p.strip() != my_pid
+            ]
+            if kfd_pids:
+                return False, f"/dev/kfd held by sibling GPU PIDs: {','.join(kfd_pids)}"
+        sensors = read_gpu_sensors()
+        if sensors["dpm_level"] not in ("auto", "unknown"):
+            return False, f"DPM level is {sensors['dpm_level']!r}, must be 'auto'"
+        if sensors["gpu_busy_percent"] > 0:
+            return (
+                False,
+                f"gpu_busy_percent={sensors['gpu_busy_percent']}% (must be 0% for clean NPU run)",
+            )
     return True, "ok"
+
+
+def wait_for_npu_available(
+    timeout_sec: float = 60.0,
+    poll_sec: float = 1.0,
+    require_gpu_idle: bool = True,
+) -> Tuple[bool, str]:
+    """Waits cleanly for /dev/accel/accel0 (and optionally gpu_busy==0%) without busy-spinning."""
+    import time
+
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    ok, reason = check_npu_available(require_gpu_idle=require_gpu_idle)
+    while not ok and time.monotonic() < deadline:
+        time.sleep(min(poll_sec, max(0.05, deadline - time.monotonic())))
+        ok, reason = check_npu_available(require_gpu_idle=require_gpu_idle)
+    return ok, reason
