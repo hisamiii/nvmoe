@@ -203,6 +203,157 @@ uint32_t nc16_strip_and_canon_expert(
     uint16_t *alive_idx_out,
     uint8_t *w1_nib_alive, uint8_t *w1s_alive, uint8_t *w2_nib_alive);
 
+/* ========================================================================== */
+/* NC16-v4 Codec API (100% bit-exact, 0 bit error)                            */
+/*   1. Dense BF16 v4: escape-symbol table_log=10 + length-sorted wave64      */
+/*   2. Routed MXFP4 v4: dual-bucket table_log=9 (4 KiB LDS) + wave64 E8M0    */
+/*      scales + length-sorted w1 + W2-ZSKIP-1L & W2-ROWMAJOR                 */
+/* ========================================================================== */
+
+#define NC16_ESC_SYM_NONE 0xFFFFU
+
+typedef struct tans_bf16_v4_table {
+    uint16_t     esc_sym;        /* 0..255 or NC16_ESC_SYM_NONE */
+    uint16_t     n_kept;         /* count of non-escaped symbols */
+    uint8_t      is_kept[256];   /* 1 if symbol encoded directly, 0 if escaped */
+    tans_table_t base;           /* table_log=10 LUT; bit[31]=1 on esc_sym states */
+} tans_bf16_v4_table_t;
+
+typedef struct tans_v4_table {
+    uint16_t       alpha_size;
+    uint16_t       is_mxfp4;
+    int16_t        norm_freq[NC16_MAX_ALPHA];
+    uint32_t       lut[NC16_V4_TABLE_SIZE];      /* 2048 B: [31:24]=kval/sym | [22:14]=mask | [13:10]=nb | [8:0]=base */
+    uint8_t        sym_at[NC16_V4_TABLE_SIZE];
+    tans_enc_sym_t esym[NC16_MAX_ALPHA];
+    uint16_t       enc_state[NC16_V4_TABLE_SIZE];
+} tans_v4_table_t;
+
+typedef struct tans_v4_dual_table {
+    tans_v4_table_t bkt[2];
+    uint32_t        lut_combined[NC16_TABLE_SIZE]; /* exact 4096 B LDS LUT: [0..511]=bkt0, [512..1023]=bkt1 */
+} tans_v4_dual_table_t;
+
+/* Build Dense BF16 v4 escape-symbol table_log=10 table.
+ * If esc_thresh <= 0.0, auto-selects threshold minimizing exact expected bits
+ * (kept + escape overhead). Sets bit[31]=1 on all LUT entries for esc_sym. */
+int tans_bf16_v4_build_table(tans_bf16_v4_table_t *tbl, const uint64_t *counts,
+                             double esc_thresh, uint32_t min_freq);
+
+/* Reconstruct Dense BF16 v4 table from on-disk norm_freq[256] + esc_sym. */
+int tans_bf16_v4_build_from_norm(tans_bf16_v4_table_t *tbl, const int16_t *norm_freq,
+                                 uint32_t esc_sym);
+
+/* Stream upper bound (u32 words) for NC16_CODEC_BF16_TANS_V4. */
+size_t tans_bf16_v4_stream_bound(size_t n, size_t k);
+
+/* Pack BF16 matrix [n, k] (k % 16 == 0) into NC16-v4 escape-sym length-sorted wave64:
+ *   row_meta2_out : [n * 2] u32 (m0 = st0|(st1<<10)|(st2<<20), m1 = st3|(orig_row<<10))
+ *   grp_base_out  : [ceil(n/64)] u32
+ *   stream_out    : wave64-interleaved u32 with inline 8-bit escapes + single +2 tail sentinel
+ *   sm_out        : [ceil(n/64) * (k/16) * 64 * 16] u8 in sorted row order */
+int tans_pack_bf16_v4(const tans_bf16_v4_table_t *tbl, const uint16_t *w_bf16,
+                      size_t n, size_t k,
+                      uint32_t *row_meta2_out,
+                      uint32_t *grp_base_out,
+                      uint32_t *stream_out, size_t stream_cap_words,
+                      size_t *stream_words_out,
+                      uint8_t *sm_out);
+
+/* Bit-exact CPU decoder for NC16_CODEC_BF16_TANS_V4 -> BF16 [n, k]. */
+int tans_decode_bf16_v4(const tans_bf16_v4_table_t *tbl, size_t n, size_t k,
+                        const uint32_t *row_meta2, const uint32_t *grp_base,
+                        const uint32_t *stream, size_t stream_words,
+                        const uint8_t *sm_coalesced,
+                        uint16_t *dst_bf16);
+
+/* Build table_log=9 table (MXFP4 nibble bucket or E8M0 scale table). */
+int tans_v4_build_table(tans_v4_table_t *tbl, const uint64_t *counts,
+                        uint32_t alpha_size, uint32_t min_freq, uint32_t is_mxfp4);
+int tans_v4_build_table_from_norm(tans_v4_table_t *tbl, const int16_t *norm_freq,
+                                  uint32_t alpha_size, uint32_t is_mxfp4);
+
+/* Build dual-bucket MXFP4 table_log=9 (2 x 512 x u32 = exact 4096 B LDS LUT). */
+int tans_v4_build_dual_table(tans_v4_dual_table_t *dtbl,
+                             const uint64_t *counts0, const uint64_t *counts1,
+                             uint32_t min_freq);
+int tans_v4_build_dual_from_norm(tans_v4_dual_table_t *dtbl,
+                                 const int16_t *norm_freq_32);
+
+/* Wave64-interleaved E8M0 scale tANS (100% GPU & CPU decodable, ~10 KB vs 98 KB raw).
+ * Input/output layout: [n_per_lane, 64] u8 (lane l owns scales[t*64 + l]). */
+size_t tans_v4_scales_w64_bound(size_t n_per_lane);
+int tans_v4_pack_scales_w64(const tans_v4_table_t *sc_tbl,
+                            const uint8_t *scales_n_x_64, size_t n_per_lane,
+                            uint16_t init_states_out[64],
+                            uint32_t *stream_out, size_t cap_words,
+                            size_t *words_out);
+int tans_v4_decode_scales_w64(const tans_v4_table_t *sc_tbl, size_t n_per_lane,
+                              const uint16_t init_states[64],
+                              const uint32_t *stream, size_t stream_words,
+                              uint8_t *scales_out);
+
+/* Routed MXFP4 v4 w1: dual-bucket table_log=9, length-sorted wave64, 8B row_meta2 + 4B grp_base.
+ * If inline_scales == 0, scales are stored separately via tans_v4_pack_scales_w64 (sorted order). */
+size_t tans_v4_w1_stream_bound(size_t n_rows, size_t n_blocks);
+int tans_v4_pack_w1_w64_sorted(const tans_v4_dual_table_t *dtbl,
+                               const uint8_t *nibbles, const uint8_t *scales_e8m0,
+                               size_t n_rows, size_t n_blocks, uint8_t base_e8m0,
+                               const uint16_t *orig_col_map, int inline_scales,
+                               uint32_t *row_meta2_out,
+                               uint32_t *grp_base_out,
+                               uint32_t *stream_out, size_t cap_words,
+                               size_t *words_out,
+                               uint32_t *sorted_order_out);
+int tans_v4_decode_w1_w64_sorted(const tans_v4_dual_table_t *dtbl,
+                                 size_t n_rows, size_t n_blocks, uint8_t base_e8m0,
+                                 int inline_scales,
+                                 const uint8_t *ext_scales_sorted,
+                                 const uint32_t *row_meta2,
+                                 const uint32_t *grp_base,
+                                 const uint32_t *stream, size_t stream_words,
+                                 uint8_t *nibbles_out,
+                                 uint8_t *scales_out,
+                                 uint16_t *orig_col_out);
+
+/* Routed MXFP4 v4 w2 ZSKIP-1L: 1-lane 2-way dual-bucket table_log=9 per alive col. */
+size_t tans_v4_w2_zskip_1l_bound(uint16_t n_alive);
+int tans_v4_pack_w2_zskip_1l(const tans_v4_dual_table_t *dtbl,
+                             const uint8_t *w2_nib_alive,
+                             const uint8_t *w2_scales,
+                             const uint16_t *alive_idx, uint16_t n_alive,
+                             uint8_t base_e8m0,
+                             uint32_t *col_off_out,
+                             uint32_t *stream_out, size_t cap_words,
+                             size_t *words_out);
+int tans_v4_decode_w2_zskip_1l(const tans_v4_dual_table_t *dtbl,
+                               const uint8_t *w2_scales,
+                               const uint16_t *alive_idx, uint16_t n_alive,
+                               uint8_t base_e8m0,
+                               const uint32_t *col_off,
+                               const uint32_t *stream, size_t stream_words,
+                               uint8_t *w2_nib_alive_out);
+
+/* Routed MXFP4 v4 w2 ROWMAJOR: 768 x n_alive 4-way wave64 length-sorted dual-bucket. */
+size_t tans_v4_w2_rm_bound(uint16_t n_alive);
+int tans_v4_pack_w2_rm_w64(const tans_v4_dual_table_t *dtbl,
+                           const uint8_t *w2_nib_alive,
+                           const uint8_t *w2_scales,
+                           const uint16_t *alive_idx, uint16_t n_alive,
+                           uint8_t base_e8m0,
+                           uint32_t *row_meta2_out,
+                           uint32_t *grp_base_out,
+                           uint32_t *stream_out, size_t cap_words,
+                           size_t *words_out);
+int tans_v4_decode_w2_rm_w64(const tans_v4_dual_table_t *dtbl,
+                             const uint8_t *w2_scales,
+                             const uint16_t *alive_idx, uint16_t n_alive,
+                             uint8_t base_e8m0,
+                             const uint32_t *row_meta2,
+                             const uint32_t *grp_base,
+                             const uint32_t *stream, size_t stream_words,
+                             uint8_t *w2_nib_alive_out);
+
 #ifdef __cplusplus
 }
 #endif
