@@ -142,6 +142,7 @@ typedef struct nc16_decode_kernels {
   void* rmsnorm_f32;
   void* clamped_relu2;
   void* vec_add_f32;
+  void* vec_add_write_streams;
   void* gdp_step;
   void* dsa_decode;
   void* dsa_kv_append_bf16;
@@ -152,11 +153,19 @@ typedef struct nc16_decode_kernels {
   void* lmh_cs_tans_eval_ids;
   // NC16-v5 kernels (nc16_tans_v5.hsaco, optional when v3)
   void* tans_bf16_v5;
+  void* tans_bf16_v5_w64;
+  void* tans_bf16_v5_build_ksplit;
+  void* tans_bf16_v5_ksplit;
+  void* tans_bf16_v5_ksplit_combine;
   void* tans_e8m0_v5_decode;
+  void* tans_e8m0_v5_decode_batch;
   void* tans_mxfp4_v5_w1;
+  void* tans_mxfp4_v5_w1_batch;
   void* tans_mxfp4_v5_w2_zskip;
+  void* tans_mxfp4_v5_w2_zskip_batch;
   void* tans_mxfp4_v5_w2_rm;
   void* tans_mxfp4_v5_w2_combine;
+  void* tans_mxfp4_v5_w2_combine_rmsnorm;
   // Zero-duplicate progressive Penumbra lm_head kernels (nc16_penumbra_lmhead.hsaco)
   void* pen_screen;
   void* pen_eval_tau;
@@ -164,7 +173,7 @@ typedef struct nc16_decode_kernels {
   void* pen_eval_ids;
   void* pen_fallback_scan;
   void* pen_argmax;
-  // Batched K=4/8/16 GPU verify kernels (nc16_verify_k.hsaco, opt-in --suffix-spec)
+  // Batched K=4/8/16 GPU verify kernels (nc16_verify_k.hsaco / nc16_verify_k_v5.hsaco)
   void* vk_bf16_k4;
   void* vk_bf16_k8;
   void* vk_bf16_k16;
@@ -178,6 +187,16 @@ typedef struct nc16_decode_kernels {
   void* vk_lmh_eval_tau;
   void* vk_lmh_collect_union;
   void* vk_lmh_tans_eval_union;
+  void* vk_bf16_v5_k4;
+  void* vk_bf16_v5_k8;
+  void* vk_bf16_v5_k16;
+  void* vk_bf16_v5_ksplit_k4;
+  void* vk_bf16_v5_ksplit_k8;
+  void* vk_bf16_v5_ksplit_k16;
+  void* vk_mxfp4_v5_w1;
+  void* vk_mxfp4_v5_w1_batch;
+  void* vk_mxfp4_v5_w2_zskip;
+  void* vk_mxfp4_v5_w2_zskip_batch;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {
