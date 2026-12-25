@@ -46,12 +46,13 @@ if(NC16_WITH_LOOM_HEADERS)
   )
 endif()
 
-# Shared library for Python ctypes parity harness (tests/test_uring_rls.py)
+# Shared library for Python ctypes parity harness & E2E engine
 add_library(nc16_runtime_c SHARED
   uring_provider.cc
   rls_cache.cc
   ssd_kv_pager.cc
   prefix_ckpt.cc
+  nc16_c_api.cc
 )
 target_include_directories(nc16_runtime_c PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -59,6 +60,57 @@ target_include_directories(nc16_runtime_c PUBLIC
 )
 target_compile_options(nc16_runtime_c PRIVATE -O3 -march=native -Wall -Wextra)
 target_link_libraries(nc16_runtime_c PUBLIC PkgConfig::LIBURING Threads::Threads)
+
+# Pure hrx-loom 0.3.0 (iree_hal + libamdf) GPU HAL shared library (rdna://0?completion_spin_ns=0)
+option(NC16_BUILD_LOOM_HAL "Build pure hrx-loom 0.3.0 gfx1151 GPU HAL bridge" ON)
+set(LOOM_BUILD_DIR "/home/q/Development/Scratch/loom-0.3/build" CACHE PATH "Path to loom-0.3 build dir")
+
+if(NC16_BUILD_LOOM_HAL AND EXISTS "${LOOM_BUILD_DIR}/libamdf/libamdf_static.a")
+  add_library(nc16_loom_hal SHARED
+    loom_gpu_hal.cc
+  )
+  target_include_directories(nc16_loom_hal PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${LOOM_ROOT}/runtime/src
+    ${LOOM_ROOT}/loom/src
+    ${LOOM_ROOT}/libamdf/include
+    ${LOOM_BUILD_DIR}/runtime/src
+    ${LOOM_BUILD_DIR}/loom/src
+  )
+  target_compile_definitions(nc16_loom_hal PRIVATE
+    IREE_ALLOCATOR_SYSTEM_CTL=iree_allocator_libc_ctl
+  )
+  target_compile_options(nc16_loom_hal PRIVATE -O3 -march=native -Wall -Wextra -Wno-missing-field-initializers)
+
+  file(GLOB_RECURSE LOOM_HAL_ARCHIVES
+    "${LOOM_BUILD_DIR}/runtime/src/iree/hal/*.a"
+    "${LOOM_BUILD_DIR}/runtime/src/iree/async/*.a"
+    "${LOOM_BUILD_DIR}/runtime/src/iree/base/*.a"
+    "${LOOM_BUILD_DIR}/runtime/src/iree/io/*.a"
+    "${LOOM_BUILD_DIR}/runtime/src/iree/tooling/libiree_tooling_device*.a"
+    "${LOOM_BUILD_DIR}/loom/src/loom/tooling/execution/hal/libloom_tooling_execution_hal_runtime.a"
+  )
+  # Exclude duplicate driver registries and test/mock/cts archives
+  list(FILTER LOOM_HAL_ARCHIVES EXCLUDE REGEX "(test|cts|mock|benchmark|empty_external_driver_registry|empty_pdi)")
+  list(APPEND LOOM_HAL_ARCHIVES
+    "${LOOM_BUILD_DIR}/runtime/src/iree/hal/driver/libiree_hal_driver_empty_external_driver_registry.a"
+    "${LOOM_BUILD_DIR}/runtime/src/iree/hal/driver/amd/xdna/image/aie2p/libiree_hal_driver_amd_xdna_image_aie2p_empty_pdi.a"
+    "${LOOM_BUILD_DIR}/runtime/src/iree/schemas/libiree_schemas_xdna_executable.a"
+    "${LOOM_BUILD_DIR}/runtime/src/iree/task/libiree_task_api.a"
+    "${LOOM_BUILD_DIR}/runtime/src/iree/task/libiree_task_task.a"
+    "${LOOM_BUILD_DIR}/libamdf/libamdf_static.a"
+  )
+
+  target_link_libraries(nc16_loom_hal PRIVATE
+    "-Wl,--start-group"
+    ${LOOM_HAL_ARCHIVES}
+    "-Wl,--end-group"
+    Threads::Threads
+    dl
+    rt
+    m
+  )
+endif()
 
 # C++ unit + O_DIRECT throughput + RSS test binary
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_uring_rls.cc")
