@@ -568,6 +568,10 @@ uint64_t OnlineGeometricRls::PersistentStateBytes() const {
 void OnlineGeometricRls::PredictLayer(uint32_t layer, const float* h_t,
                                       float* out_scores) const {
   const uint32_t E = cfg_.n_experts;
+  if (solve_count_.load(std::memory_order_acquire) == 0) {
+    std::memset(out_scores, 0, static_cast<size_t>(E) * sizeof(float));
+    return;
+  }
   const uint32_t D = cfg_.latent_dim;
   std::lock_guard<std::mutex> lk(w_layer_mu_[layer]);
   const uint16_t* w_l = w_layer_ptrs_[layer].get();
@@ -980,21 +984,14 @@ void OnlineGeometricRls::WaitForBackgroundSolve() {
   bg_done_cv_.wait(lk, [this]() { return !bg_busy_ && bg_queue_.empty(); });
 }
 
-void OnlineGeometricRls::ObserveToken(const float* h_all,
-                                      const int32_t* active_experts_all,
-                                      uint32_t topk) {
+void OnlineGeometricRls::EndToken() {
   const uint32_t L = cfg_.n_layers;
   const uint32_t D = cfg_.latent_dim;
-  for (uint32_t l = 0; l < L; ++l) {
-    ObserveLayer(l, h_all + static_cast<size_t>(l) * D,
-                 active_experts_all + static_cast<size_t>(l) * topk, topk);
-  }
   batch_len_++;
   if (batch_len_ >= cfg_.update_every) {
     if (cfg_.async_background_solve) {
       // Zero-allocation handoff to background Cholesky thread using pre-allocated spare!
       SolveBatch handoff;
-      handoff.block_len = batch_len_;
       SolveBatch next_front;
       {
         std::lock_guard<std::mutex> lk(bg_mu_);
@@ -1019,6 +1016,18 @@ void OnlineGeometricRls::ObserveToken(const float* h_all,
       FlushUpdates();
     }
   }
+}
+
+void OnlineGeometricRls::ObserveToken(const float* h_all,
+                                      const int32_t* active_experts_all,
+                                      uint32_t topk) {
+  const uint32_t L = cfg_.n_layers;
+  const uint32_t D = cfg_.latent_dim;
+  for (uint32_t l = 0; l < L; ++l) {
+    ObserveLayer(l, h_all + static_cast<size_t>(l) * D,
+                 active_experts_all + static_cast<size_t>(l) * topk, topk);
+  }
+  EndToken();
 }
 
 void OnlineGeometricRls::FlushUpdates() {
@@ -1148,6 +1157,18 @@ UnifiedExpertCache::UnifiedExpertCache(const UnifiedCacheConfig& config,
   const uint32_t n_items = static_cast<uint32_t>(item_sizes.size());
   cfg_.n_items = n_items;
 
+  // F07 safety: normalize item_exp_ to flat [layer * n_experts + local_e] so
+  // callers passing local 0..n_experts-1 never index layer 0 for layers 1..27.
+  const int32_t n_exp_per_layer = static_cast<int32_t>(cfg_.n_experts);
+  if (n_exp_per_layer > 0) {
+    for (uint32_t i = 0; i < n_items; ++i) {
+      if (item_layer_[i] > 0 && item_exp_[i] >= 0 &&
+          item_exp_[i] < n_exp_per_layer) {
+        item_exp_[i] = item_layer_[i] * n_exp_per_layer + item_exp_[i];
+      }
+    }
+  }
+
   inv_h_.assign(cfg_.n_layers, 1.0 / cfg_.default_half_life);
   inv_h2_.assign(cfg_.n_layers, 1.0 / (cfg_.default_half_life * cfg_.slow_mult));
   alpha_l_.assign(cfg_.n_layers, cfg_.default_alpha);
@@ -1203,6 +1224,33 @@ void UnifiedExpertCache::BeginToken(int32_t tok, const float* pred_scores) {
     cur_tok_ = tok;
     cur_pred_ = pred_scores;
     scores_dirty_ = true;
+  } else if (pred_scores != nullptr) {
+    cur_pred_ = pred_scores;
+    scores_dirty_ = true;
+  }
+}
+
+void UnifiedExpertCache::UpdateLayerPreds(int32_t layer,
+                                          const float* pred_scores) {
+  if (pred_scores == nullptr) return;
+  cur_pred_ = pred_scores;
+  if (scores_dirty_ || cfg_.policy == EvictionPolicy::kUS3Fifo) return;
+  const double td = static_cast<double>(cur_tok_ >= 0 ? cur_tok_ : 0);
+  // Refresh only resident items belonging to `layer` (~100 items -> ~1.5 us).
+  for (int32_t j = 0; j < nc_; ++j) {
+    const int32_t x = clist_[j];
+    if (item_layer_[x] == layer) {
+      const double ns = ComputeItemScore(x, td);
+      if (ns != cscore_[j]) {
+        const double old_s = cscore_[j];
+        cscore_[j] = ns;
+        if (ns < old_s) {
+          HeapSiftUp(j);
+        } else {
+          HeapSiftDown(j);
+        }
+      }
+    }
   }
 }
 

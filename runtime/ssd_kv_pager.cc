@@ -329,11 +329,44 @@ int SsdKvPager::GatherPages(const std::vector<KvPageKey>& keys,
   const uint32_t page_bytes = PageBytes();
   std::vector<std::tuple<uint64_t, void*, uint64_t>> cold_ops;
   cold_ops.reserve(keys.size());
+  // F08 fix: O_DIRECT requires 4096B-aligned destination buffers. If any caller
+  // (e.g., Python np.empty or std::vector<uint8_t>) passes an unaligned ptr,
+  // bounce only those unaligned cold pages through a single 4K-aligned slab.
+  std::vector<std::pair<uint8_t*, size_t>> unaligned_fixups;
+  uint8_t* aligned_bounce = nullptr;
+  size_t n_unaligned = 0;
 
+  if (cfg_.use_o_direct) {
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (out_buffers[i] == nullptr) return -EINVAL;
+      auto it = page_table_.find(keys[i]);
+      if (it == page_table_.end()) return -ENOENT;
+      if (it->second.hot_slot < 0 && it->second.on_ssd &&
+          (reinterpret_cast<uintptr_t>(out_buffers[i]) & (kNc16Alignment - 1)) != 0) {
+        n_unaligned++;
+      }
+    }
+    if (n_unaligned > 0) {
+      void* tmp = nullptr;
+      if (posix_memalign(&tmp, kNc16Alignment, n_unaligned * page_bytes) != 0 ||
+          tmp == nullptr) {
+        return -ENOMEM;
+      }
+      aligned_bounce = static_cast<uint8_t*>(tmp);
+    }
+  }
+
+  size_t bounce_idx = 0;
   for (size_t i = 0; i < keys.size(); ++i) {
-    if (out_buffers[i] == nullptr) return -EINVAL;
+    if (out_buffers[i] == nullptr) {
+      if (aligned_bounce) free(aligned_bounce);
+      return -EINVAL;
+    }
     auto it = page_table_.find(keys[i]);
-    if (it == page_table_.end()) return -ENOENT;
+    if (it == page_table_.end()) {
+      if (aligned_bounce) free(aligned_bounce);
+      return -ENOENT;
+    }
     const KvPageMeta& meta = it->second;
     if (meta.hot_slot >= 0) {
       const uint8_t* src =
@@ -341,19 +374,33 @@ int SsdKvPager::GatherPages(const std::vector<KvPageKey>& keys,
       std::memcpy(out_buffers[i], src, page_bytes);
       stats_.hot_hits++;
     } else if (meta.on_ssd) {
-      cold_ops.emplace_back(meta.ssd_offset, out_buffers[i], page_bytes);
+      void* dst = out_buffers[i];
+      if (aligned_bounce &&
+          (reinterpret_cast<uintptr_t>(dst) & (kNc16Alignment - 1)) != 0) {
+        dst = aligned_bounce + bounce_idx * page_bytes;
+        unaligned_fixups.emplace_back(out_buffers[i], bounce_idx);
+        bounce_idx++;
+      }
+      cold_ops.emplace_back(meta.ssd_offset, dst, page_bytes);
     } else {
+      if (aligned_bounce) free(aligned_bounce);
       return -EIO;
     }
   }
 
+  int rc = 0;
   if (!cold_ops.empty()) {
-    int rc = SubmitReadBatchBlocking(kv_fd_, cold_ops);
-    if (rc < 0) return rc;
-    stats_.cold_fetches += cold_ops.size();
-    stats_.bytes_fetched += cold_ops.size() * page_bytes;
+    rc = SubmitReadBatchBlocking(kv_fd_, cold_ops);
+    if (rc == 0) {
+      for (const auto& [dst_u8, b_idx] : unaligned_fixups) {
+        std::memcpy(dst_u8, aligned_bounce + b_idx * page_bytes, page_bytes);
+      }
+      stats_.cold_fetches += cold_ops.size();
+      stats_.bytes_fetched += cold_ops.size() * page_bytes;
+    }
   }
-  return 0;
+  if (aligned_bounce) free(aligned_bounce);
+  return rc;
 }
 
 int SsdKvPager::SavePrefixCheckpoint(const int32_t* token_ids,

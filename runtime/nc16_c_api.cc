@@ -186,6 +186,16 @@ void nc16_rls_observe_layer(void* handle, uint32_t layer, const float* h_t,
       layer, h_t, active_experts, topk);
 }
 
+void nc16_rls_end_token(void* handle) {
+  if (!handle) return;
+  static_cast<nc16::OnlineGeometricRls*>(handle)->EndToken();
+}
+
+uint64_t nc16_rls_solve_count(void* handle) {
+  if (!handle) return 0;
+  return static_cast<nc16::OnlineGeometricRls*>(handle)->TotalSolveCount();
+}
+
 void nc16_rls_wait_bg(void* handle) {
   if (!handle) return;
   static_cast<nc16::OnlineGeometricRls*>(handle)->WaitForBackgroundSolve();

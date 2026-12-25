@@ -26,9 +26,22 @@ const char* nc16_hal_last_error(void);
 // *out_host_ptr (aligned to >= min_alignment, e.g. 4096 for O_DIRECT).
 void* nc16_hal_alloc_buffer(void* ctx, uint64_t byte_length,
                             uint64_t min_alignment, void** out_host_ptr);
+
+// Allocates a 4K-aligned normal host RAM buffer (posix_memalign) and imports it
+// zero-copy into the GPU HAL pool via iree_hal_pool_import_buffer(HOST_POINTER)
+// so O_DIRECT io_uring DMAs straight into GPU-visible unified RAM (0 bounce copy!).
+// Falls back to nc16_hal_alloc_buffer if host import is unsupported.
+// Writes *out_is_direct_io_safe = 1 on zero-copy host import, 0 on fallback.
+void* nc16_hal_alloc_direct_io_buffer(void* ctx, uint64_t byte_length,
+                                      uint64_t min_alignment,
+                                      void** out_host_ptr,
+                                      int* out_is_direct_io_safe);
+
 void nc16_hal_free_buffer(void* ctx, void* buf_handle);
 uint64_t nc16_hal_buffer_size(void* buf_handle);
+void* nc16_hal_buffer_host_ptr(void* buf_handle);
 uint64_t nc16_hal_total_allocated_bytes(void* ctx);
+uint64_t nc16_hal_total_imported_bytes(void* ctx);
 
 // Loads a pre-compiled amdgpu-hsaco binary (from loom-compile --format=amdgpu-hsaco).
 void* nc16_hal_load_hsaco(void* ctx, const char* hsaco_path);
@@ -52,6 +65,7 @@ int nc16_hal_batch_dispatch(void* ctx, void* kernel_handle, uint32_t gx,
                             int barrier_after);
 int nc16_hal_batch_barrier(void* ctx);
 int nc16_hal_batch_submit_async(void* ctx, uint64_t* out_signal_val);
+int nc16_hal_batch_submit_device_only(void* ctx, uint64_t* out_signal_val);
 int nc16_hal_wait(void* ctx, uint64_t signal_val);
 int nc16_hal_batch_submit_and_wait(void* ctx);
 

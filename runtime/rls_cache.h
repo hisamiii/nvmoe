@@ -138,6 +138,10 @@ class OnlineGeometricRls {
   void ObserveToken(const float* h_all, const int32_t* active_experts_all,
                     uint32_t topk);
 
+  // Advances mini-batch token counter after per-layer ObserveLayer calls and
+  // hands off the 128-token Cholesky solve to the background thread.
+  void EndToken();
+
   // Force a batched RLS solve across all layers on any buffered tokens.
   void FlushUpdates();
 
@@ -237,6 +241,10 @@ class UnifiedExpertCache {
   // Advance token counter and attach current token's RLS predictions
   // (length = n_layers * n_experts, or nullptr to disable predictor).
   void BeginToken(int32_t tok, const float* pred_scores);
+
+  // Refresh eviction scores for resident items in a single MoE layer after
+  // PredictLayer(layer, ...) updates pred_scores[layer * n_experts ..].
+  void UpdateLayerPreds(int32_t layer, const float* pred_scores);
 
   // Access one item (expert slab or split w1/w2 item). Enforces strict
   // resident_bytes <= capacity_bytes invariant on every insertion.
