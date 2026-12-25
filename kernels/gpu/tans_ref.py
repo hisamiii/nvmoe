@@ -22,8 +22,6 @@ KVALUES_MXFP4 = np.array(
     [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12],
     dtype=np.float32,
 )
-
-# same table as i32 for the raw-w2 kernel's 16-entry kval LUT buffer
 KVALUES_MXFP4_I32 = KVALUES_MXFP4.astype(np.int32)
 
 
@@ -333,6 +331,61 @@ def pack_tans_bf16_matrix(
     )
 
 
+def pack_tans_bf16_ksplit(
+    w_bf16_u16: np.ndarray,
+    k_split: int = 4,
+    table: TansTable | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, TansTable]:
+    """Pack BF16 matrix [N, K] with K-split independent tANS checkpoints.
+
+    Returns:
+      lut_i32:    [1024] int32
+      meta_ks:    [k_split, N, 3] int32
+      stream_i32: [stream_len] int32
+      sm_i8:      [ceil(N/64), K/16, 64, 16] int8 (identical to non-split!)
+      table:      TansTable
+    """
+    n, k = w_bf16_u16.shape
+    assert k % 16 == 0
+    exps = ((w_bf16_u16 >> np.uint16(7)) & np.uint16(0xFF)).astype(np.uint8)
+    sign = ((w_bf16_u16 >> np.uint16(15)) & np.uint16(1)).astype(np.uint8)
+    mant = (w_bf16_u16 & np.uint16(0x7F)).astype(np.uint8)
+    sm = ((sign << np.uint8(7)) | mant).astype(np.uint8)
+    if table is None:
+        table = TansTable.from_symbols(exps, alphabet_size=256)
+
+    k16 = k // 16
+    j_chunk = (k16 + k_split - 1) // k_split
+    meta_parts: list[np.ndarray] = []
+    stream_parts: list[np.ndarray] = []
+    cur_off = 0
+    for ks in range(k_split):
+        j0 = ks * j_chunk
+        j1 = min(j0 + j_chunk, k16)
+        if j0 < j1:
+            _, m_ks, s_ks, _, _ = pack_tans_bf16_matrix(
+                w_bf16_u16[:, j0 * 16 : j1 * 16], table=table
+            )
+            m_ks[:, 2] += cur_off
+            meta_parts.append(m_ks)
+            stream_parts.append(s_ks)
+            cur_off += len(s_ks)
+        else:
+            meta_parts.append(np.zeros((n, 3), dtype=np.int32))
+
+    meta_ks = np.stack(meta_parts, axis=0).astype(np.int32)
+    stream_all = (
+        np.concatenate(stream_parts, axis=0).astype(np.int32)
+        if stream_parts
+        else np.zeros(65, dtype=np.int32)
+    )
+    n_grp = (n + 63) // 64
+    sm_pad = np.zeros((n_grp * 64, k), dtype=np.uint8)
+    sm_pad[:n, :] = sm
+    sm_coalesced = sm_pad.reshape(n_grp, 64, k16, 16).transpose(0, 2, 1, 3).copy()
+    return table.lut_bf16.view(np.int32), meta_ks, stream_all, sm_coalesced.view(np.int8), table
+
+
 def pack_tans_mxfp4_rows(
     nibbles: np.ndarray,
     scales_e8m0: np.ndarray,
@@ -447,9 +500,9 @@ def pack_mxfp4_w2_raw_km(
     """Raw K-major column-contiguous MXFP4 w2 (v3 NC16_SLAB_FLAG_W2_RAW_KM).
 
     Bit-identical to packer/tans_codec.c:nc16_pack_mxfp4_w2_raw_km.
-      nibbles:     [768, n_cols] original order, or [768, n_alive] compacted
-                   alive order when alive_bitmap is given (canonicalized nibbles).
-      scales_e8m0: [768, n_blocks] E8M0 scales (original block layout).
+      nibbles:      [768, n_cols] original order, or [768, n_alive] compacted
+                    alive order when alive_bitmap is given.
+      scales_e8m0:  [768, n_blocks] E8M0 scales (original block layout).
       alive_bitmap: [64] u64, bit j = 1 iff original column j is alive.
     Returns:
       scales_km: [n_blocks, 12, 64] int8 (K-major raw E8M0 scales)
@@ -686,3 +739,96 @@ def pack_lm_head_cs_q4(
     q4_scale = sc_pad.reshape(n_grp, 64, n_blk).transpose(0, 2, 1).copy()
 
     return q4_nib_i32, q4_scale, rad
+
+
+def pack_lm_head_cs_q3_g64(
+    w_bf16_u16: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pack BF16 output.weight [V, K] (K multiple of 128) into coalesced wave64
+    Q3_G64 Cauchy-Schwarz screen buffers (328.2 MB vs 416.3 MB Q4_G128 -> -21.2% DRAM!).
+
+    Uses mid-riser symmetric 3-bit quantization (levels -3.5..+3.5 -> u in [0..7],
+    q = (u - 3.5) * scale) with 3-point clip grid x 2-pass LLSQ polish per 64-weight
+    block, packed cleanly into 3 x b128 (12 x u32 = 384 bits) per 128-weight superblock:
+      - 4 chunks of 32 weights per superblock; each 32-weight chunk is 3 x u32:
+          w0 = sum_{i=0..9} (u[i] << 3*i) | ((u[10] & 3) << 30)
+          w1 = (u[10] >> 2) | sum_{i=0..9} (u[11+i] << (1 + 3*i)) | ((u[21] & 1) << 31)
+          w2 = (u[21] >> 1) | sum_{i=0..9} (u[22+i] << (2 + 3*i))
+      - Coalesced layout:
+          q3_pack:  [ceil(V/64), K/128, 3, 64, 4] int32  (3 x 128-bit coalesced loads/superblock)
+          q3_scale: [ceil(V/64), K/128, 64, 2] float16   (1 x 32-bit coalesced load = 2 f16 scales)
+          rad_f32:  [V] float32 (exact Cauchy-Schwarz residual L2 radius)
+    """
+    v, k = w_bf16_u16.shape
+    assert k % 128 == 0
+    n_blk64 = k // 64
+    n_sblk = k // 128
+    n_grp = (v + 63) // 64
+
+    w_f32 = bf16_u16_to_f32(w_bf16_u16)
+    w_blk = w_f32.reshape(v, n_blk64, 64)
+
+    amax = np.max(np.abs(w_blk), axis=2, keepdims=True)
+    s0 = np.maximum(amax / 3.5, 1e-12).astype(np.float32)
+
+    best_err = np.full(s0.shape, np.inf, dtype=np.float32)
+    best_sh = np.zeros(s0.shape, dtype=np.float16)
+    for mult in (0.72, 0.86, 1.00):
+        s = s0 * np.float32(mult)
+        for _ in range(2):
+            u = np.clip(np.round(w_blk / np.maximum(s, 1e-12) + 3.5), 0.0, 7.0)
+            q = u - 3.5
+            qq = np.sum(q * q, axis=2, keepdims=True)
+            wq = np.sum(w_blk * q, axis=2, keepdims=True)
+            s = np.where((qq > 0.0) & (wq > 0.0), wq / np.maximum(qq, 1e-12), s)
+        sh_c = s.astype(np.float16)
+        sf_c = sh_c.astype(np.float32)
+        u_c = np.clip(np.round(w_blk / np.maximum(sf_c, 1e-12) + 3.5), 0.0, 7.0)
+        dq_c = (u_c - 3.5) * sf_c
+        err_c = np.sum((w_blk - dq_c) ** 2, axis=2, keepdims=True)
+        better = err_c < best_err
+        best_err = np.where(better, err_c, best_err)
+        best_sh = np.where(better, sh_c, best_sh)
+
+    sf = best_sh.astype(np.float32)
+    ui = np.clip(np.round(w_blk / np.maximum(sf, 1e-12) + 3.5), 0.0, 7.0).astype(np.uint32)
+    dq = (ui.astype(np.float32) - 3.5) * sf
+
+    rsq = np.sum((w_blk - dq) ** 2, axis=(1, 2), dtype=np.float64)
+    wsq = np.sum(w_blk * w_blk, axis=(1, 2), dtype=np.float64)
+    rad = (
+        1.0005 * np.sqrt(rsq) + 0.0005 * np.sqrt(wsq) + 1e-6
+    ).astype(np.float32)
+
+    # Pack 128 weights per superblock into 4 x 3 = 12 u32 words -> reshaped to [3, 4] u32
+    u_ch = ui.reshape(v, n_sblk, 4, 32)
+    w0 = np.zeros((v, n_sblk, 4), dtype=np.uint32)
+    w1 = np.zeros((v, n_sblk, 4), dtype=np.uint32)
+    w2 = np.zeros((v, n_sblk, 4), dtype=np.uint32)
+    for i in range(10):
+        w0 |= u_ch[..., i] << np.uint32(3 * i)
+    w0 |= (u_ch[..., 10] & np.uint32(3)) << np.uint32(30)
+    w1 |= u_ch[..., 10] >> np.uint32(2)
+    for i in range(10):
+        w1 |= u_ch[..., 11 + i] << np.uint32(1 + 3 * i)
+    w1 |= (u_ch[..., 21] & np.uint32(1)) << np.uint32(31)
+    w2 |= u_ch[..., 21] >> np.uint32(1)
+    for i in range(10):
+        w2 |= u_ch[..., 22 + i] << np.uint32(2 + 3 * i)
+
+    # Stack [V, n_sblk, 4, 3] -> flatten last 2 dims -> [V, n_sblk, 3, 4] u32 (3 b128 loads!)
+    words12 = np.stack([w0, w1, w2], axis=-1).reshape(v, n_sblk, 3, 4)
+    w_pad = np.zeros((n_grp * 64, n_sblk, 3, 4), dtype=np.uint32)
+    w_pad[:v] = words12
+    q3_pack = (
+        w_pad.reshape(n_grp, 64, n_sblk, 3, 4)
+        .transpose(0, 2, 3, 1, 4)
+        .copy()
+        .view(np.int32)
+    )
+
+    sc_pad = np.zeros((n_grp * 64, n_sblk, 2), dtype=np.float16)
+    sc_pad[:v] = best_sh.reshape(v, n_sblk, 2)
+    q3_scale = sc_pad.reshape(n_grp, 64, n_sblk, 2).transpose(0, 2, 1, 3).copy()
+
+    return q3_pack, q3_scale, rad
