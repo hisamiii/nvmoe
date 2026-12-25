@@ -1,0 +1,31 @@
+# Standalone self-contained Makefile for Hybrid SuffixDecoding + NVMe-DFlash-80M-NPU + PEARL
+# Zero edits to runtime/CMakeLists.txt -> zero merge conflicts with sibling branches.
+
+CXX ?= g++
+CXXFLAGS ?= -std=c++20 -O3 -march=native -Wall -Wextra -Wpedantic -fno-omit-frame-pointer -pthread
+BUILD_DIR ?= runtime/build
+SO_TARGET := $(BUILD_DIR)/libnc16_pearl_dflash.so
+TEST_TARGET := $(BUILD_DIR)/test_pearl_dflash
+
+.PHONY: all clean test
+
+all: $(SO_TARGET) $(TEST_TARGET)
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(SO_TARGET): runtime/suffix_trie.h runtime/suffix_trie.cc runtime/pearl_dflash.h runtime/pearl_dflash.cc | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -fPIC -shared -Iruntime \
+		runtime/suffix_trie.cc runtime/pearl_dflash.cc \
+		-o $(SO_TARGET)
+
+$(TEST_TARGET): runtime/suffix_trie.h runtime/suffix_trie.cc runtime/pearl_dflash.h runtime/pearl_dflash.cc tests/test_pearl_dflash.cc | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Iruntime \
+		runtime/suffix_trie.cc runtime/pearl_dflash.cc tests/test_pearl_dflash.cc \
+		-o $(TEST_TARGET)
+
+test: $(TEST_TARGET)
+	HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" nice -n 10 ./$(TEST_TARGET)
+
+clean:
+	rm -f $(SO_TARGET) $(TEST_TARGET)
