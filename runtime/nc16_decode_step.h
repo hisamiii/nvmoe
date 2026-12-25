@@ -449,6 +449,11 @@ int nc16_decode_verify_k(void* ctx, const int32_t* token_ids, uint32_t k_tokens,
 int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
                               int32_t token_pos_start);
 
+// Opt-in hook: attaches an external nc16::GdpSpecRing* to manage S_pre anchor
+// snapshots and O(1) commit/rollback telemetry during verify_k / verify_commit
+// (pass NULL to detach; existing verify_k path remains 100% unchanged).
+int nc16_decode_attach_gdp_spec_ring(void* ctx, void* gdp_spec_ring);
+
 void nc16_decode_get_perf_stats(void* ctx, nc16_decode_perf_stats_t* out_stats);
 void nc16_decode_reset_perf_stats(void* ctx);
 

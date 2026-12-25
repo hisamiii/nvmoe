@@ -492,3 +492,728 @@ class RadixPrefixCache:
             "spill_write_ms_total": float(f64_c[2].value),
             "spill_read_ms_total": float(f64_c[3].value),
         }
+
+
+# ---------------------------------------------------------------------------
+# 2-Level 100% Bit-Exact GDP Ring Buffer (GdpSpecRing + GdpEditRing)
+# ---------------------------------------------------------------------------
+
+GDP_PREC_FP32 = 1
+GDP_PREC_BF16 = 2
+
+_GDP_RING_CONFIGURED_LIBS: set[int] = set()
+
+
+@dataclasses.dataclass
+class GdpSpecRingConfig:
+    n_layers: int = 32
+    n_heads: int = 24
+    n_hh: int = 3
+    k_dim: int = 128
+    v_dim: int = 64
+    conv_width: int = 3
+    max_k: int = 16
+    state_precision: int = GDP_PREC_FP32
+    delta_precision: int = GDP_PREC_FP32
+    replay_threads: int = 8
+
+
+@dataclasses.dataclass(frozen=True)
+class GdpSpecRingStats:
+    spec_steps_begun: int
+    draft_tokens_recorded: int
+    fast_path_commits: int
+    rollbacks: int
+    rollback_zero_accept: int
+    replay_steps_total: int
+    anchor_bytes: int
+    delta_ring_bytes: int
+    total_ram_bytes: int
+    last_rollback_ms: float
+    total_rollback_ms: float
+
+    @property
+    def total_ram_mib(self) -> float:
+        return self.total_ram_bytes / (1024.0 * 1024.0)
+
+
+@dataclasses.dataclass
+class GdpEditRingConfig:
+    stride_tokens: int = 64
+    ring_slots: int = 16
+    max_ram_bytes: int = 32 * 1024 * 1024
+    max_spill_bytes: int = 512 * 1024 * 1024
+    spill_path: str = ""
+    spill_use_o_direct: bool = True
+    compression_mode: int = RADIX_COMPRESS_AUTO
+    eviction_policy: int = RADIX_EVICT_LRU
+    verify_crc_on_restore: bool = True
+    codec_threads: int = 8
+
+
+@dataclasses.dataclass(frozen=True)
+class GdpEditSnap:
+    found: bool
+    node_id: int = 0
+    snapped_tokens: int = 0
+    replay_tokens: int = 0
+    from_ssd_spill: bool = False
+    restore_ms: float = 0.0
+    gdp_bytes: int = 0
+    dsa_handle_count: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class GdpEditRingStats:
+    ring_capacity: int
+    live_slots: int
+    total_writes: int
+    ring_wraps: int
+    slot_evictions: int
+    edit_snaps: int
+    edit_misses: int
+    ram_snap_hits: int
+    ssd_snap_hits: int
+    tokens_saved_total: int
+    replay_tokens_total: int
+    resident_ram_bytes: int
+    peak_ram_bytes: int
+    ssd_bytes_used: int
+    peak_ssd_bytes: int
+    live_kv_pages: int
+    crc_errors: int
+    last_restore_ms: float
+
+    @property
+    def resident_ram_mib(self) -> float:
+        return self.resident_ram_bytes / (1024.0 * 1024.0)
+
+    @property
+    def peak_ram_mib(self) -> float:
+        return self.peak_ram_bytes / (1024.0 * 1024.0)
+
+    @property
+    def ssd_used_mib(self) -> float:
+        return self.ssd_bytes_used / (1024.0 * 1024.0)
+
+
+def _bind_gdp_ring_abi(lib: ctypes.CDLL) -> ctypes.CDLL:
+    if id(lib) in _GDP_RING_CONFIGURED_LIBS:
+        return lib
+
+    lib.nc16_gdp_spec_ring_create.argtypes = [ctypes.c_uint32] * 10
+    lib.nc16_gdp_spec_ring_create.restype = ctypes.c_void_p
+
+    lib.nc16_gdp_spec_ring_destroy.argtypes = [ctypes.c_void_p]
+    lib.nc16_gdp_spec_ring_destroy.restype = None
+
+    lib.nc16_gdp_spec_ring_state_bytes.argtypes = [ctypes.c_void_p]
+    lib.nc16_gdp_spec_ring_state_bytes.restype = ctypes.c_uint64
+
+    lib.nc16_gdp_spec_ring_delta_bytes.argtypes = [ctypes.c_void_p]
+    lib.nc16_gdp_spec_ring_delta_bytes.restype = ctypes.c_uint64
+
+    lib.nc16_gdp_spec_ring_ram_bytes.argtypes = [ctypes.c_void_p]
+    lib.nc16_gdp_spec_ring_ram_bytes.restype = ctypes.c_uint64
+
+    lib.nc16_gdp_spec_ring_begin.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint64,
+    ]
+    lib.nc16_gdp_spec_ring_begin.restype = ctypes.c_int
+
+    lib.nc16_gdp_spec_ring_record_delta.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.nc16_gdp_spec_ring_record_delta.restype = ctypes.c_int
+
+    lib.nc16_gdp_spec_ring_step_and_record.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.nc16_gdp_spec_ring_step_and_record.restype = ctypes.c_int
+
+    lib.nc16_gdp_spec_ring_apply_direct.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.nc16_gdp_spec_ring_apply_direct.restype = ctypes.c_int
+
+    lib.nc16_gdp_spec_ring_commit_or_rollback.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.nc16_gdp_spec_ring_commit_or_rollback.restype = ctypes.c_int
+
+    lib.nc16_gdp_spec_ring_algebraic_reverse.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.nc16_gdp_spec_ring_algebraic_reverse.restype = ctypes.c_int
+
+    lib.nc16_gdp_spec_ring_stats.argtypes = (
+        [ctypes.c_void_p]
+        + [ctypes.POINTER(ctypes.c_uint64)] * 9
+        + [ctypes.POINTER(ctypes.c_double)] * 2
+    )
+    lib.nc16_gdp_spec_ring_stats.restype = None
+
+    lib.nc16_gdp_edit_ring_create.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint32,
+    ]
+    lib.nc16_gdp_edit_ring_create.restype = ctypes.c_void_p
+
+    lib.nc16_gdp_edit_ring_destroy.argtypes = [ctypes.c_void_p]
+    lib.nc16_gdp_edit_ring_destroy.restype = None
+
+    lib.nc16_gdp_edit_ring_clear.argtypes = [ctypes.c_void_p]
+    lib.nc16_gdp_edit_ring_clear.restype = None
+
+    lib.nc16_gdp_edit_ring_record.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_double,
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.nc16_gdp_edit_ring_record.restype = ctypes.c_int
+
+    lib.nc16_gdp_edit_ring_match.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.nc16_gdp_edit_ring_match.restype = ctypes.c_int
+
+    lib.nc16_gdp_edit_ring_restore.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.nc16_gdp_edit_ring_restore.restype = ctypes.c_int
+
+    lib.nc16_gdp_edit_ring_force_spill.argtypes = [ctypes.c_void_p]
+    lib.nc16_gdp_edit_ring_force_spill.restype = ctypes.c_uint32
+
+    lib.nc16_gdp_edit_ring_stats.argtypes = (
+        [ctypes.c_void_p]
+        + [ctypes.POINTER(ctypes.c_uint32)] * 2
+        + [ctypes.POINTER(ctypes.c_uint64)] * 15
+        + [ctypes.POINTER(ctypes.c_double)]
+    )
+    lib.nc16_gdp_edit_ring_stats.restype = None
+
+    _GDP_RING_CONFIGURED_LIBS.add(id(lib))
+    return lib
+
+
+class GdpSpecRing:
+    """Level-1 in-RAM speculative-decode GDP rollback ring (0-ULP exact)."""
+
+    def __init__(
+        self,
+        config: Optional[GdpSpecRingConfig] = None,
+        so_path: Path = SUFFIX_RADIX_SO,
+    ):
+        self.cfg = config or GdpSpecRingConfig()
+        self._lib = _bind_gdp_ring_abi(load_suffix_radix_lib(so_path))
+        self._handle = self._lib.nc16_gdp_spec_ring_create(
+            ctypes.c_uint32(self.cfg.n_layers),
+            ctypes.c_uint32(self.cfg.n_heads),
+            ctypes.c_uint32(self.cfg.n_hh),
+            ctypes.c_uint32(self.cfg.k_dim),
+            ctypes.c_uint32(self.cfg.v_dim),
+            ctypes.c_uint32(self.cfg.conv_width),
+            ctypes.c_uint32(self.cfg.max_k),
+            ctypes.c_uint32(self.cfg.state_precision),
+            ctypes.c_uint32(self.cfg.delta_precision),
+            ctypes.c_uint32(self.cfg.replay_threads),
+        )
+        if not self._handle:
+            raise RuntimeError("nc16_gdp_spec_ring_create failed")
+
+    @property
+    def handle(self) -> int:
+        return int(self._handle or 0)
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.nc16_gdp_spec_ring_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def __enter__(self) -> "GdpSpecRing":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    @property
+    def state_bytes(self) -> int:
+        return int(self._lib.nc16_gdp_spec_ring_state_bytes(self._handle))
+
+    @property
+    def delta_slot_bytes(self) -> int:
+        return int(self._lib.nc16_gdp_spec_ring_delta_bytes(self._handle))
+
+    @property
+    def total_ram_bytes(self) -> int:
+        return int(self._lib.nc16_gdp_spec_ring_ram_bytes(self._handle))
+
+    @staticmethod
+    def _as_u8_rw(buf: np.ndarray) -> np.ndarray:
+        if not isinstance(buf, np.ndarray) or not buf.flags.c_contiguous:
+            raise ValueError("live_state must be a C-contiguous writable numpy array")
+        return buf.view(np.uint8).ravel()
+
+    @staticmethod
+    def _as_f32(arr: np.ndarray) -> np.ndarray:
+        return np.ascontiguousarray(arr, dtype=np.float32).ravel()
+
+    def begin_spec_step(self, live_state: np.ndarray) -> None:
+        u8 = self._as_u8_rw(live_state)
+        rc = int(
+            self._lib.nc16_gdp_spec_ring_begin(
+                self._handle,
+                u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_uint64(u8.nbytes),
+            )
+        )
+        if rc != 0:
+            raise OSError(-rc, f"nc16_gdp_spec_ring_begin failed (rc={rc})")
+
+    def record_draft_delta(
+        self,
+        slot_idx: int,
+        k_t: np.ndarray,
+        v_t: np.ndarray,
+        alpha_t: np.ndarray,
+        beta_t: np.ndarray,
+    ) -> None:
+        kf = self._as_f32(k_t)
+        vf = self._as_f32(v_t)
+        af = self._as_f32(alpha_t)
+        bf = self._as_f32(beta_t)
+        rc = int(
+            self._lib.nc16_gdp_spec_ring_record_delta(
+                self._handle,
+                ctypes.c_uint32(slot_idx),
+                kf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                vf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                af.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                bf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+        )
+        if rc != 0:
+            raise OSError(-rc, f"nc16_gdp_spec_ring_record_delta failed (rc={rc})")
+
+    def step_and_record(
+        self,
+        live_state: np.ndarray,
+        k_t: np.ndarray,
+        v_t: np.ndarray,
+        alpha_t: np.ndarray,
+        beta_t: np.ndarray,
+    ) -> None:
+        u8 = self._as_u8_rw(live_state)
+        kf = self._as_f32(k_t)
+        vf = self._as_f32(v_t)
+        af = self._as_f32(alpha_t)
+        bf = self._as_f32(beta_t)
+        rc = int(
+            self._lib.nc16_gdp_spec_ring_step_and_record(
+                self._handle,
+                u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_uint64(u8.nbytes),
+                kf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                vf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                af.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                bf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+        )
+        if rc != 0:
+            raise OSError(-rc, f"nc16_gdp_spec_ring_step_and_record failed (rc={rc})")
+
+    def apply_direct(
+        self,
+        state_buf: np.ndarray,
+        k_t: np.ndarray,
+        v_t: np.ndarray,
+        alpha_t: np.ndarray,
+        beta_t: np.ndarray,
+    ) -> None:
+        u8 = self._as_u8_rw(state_buf)
+        kf = self._as_f32(k_t)
+        vf = self._as_f32(v_t)
+        af = self._as_f32(alpha_t)
+        bf = self._as_f32(beta_t)
+        rc = int(
+            self._lib.nc16_gdp_spec_ring_apply_direct(
+                self._handle,
+                u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_uint64(u8.nbytes),
+                kf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                vf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                af.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                bf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+        )
+        if rc != 0:
+            raise OSError(-rc, f"nc16_gdp_spec_ring_apply_direct failed (rc={rc})")
+
+    def commit_or_rollback(
+        self, live_state: np.ndarray, n_accepted: int, k_drafted: int
+    ) -> float:
+        u8 = self._as_u8_rw(live_state)
+        out_ms = ctypes.c_double(0.0)
+        rc = int(
+            self._lib.nc16_gdp_spec_ring_commit_or_rollback(
+                self._handle,
+                u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_uint64(u8.nbytes),
+                ctypes.c_uint32(n_accepted),
+                ctypes.c_uint32(k_drafted),
+                ctypes.byref(out_ms),
+            )
+        )
+        if rc != 0:
+            raise OSError(-rc, f"nc16_gdp_spec_ring_commit_or_rollback failed (rc={rc})")
+        return float(out_ms.value)
+
+    def algebraic_reverse_step(
+        self, state_buf: np.ndarray, slot_idx: int
+    ) -> float:
+        u8 = self._as_u8_rw(state_buf)
+        max_amp = ctypes.c_double(0.0)
+        rc = int(
+            self._lib.nc16_gdp_spec_ring_algebraic_reverse(
+                self._handle,
+                u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_uint64(u8.nbytes),
+                ctypes.c_uint32(slot_idx),
+                ctypes.byref(max_amp),
+            )
+        )
+        if rc != 0:
+            raise OSError(-rc, f"nc16_gdp_spec_ring_algebraic_reverse failed (rc={rc})")
+        return float(max_amp.value)
+
+    def stats(self) -> GdpSpecRingStats:
+        u64s = [ctypes.c_uint64(0) for _ in range(9)]
+        f64s = [ctypes.c_double(0.0) for _ in range(2)]
+        self._lib.nc16_gdp_spec_ring_stats(
+            self._handle,
+            *[ctypes.byref(v) for v in u64s],
+            *[ctypes.byref(v) for v in f64s],
+        )
+        return GdpSpecRingStats(
+            spec_steps_begun=int(u64s[0].value),
+            draft_tokens_recorded=int(u64s[1].value),
+            fast_path_commits=int(u64s[2].value),
+            rollbacks=int(u64s[3].value),
+            rollback_zero_accept=int(u64s[4].value),
+            replay_steps_total=int(u64s[5].value),
+            anchor_bytes=int(u64s[6].value),
+            delta_ring_bytes=int(u64s[7].value),
+            total_ram_bytes=int(u64s[8].value),
+            last_rollback_ms=float(f64s[0].value),
+            total_rollback_ms=float(f64s[1].value),
+        )
+
+
+class GdpEditRing:
+    """Level-2 short-invalidation prompt-edit strided ring on #922 RadixPrefixCache."""
+
+    def __init__(
+        self,
+        config: Optional[GdpEditRingConfig] = None,
+        so_path: Path = SUFFIX_RADIX_SO,
+    ):
+        self.cfg = config or GdpEditRingConfig()
+        self._lib = _bind_gdp_ring_abi(load_suffix_radix_lib(so_path))
+        self._handle = self._lib.nc16_gdp_edit_ring_create(
+            ctypes.c_uint32(self.cfg.stride_tokens),
+            ctypes.c_uint32(self.cfg.ring_slots),
+            ctypes.c_uint64(self.cfg.max_ram_bytes),
+            ctypes.c_uint64(self.cfg.max_spill_bytes),
+            self.cfg.spill_path.encode("utf-8") if self.cfg.spill_path else None,
+            ctypes.c_int(1 if self.cfg.spill_use_o_direct else 0),
+            ctypes.c_uint32(self.cfg.compression_mode),
+            ctypes.c_uint32(self.cfg.eviction_policy),
+            ctypes.c_int(1 if self.cfg.verify_crc_on_restore else 0),
+            ctypes.c_uint32(self.cfg.codec_threads),
+        )
+        if not self._handle:
+            raise RuntimeError("nc16_gdp_edit_ring_create failed")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.nc16_gdp_edit_ring_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def __enter__(self) -> "GdpEditRing":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def clear(self) -> None:
+        self._lib.nc16_gdp_edit_ring_clear(self._handle)
+
+    def record_checkpoint(
+        self,
+        token_ids: Sequence[int] | np.ndarray,
+        gdp_state: bytes | bytearray | memoryview | np.ndarray,
+        dsa_handles: Sequence[DsaPageHandle] = (),
+        gdp_precision: int = GDP_PREC_FP32,
+        prefill_ms_saved: float = 0.0,
+    ) -> int:
+        toks = np.ascontiguousarray(token_ids, dtype=np.int32).ravel()
+        gdp_u8 = np.frombuffer(gdp_state, dtype=np.uint8)
+        if not gdp_u8.flags.c_contiguous:
+            gdp_u8 = np.ascontiguousarray(gdp_u8)
+
+        n_h = len(dsa_handles)
+        if n_h > 0:
+            h_arr = (DsaPageHandleStruct * n_h)(
+                *[
+                    DsaPageHandleStruct(
+                        layer_id=h.layer_id,
+                        page_index=h.page_index,
+                        ssd_offset=h.ssd_offset,
+                        valid_tokens=h.valid_tokens,
+                        flags=h.flags,
+                    )
+                    for h in dsa_handles
+                ]
+            )
+            h_ptr = ctypes.cast(h_arr, ctypes.c_void_p)
+        else:
+            h_arr = None
+            h_ptr = ctypes.c_void_p(0)
+
+        node_id = ctypes.c_uint64(0)
+        gdp_ptr = (
+            gdp_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            if gdp_u8.size > 0
+            else ctypes.POINTER(ctypes.c_uint8)()
+        )
+        rc = int(
+            self._lib.nc16_gdp_edit_ring_record(
+                self._handle,
+                toks.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_uint32(toks.size),
+                gdp_ptr,
+                ctypes.c_uint64(gdp_u8.size),
+                ctypes.c_uint32(gdp_precision),
+                h_ptr,
+                ctypes.c_uint32(n_h),
+                ctypes.c_double(prefill_ms_saved),
+                ctypes.byref(node_id),
+            )
+        )
+        if rc != 0:
+            raise OSError(-rc, f"nc16_gdp_edit_ring_record failed (rc={rc})")
+        return int(node_id.value)
+
+    def match_edited_prompt(
+        self, new_tokens: Sequence[int] | np.ndarray
+    ) -> GdpEditSnap:
+        toks = np.ascontiguousarray(new_tokens, dtype=np.int32).ravel()
+        if toks.size == 0:
+            return GdpEditSnap(found=False)
+        nid = ctypes.c_uint64(0)
+        snapped = ctypes.c_uint32(0)
+        replay = ctypes.c_uint32(0)
+        on_ssd = ctypes.c_int(0)
+        gdp_b = ctypes.c_uint64(0)
+        dsa_n = ctypes.c_uint32(0)
+        found = int(
+            self._lib.nc16_gdp_edit_ring_match(
+                self._handle,
+                toks.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_uint32(toks.size),
+                ctypes.byref(nid),
+                ctypes.byref(snapped),
+                ctypes.byref(replay),
+                ctypes.byref(on_ssd),
+                ctypes.byref(gdp_b),
+                ctypes.byref(dsa_n),
+            )
+        )
+        if not found:
+            return GdpEditSnap(found=False, replay_tokens=int(toks.size))
+        return GdpEditSnap(
+            found=True,
+            node_id=int(nid.value),
+            snapped_tokens=int(snapped.value),
+            replay_tokens=int(replay.value),
+            from_ssd_spill=(on_ssd.value != 0),
+            gdp_bytes=int(gdp_b.value),
+            dsa_handle_count=int(dsa_n.value),
+        )
+
+    def restore_for_edited_prompt(
+        self, new_tokens: Sequence[int] | np.ndarray
+    ) -> Tuple[GdpEditSnap, np.ndarray, List[DsaPageHandle]]:
+        match = self.match_edited_prompt(new_tokens)
+        if not match.found:
+            return match, np.empty(0, dtype=np.uint8), []
+
+        toks = np.ascontiguousarray(new_tokens, dtype=np.int32).ravel()
+        out_gdp = np.empty(match.gdp_bytes, dtype=np.uint8)
+        n_h = match.dsa_handle_count
+        h_arr = (DsaPageHandleStruct * n_h)() if n_h > 0 else None
+        h_ptr = (
+            ctypes.cast(h_arr, ctypes.c_void_p)
+            if h_arr is not None
+            else ctypes.c_void_p(0)
+        )
+        snapped = ctypes.c_uint32(0)
+        replay = ctypes.c_uint32(0)
+        from_ssd = ctypes.c_int(0)
+        restore_ms = ctypes.c_double(0.0)
+        out_gdp_b = ctypes.c_uint64(0)
+        out_dsa_n = ctypes.c_uint32(0)
+
+        gdp_ptr = (
+            out_gdp.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            if out_gdp.size > 0
+            else ctypes.POINTER(ctypes.c_uint8)()
+        )
+        rc = int(
+            self._lib.nc16_gdp_edit_ring_restore(
+                self._handle,
+                toks.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_uint32(toks.size),
+                gdp_ptr,
+                ctypes.c_uint64(out_gdp.size),
+                h_ptr,
+                ctypes.c_uint32(n_h),
+                ctypes.byref(snapped),
+                ctypes.byref(replay),
+                ctypes.byref(from_ssd),
+                ctypes.byref(restore_ms),
+                ctypes.byref(out_gdp_b),
+                ctypes.byref(out_dsa_n),
+            )
+        )
+        if rc != 0:
+            raise OSError(-rc, f"nc16_gdp_edit_ring_restore failed (rc={rc})")
+
+        handles: List[DsaPageHandle] = []
+        if h_arr is not None:
+            for i in range(int(out_dsa_n.value)):
+                s = h_arr[i]
+                handles.append(
+                    DsaPageHandle(
+                        layer_id=int(s.layer_id),
+                        page_index=int(s.page_index),
+                        ssd_offset=int(s.ssd_offset),
+                        valid_tokens=int(s.valid_tokens),
+                        flags=int(s.flags),
+                    )
+                )
+        snap = GdpEditSnap(
+            found=True,
+            node_id=match.node_id,
+            snapped_tokens=int(snapped.value),
+            replay_tokens=int(replay.value),
+            from_ssd_spill=(from_ssd.value != 0),
+            restore_ms=float(restore_ms.value),
+            gdp_bytes=int(out_gdp_b.value),
+            dsa_handle_count=int(out_dsa_n.value),
+        )
+        return snap, out_gdp[: int(out_gdp_b.value)], handles
+
+    def force_spill_all(self) -> int:
+        return int(self._lib.nc16_gdp_edit_ring_force_spill(self._handle))
+
+    def stats(self) -> GdpEditRingStats:
+        u32s = [ctypes.c_uint32(0) for _ in range(2)]
+        u64s = [ctypes.c_uint64(0) for _ in range(15)]
+        f64 = ctypes.c_double(0.0)
+        self._lib.nc16_gdp_edit_ring_stats(
+            self._handle,
+            *[ctypes.byref(v) for v in u32s],
+            *[ctypes.byref(v) for v in u64s],
+            ctypes.byref(f64),
+        )
+        return GdpEditRingStats(
+            ring_capacity=int(u32s[0].value),
+            live_slots=int(u32s[1].value),
+            total_writes=int(u64s[0].value),
+            ring_wraps=int(u64s[1].value),
+            slot_evictions=int(u64s[2].value),
+            edit_snaps=int(u64s[3].value),
+            edit_misses=int(u64s[4].value),
+            ram_snap_hits=int(u64s[5].value),
+            ssd_snap_hits=int(u64s[6].value),
+            tokens_saved_total=int(u64s[7].value),
+            replay_tokens_total=int(u64s[8].value),
+            resident_ram_bytes=int(u64s[9].value),
+            peak_ram_bytes=int(u64s[10].value),
+            ssd_bytes_used=int(u64s[11].value),
+            peak_ssd_bytes=int(u64s[12].value),
+            live_kv_pages=int(u64s[13].value),
+            crc_errors=int(u64s[14].value),
+            last_restore_ms=float(f64.value),
+        )
