@@ -2,9 +2,9 @@
  * Shared single source of truth across packer/ (C11), runtime/ (C++20), and
  * kernels/gpu/ (hrx-loom 0.3.0 gfx1151 wave64 .loom kernels).
  *
- * Wire format alignment (v2, GPU-verified table_log=10):
+ * Wire format alignment (v3, GPU-verified table_log=10):
  *   - table_log = 10 (1024 entries x u32 = exact 4096 B LDS LUT)
- *   - min_freq  = 4  (guarantees nb_bits <= 8 -> 4 symbols <= 32 bits)
+ *   - min_freq  >= 4  (guarantees nb_bits <= 8 -> 4 symbols <= 32 bits)
  *   - spread_step = 643 ((1024 >> 1) + (1024 >> 3) + 3, coprime to 1024)
  *   - LUT entry bit layout:
  *       bits [ 9: 0] = new_state_base (0..1023)
@@ -15,6 +15,10 @@
  *   - Wave64-interleaved u32 streams with +2 sentinel rows for branchless refill.
  *   - K-major chunked w2 layout supporting exact ReLU^2 zero-skip for BOTH
  *     routed MXFP4 w2 and dense BF16 shared_experts.w2 / ffn.ffn.w2.
+ *   - v3: routed MXFP4 w2 stored as RAW K-major column-contiguous nibbles
+ *     (NC16_SLAB_FLAG_W2_RAW_KM): 384 B nibbles per alive column + u16 alive-rank
+ *     table, replacing the v2 per-column tANS tiles that expanded 1.92x
+ *     (20 bits of (st0,st1) init state per lane + wave64 row rounding).
  */
 
 #ifndef NC16_FORMAT_H
@@ -29,7 +33,7 @@ extern "C" {
 
 /* Magic: "NC16\0\0\0\1" (little-endian uint64_t) */
 #define NC16_MAGIC_BYTES   "NC16\0\0\0\1"
-#define NC16_VERSION       2U
+#define NC16_VERSION       3U
 #define NC16_PAGE_ALIGN    4096U
 #define NC16_STREAM_ALIGN  64U
 
@@ -78,7 +82,13 @@ enum nc16_codec {
 
 /* Expert slab flags */
 #define NC16_SLAB_FLAG_W1_SCATTER   1U /* w1_meta p01 encodes orig_col in bits [15:10] & [31:26] */
-#define NC16_SLAB_FLAG_W2_ZSKIP     2U /* w2 is K-major ReLU^2 zero-skip tANS */
+#define NC16_SLAB_FLAG_W2_ZSKIP     2U /* w2 is K-major ReLU^2 zero-skip tANS (v2 legacy) */
+#define NC16_SLAB_FLAG_W2_RAW_KM    4U /* w2 is RAW K-major column-contiguous MXFP4 (v3):
+                                         *   w2_col_off region = [4096] u16 alive-rank per
+                                         *   original column (0 for dead), w2_stream region =
+                                         *   n_alive * 384 B raw nibbles, alive-column order,
+                                         *   768 nibbles per column packed 2/byte row-major.
+                                         *   w2_scales stays [128, 12, 64] i8 K-major E8M0. */
 
 #define NC16_SLAB_MAGIC 0x3253434EU    /* "NCS2" */
 
@@ -168,11 +178,11 @@ typedef struct nc16_expert_desc {
     uint16_t expert_idx;           /* 0..511 */
     uint16_t n_alive;              /* live neuron count after joint dead_w2+w1 strip */
     uint16_t tbl_w1_nib;           /* tANS table index for w1 MXFP4 nibbles */
-    uint16_t tbl_w2_nib;           /* tANS table index for w2 MXFP4 nibbles */
+    uint16_t tbl_w2_nib;           /* tANS table index for w2 nibbles (v2); 0xFFFF when W2_RAW_KM */
     uint16_t w1_base_e8m0;         /* base E8M0 scale for w1 1-bit+escape prefix code */
     uint16_t flags;                /* NC16_SLAB_FLAG_* */
     uint32_t w1_stream_bytes;      /* w1 wave64-interleaved u32 stream bytes */
-    uint32_t w2_stream_bytes;      /* w2 K-major zero-skip u32 stream bytes */
+    uint32_t w2_stream_bytes;      /* w2 bytes: v2 tANS u32 stream / v3 raw nibble bytes */
     uint32_t neg0_canon_count;     /* audit count of -0.0 -> +0.0 canonicalized nibbles */
     uint32_t crc32;                /* CRC32 of slab payload bytes */
     uint32_t reserved[4];          /* pad to exact 64 bytes */
@@ -184,8 +194,12 @@ typedef struct nc16_expert_desc {
  *   1. w1_meta    : [n_alive, 3] i32 (p01 carries orig_col when NC16_SLAB_FLAG_W1_SCATTER)
  *   2. w1_stream  : wave64-interleaved u32 words (4-way tANS + 1-bit+escape E8M0)
  *   3. w2_scales  : [128, 12, 64] i8 (K-major raw E8M0 scales)
- *   4. w2_col_off : [4096] i32 (u32 offset in w2_stream per original col; 0 for dead)
- *   5. w2_stream  : K-major wave64-interleaved u32 column tiles (n_alive cols + sentinel)
+ *   4. w2_col_off : v2 tANS: [4096] i32 (u32 offset in w2_stream per original col; 0 for dead)
+ *                   v3 RAW_KM: [4096] u16 (alive-rank per original col; 0 for dead)
+ *   5. w2_stream  : v2 tANS: K-major wave64-interleaved u32 column tiles (+2 sentinel rows)
+ *                   v3 RAW_KM: n_alive * 384 B raw column-contiguous MXFP4 nibbles
+ *                              (alive order; column c at byte c*384; byte j of a column
+ *                              holds nibbles of rows 2j (lo) and 2j+1 (hi))
  */
 typedef struct nc16_expert_slab_hdr {
     uint32_t magic;                /* NC16_SLAB_MAGIC ("NCS2") */
@@ -204,9 +218,9 @@ typedef struct nc16_expert_slab_hdr {
     uint32_t w2_scales_off;        /* 64B-aligned */
     uint32_t w2_scales_len;        /* bytes = 128 * 12 * 64 = 98304 */
     uint32_t w2_col_off_off;       /* 64B-aligned */
-    uint32_t w2_col_off_len;       /* bytes = 4096 * 4 = 16384 */
+    uint32_t w2_col_off_len;       /* v2: 4096*4 i32 / v3 RAW_KM: 4096*2 u16 = 8192 */
     uint32_t w2_stream_off;        /* 64B-aligned */
-    uint32_t w2_stream_len;        /* bytes = w2_stream_words * 4 */
+    uint32_t w2_stream_len;        /* v2: stream words*4 / v3 RAW_KM: n_alive*384 raw bytes */
     uint32_t neg0_canon_count;
     uint32_t payload_bytes;
     uint32_t reserved[15];         /* pad header fields to 128 B */

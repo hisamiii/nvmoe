@@ -3,7 +3,7 @@
 
 Proves the COMPLETE pipeline on real weights from the 58.94 GiB NemoChonk-Nano
 MXFP4 checkpoint:
-  Real Safetensors -> C/Python .nc16 v2 packer (< 500 MiB artifact)
+  Real Safetensors -> C/Python .nc16 v3 packer (< 500 MiB artifact)
                    -> C++ runtime/uring_provider (O_DIRECT io_uring)
                    -> Live gfx1151 .loom GPU kernels (rdna://, --sanitizer=all)
                    -> Exact numerical parity vs PyTorch FP32 reference!
@@ -14,7 +14,7 @@ Real tensors verified:
   3. layers.5.shared_experts.w2.weight ([3072, 4096] BF16 -> nc16_tans_bf16_w2_zskip <= 1e-4)
   4. output.weight                 ([8192, 3072] BF16 -> nc16_lm_head_cs exact 0.0 top-1/top-5 + <= 1e-4)
   5. 10 real routed experts        (L05.E0..E4 + L66.E0..E4 -> nc16_tans_mxfp4_decode 0.0 +
-                                    coalesced w1_act dead-neuron scatter + w2_zskip + combine <= 1e-4)
+                                    coalesced w1_act dead-neuron scatter + raw w2_zskip + combine <= 1e-4)
   6. nc16_abliterate               (3-stream residual -> 0.0 below tau + <= 1e-4 norm-preserving above tau)
 """
 
@@ -233,7 +233,7 @@ def main() -> int:
         file_mib = pack_stats["total_file_bytes"] / (1024.0 * 1024.0)
         assert file_mib < 500.0, f"test artifact {file_mib:.1f} MiB >= 500 MiB cap!"
         print(
-            f"[1/7] Packed real .nc16 v2 artifact: {file_mib:.2f} MiB (< 500 MiB) in "
+            f"[1/7] Packed real .nc16 v3 artifact: {file_mib:.2f} MiB (< 500 MiB) in "
             f"{pack_stats['elapsed_sec']:.2f}s | tables={pack_stats['tans_tables_count']} | "
             f"dead_cols={pack_stats['expert_dead_cols']}/{pack_stats['expert_total_cols']}",
             flush=True,
@@ -246,7 +246,7 @@ def main() -> int:
         try:
             hdr_bytes = uring_read_bytes(ulib, uh, 0, 4096)
             hdr = pnc.Nc16GlobalHeader.from_buffer_copy(hdr_bytes)
-            assert hdr.version == 2 and hdr.table_log == 10
+            assert hdr.version == 3 and hdr.table_log == 10
 
             # Read shared 4 KiB tANS LUTs via O_DIRECT
             tbl_blob = uring_read_bytes(ulib, uh, hdr.tans_tables_offset, hdr.tans_tables_bytes)
@@ -416,7 +416,7 @@ def main() -> int:
                 w1_meta_l, w1_st_l = [], []
                 w2_sc_l, w2_co_l, w2_st_l = [], [], []
                 w1_mo = w1_so = w2_co = w2_so = w2_sco = 0
-                lut_w1 = lut_w2 = None
+                lut_w1 = None
 
                 y_ref_pt = torch.zeros(768, dtype=torch.float32)
 
@@ -424,15 +424,18 @@ def main() -> int:
                     slab = uring_read_bytes(ulib, uh, ed.file_offset, ed.slab_bytes)
                     sh = pnc.Nc16ExpertSlabHdr.from_buffer_copy(slab[:640])
                     assert sh.magic == pnc.NC16_SLAB_MAGIC
+                    assert sh.flags & pnc.NC16_SLAB_FLAG_W2_RAW_KM
+                    assert sh.tbl_w2_nib == pnc.NC16_TBL_NONE
                     na = int(sh.n_alive)
                     lut_w1 = luts[int(sh.tbl_w1_nib)]
-                    lut_w2 = luts[int(sh.tbl_w2_nib)]
 
                     m1 = np.frombuffer(slab[sh.w1_meta_off : sh.w1_meta_off + sh.w1_meta_len], dtype=np.int32).reshape(na, 3).copy()
                     s1 = np.frombuffer(slab[sh.w1_stream_off : sh.w1_stream_off + sh.w1_stream_len], dtype=np.int32).copy()
                     sc2 = np.frombuffer(slab[sh.w2_scales_off : sh.w2_scales_off + sh.w2_scales_len], dtype=np.int8).copy()
-                    co2 = np.frombuffer(slab[sh.w2_col_off_off : sh.w2_col_off_off + sh.w2_col_off_len], dtype=np.int32).copy()
-                    st2 = np.frombuffer(slab[sh.w2_stream_off : sh.w2_stream_off + sh.w2_stream_len], dtype=np.int32).copy()
+                    co2 = np.frombuffer(slab[sh.w2_col_off_off : sh.w2_col_off_off + sh.w2_col_off_len], dtype=np.uint16).copy()
+                    st2 = np.frombuffer(slab[sh.w2_stream_off : sh.w2_stream_off + sh.w2_stream_len], dtype=np.uint8).copy()
+                    assert sh.w2_col_off_len == 4096 * 2
+                    assert sh.w2_stream_len == na * 384
 
                     # PyTorch reference on full unstripped 4096-neuron safetensors weights!
                     e = int(ed.expert_idx)
@@ -474,7 +477,9 @@ def main() -> int:
                     h_pt = pos_pt * pos_pt
                     y_ref_pt += float(top_w_5[0, slot_i]) * (w2_pt @ h_pt)
 
-                    # Build descriptor for w1_act (flag=1 -> scatter to orig_col!) & w2_zskip (n_alive=4096 orig space!)
+                    # Build descriptor for w1_act (flag=1 -> scatter to orig_col!) &
+                    # v3 raw w2_zskip (n_cols=4096 orig space; rank table u16,
+                    # raw nibble bytes, K-major scales)
                     w1_desc[slot_i] = [na, w1_mo, w1_so, int(sh.w1_base_e8m0), 0, 0, 0, 1]
                     w2_desc[slot_i] = [4096, 0, 0, 0, w2_co, w2_so, w2_sco, 0]
 
@@ -507,10 +512,10 @@ def main() -> int:
                     output_specs=[(6, 5 * 4096, np.float32)],
                 )
 
-                # Run coalesced 5-expert K-major zero-skip w2_zskip + combine
+                # Run coalesced 5-expert v3 RAW K-major zero-skip w2_zskip + combine
                 (slot_out_gpu,) = run_loom_outputs(
                     KERNELS_DIR / "nc16_tans_mxfp4.loom",
-                    root="nc16_tans_mxfp4_w2_zskip",
+                    root="nc16_tans_mxfp4_w2_raw_zskip",
                     wg_count=(32, 5, 1),
                     input_values=["i32=5", f"i32={w2_sco}", f"i32={w2_co}", f"i32={len(w2_st_all)}"],
                     input_buffers=[
@@ -518,10 +523,10 @@ def main() -> int:
                         ("5xi32", top_ids_5),
                         ("5xf32", top_w_5),
                         ("40xi32", w2_desc),
-                        ("1024xi32", lut_w2),
+                        ("16xi32", ref.KVALUES_MXFP4_I32),
                         (f"{w2_sc_all.size}xi8", w2_sc_all),
-                        (f"{w2_co_all.size}xi32", w2_co_all),
-                        (f"{w2_st_all.size}xi32", w2_st_all),
+                        (f"{w2_co_all.size}xi16", w2_co_all),
+                        (f"{w2_st_all.size}xi8", w2_st_all),
                         (f"{5 * 32 * 768}xf32", np.zeros(5 * 32 * 768, dtype=np.float32)),
                     ],
                     output_specs=[(8, 5 * 32 * 768, np.float32)],
@@ -542,7 +547,7 @@ def main() -> int:
                 z_pct = float(np.mean(h_gpu == 0.0)) * 100.0
                 print(
                     f"[5/7] Live gfx1151 MoE L{ml:02d} (5 real experts, w1_decode=0.0, "
-                    f"ReLU^2 zeros={z_pct:.1f}%): w1_act+w2_zskip+combine err={moe_err:.3e}",
+                    f"ReLU^2 zeros={z_pct:.1f}%): w1_act+raw_w2_zskip+combine err={moe_err:.3e}",
                     flush=True,
                 )
 

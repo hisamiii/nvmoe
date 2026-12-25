@@ -151,6 +151,39 @@ int tans_decode_mxfp4_w2_zskip(const tans_table_t *tbl,
                                const uint32_t *stream, size_t stream_words,
                                uint8_t *nibbles_out, uint8_t *scales_out);
 
+/* Raw K-major column-contiguous MXFP4 w2 pack (v3 NC16_SLAB_FLAG_W2_RAW_KM).
+ * Replaces the v2 per-column tANS tiles that expanded ~1.92x (20 bits of
+ * (st0,st1) init state per lane + wave64 u32 row rounding = 765.4 B/col vs
+ * 384 B/col raw). Stores each alive column as exactly 384 B of raw nibbles.
+ *   nibbles_in   : [768, src_stride] canonicalized nibbles; src_stride = n_alive
+ *                  when alive_bitmap != NULL (compacted alive order), else n_cols.
+ *   scales_e8m0  : [768, n_blocks] E8M0 scales (original block layout).
+ *   alive_bitmap : [NC16_ALIVE_BITMAP_WORDS] u64, bit j = 1 iff original column j
+ *                  is alive; NULL packs all n_blocks*32 columns.
+ *   n_alive      : live column count (only used when alive_bitmap != NULL).
+ * Outputs:
+ *   scales_km_out : [n_blocks, 12, 64] i8 (same K-major transpose as tANS path)
+ *   col_rank_out  : [n_cols] u16 alive-rank per original column (0 for dead)
+ *   raw_out       : n_alive * 384 B; alive column c at raw_out + c*384, byte j
+ *                   holds nibbles of rows 2j (lo) and 2j+1 (hi).
+ * Returns 0 on success, negative on error. */
+int nc16_pack_mxfp4_w2_raw_km(const uint8_t *nibbles_in, const uint8_t *scales_e8m0,
+                              size_t n_blocks,
+                              const uint64_t *alive_bitmap, uint16_t n_alive,
+                              int8_t *scales_km_out,
+                              uint16_t *col_rank_out,
+                              uint8_t *raw_out, size_t raw_cap_bytes,
+                              size_t *raw_bytes_out);
+
+/* Bit-exact CPU decoder for v3 raw K-major MXFP4 w2 -> nibbles [768, n_cols]
+ * (original column order, dead columns filled with 0) & scales [768, n_blocks]. */
+int nc16_decode_mxfp4_w2_raw_km(size_t n_blocks,
+                                const uint64_t *alive_bitmap,
+                                const int8_t *scales_km,
+                                const uint16_t *col_rank,
+                                const uint8_t *raw, size_t raw_bytes,
+                                uint8_t *nibbles_out, uint8_t *scales_out);
+
 /* Choose optimal base_e8m0 in 0..254 maximizing count[b] + count[b+1] for 1-bit E8M0 prefix code. */
 uint8_t nc16_best_base_e8m0(const uint8_t *scales, size_t n);
 

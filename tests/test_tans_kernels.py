@@ -142,6 +142,7 @@ def test_compile_all_kernels_gfx1151() -> None:
             "nc16_tans_mxfp4_w2_slot",
             "nc16_tans_mxfp4_w2_combine",
             "nc16_tans_mxfp4_w2_zskip",
+            "nc16_tans_mxfp4_w2_raw_zskip",
         ),
         "nc16_abliterate.loom": ("nc16_abliterate",),
         "nc16_lm_head_cs.loom": (
@@ -185,8 +186,12 @@ def test_compile_all_kernels_gfx1151() -> None:
                     assert vgpr <= 192, f"{fn}: VGPR {vgpr} > 192"
                     if "tans_bf16" in fn and "combine" not in fn:
                         assert lds == 4096, f"{fn}: expected 4096B LDS LUT, got {lds}"
-                    elif "tans_mxfp4" in fn and "combine" not in fn:
+                    elif "tans_mxfp4" in fn and "combine" not in fn and "raw" not in fn:
                         assert lds == 4096, f"{fn}: expected 4096B LDS LUT (kval embedded), got {lds}"
+                    elif "tans_mxfp4" in fn and "raw" in fn:
+                        # v3 raw K-major w2 kernel: no tANS LUT, kval comes from a
+                        # 16-entry buffer, so it needs no LDS at all.
+                        assert lds == 0, f"{fn}: expected 0B LDS (raw w2), got {lds}"
                     found.add(fn)
             assert set(exports).issubset(found), f"{fname}: missing exports {set(exports) - found}"
     print("[PASS] test_compile_all_kernels_gfx1151")
@@ -585,6 +590,116 @@ def test_tans_mxfp4_w2_zskip_exact() -> None:
     print(f"[PASS] test_tans_mxfp4_w2_zskip_exact (84% zero sparsity, max_err={err:.3e})")
 
 
+def test_tans_mxfp4_w2_raw_zskip_exact() -> None:
+    """Verify raw K-major column-contiguous MXFP4 w2 zero-skip (v3 W2_RAW_KM).
+
+    Original-column space with real dead-column structure: h is [T, S, 4096]
+    in original order (dead columns exactly 0.0), the u16 alive-rank table maps
+    each original column to its 384 B raw nibble run, and the result must match
+    the dense fp32 w2 reference (kernel scale convention: doubled kvalues x
+    ggml-half E8M0 == true MXFP4 value).
+    """
+    rng = np.random.default_rng(778)
+    n_experts = 10
+    n_slots = 10
+    n_tokens = 1
+    k_split = 32
+    n_alives = [256, 320, 192, 288, 256, 384, 224, 320, 256, 352]
+
+    def e8m0_half_vec(sc: np.ndarray) -> np.ndarray:
+        sc = sc.astype(np.uint32)
+        bits = np.where(sc < 2, np.uint32(0x00200000) << sc, (sc - 1) << 23)
+        return bits.view(np.float32)
+
+    exp_desc = np.zeros((n_experts, 8), dtype=np.int32)
+    scales_list, rank_list, raw_list, w2_refs, alive_list = [], [], [], [], []
+    rank_base = raw_base = scales_base = 0
+
+    for e in range(n_experts):
+        na = n_alives[e]
+        alive_idx = np.sort(rng.choice(4096, size=na, replace=False))
+        alive_mask = np.zeros(4096, dtype=bool)
+        alive_mask[alive_idx] = True
+        bm = np.packbits(alive_mask.astype(np.uint8), bitorder="little").view(np.uint64)
+        nibs_c = rng.integers(0, 16, size=(768, na), dtype=np.uint8)
+        nibs_c[nibs_c == 8] = 0  # -0.0 canonicalized away at pack time
+        sc2 = rng.choice([120, 121, 118, 125], size=(768, 128), p=[0.5, 0.4, 0.05, 0.05]).astype(np.uint8)
+        sc_km, col_rank, raw = ref.pack_mxfp4_w2_raw_km(nibs_c, sc2, alive_bitmap=bm)
+        # dense fp32 ref in original column order
+        w2_full = np.zeros((768, 4096), dtype=np.float32)
+        d = e8m0_half_vec(sc2[:, alive_idx // 32])  # [768, na]
+        w2_full[:, alive_idx] = ref.KVALUES_MXFP4[nibs_c] * d
+        exp_desc[e] = [4096, 0, 0, 0, rank_base, raw_base, scales_base, 0]
+        scales_list.append(sc_km)
+        rank_list.append(col_rank)
+        raw_list.append(raw)
+        w2_refs.append(w2_full)
+        alive_list.append(alive_idx)
+        rank_base += 4096
+        raw_base += len(raw)
+        scales_base += 128
+
+    w2_scales = np.concatenate(scales_list, axis=0)
+    w2_rank = np.concatenate(rank_list, axis=0)
+    w2_raw = np.concatenate(raw_list, axis=0)
+
+    # 84% exact zeros among alive columns (ReLU^2 distribution), original order
+    h_in = np.zeros((n_tokens, n_slots, 4096), dtype=np.float32)
+    top_ids = np.arange(n_slots, dtype=np.int32).reshape(1, n_slots)
+    top_w = rng.uniform(0.05, 0.2, size=(n_tokens, n_slots)).astype(np.float32)
+    top_w /= top_w.sum(axis=-1, keepdims=True)
+    for s in range(n_slots):
+        na = n_alives[s]
+        mask = rng.random(na) >= 0.84
+        vals = rng.uniform(0.1, 4.0, size=na).astype(np.float32)
+        h_in[0, s, alive_list[s]] = np.where(mask, vals, 0.0)
+
+    slot_out_init = np.zeros((n_tokens, n_slots * k_split, 768), dtype=np.float32)
+    slot_out = _run_loom(
+        KERNELS_DIR / "nc16_tans_mxfp4.loom",
+        root="nc16_tans_mxfp4_w2_raw_zskip",
+        wg_count=(k_split, n_slots, n_tokens),
+        input_values=[
+            f"i32={n_experts}",
+            f"i32={scales_base}",
+            f"i32={rank_base}",
+            f"i32={len(w2_raw)}",
+        ],
+        input_buffers=[
+            (f"{h_in.size}xf32", h_in),
+            (f"{top_ids.size}xi32", top_ids),
+            (f"{top_w.size}xf32", top_w),
+            (f"{exp_desc.size}xi32", exp_desc),
+            ("16xi32", ref.KVALUES_MXFP4_I32),
+            (f"{w2_scales.size}xi8", w2_scales),
+            (f"{w2_rank.size}xi16", w2_rank),
+            (f"{w2_raw.size}xi8", w2_raw),
+            (f"{slot_out_init.size}xf32", slot_out_init),
+        ],
+        output_binding=8,
+        output_count=slot_out_init.size,
+    ).reshape(n_tokens, n_slots * k_split, 768)
+
+    lat_out_init = np.zeros((n_tokens, 768), dtype=np.float32)
+    got = _run_loom(
+        KERNELS_DIR / "nc16_tans_mxfp4.loom",
+        root="nc16_tans_mxfp4_w2_combine",
+        wg_count=(3, n_tokens, 1),
+        input_values=[f"i32={n_slots * k_split}"],
+        input_buffers=[(f"{slot_out.size}xf32", slot_out), (f"{lat_out_init.size}xf32", lat_out_init)],
+        output_binding=1,
+        output_count=lat_out_init.size,
+    ).reshape(n_tokens, 768)
+
+    expected = np.zeros((n_tokens, 768), dtype=np.float32)
+    for s in range(n_slots):
+        expected[0] += top_w[0, s] * (w2_refs[s] @ h_in[0, s])
+
+    err = float(np.max(np.abs(got - expected)))
+    assert err <= 1e-3, f"MXFP4 raw w2_zskip max_err={err} > 1e-3"
+    print(f"[PASS] test_tans_mxfp4_w2_raw_zskip_exact (84% zero sparsity, max_err={err:.3e})")
+
+
 def test_tans_bf16_w2_zskip_exact() -> None:
     """Verify K-major exact ReLU^2 zero-skip BF16 w2 at 80% zero sparsity matches dense w2."""
     rng = np.random.default_rng(888)
@@ -861,6 +976,7 @@ def main() -> int:
         test_tans_mxfp4_moe_10expert_variable_nalive,
         test_abliterate_gated_and_norm_preserving,
         test_tans_mxfp4_w2_zskip_exact,
+        test_tans_mxfp4_w2_raw_zskip_exact,
         test_tans_bf16_w2_zskip_exact,
         test_lm_head_cs_real_weights_exact_topk,
     ]
