@@ -415,6 +415,48 @@ int UringWeightProvider::ReadBatchBlocking(
   return first_err;
 }
 
+int UringWeightProvider::ReadBatchCoalescedBlocking(
+    const std::vector<SlabReadRequest>& requests, uint64_t max_extent_bytes,
+    uint32_t* out_coalesced_ops,
+    std::vector<SlabReadCompletion>* out_completions) {
+  if (!IsOpen()) return -EBADF;
+  if (requests.empty()) {
+    if (out_coalesced_ops) *out_coalesced_ops = 0;
+    return 0;
+  }
+  const uint64_t max_ext =
+      (max_extent_bytes == 0) ? (8ULL * 1024ULL * 1024ULL) : max_extent_bytes;
+
+  // Sort indices by strictly ascending file_offset for sequential NVMe access.
+  std::vector<size_t> order(requests.size());
+  for (size_t i = 0; i < requests.size(); ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return requests[a].file_offset < requests[b].file_offset;
+  });
+
+  std::vector<SlabReadRequest> merged;
+  merged.reserve(requests.size());
+  for (size_t idx : order) {
+    const SlabReadRequest& r = requests[idx];
+    if (!merged.empty()) {
+      SlabReadRequest& prev = merged.back();
+      const bool file_contig = (prev.file_offset + prev.length == r.file_offset);
+      const bool dst_contig =
+          (static_cast<uint8_t*>(prev.dst) + prev.length ==
+           static_cast<uint8_t*>(r.dst));
+      if (file_contig && dst_contig && prev.buf_index == r.buf_index &&
+          prev.is_prefetch == r.is_prefetch &&
+          prev.length + r.length <= max_ext) {
+        prev.length += r.length;
+        continue;
+      }
+    }
+    merged.push_back(r);
+  }
+  if (out_coalesced_ops) *out_coalesced_ops = static_cast<uint32_t>(merged.size());
+  return ReadBatchBlocking(merged, out_completions);
+}
+
 int UringWeightProvider::Gather(
     const std::string& scope, void* target_buffer, uint64_t target_buffer_bytes,
     const std::vector<std::pair<std::string, ParameterSpan>>& items) {

@@ -17,11 +17,13 @@ $(BUILD_DIR):
 $(SO_TARGET): runtime/suffix_trie.h runtime/suffix_trie.cc runtime/radix_prefix.h runtime/radix_prefix.cc | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -fPIC -shared -Iruntime \
 		runtime/suffix_trie.cc runtime/radix_prefix.cc \
+		-luring -llz4 -lzstd -lpthread \
 		-o $(SO_TARGET)
 
 $(TEST_TARGET): runtime/suffix_trie.h runtime/suffix_trie.cc runtime/radix_prefix.h runtime/radix_prefix.cc tests/test_suffix_radix.cc | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Iruntime \
 		runtime/suffix_trie.cc runtime/radix_prefix.cc tests/test_suffix_radix.cc \
+		-luring -llz4 -lzstd -lpthread \
 		-o $(TEST_TARGET)
 
 test: $(TEST_TARGET)

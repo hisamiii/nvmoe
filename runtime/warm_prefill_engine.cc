@@ -114,12 +114,27 @@ void CopyWarmStatsToC(const WarmPrefillStats& s, nc16_warm_prefill_stats_c_t* ou
 // 1. ExactRadixStateCache (#878 + #882 F08 fix)
 // ============================================================================
 
+namespace {
+RadixPrefixConfig MakeRadixCfgFromExact(const ExactRadixConfig& c) {
+  RadixPrefixConfig rc;
+  rc.chunk_tokens = (c.chunk_tokens == 0) ? 128U : c.chunk_tokens;
+  rc.max_ram_bytes =
+      (c.max_ram_bytes == 0) ? kDefaultRadixMaxRamBytes : c.max_ram_bytes;
+  rc.max_slots = c.max_slots;
+  rc.verify_crc_on_restore = c.verify_crc_on_restore;
+  rc.compression_mode = c.compression_mode;
+  rc.eviction_policy = c.eviction_policy;
+  rc.spill_path = c.radix_spill_path;
+  rc.max_spill_bytes = c.max_spill_bytes;
+  rc.spill_use_o_direct = c.spill_use_o_direct;
+  rc.promote_on_spill_restore = c.promote_on_spill_restore;
+  return rc;
+}
+}  // namespace
+
 ExactRadixStateCache::ExactRadixStateCache(const ExactRadixConfig& config)
     : cfg_(config),
-      cache_(RadixPrefixConfig{config.chunk_tokens == 0 ? 128U : config.chunk_tokens,
-                               config.max_ram_bytes == 0 ? kDefaultRadixMaxRamBytes
-                                                         : config.max_ram_bytes,
-                               config.max_slots, config.verify_crc_on_restore}),
+      cache_(MakeRadixCfgFromExact(config)),
       kv_ring_(std::make_unique<io_uring>()) {
   if (cfg_.chunk_tokens == 0) cfg_.chunk_tokens = 128;
   if (!cfg_.dsa_kv_backing_path.empty()) {
@@ -129,9 +144,54 @@ ExactRadixStateCache::ExactRadixStateCache(const ExactRadixConfig& config)
 
 ExactRadixStateCache::~ExactRadixStateCache() { CloseKvBacking(); }
 
-void ExactRadixStateCache::Clear() {
-  cache_.Clear();
-  node_meta_.clear();
+void ExactRadixStateCache::Clear() { cache_.Clear(); }
+
+int ExactRadixStateCache::OpenSpillBacking(const std::string& path,
+                                           uint64_t max_spill_bytes,
+                                           bool use_o_direct) {
+  cfg_.radix_spill_path = path;
+  cfg_.max_spill_bytes = max_spill_bytes;
+  cfg_.spill_use_o_direct = use_o_direct;
+  return cache_.OpenSpillBacking(path, max_spill_bytes, use_o_direct);
+}
+
+void ExactRadixStateCache::CloseSpillBacking() { cache_.CloseSpillBacking(); }
+
+int ExactRadixStateCache::CowWriteDsaKvPage(DsaPageHandle* handle_in_out,
+                                            uint32_t new_valid_tokens,
+                                            const uint8_t* new_page_data,
+                                            uint32_t page_bytes) {
+  if (!HasKvBacking() || !handle_in_out || !new_page_data) return -EINVAL;
+  const uint32_t expected_pb = DsaPageBytes();
+  if (page_bytes != expected_pb || !IsAligned4K(page_bytes)) return -EINVAL;
+
+  const uint32_t rc_cnt = cache_.GetKvPageRefCount(handle_in_out->layer_id,
+                                                   handle_in_out->ssd_offset);
+  uint64_t target_off = handle_in_out->ssd_offset;
+  bool did_cow = false;
+  if (rc_cnt > 1U) {
+    target_off = kv_next_offset_;
+    int crc = cache_.CowMutateKvHandle(handle_in_out, target_off);
+    if (crc < 0) return crc;
+    kv_next_offset_ += page_bytes;
+    did_cow = true;
+  }
+
+  if (cfg_.dsa_use_o_direct && !IsPtrAligned4K(new_page_data)) {
+    void* tmp = nullptr;
+    if (posix_memalign(&tmp, kNc16Alignment, page_bytes) != 0 || !tmp) {
+      return -ENOMEM;
+    }
+    std::memcpy(tmp, new_page_data, page_bytes);
+    int wrc = KvWriteAligned(target_off, tmp, page_bytes);
+    free(tmp);
+    if (wrc < 0) return wrc;
+  } else {
+    int wrc = KvWriteAligned(target_off, new_page_data, page_bytes);
+    if (wrc < 0) return wrc;
+  }
+  handle_in_out->valid_tokens = new_valid_tokens;
+  return did_cow ? 1 : 0;
 }
 
 int ExactRadixStateCache::OpenKvBacking(const std::string& path,
@@ -330,7 +390,7 @@ int ExactRadixStateCache::SaveCheckpoint(
     const DsaPageHandle* dsa_handles, uint32_t dsa_handle_count,
     const uint8_t* dsa_hot_tail_kv, uint64_t dsa_hot_tail_bytes,
     const uint8_t* indexer_tail, uint64_t indexer_tail_bytes,
-    uint64_t* out_node_id) {
+    uint64_t* out_node_id, double prefill_ms_saved) {
   if (!token_ids || token_count == 0) return -EINVAL;
   if (gdp_bytes > 0 && !gdp_state) return -EINVAL;
   if (dsa_handle_count > 0 && !dsa_handles) return -EINVAL;
@@ -342,40 +402,13 @@ int ExactRadixStateCache::SaveCheckpoint(
     return -EINVAL;
   }
 
-  // Store raw FP32 GDP state + DSA page handles directly in RadixPrefixCache
-  // (zero extra 30 MiB envelope copy; hardware SSE4.2 CRC32C protects both!).
-  // Sidecar metadata stores precision tag + compact hot tail KV + indexer tail
-  // with its own hardware CRC32C.
-  uint64_t nid = 0;
-  int rc = cache_.InsertCheckpoint(token_ids, token_count, gdp_state, gdp_bytes,
-                                   dsa_handles, dsa_handle_count, &nid);
-  if (rc == 0) {
-    NodeEnvelopeMeta meta{};
-    meta.gdp_precision = gdp_precision;
-    meta.matched_tokens = token_count;
-    meta.gdp_bytes = gdp_bytes;
-    meta.dsa_handle_count = dsa_handle_count;
-    if (dsa_hot_tail_bytes > 0) {
-      meta.dsa_hot_tail_kv.assign(dsa_hot_tail_kv,
-                                  dsa_hot_tail_kv + dsa_hot_tail_bytes);
-    }
-    if (indexer_tail_bytes > 0) {
-      meta.indexer_tail.assign(indexer_tail, indexer_tail + indexer_tail_bytes);
-    }
-    uint32_t tcrc = 0;
-    if (!meta.dsa_hot_tail_kv.empty()) {
-      tcrc = ComputeRadixCrc32(meta.dsa_hot_tail_kv.data(),
-                               meta.dsa_hot_tail_kv.size(), tcrc);
-    }
-    if (!meta.indexer_tail.empty()) {
-      tcrc = ComputeRadixCrc32(meta.indexer_tail.data(),
-                               meta.indexer_tail.size(), tcrc);
-    }
-    meta.tail_crc32c = tcrc;
-    node_meta_[nid] = std::move(meta);
-    if (out_node_id) *out_node_id = nid;
-  }
-  return rc;
+  // Store everything atomically inside RadixPrefixCache (zero sidecar map leak,
+  // strict RAM budget accounting, lossless compression, & transparent SSD spill!).
+  return cache_.InsertCheckpointEx(
+      token_ids, token_count, gdp_state, gdp_bytes,
+      static_cast<uint32_t>(gdp_precision), dsa_handles, dsa_handle_count,
+      dsa_hot_tail_kv, dsa_hot_tail_bytes, indexer_tail, indexer_tail_bytes,
+      prefill_ms_saved, out_node_id);
 }
 
 ExactRadixMatch ExactRadixStateCache::MatchPrefix(const int32_t* prompt_ids,
@@ -395,14 +428,13 @@ ExactRadixMatch ExactRadixStateCache::MatchPrefix(const int32_t* prompt_ids,
   out.delta_tokens =
       (count >= r.matched_tokens) ? (count - r.matched_tokens) : 0U;
   out.content_hash = r.content_hash;
+  out.gdp_precision = static_cast<GdpStatePrecision>(r.gdp_precision);
   out.gdp_bytes = r.gdp_bytes;
+  out.stored_gdp_bytes = r.stored_gdp_bytes;
   out.dsa_handle_count = r.dsa_handle_count;
-  auto it = node_meta_.find(r.node_id);
-  if (it != node_meta_.end()) {
-    out.gdp_precision = it->second.gdp_precision;
-    out.dsa_hot_tail_bytes = it->second.dsa_hot_tail_kv.size();
-    out.indexer_tail_bytes = it->second.indexer_tail.size();
-  }
+  out.dsa_hot_tail_bytes = r.dsa_hot_tail_bytes;
+  out.indexer_tail_bytes = r.indexer_tail_bytes;
+  out.on_ssd_spill = r.on_ssd_spill;
   return out;
 }
 
@@ -414,70 +446,38 @@ int ExactRadixStateCache::RestoreInto(
     GdpStatePrecision* out_precision, uint64_t* out_gdp_bytes,
     uint32_t* out_dsa_count, uint64_t* out_hot_tail_bytes,
     uint64_t* out_idx_tail_bytes, double* out_restore_sec) {
-  const auto t0 = Clock::now();
-
-  auto it = node_meta_.find(node_id);
-  if (it == node_meta_.end()) return -ENOENT;
-  const NodeEnvelopeMeta& meta = it->second;
-
-  if (cfg_.verify_crc_on_restore) {
-    uint32_t tcrc = 0;
-    if (!meta.dsa_hot_tail_kv.empty()) {
-      tcrc = ComputeRadixCrc32(meta.dsa_hot_tail_kv.data(),
-                               meta.dsa_hot_tail_kv.size(), tcrc);
-    }
-    if (!meta.indexer_tail.empty()) {
-      tcrc = ComputeRadixCrc32(meta.indexer_tail.data(),
-                               meta.indexer_tail.size(), tcrc);
-    }
-    if (tcrc != meta.tail_crc32c) return -EIO;
+  uint32_t prec_u32 = static_cast<uint32_t>(GdpStatePrecision::kFp32Exact);
+  int rc = cache_.RestoreCheckpointEx(
+      node_id, out_gdp_state, gdp_cap, out_dsa_handles, max_dsa_handles,
+      out_dsa_hot_tail, hot_tail_cap, out_indexer_tail, idx_tail_cap, &prec_u32,
+      out_gdp_bytes, out_dsa_count, out_hot_tail_bytes, out_idx_tail_bytes,
+      out_restore_sec, nullptr);
+  if (rc == 0 && out_precision) {
+    *out_precision = static_cast<GdpStatePrecision>(prec_u32);
   }
-
-  uint64_t got_gdp = 0;
-  uint32_t got_dsa = 0;
-  int rc = cache_.RestoreCheckpoint(node_id, out_gdp_state, gdp_cap,
-                                    out_dsa_handles, max_dsa_handles,
-                                    &got_gdp, &got_dsa);
-  if (rc != 0) return rc;
-
-  if (meta.dsa_hot_tail_kv.size() > hot_tail_cap ||
-      meta.indexer_tail.size() > idx_tail_cap) {
-    return -ENOBUFS;
-  }
-  if (!meta.dsa_hot_tail_kv.empty() && out_dsa_hot_tail) {
-    std::memcpy(out_dsa_hot_tail, meta.dsa_hot_tail_kv.data(),
-                meta.dsa_hot_tail_kv.size());
-  }
-  if (!meta.indexer_tail.empty() && out_indexer_tail) {
-    std::memcpy(out_indexer_tail, meta.indexer_tail.data(),
-                meta.indexer_tail.size());
-  }
-
-  if (out_precision) *out_precision = meta.gdp_precision;
-  if (out_gdp_bytes) *out_gdp_bytes = got_gdp;
-  if (out_dsa_count) *out_dsa_count = got_dsa;
-  if (out_hot_tail_bytes) *out_hot_tail_bytes = meta.dsa_hot_tail_kv.size();
-  if (out_idx_tail_bytes) *out_idx_tail_bytes = meta.indexer_tail.size();
-
-  const auto t1 = Clock::now();
-  if (out_restore_sec) {
-    *out_restore_sec = std::chrono::duration<double>(t1 - t0).count();
-  }
-  return 0;
+  return rc;
 }
 
 int ExactRadixStateCache::RestoreCheckpoint(uint64_t node_id,
                                             ExactRadixPayload* out_payload) {
   if (!out_payload) return -EINVAL;
-  auto it = node_meta_.find(node_id);
-  if (it == node_meta_.end()) return -ENOENT;
-  const NodeEnvelopeMeta& meta = it->second;
+  // Query exact payload sizes first (works identically for hot RAM & SSD spill!).
+  uint32_t prec_u32 = 1;
+  uint64_t gdp_b = 0;
+  uint32_t dsa_n = 0;
+  uint64_t hot_b = 0;
+  uint64_t idx_b = 0;
+  int probe = cache_.RestoreCheckpointEx(node_id, nullptr, 0, nullptr, 0,
+                                         nullptr, 0, nullptr, 0, &prec_u32,
+                                         &gdp_b, &dsa_n, &hot_b, &idx_b,
+                                         nullptr, nullptr);
+  if (probe != 0 && probe != -ENOBUFS) return probe;
 
-  out_payload->matched_tokens = meta.matched_tokens;
-  out_payload->gdp_state.resize(static_cast<size_t>(meta.gdp_bytes));
-  out_payload->dsa_handles.resize(meta.dsa_handle_count);
-  out_payload->dsa_hot_tail_kv.resize(meta.dsa_hot_tail_kv.size());
-  out_payload->indexer_tail.resize(meta.indexer_tail.size());
+  out_payload->gdp_precision = static_cast<GdpStatePrecision>(prec_u32);
+  out_payload->gdp_state.resize(static_cast<size_t>(gdp_b));
+  out_payload->dsa_handles.resize(dsa_n);
+  out_payload->dsa_hot_tail_kv.resize(static_cast<size_t>(hot_b));
+  out_payload->indexer_tail.resize(static_cast<size_t>(idx_b));
 
   return RestoreInto(
       node_id,
@@ -503,6 +503,7 @@ int ExactRadixStateCache::MatchAndRestore(const int32_t* prompt_ids,
     return -ENOENT;
   }
   ExactRadixPayload payload;
+  payload.matched_tokens = m.matched_tokens;
   int rc = RestoreCheckpoint(m.node_id, &payload);
   if (rc != 0) return rc;
 
@@ -812,8 +813,341 @@ std::vector<uint32_t> DualHorizonExpertPinner::SelectLookaheadColdExperts(
   return selected;
 }
 
+void DualHorizonExpertPinner::ComputeLayerPhat(
+    uint32_t layer_id, std::vector<double>* out_phat) const {
+  if (!out_phat) return;
+  out_phat->assign(cfg_.n_experts, 0.0);
+  if (layer_id >= cfg_.n_layers || cur_tok_ <= 0) return;
+
+  const double td = static_cast<double>(cur_tok_ - 1);
+  const double total_norm =
+      cfg_.w_fast * weight_norm_f_ + cfg_.w_mid * weight_norm_m_ +
+      cfg_.w_slow * weight_norm_s_;
+  const double inv_norm = (total_norm > 1e-12) ? (1.0 / total_norm) : 0.0;
+  const uint32_t base = layer_id * cfg_.n_experts;
+
+  for (uint32_t e = 0; e < cfg_.n_experts; ++e) {
+    const uint32_t idx = base + e;
+    double ema = 0.0;
+    if (cfg_.w_fast > 0.0) {
+      const double lf = log_sf_[idx] - td * inv_hf_;
+      if (lf > -60.0) ema += cfg_.w_fast * std::exp2(lf);
+    }
+    if (cfg_.w_mid > 0.0) {
+      const double lm_v = log_sm_[idx] - td * inv_hm_;
+      if (lm_v > -60.0) ema += cfg_.w_mid * std::exp2(lm_v);
+    }
+    if (cfg_.w_slow > 0.0) {
+      const double ls = log_ss_[idx] - td * inv_hs_;
+      if (ls > -60.0) ema += cfg_.w_slow * std::exp2(ls);
+    }
+    double p = ema * inv_norm;
+    const double p_rls = static_cast<double>(rls_pred_[idx]);
+    if (p_rls > 0.0 && cfg_.rls_alpha > 0.0) {
+      p = std::max(p, std::clamp(p_rls, 0.0, 1.0));
+    }
+    (*out_phat)[e] = std::clamp(p, 0.0, 1.0);
+  }
+}
+
 // ============================================================================
-// 3. WarmPrefillEngine (Zero-Bubble Cross-Layer io_uring QD=16 Orchestrator)
+// 2B. HybridPrefillPredictor (H-OPT M00..M05 + Cross-Layer CoAct + Dual-EMA+RLS)
+// ============================================================================
+
+namespace {
+inline uint64_t MixHoptKey(uint64_t x) {
+  x += 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31);
+}
+
+inline uint32_t FloorPow2(uint64_t v) {
+  if (v < 256ULL) return 256U;
+  uint32_t p = 1U;
+  while ((static_cast<uint64_t>(p) << 1) <= v && p < (1U << 24)) p <<= 1;
+  return p;
+}
+}  // namespace
+
+HybridPrefillPredictor::HybridPrefillPredictor(const HybridPredictorConfig& cfg,
+                                               const DualHorizonConfig& ema_cfg)
+    : cfg_(cfg), pinner_(ema_cfg) {
+  if (cfg_.n_layers == 0) cfg_.n_layers = kNc16DefaultMoeLayers;
+  if (cfg_.n_experts == 0) cfg_.n_experts = kNc16DefaultExpertsPerLayer;
+  const uint32_t slots =
+      FloorPow2(std::max<uint64_t>(65536ULL, cfg_.hopt_max_bytes) /
+                sizeof(HoptEntry));
+  hopt_table_.assign(slots, HoptEntry{});
+  hopt_mask_ = slots - 1U;
+  if (cfg_.n_layers > 1U) {
+    coact_table_.assign(static_cast<size_t>(cfg_.n_layers - 1U) *
+                            cfg_.n_experts * kCoactTopK,
+                        CoactPair{});
+  }
+  coact_exp_obs_.assign(static_cast<size_t>(cfg_.n_layers) * cfg_.n_experts, 0U);
+}
+
+void HybridPrefillPredictor::Reset() {
+  pinner_.Reset();
+  std::fill(hopt_table_.begin(), hopt_table_.end(), HoptEntry{});
+  std::fill(coact_table_.begin(), coact_table_.end(), CoactPair{});
+  std::fill(coact_exp_obs_.begin(), coact_exp_obs_.end(), 0U);
+}
+
+uint64_t HybridPrefillPredictor::MemoryBytes() const {
+  return hopt_table_.capacity() * sizeof(HoptEntry) +
+         coact_table_.capacity() * sizeof(CoactPair) +
+         coact_exp_obs_.capacity() * sizeof(uint32_t);
+}
+
+void HybridPrefillPredictor::ObservePrompt(const int32_t* token_ids,
+                                           const int32_t* topk_ids_all_layers,
+                                           uint32_t n_tokens, uint32_t topk) {
+  if (!topk_ids_all_layers || n_tokens == 0 || topk == 0) return;
+  pinner_.ObserveBatch(topk_ids_all_layers, n_tokens, topk);
+
+  const uint32_t L = cfg_.n_layers;
+  const uint32_t E = cfg_.n_experts;
+  const size_t layer_stride = static_cast<size_t>(n_tokens) * topk;
+
+  // 1. Update H-OPT (tok_id -> M00..M05)
+  if (token_ids && !hopt_table_.empty()) {
+    const uint32_t h_layers = std::min(L, cfg_.hopt_layers);
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+      const uint32_t tid = static_cast<uint32_t>(token_ids[t]);
+      for (uint32_t l = 0; l < h_layers; ++l) {
+        const uint64_t key = (static_cast<uint64_t>(l + 1U) << 32) | tid;
+        uint32_t idx = static_cast<uint32_t>(MixHoptKey(key)) & hopt_mask_;
+        HoptEntry* slot = nullptr;
+        for (uint32_t p = 0; p < 4U; ++p) {
+          if (hopt_table_[idx].key == key || hopt_table_[idx].key == 0ULL) {
+            slot = &hopt_table_[idx];
+            slot->key = key;
+            break;
+          }
+          idx = (idx + 1U) & hopt_mask_;
+        }
+        if (!slot) {
+          slot = &hopt_table_[static_cast<uint32_t>(MixHoptKey(key)) & hopt_mask_];
+          *slot = HoptEntry{};
+          slot->key = key;
+        }
+        slot->tok_obs++;
+        const int32_t* row = topk_ids_all_layers +
+                             static_cast<size_t>(l) * layer_stride +
+                             static_cast<size_t>(t) * topk;
+        for (uint32_t k = 0; k < topk; ++k) {
+          const int32_t e = row[k];
+          if (e < 0 || static_cast<uint32_t>(e) >= E) continue;
+          const int16_t e16 = static_cast<int16_t>(e);
+          int empty_i = -1;
+          uint32_t min_i = 0;
+          uint16_t min_c = slot->cnts[0];
+          bool found = false;
+          for (uint32_t i = 0; i < kHoptTracked; ++i) {
+            if (slot->exps[i] == e16) {
+              if (slot->cnts[i] < 65000U) slot->cnts[i]++;
+              found = true;
+              break;
+            }
+            if (slot->exps[i] < 0 && empty_i < 0) empty_i = static_cast<int>(i);
+            if (slot->cnts[i] < min_c) {
+              min_c = slot->cnts[i];
+              min_i = i;
+            }
+          }
+          if (!found) {
+            if (empty_i >= 0) {
+              slot->exps[empty_i] = e16;
+              slot->cnts[empty_i] = 1U;
+            } else if (min_c <= 1U) {
+              slot->exps[min_i] = e16;
+              slot->cnts[min_i] = 1U;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Update sparse Cross-Layer Co-Activation table (L -> L+1)
+  for (uint32_t l = 0; l < L; ++l) {
+    const int32_t* cur_l = topk_ids_all_layers + static_cast<size_t>(l) * layer_stride;
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+      const int32_t* row = cur_l + static_cast<size_t>(t) * topk;
+      for (uint32_t k = 0; k < topk; ++k) {
+        const int32_t e = row[k];
+        if (e >= 0 && static_cast<uint32_t>(e) < E) {
+          coact_exp_obs_[static_cast<size_t>(l) * E + static_cast<uint32_t>(e)]++;
+        }
+      }
+    }
+  }
+  for (uint32_t l = 0; l + 1U < L; ++l) {
+    const int32_t* cur_l = topk_ids_all_layers + static_cast<size_t>(l) * layer_stride;
+    const int32_t* nxt_l = topk_ids_all_layers + static_cast<size_t>(l + 1U) * layer_stride;
+    const size_t l_base = static_cast<size_t>(l) * E * kCoactTopK;
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+      const int32_t* ra = cur_l + static_cast<size_t>(t) * topk;
+      const int32_t* rb = nxt_l + static_cast<size_t>(t) * topk;
+      for (uint32_t ka = 0; ka < topk; ++ka) {
+        const int32_t ea = ra[ka];
+        if (ea < 0 || static_cast<uint32_t>(ea) >= E) continue;
+        CoactPair* bucket = coact_table_.data() + l_base +
+                            static_cast<size_t>(ea) * kCoactTopK;
+        for (uint32_t kb = 0; kb < topk; ++kb) {
+          const int32_t eb = rb[kb];
+          if (eb < 0 || static_cast<uint32_t>(eb) >= E) continue;
+          const int16_t eb16 = static_cast<int16_t>(eb);
+          int empty_i = -1;
+          uint32_t min_i = 0;
+          uint16_t min_c = bucket[0].count;
+          bool found = false;
+          for (uint32_t i = 0; i < kCoactTopK; ++i) {
+            if (bucket[i].dst_exp == eb16) {
+              if (bucket[i].count < 65000U) bucket[i].count++;
+              found = true;
+              break;
+            }
+            if (bucket[i].dst_exp < 0 && empty_i < 0) empty_i = static_cast<int>(i);
+            if (bucket[i].count < min_c) {
+              min_c = bucket[i].count;
+              min_i = i;
+            }
+          }
+          if (!found) {
+            if (empty_i >= 0) {
+              bucket[empty_i].dst_exp = eb16;
+              bucket[empty_i].count = 1U;
+            } else if (min_c <= 1U) {
+              bucket[min_i].dst_exp = eb16;
+              bucket[min_i].count = 1U;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+std::vector<HybridLookaheadCandidate> HybridPrefillPredictor::PredictColdUnion(
+    uint32_t target_layer, uint32_t batch_tokens,
+    const int32_t* delta_token_ids, const uint32_t* prev_layer_counts,
+    const uint8_t* target_resident_mask, uint32_t max_candidates,
+    double conf_thresh_override) const {
+  std::vector<HybridLookaheadCandidate> out;
+  if (target_layer >= cfg_.n_layers || max_candidates == 0 ||
+      batch_tokens == 0) {
+    return out;
+  }
+
+  const uint32_t E = cfg_.n_experts;
+  const double thresh = (conf_thresh_override >= 0.0)
+                            ? conf_thresh_override
+                            : cfg_.lookahead_conf_thresh;
+
+  // Signal 1: Dual-EMA + RLS
+  std::vector<double> phat;
+  pinner_.ComputeLayerPhat(target_layer, &phat);
+  const double b_eff = static_cast<double>(batch_tokens) /
+                       std::max(1.0, pinner_.Config().lookahead_burst_dispersion);
+
+  std::vector<double> p_comb(E, 0.0);
+  std::vector<uint8_t> src_mask(E, 0U);
+  for (uint32_t e = 0; e < E; ++e) {
+    if (target_resident_mask && target_resident_mask[e] != 0U) continue;
+    const double p_ema = 1.0 - std::exp(-b_eff * phat[e]);
+    p_comb[e] = p_ema;
+    if (p_ema >= 0.25) src_mask[e] |= 1U;
+  }
+
+  // Signal 2: H-OPT (tok_id -> M00..M05)
+  if (target_layer < cfg_.hopt_layers && delta_token_ids && !hopt_table_.empty()) {
+    std::vector<double> log_miss(E, 0.0);
+    for (uint32_t t = 0; t < batch_tokens; ++t) {
+      const uint64_t key = (static_cast<uint64_t>(target_layer + 1U) << 32) |
+                           static_cast<uint32_t>(delta_token_ids[t]);
+      uint32_t idx = static_cast<uint32_t>(MixHoptKey(key)) & hopt_mask_;
+      const HoptEntry* slot = nullptr;
+      for (uint32_t p = 0; p < 4U; ++p) {
+        if (hopt_table_[idx].key == key) {
+          slot = &hopt_table_[idx];
+          break;
+        }
+        if (hopt_table_[idx].key == 0ULL) break;
+        idx = (idx + 1U) & hopt_mask_;
+      }
+      if (!slot || slot->tok_obs == 0U) continue;
+      const double denom = static_cast<double>(slot->tok_obs) + 1.0;
+      for (uint32_t i = 0; i < kHoptTracked; ++i) {
+        if (slot->exps[i] < 0 || slot->cnts[i] == 0U) continue;
+        const uint32_t e = static_cast<uint32_t>(slot->exps[i]);
+        if (e >= E || (target_resident_mask && target_resident_mask[e] != 0U)) {
+          continue;
+        }
+        const double p = std::min(0.999999, static_cast<double>(slot->cnts[i]) / denom);
+        log_miss[e] += std::log(1.0 - p);
+      }
+    }
+    for (uint32_t e = 0; e < E; ++e) {
+      if (log_miss[e] < -1e-9) {
+        const double p_h = 1.0 - std::exp(log_miss[e]);
+        p_comb[e] = 1.0 - (1.0 - p_comb[e]) * (1.0 - p_h);
+        if (p_h >= 0.35) src_mask[e] |= 2U;
+      }
+    }
+  }
+
+  // Signal 3: Cross-Layer Co-Activation (target_layer - 1 -> target_layer)
+  if (target_layer > 0U && prev_layer_counts && !coact_table_.empty()) {
+    const uint32_t prev_l = target_layer - 1U;
+    const size_t l_base = static_cast<size_t>(prev_l) * E * kCoactTopK;
+    const size_t obs_base = static_cast<size_t>(prev_l) * E;
+    std::vector<double> lam(E, 0.0);
+    for (uint32_t ea = 0; ea < E; ++ea) {
+      if (prev_layer_counts[ea] == 0U) continue;
+      const double denom = static_cast<double>(coact_exp_obs_[obs_base + ea]) + 4.0;
+      const double w = static_cast<double>(prev_layer_counts[ea]) / denom;
+      const CoactPair* bucket =
+          coact_table_.data() + l_base + static_cast<size_t>(ea) * kCoactTopK;
+      for (uint32_t i = 0; i < kCoactTopK; ++i) {
+        if (bucket[i].dst_exp < 0 || bucket[i].count == 0U) continue;
+        const uint32_t eb = static_cast<uint32_t>(bucket[i].dst_exp);
+        if (eb < E && !(target_resident_mask && target_resident_mask[eb] != 0U)) {
+          lam[eb] += w * static_cast<double>(bucket[i].count);
+        }
+      }
+    }
+    const double inv_disp = 1.0 / std::max(1.0, cfg_.coact_dispersion);
+    for (uint32_t eb = 0; eb < E; ++eb) {
+      if (lam[eb] > 1e-6) {
+        const double p_c = 1.0 - std::exp(-lam[eb] * inv_disp);
+        p_comb[eb] = 1.0 - (1.0 - p_comb[eb]) * (1.0 - cfg_.coact_weight * p_c);
+        if (p_c >= 0.35) src_mask[eb] |= 4U;
+      }
+    }
+  }
+
+  out.reserve(E);
+  for (uint32_t e = 0; e < E; ++e) {
+    if (target_resident_mask && target_resident_mask[e] != 0U) continue;
+    if (p_comb[e] >= thresh) {
+      out.push_back({e, p_comb[e], src_mask[e]});
+    }
+  }
+  std::sort(out.begin(), out.end(),
+            [](const HybridLookaheadCandidate& a,
+               const HybridLookaheadCandidate& b) {
+              if (a.prob != b.prob) return a.prob > b.prob;
+              return a.expert_id < b.expert_id;
+            });
+  if (out.size() > max_candidates) out.resize(max_candidates);
+  return out;
+}
+
+// ============================================================================
+// 3. WarmPrefillEngine (Coalesced Extent + Hybrid Lookahead io_uring Orchestrator)
 // ============================================================================
 
 WarmPrefillEngine::WarmPrefillEngine() : ring_(std::make_unique<io_uring>()) {}
@@ -1147,6 +1481,39 @@ int WarmPrefillEngine::QueueSlotRead(uint32_t slot, uint64_t file_offset,
   return 0;
 }
 
+int WarmPrefillEngine::QueueExtentRead(uint32_t lease_id, uint64_t arena_off,
+                                       uint64_t file_offset,
+                                       uint32_t read_bytes, uint32_t gen) {
+  if (!ring_initialized_ || fd_ < 0) return -EINVAL;
+  uint8_t* base = staging_.BasePtr();
+  if (!base || read_bytes == 0 || arena_off + read_bytes > staging_.TotalBytes()) {
+    return -EINVAL;
+  }
+  uint8_t* dst = base + arena_off;
+  if (cfg_.use_o_direct) {
+    if (!IsAligned4K(file_offset) || !IsAligned4K(read_bytes) ||
+        !IsPtrAligned4K(dst)) {
+      return -EINVAL;
+    }
+  }
+  io_uring_sqe* sqe = io_uring_get_sqe(ring_.get());
+  if (!sqe) {
+    int s = SubmitPending();
+    if (s < 0) return s;
+    sqe = io_uring_get_sqe(ring_.get());
+    if (!sqe) return -EAGAIN;
+  }
+  if (fixed_buffers_registered_) {
+    io_uring_prep_read_fixed(sqe, fd_, dst, read_bytes, file_offset, 0);
+  } else {
+    io_uring_prep_read(sqe, fd_, dst, read_bytes, file_offset);
+  }
+  io_uring_sqe_set_data64(sqe, PackSlotTag(gen, lease_id));
+  in_flight_++;
+  pending_sqes_++;
+  return 0;
+}
+
 int WarmPrefillEngine::SubmitPending() {
   if (pending_sqes_ == 0) return 0;
   int s = io_uring_submit(ring_.get());
@@ -1158,9 +1525,11 @@ int WarmPrefillEngine::SubmitPending() {
 int WarmPrefillEngine::SubmitAndWaitAndReap(uint32_t* out_slots,
                                             int32_t* out_res, uint32_t max_out,
                                             uint32_t* out_count,
-                                            WarmPrefillStats* stats) {
+                                            WarmPrefillStats* stats,
+                                            uint32_t min_wait) {
   *out_count = 0;
   if (in_flight_ == 0) return 0;
+  const uint32_t wn = std::clamp(min_wait, 1U, in_flight_);
 
   const auto tw0 = Clock::now();
   if (pending_sqes_ > 0) {
@@ -1168,13 +1537,14 @@ int WarmPrefillEngine::SubmitAndWaitAndReap(uint32_t* out_slots,
       stats->submit_and_wait_calls++;
       stats->wait_cqe_calls++;
     }
-    int rc = io_uring_submit_and_wait(ring_.get(), 1);
+    int rc = io_uring_submit_and_wait(ring_.get(), wn);
     pending_sqes_ = 0;
     if (rc < 0) return rc;
   } else {
     if (stats) stats->wait_cqe_calls++;
     io_uring_cqe* dummy = nullptr;
-    int rc = io_uring_wait_cqe(ring_.get(), &dummy);
+    int rc = (wn > 1U) ? io_uring_wait_cqe_nr(ring_.get(), &dummy, wn)
+                       : io_uring_wait_cqe(ring_.get(), &dummy);
     if (rc < 0) return rc;
   }
   const auto tw1 = Clock::now();
@@ -1302,60 +1672,182 @@ int WarmPrefillEngine::StreamPromptZeroBubble(
   const auto tp1 = Clock::now();
   stats.plan_sec = std::chrono::duration<double>(tp1 - tp0).count();
 
-  // Phase 2: Stream ALL cold experts across ALL layers through ONE continuous
-  // QD=16 O_DIRECT io_uring pipeline with single-syscall submit_and_wait!
-  const uint32_t n_slots = staging_.NumSlots();
-  const uint32_t max_in_flight = std::min(cfg_.queue_depth, n_slots);
-  std::deque<uint32_t> free_slots;
-  for (uint32_t s = 0; s < n_slots; ++s) free_slots.push_back(s);
+  // Phase 2: Coalesce LBA-sorted cold slabs into extents (gap <= max_gap_bytes,
+  // len <= max_extent_bytes) and stream through ONE continuous circular Linear
+  // Ring Byte Arena (<= 128 MiB) at QD=cfg_.queue_depth with batched wait_nr!
+  struct CoalescedExtent {
+    uint64_t file_offset;
+    uint32_t read_bytes;
+    uint32_t useful_bytes;
+    uint32_t first_item;
+    uint32_t item_count;
+  };
+  const uint64_t arena_bytes = staging_.TotalBytes();
+  const uint64_t min_slab_4k = nc16_align_up(
+      max_slab_bytes_ > 0 ? max_slab_bytes_ : 4096U, kNc16Alignment);
+  const uint64_t eff_max_ext =
+      cfg_.enable_extent_coalescing
+          ? std::clamp<uint64_t>(
+                cfg_.max_extent_bytes > 0 ? cfg_.max_extent_bytes
+                                          : (8ULL * 1024ULL * 1024ULL),
+                min_slab_4k,
+                std::max<uint64_t>(min_slab_4k, arena_bytes / 8ULL))
+          : min_slab_4k;
 
-  std::vector<FlatColdItem> slot_item(n_slots);
-  std::vector<uint32_t> reaped_slots(n_slots);
-  std::vector<int32_t> reaped_res(n_slots);
+  std::vector<CoalescedExtent> extents;
+  extents.reserve(schedule.size());
+  if (!schedule.empty()) {
+    CoalescedExtent cur{schedule[0].file_offset, schedule[0].slab_bytes,
+                        schedule[0].slab_bytes, 0U, 1U};
+    for (uint32_t i = 1; i < static_cast<uint32_t>(schedule.size()); ++i) {
+      const uint64_t cur_end = cur.file_offset + cur.read_bytes;
+      const uint64_t gap = (schedule[i].file_offset >= cur_end)
+                               ? (schedule[i].file_offset - cur_end)
+                               : UINT64_MAX;
+      const uint64_t new_len =
+          (schedule[i].file_offset + schedule[i].slab_bytes) - cur.file_offset;
+      if (cfg_.enable_extent_coalescing && gap <= cfg_.max_gap_bytes &&
+          new_len <= eff_max_ext) {
+        cur.read_bytes = static_cast<uint32_t>(new_len);
+        cur.useful_bytes += schedule[i].slab_bytes;
+        cur.item_count++;
+      } else {
+        extents.push_back(cur);
+        cur = {schedule[i].file_offset, schedule[i].slab_bytes,
+               schedule[i].slab_bytes, i, 1U};
+      }
+    }
+    extents.push_back(cur);
+  }
+  stats.coalesced_extents = extents.size();
 
-  size_t next_idx = 0;
-  const size_t total_cold = schedule.size();
+  // Zero-HOL-blocking coalescing free-extent arena inside staging_.BasePtr()!
+  // Any completed CQE immediately returns its [off, off+len) range to the
+  // free list so out-of-order NVMe completions NEVER stall queue depth!
+  constexpr uint32_t kMaxLeases = 128U;
+  struct ExtentLease {
+    uint64_t arena_off = 0;
+    uint64_t arena_len = 0;
+    uint32_t ext_idx = 0;
+  };
+  std::vector<ExtentLease> leases(kMaxLeases);
+  std::deque<uint32_t> free_leases;
+  for (uint32_t i = 0; i < kMaxLeases; ++i) free_leases.push_back(i);
+  std::vector<std::pair<uint64_t, uint64_t>> free_ranges;
+  free_ranges.emplace_back(0ULL, arena_bytes);
 
-  while (next_idx < total_cold || in_flight_ > 0) {
-    while (next_idx < total_cold && in_flight_ < max_in_flight &&
-           !free_slots.empty()) {
-      const uint32_t s = free_slots.front();
-      free_slots.pop_front();
-      const FlatColdItem& item = schedule[next_idx++];
-      slot_item[s] = item;
-      int rc = QueueSlotRead(s, item.file_offset, item.slab_bytes, next_gen_++);
+  auto try_alloc_arena = [&](uint64_t need_4k, uint32_t* out_lid,
+                             uint64_t* out_off) -> bool {
+    if (free_leases.empty() || need_4k > arena_bytes) return false;
+    for (size_t i = 0; i < free_ranges.size(); ++i) {
+      if (free_ranges[i].second >= need_4k) {
+        const uint64_t off = free_ranges[i].first;
+        if (free_ranges[i].second == need_4k) {
+          free_ranges.erase(free_ranges.begin() + static_cast<ptrdiff_t>(i));
+        } else {
+          free_ranges[i].first += need_4k;
+          free_ranges[i].second -= need_4k;
+        }
+        const uint32_t lid = free_leases.front();
+        free_leases.pop_front();
+        leases[lid].arena_off = off;
+        leases[lid].arena_len = need_4k;
+        *out_lid = lid;
+        *out_off = off;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto release_arena = [&](uint32_t lid) {
+    const uint64_t off = leases[lid].arena_off;
+    const uint64_t len = leases[lid].arena_len;
+    free_leases.push_back(lid);
+    auto it = std::lower_bound(
+        free_ranges.begin(), free_ranges.end(), off,
+        [](const std::pair<uint64_t, uint64_t>& a, uint64_t v) {
+          return a.first < v;
+        });
+    it = free_ranges.insert(it, {off, len});
+    if (it != free_ranges.begin()) {
+      auto prev = std::prev(it);
+      if (prev->first + prev->second == it->first) {
+        prev->second += it->second;
+        it = free_ranges.erase(it);
+        it = prev;
+      }
+    }
+    auto nxt = std::next(it);
+    if (nxt != free_ranges.end() && it->first + it->second == nxt->first) {
+      it->second += nxt->second;
+      free_ranges.erase(nxt);
+    }
+  };
+
+  const uint32_t max_in_flight = std::clamp(cfg_.queue_depth, 1U, 64U);
+  const uint32_t wait_nr = std::clamp(cfg_.cqe_wait_nr, 1U, 4U);
+  std::vector<uint32_t> reaped_lids(kMaxLeases);
+  std::vector<int32_t> reaped_res(kMaxLeases);
+
+  size_t next_ext = 0;
+  while (next_ext < extents.size() || in_flight_ > 0) {
+    while (next_ext < extents.size() && in_flight_ < max_in_flight) {
+      const auto& ex = extents[next_ext];
+      const uint64_t len4k = nc16_align_up(ex.read_bytes, kNc16Alignment);
+      uint32_t lid = 0;
+      uint64_t aoff = 0;
+      if (!try_alloc_arena(len4k, &lid, &aoff)) break;
+      leases[lid].ext_idx = static_cast<uint32_t>(next_ext);
+      int rc = QueueExtentRead(lid, aoff, ex.file_offset,
+                               static_cast<uint32_t>(len4k), next_gen_++);
       if (rc < 0) {
         stats.io_errors++;
         return rc;
       }
+      next_ext++;
     }
 
+    if (in_flight_ == 0) break;
     uint32_t n_reaped = 0;
-    int rc = SubmitAndWaitAndReap(reaped_slots.data(), reaped_res.data(),
-                                  n_slots, &n_reaped, &stats);
+    const uint32_t want_w =
+        (next_ext < extents.size()) ? std::min(wait_nr, in_flight_) : 1U;
+    int rc = SubmitAndWaitAndReap(reaped_lids.data(), reaped_res.data(),
+                                  kMaxLeases, &n_reaped, &stats, want_w);
     if (rc < 0) {
       stats.io_errors++;
       return rc;
     }
 
+    uint8_t* arena_base = staging_.BasePtr();
     for (uint32_t i = 0; i < n_reaped; ++i) {
-      const uint32_t s = reaped_slots[i];
+      const uint32_t lid = reaped_lids[i];
       const int32_t res = reaped_res[i];
-      const FlatColdItem& item = slot_item[s];
-      if (res != static_cast<int32_t>(item.slab_bytes)) {
+      const auto& ex = extents[leases[lid].ext_idx];
+      const uint64_t len4k = nc16_align_up(ex.read_bytes, kNc16Alignment);
+      if (res < static_cast<int32_t>(ex.read_bytes) ||
+          static_cast<uint64_t>(res) > len4k) {
         stats.io_errors++;
         return res < 0 ? res : -EIO;
       }
+      const uint8_t* ext_ptr = arena_base + leases[lid].arena_off;
       if (cfg_.verify_slab_magic) {
-        if (!VerifySlabHeader(staging_.SlotPtr(s), item.layer_id,
-                              item.expert_id)) {
-          stats.io_errors++;
-          return -EBADMSG;
+        for (uint32_t k = 0; k < ex.item_count; ++k) {
+          const auto& item = schedule[ex.first_item + k];
+          const uint64_t rel = item.file_offset - ex.file_offset;
+          if (!VerifySlabHeader(ext_ptr + rel, item.layer_id, item.expert_id)) {
+            stats.io_errors++;
+            return -EBADMSG;
+          }
+          stats.slab_magic_verified++;
         }
-        stats.slab_magic_verified++;
       }
-      stats.cold_bytes_read += static_cast<uint64_t>(res);
-      free_slots.push_back(s);
+      stats.cold_bytes_read += ex.useful_bytes;
+      stats.raw_io_bytes += static_cast<uint64_t>(res);
+      if (static_cast<uint64_t>(res) > ex.useful_bytes) {
+        stats.gap_bridge_bytes += (static_cast<uint64_t>(res) - ex.useful_bytes);
+      }
+      release_arena(lid);
     }
   }
 
@@ -1363,8 +1855,9 @@ int WarmPrefillEngine::StreamPromptZeroBubble(
   stats.wall_sec = std::chrono::duration<double>(t_wall1 - t_wall0).count();
   if (stats.wall_sec > 0.0) {
     stats.cold_gbps =
+        (static_cast<double>(stats.raw_io_bytes) / 1e9) / stats.wall_sec;
+    stats.effective_gbps =
         (static_cast<double>(stats.cold_bytes_read) / 1e9) / stats.wall_sec;
-    stats.effective_gbps = stats.cold_gbps;
   }
   if (out_stats) *out_stats = stats;
   return 0;
@@ -1376,7 +1869,8 @@ int WarmPrefillEngine::ExecutePromptCausalLookahead(
     const uint8_t* resident_mask_all_layers,
     const DualHorizonExpertPinner* pinner, const float* x_in_all_layers,
     uint32_t dim, const ExpertComputeFn& compute_fn, float* y_out_all_layers,
-    WarmPrefillStats* out_stats) {
+    WarmPrefillStats* out_stats, const HybridPrefillPredictor* hybrid,
+    const int32_t* delta_token_ids) {
   if (!initialized_ || !topk_ids_all_layers || n_layers == 0 ||
       n_layers > cfg_.n_moe_layers) {
     return -EINVAL;
@@ -1468,16 +1962,21 @@ int WarmPrefillEngine::ExecutePromptCausalLookahead(
     }
 
     // Reconcile any cross-layer lookahead slabs already ready or in flight for L!
+    // NOTE: L+2 lookahead slabs (layer_id > l) are PRESERVED untouched in the
+    // staging ring until we reach their target layer!
     std::vector<uint8_t> cold_covered(total_cold, 0U);
     std::vector<std::pair<uint32_t, uint32_t>> ready_from_lookahead;
     uint32_t current_in_flight = 0;
+    uint32_t carried_future_la = 0;
 
     if (do_nvme) {
       for (uint32_t s = 0; s < n_slots; ++s) {
         auto& m = slot_meta[s];
         if (m.state == SlotState::kReadyLookahead) {
-          if (m.layer_id == l && m.expert_id < E &&
-              cold_idx_of_exp[m.expert_id] >= 0) {
+          if (m.layer_id > l) {
+            carried_future_la++;
+          } else if (m.layer_id == l && m.expert_id < E &&
+                     cold_idx_of_exp[m.expert_id] >= 0) {
             const uint32_t ci =
                 static_cast<uint32_t>(cold_idx_of_exp[m.expert_id]);
             cold_covered[ci] = 1U;
@@ -1493,8 +1992,10 @@ int WarmPrefillEngine::ExecutePromptCausalLookahead(
             free_slots.push_back(s);
           }
         } else if (m.state == SlotState::kInFlightLookahead) {
-          if (m.layer_id == l && m.expert_id < E &&
-              cold_idx_of_exp[m.expert_id] >= 0) {
+          if (m.layer_id > l) {
+            carried_future_la++;
+          } else if (m.layer_id == l && m.expert_id < E &&
+                     cold_idx_of_exp[m.expert_id] >= 0) {
             const uint32_t ci =
                 static_cast<uint32_t>(cold_idx_of_exp[m.expert_id]);
             m.state = SlotState::kInFlightCurrent;
@@ -1512,31 +2013,97 @@ int WarmPrefillEngine::ExecutePromptCausalLookahead(
       }
     }
 
-    // Prepare strictly causal L+1 hot-union cold lookahead candidates from pinner
-    // (NEVER reads L+1's topk_ids — strictly causal!).
-    std::vector<uint32_t> next_la_experts;
-    if (do_nvme && pinner != nullptr && max_la_slots > 0 &&
-        (l + 1U) < n_layers) {
+    // Build exact active counts of Layer L for causal Co-Activation (L -> L+1)!
+    std::vector<uint32_t> cur_layer_counts;
+    if (hybrid != nullptr) {
+      cur_layer_counts.assign(E, 0U);
+      for (const auto& re : plan.resident_experts) {
+        cur_layer_counts[re.expert_id] = re.bucket_count;
+      }
+      for (const auto& ce : plan.cold_experts) {
+        cur_layer_counts[ce.expert_id] = ce.bucket_count;
+      }
+    }
+
+    // Prepare strictly causal L+1 (and optional L+2!) cold-union lookahead
+    // candidates using HybridPrefillPredictor (H-OPT + CoAct + Dual-EMA+RLS) or
+    // DualHorizonExpertPinner fallback (NEVER inspects L+1/L+2 topk_ids!).
+    struct PlannedLaItem {
+      uint32_t target_layer;
+      uint32_t expert_id;
+      uint8_t source_mask;
+      uint64_t file_offset;
+    };
+    std::vector<PlannedLaItem> next_la_items;
+    auto already_staged = [&](uint32_t tl, uint32_t ex) -> bool {
+      for (uint32_t s = 0; s < n_slots; ++s) {
+        const auto& m = slot_meta[s];
+        if ((m.state == SlotState::kReadyLookahead ||
+             m.state == SlotState::kInFlightLookahead) &&
+            m.layer_id == tl && m.expert_id == ex && !m.stale) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const uint32_t la_room =
+        (max_la_slots > carried_future_la) ? (max_la_slots - carried_future_la) : 0U;
+    if (do_nvme && la_room > 0 && (l + 1U) < n_layers) {
       const uint8_t* next_rmask =
           resident_mask_all_layers
               ? (resident_mask_all_layers + static_cast<size_t>(l + 1U) * E)
               : nullptr;
-      next_la_experts = pinner->SelectLookaheadColdExperts(
-          l + 1U, batch_tokens, next_rmask, max_la_slots,
-          cfg_.lookahead_conf_thresh);
-      // Sort L+1 lookahead candidates in strictly ascending file_offset order!
-      std::sort(next_la_experts.begin(), next_la_experts.end(),
-                [&](uint32_t a, uint32_t b) {
-                  const auto* da = ExpertDesc(l + 1U, a);
-                  const auto* db = ExpertDesc(l + 1U, b);
-                  const uint64_t oa = da ? da->file_offset : 0ULL;
-                  const uint64_t ob = db ? db->file_offset : 0ULL;
-                  if (oa != ob) return oa < ob;
-                  return a < b;
+      if (hybrid != nullptr) {
+        auto cands = hybrid->PredictColdUnion(
+            l + 1U, batch_tokens, delta_token_ids, cur_layer_counts.data(),
+            next_rmask, la_room, cfg_.lookahead_conf_thresh);
+        for (const auto& c : cands) {
+          if (already_staged(l + 1U, c.expert_id)) continue;
+          const auto* d = ExpertDesc(l + 1U, c.expert_id);
+          next_la_items.push_back(
+              {l + 1U, c.expert_id, c.source_mask, d ? d->file_offset : 0ULL});
+        }
+        // Optional L+2 spillover (using H-OPT on M00..M05 + Dual-EMA+RLS) when
+        // L+1 doesn't fill lookahead budget, eliminating small-B_delta bubbles!
+        if (cfg_.enable_l2_lookahead && (l + 2U) < n_layers &&
+            next_la_items.size() < la_room) {
+          const uint32_t rem_la = la_room - static_cast<uint32_t>(next_la_items.size());
+          const uint8_t* l2_rmask =
+              resident_mask_all_layers
+                  ? (resident_mask_all_layers + static_cast<size_t>(l + 2U) * E)
+                  : nullptr;
+          auto cands2 = hybrid->PredictColdUnion(
+              l + 2U, batch_tokens, delta_token_ids, nullptr, l2_rmask, rem_la,
+              cfg_.lookahead_conf_thresh);
+          for (const auto& c : cands2) {
+            if (already_staged(l + 2U, c.expert_id)) continue;
+            const auto* d = ExpertDesc(l + 2U, c.expert_id);
+            next_la_items.push_back(
+                {l + 2U, c.expert_id, c.source_mask, d ? d->file_offset : 0ULL});
+          }
+        }
+      } else if (pinner != nullptr) {
+        auto cands = pinner->SelectLookaheadColdExperts(
+            l + 1U, batch_tokens, next_rmask, la_room,
+            cfg_.lookahead_conf_thresh);
+        for (uint32_t e : cands) {
+          if (already_staged(l + 1U, e)) continue;
+          const auto* d = ExpertDesc(l + 1U, e);
+          next_la_items.push_back({l + 1U, e, 1U, d ? d->file_offset : 0ULL});
+        }
+      }
+      // Sort lookahead candidates in ascending LBA file_offset order!
+      std::sort(next_la_items.begin(), next_la_items.end(),
+                [](const PlannedLaItem& a, const PlannedLaItem& b) {
+                  if (a.file_offset != b.file_offset) {
+                    return a.file_offset < b.file_offset;
+                  }
+                  return a.expert_id < b.expert_id;
                 });
     }
     size_t next_la_idx = 0;
-    uint32_t la_slots_for_next = 0;
+    uint32_t la_slots_for_next = carried_future_la;
 
     // Prepare compute helper for layer L.
     const float* x_layer =
@@ -1620,17 +2187,17 @@ int WarmPrefillEngine::ExecutePromptCausalLookahead(
           if (qrc < 0) return qrc;
           current_in_flight++;
           next_cold++;
-        } else if (next_la_idx < next_la_experts.size() &&
+        } else if (next_la_idx < next_la_items.size() &&
                    la_slots_for_next < max_la_slots) {
-          const uint32_t la_e = next_la_experts[next_la_idx++];
-          const nc16_expert_desc_t* desc = ExpertDesc(l + 1U, la_e);
+          const auto& la = next_la_items[next_la_idx++];
+          const nc16_expert_desc_t* desc = ExpertDesc(la.target_layer, la.expert_id);
           if (!desc || desc->slab_bytes == 0) continue;
           const uint32_t s = free_slots.front();
           free_slots.pop_front();
           auto& m = slot_meta[s];
           m.state = SlotState::kInFlightLookahead;
-          m.layer_id = l + 1U;
-          m.expert_id = la_e;
+          m.layer_id = la.target_layer;
+          m.expert_id = la.expert_id;
           m.cold_idx = 0;
           m.expected_bytes = desc->slab_bytes;
           m.gen = next_gen_++;
@@ -1639,6 +2206,9 @@ int WarmPrefillEngine::ExecutePromptCausalLookahead(
           if (qrc < 0) return qrc;
           la_slots_for_next++;
           stats.lookahead_submitted++;
+          if (la.source_mask & 2U) stats.hopt_lookahead_submitted++;
+          if (la.source_mask & 4U) stats.coact_lookahead_submitted++;
+          if (la.target_layer > l + 1U) stats.l2_lookahead_submitted++;
         } else {
           break;
         }
@@ -1727,7 +2297,7 @@ int WarmPrefillEngine::ExecutePromptCausalLookahead(
             m.stale = 0;
             free_slots.push_back(s);
           } else if (m.state == SlotState::kInFlightLookahead) {
-            if (m.stale || m.layer_id != l + 1U) {
+            if (m.stale || m.layer_id <= l) {
               stats.lookahead_misses++;
               if (res > 0) stats.lookahead_wasted_bytes += static_cast<uint64_t>(res);
               m.state = SlotState::kFree;
@@ -1738,7 +2308,7 @@ int WarmPrefillEngine::ExecutePromptCausalLookahead(
                 stats.io_errors++;
                 return res < 0 ? res : -EIO;
               }
-              // Stays zero-copy in staging ring ready for L+1 (magic verified on consumption)!
+              // Stays zero-copy in staging ring ready for L+1 or L+2!
               m.state = SlotState::kReadyLookahead;
             }
           }
@@ -2232,6 +2802,155 @@ int32_t nc16_warm_engine_verify_multilayer_parity(
       resident_mask_all_layers, pinner, x_in_all_layers, dim, out_bit_mismatches,
       out_max_abs_diff, &s);
   nc16::CopyWarmStatsToC(s, out_stats);
+  return rc;
+}
+
+int32_t nc16_wradix_configure_tiering(void* handle, uint32_t compression_mode,
+                                      uint32_t eviction_policy,
+                                      const char* spill_path,
+                                      uint64_t max_spill_bytes,
+                                      int32_t spill_use_o_direct) {
+  if (!handle) return -EINVAL;
+  auto* c = static_cast<nc16::ExactRadixStateCache*>(handle);
+  c->SetCompressionMode(static_cast<nc16::RadixCompressionMode>(compression_mode));
+  c->SetEvictionPolicy(static_cast<nc16::RadixEvictionPolicy>(eviction_policy));
+  if (spill_path && spill_path[0] != '\0') {
+    return c->OpenSpillBacking(
+        spill_path,
+        max_spill_bytes > 0 ? max_spill_bytes : nc16::kDefaultRadixMaxSpillBytes,
+        spill_use_o_direct != 0);
+  }
+  return 0;
+}
+
+int32_t nc16_wradix_pin(void* handle, uint64_t node_id, int32_t pinned) {
+  if (!handle) return -EINVAL;
+  return static_cast<nc16::ExactRadixStateCache*>(handle)->PinCheckpoint(
+      node_id, pinned != 0);
+}
+
+void* nc16_hybrid_create(uint32_t n_layers, uint32_t n_experts,
+                         double lookahead_conf_thresh) {
+  nc16::HybridPredictorConfig cfg;
+  if (n_layers > 0) cfg.n_layers = n_layers;
+  if (n_experts > 0) cfg.n_experts = n_experts;
+  if (lookahead_conf_thresh > 0.0) {
+    cfg.lookahead_conf_thresh = lookahead_conf_thresh;
+  }
+  nc16::DualHorizonConfig ecfg;
+  ecfg.n_layers = cfg.n_layers;
+  ecfg.n_experts = cfg.n_experts;
+  ecfg.lookahead_conf_thresh = cfg.lookahead_conf_thresh;
+  return new nc16::HybridPrefillPredictor(cfg, ecfg);
+}
+
+void nc16_hybrid_destroy(void* handle) {
+  delete static_cast<nc16::HybridPrefillPredictor*>(handle);
+}
+
+void nc16_hybrid_set_slab_sizes(void* handle, const uint32_t* slab_bytes,
+                                uint32_t count) {
+  if (!handle || !slab_bytes || count == 0) return;
+  std::vector<uint32_t> v(slab_bytes, slab_bytes + count);
+  static_cast<nc16::HybridPrefillPredictor*>(handle)->SetSlabSizes(v);
+}
+
+void nc16_hybrid_observe_prompt(void* handle, const int32_t* token_ids,
+                                const int32_t* topk_ids_all_layers,
+                                uint32_t n_tokens, uint32_t topk) {
+  if (!handle) return;
+  static_cast<nc16::HybridPrefillPredictor*>(handle)->ObservePrompt(
+      token_ids, topk_ids_all_layers, n_tokens, topk);
+}
+
+uint32_t nc16_hybrid_build_resident_mask(void* handle,
+                                         uint64_t pool_budget_bytes,
+                                         uint32_t max_slots, uint8_t* out_mask,
+                                         uint64_t* out_pinned_bytes) {
+  if (!handle || !out_mask) return 0;
+  auto* h = static_cast<nc16::HybridPrefillPredictor*>(handle);
+  std::vector<uint8_t> m;
+  uint64_t pb = 0;
+  uint32_t n = h->Pinner().BuildResidentMask(pool_budget_bytes, max_slots, &m, &pb);
+  if (!m.empty()) std::memcpy(out_mask, m.data(), m.size());
+  if (out_pinned_bytes) *out_pinned_bytes = pb;
+  return n;
+}
+
+void* nc16_warm_engine_open_nc16_v2(const char* nc16_path, uint32_t queue_depth,
+                                    uint32_t staging_slots,
+                                    uint64_t max_staging_bytes,
+                                    uint32_t max_lookahead,
+                                    double lookahead_conf_thresh,
+                                    uint64_t max_extent_bytes,
+                                    uint64_t max_gap_bytes,
+                                    uint32_t cqe_wait_nr,
+                                    int32_t enable_coalescing,
+                                    int32_t enable_l2_lookahead,
+                                    int32_t use_o_direct,
+                                    int32_t verify_slab_magic) {
+  if (!nc16_path) return nullptr;
+  auto* eng = new nc16::WarmPrefillEngine();
+  nc16::WarmPrefillConfig cfg;
+  if (queue_depth > 0) cfg.queue_depth = queue_depth;
+  if (staging_slots > 0) cfg.staging_slots = staging_slots;
+  if (max_staging_bytes > 0) cfg.max_staging_bytes = max_staging_bytes;
+  cfg.max_lookahead_per_layer = max_lookahead;
+  if (lookahead_conf_thresh > 0.0) {
+    cfg.lookahead_conf_thresh = lookahead_conf_thresh;
+  }
+  if (max_extent_bytes > 0) cfg.max_extent_bytes = max_extent_bytes;
+  cfg.max_gap_bytes = max_gap_bytes;
+  if (cqe_wait_nr > 0) cfg.cqe_wait_nr = cqe_wait_nr;
+  cfg.enable_extent_coalescing = (enable_coalescing != 0);
+  cfg.enable_l2_lookahead = (enable_l2_lookahead != 0);
+  cfg.use_o_direct = (use_o_direct != 0);
+  cfg.verify_slab_magic = (verify_slab_magic != 0);
+  if (eng->OpenNc16(nc16_path, cfg) != 0) {
+    delete eng;
+    return nullptr;
+  }
+  return eng;
+}
+
+int32_t nc16_warm_engine_stream_zero_bubble_ext(
+    void* handle, const int32_t* topk_ids_all_layers, uint32_t n_layers,
+    uint32_t batch_tokens, uint32_t topk,
+    const uint8_t* resident_mask_all_layers,
+    nc16_warm_prefill_stats_c_t* out_stats, uint64_t* out_coalesced_extents,
+    uint64_t* out_gap_bridge_bytes, uint64_t* out_raw_io_bytes) {
+  auto* e = static_cast<nc16::WarmPrefillEngine*>(handle);
+  if (!e || !e->IsOpen()) return -EINVAL;
+  nc16::WarmPrefillStats s{};
+  int rc = e->StreamPromptZeroBubble(topk_ids_all_layers, n_layers, batch_tokens,
+                                     topk, resident_mask_all_layers, &s);
+  nc16::CopyWarmStatsToC(s, out_stats);
+  if (out_coalesced_extents) *out_coalesced_extents = s.coalesced_extents;
+  if (out_gap_bridge_bytes) *out_gap_bridge_bytes = s.gap_bridge_bytes;
+  if (out_raw_io_bytes) *out_raw_io_bytes = s.raw_io_bytes;
+  return rc;
+}
+
+int32_t nc16_warm_engine_stream_hybrid_lookahead(
+    void* handle, const int32_t* topk_ids_all_layers,
+    const int32_t* delta_token_ids, uint32_t n_layers, uint32_t batch_tokens,
+    uint32_t topk, const uint8_t* resident_mask_all_layers,
+    void* hybrid_handle, nc16_warm_prefill_stats_c_t* out_stats,
+    uint64_t* out_coalesced_extents, uint64_t* out_hopt_sub,
+    uint64_t* out_coact_sub, uint64_t* out_l2_sub) {
+  auto* e = static_cast<nc16::WarmPrefillEngine*>(handle);
+  if (!e || !e->IsOpen()) return -EINVAL;
+  auto* h = static_cast<nc16::HybridPrefillPredictor*>(hybrid_handle);
+  nc16::WarmPrefillStats s{};
+  int rc = e->ExecutePromptCausalLookahead(
+      topk_ids_all_layers, nullptr, n_layers, batch_tokens, topk,
+      resident_mask_all_layers, h ? &h->Pinner() : nullptr, nullptr, 0U, {},
+      nullptr, &s, h, delta_token_ids);
+  nc16::CopyWarmStatsToC(s, out_stats);
+  if (out_coalesced_extents) *out_coalesced_extents = s.coalesced_extents;
+  if (out_hopt_sub) *out_hopt_sub = s.hopt_lookahead_submitted;
+  if (out_coact_sub) *out_coact_sub = s.coact_lookahead_submitted;
+  if (out_l2_sub) *out_l2_sub = s.l2_lookahead_submitted;
   return rc;
 }
 
