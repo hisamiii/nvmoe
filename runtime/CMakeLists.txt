@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(nc16_runtime LANGUAGES CXX)
+project(nc16_runtime LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -100,6 +100,24 @@ target_include_directories(nc16_warm_prefill PUBLIC
 target_compile_options(nc16_warm_prefill PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra)
 target_link_libraries(nc16_warm_prefill PUBLIC PkgConfig::LIBURING Threads::Threads m)
 
+# Multi-threaded C++20 O_DIRECT v3 & v5 (MXFP4_QUAD8 + BF16_SHIFT_K2) -> AIE2P bfp16ebs8/16 repacker
+add_library(nc16_npu_repack SHARED
+  npu_repack_mt.cc
+  uring_provider.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/../packer/tans_codec.c
+)
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/../packer/tans_codec.c PROPERTIES LANGUAGE C)
+target_include_directories(nc16_npu_repack PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../packer
+)
+target_compile_options(nc16_npu_repack PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=native -Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:C>:-O3 -march=native -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L>
+)
+target_link_libraries(nc16_npu_repack PUBLIC PkgConfig::LIBURING Threads::Threads m)
+
 # Pure hrx-loom 0.3.0 (iree_hal + libamdf) GPU HAL shared library (rdna://0?completion_spin_ns=0)
 option(NC16_BUILD_LOOM_HAL "Build pure hrx-loom 0.3.0 gfx1151 GPU HAL bridge" ON)
 set(LOOM_BUILD_DIR "/home/q/Development/Scratch/loom-0.3/build" CACHE PATH "Path to loom-0.3 build dir")
@@ -169,6 +187,60 @@ if(NC16_BUILD_LOOM_HAL AND EXISTS "${LOOM_BUILD_DIR}/libamdf/libamdf_static.a")
     nc16_penumbra_lmhead
     nc16_suffix_radix
     Threads::Threads
+    m
+  )
+endif()
+
+# Pure hrx-loom (loom-main iree_hal + libamdf) in-process XDNA2 NPU HAL bridge (xdna://0?columns=8)
+option(NC16_BUILD_XDNA_HAL "Build pure hrx-loom loom-main XDNA2 NPU HAL bridge" ON)
+set(LOOM_MAIN_ROOT "/home/q/Development/Scratch/loom-main/hrx-system" CACHE PATH "Path to loom-main hrx-system root")
+set(LOOM_MAIN_BUILD_DIR "/home/q/Development/Scratch/loom-main/build" CACHE PATH "Path to loom-main build dir")
+
+if(NC16_BUILD_XDNA_HAL AND EXISTS "${LOOM_MAIN_BUILD_DIR}/libamdf/libamdf_static.a")
+  add_library(nc16_xdna_hal SHARED
+    loom_npu_hal.cc
+    dmabuf_bridge.cc
+  )
+  target_include_directories(nc16_xdna_hal PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${LOOM_MAIN_ROOT}/runtime/src
+    ${LOOM_MAIN_ROOT}/loom/src
+    ${LOOM_MAIN_ROOT}/libamdf/include
+    ${LOOM_MAIN_BUILD_DIR}/runtime/src
+    ${LOOM_MAIN_BUILD_DIR}/loom/src
+  )
+  target_compile_definitions(nc16_xdna_hal PRIVATE
+    IREE_ALLOCATOR_SYSTEM_CTL=iree_allocator_libc_ctl
+  )
+  target_compile_options(nc16_xdna_hal PRIVATE -O3 -march=native -Wall -Wextra -Wno-missing-field-initializers)
+
+  file(GLOB_RECURSE LOOM_MAIN_HAL_ARCHIVES
+    "${LOOM_MAIN_BUILD_DIR}/runtime/src/iree/hal/*.a"
+    "${LOOM_MAIN_BUILD_DIR}/runtime/src/iree/async/*.a"
+    "${LOOM_MAIN_BUILD_DIR}/runtime/src/iree/base/*.a"
+    "${LOOM_MAIN_BUILD_DIR}/runtime/src/iree/io/*.a"
+    "${LOOM_MAIN_BUILD_DIR}/runtime/src/iree/tooling/libiree_tooling_device*.a"
+    "${LOOM_MAIN_BUILD_DIR}/loom/src/loom/tooling/execution/hal/libloom_tooling_execution_hal_runtime.a"
+  )
+  list(FILTER LOOM_MAIN_HAL_ARCHIVES EXCLUDE REGEX "(test|cts|mock|benchmark|empty_external_driver_registry|empty_pdi)")
+  list(APPEND LOOM_MAIN_HAL_ARCHIVES
+    "${LOOM_MAIN_BUILD_DIR}/runtime/src/iree/hal/driver/libiree_hal_driver_empty_external_driver_registry.a"
+    "${LOOM_MAIN_BUILD_DIR}/runtime/src/iree/hal/driver/amd/xdna/image/aie2p/libiree_hal_driver_amd_xdna_image_aie2p_empty_pdi.a"
+    "${LOOM_MAIN_BUILD_DIR}/runtime/src/iree/schemas/libiree_schemas_xdna_executable.a"
+    "${LOOM_MAIN_BUILD_DIR}/runtime/src/iree/task/libiree_task_api.a"
+    "${LOOM_MAIN_BUILD_DIR}/runtime/src/iree/task/libiree_task_task.a"
+    "${LOOM_MAIN_BUILD_DIR}/libamdf/libamdf_static.a"
+  )
+
+  target_link_libraries(nc16_xdna_hal PRIVATE
+    "-Wl,--start-group"
+    ${LOOM_MAIN_HAL_ARCHIVES}
+    "-Wl,--end-group"
+    PkgConfig::LIBURING
+    Threads::Threads
+    dl
+    rt
     m
   )
 endif()
