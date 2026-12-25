@@ -99,6 +99,22 @@ void* nc16_cache_create(uint64_t capacity_bytes, uint32_t n_layers,
   return new nc16::UnifiedExpertCache(cfg, sz, ex, ly);
 }
 
+void* nc16_cache_create_v5(uint64_t capacity_bytes, uint32_t n_layers,
+                           uint32_t n_experts, const double* item_sizes,
+                           const int32_t* item_exp, const int32_t* item_layer,
+                           uint32_t n_items, int64_t burst_guard_reqs) {
+  nc16::UnifiedCacheConfig cfg =
+      nc16::UnifiedCacheConfig::V5DualEmaRls(capacity_bytes, burst_guard_reqs);
+  cfg.n_layers = n_layers;
+  cfg.n_experts = n_experts;
+  cfg.n_items = n_items;
+
+  std::vector<double> sz(item_sizes, item_sizes + n_items);
+  std::vector<int32_t> ex(item_exp, item_exp + n_items);
+  std::vector<int32_t> ly(item_layer, item_layer + n_items);
+  return new nc16::UnifiedExpertCache(cfg, sz, ex, ly);
+}
+
 void nc16_cache_destroy(void* handle) {
   delete static_cast<nc16::UnifiedExpertCache*>(handle);
 }
@@ -107,6 +123,13 @@ void nc16_cache_begin_token(void* handle, int32_t tok,
                             const float* pred_scores) {
   if (!handle) return;
   static_cast<nc16::UnifiedExpertCache*>(handle)->BeginToken(tok, pred_scores);
+}
+
+void nc16_cache_update_layer_preds(void* handle, int32_t layer,
+                                   const float* pred_scores) {
+  if (!handle) return;
+  static_cast<nc16::UnifiedExpertCache*>(handle)->UpdateLayerPreds(layer,
+                                                                   pred_scores);
 }
 
 int nc16_cache_access(void* handle, int32_t item_id, int32_t* out_evicted,
@@ -163,6 +186,19 @@ void* nc16_rls_create(uint32_t n_layers, uint32_t n_experts,
   return new nc16::OnlineGeometricRls(cfg);
 }
 
+void* nc16_rls_create_v5(uint32_t n_layers, uint32_t n_experts,
+                         uint32_t latent_dim, int async_bg) {
+  nc16::RlsPredictorConfig cfg = nc16::RlsPredictorConfig::V5Default();
+  cfg.n_layers = n_layers;
+  cfg.n_experts = n_experts;
+  cfg.latent_dim = latent_dim;
+  cfg.async_background_solve = (async_bg != 0);
+  cfg.compact_fp16_state = true;
+  cfg.predict_threads = 4;
+  cfg.bg_solve_threads = 2;
+  return new nc16::OnlineGeometricRls(cfg);
+}
+
 void nc16_rls_destroy(void* handle) {
   delete static_cast<nc16::OnlineGeometricRls*>(handle);
 }
@@ -170,6 +206,11 @@ void nc16_rls_destroy(void* handle) {
 uint64_t nc16_rls_ram_bytes(void* handle) {
   if (!handle) return 0;
   return static_cast<nc16::OnlineGeometricRls*>(handle)->PersistentStateBytes();
+}
+
+uint64_t nc16_rls_working_set_bytes(void* handle) {
+  if (!handle) return 0;
+  return static_cast<nc16::OnlineGeometricRls*>(handle)->TotalWorkingSetBytes();
 }
 
 void nc16_rls_predict_layer(void* handle, uint32_t layer, const float* h_t,
@@ -186,9 +227,21 @@ void nc16_rls_observe_layer(void* handle, uint32_t layer, const float* h_t,
       layer, h_t, active_experts, topk);
 }
 
+void nc16_rls_observe_token(void* handle, const float* h_all,
+                            const int32_t* active_experts_all, uint32_t topk) {
+  if (!handle || !h_all || !active_experts_all) return;
+  static_cast<nc16::OnlineGeometricRls*>(handle)->ObserveToken(
+      h_all, active_experts_all, topk);
+}
+
 void nc16_rls_end_token(void* handle) {
   if (!handle) return;
   static_cast<nc16::OnlineGeometricRls*>(handle)->EndToken();
+}
+
+void nc16_rls_flush(void* handle) {
+  if (!handle) return;
+  static_cast<nc16::OnlineGeometricRls*>(handle)->FlushUpdates();
 }
 
 uint64_t nc16_rls_solve_count(void* handle) {
