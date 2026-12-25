@@ -79,7 +79,7 @@ class ModelConfig:
     dsa_norm_eps: float = 1e-6
     dsa_kv_bytes_per_tok_per_layer: int = 512  # 256 FP8 K + 256 FP8 V (or scale-packed)
     dsa_kv_tokens_per_page: int = 64           # 32 KiB per page
-    dsa_hot_ram_cap_bytes: int = 128 * 1024 * 1024  # 128 MiB hot window
+    dsa_hot_ram_cap_bytes: int = 24 * 1024 * 1024   # 24 MiB hot window (49K tokens; +104 MiB reclaimed for expert pool)
 
     # GDP prefix checkpoint bytes:
     # 32 GDP layers * (24*128*64 bf16 state + 16896*3 bf16 conv) = 15.67 MiB

@@ -1449,6 +1449,19 @@ class Nc16DecodeKernels(ctypes.Structure):
         ("vk_mxfp4_v5_w1_batch", ctypes.c_void_p),
         ("vk_mxfp4_v5_w2_zskip", ctypes.c_void_p),
         ("vk_mxfp4_v5_w2_zskip_batch", ctypes.c_void_p),
+        ("k1_bf16_cr", ctypes.c_void_p),
+        ("k1_bf16_multi", ctypes.c_void_p),
+        ("k1_bf16_multi_ks", ctypes.c_void_p),
+        ("k1_bf16_ksplit", ctypes.c_void_p),
+        ("k1_ksplit_combine", ctypes.c_void_p),
+        ("k1_bf16_w2_zskip", ctypes.c_void_p),
+        ("k1_e8m0_batch", ctypes.c_void_p),
+        ("k1_mxfp4_w1_batch", ctypes.c_void_p),
+        ("k1_mxfp4_w2_zskip_batch", ctypes.c_void_p),
+        ("k1_w2_combine_rmsnorm", ctypes.c_void_p),
+        ("k1_hc_read_norm", ctypes.c_void_p),
+        ("k1_gdp_step_fast", ctypes.c_void_p),
+        ("k1_dsa_decode_coop", ctypes.c_void_p),
     ]
 
 
@@ -1510,6 +1523,19 @@ class Nc16WsLayout(ctypes.Structure):
         ("pen_out_logit", Nc16BufSlice),
         ("pen_full_ids", Nc16BufSlice),
         ("pen_full_cnt", Nc16BufSlice),
+        ("k1_ks_partial", Nc16BufSlice),
+        ("k1_ks_partial2", Nc16BufSlice),
+        ("k1_ks_partial3", Nc16BufSlice),
+        ("k1_spec_routed_in", Nc16BufSlice),
+        ("k1_spec_router_logits", Nc16BufSlice),
+        ("k1_gdp_multi_y", Nc16BufSlice),
+        ("k1_dsa_multi_y", Nc16BufSlice),
+        ("k1_dsa_po", Nc16BufSlice),
+        ("k1_dsa_ml", Nc16BufSlice),
+        ("k1_dsa_done", Nc16BufSlice),
+        ("k1_e8_desc", Nc16BufSlice),
+        ("k1_w1_desc", Nc16BufSlice),
+        ("k1_w2_desc", Nc16BufSlice),
     ]
 
 
@@ -1590,6 +1616,15 @@ class Nc16DecodeInit(ctypes.Structure):
         ("final_norm_w", Nc16BufSlice),
         ("output_weight", Nc16DenseLinDesc),
         ("output_weight_crc32", ctypes.c_uint32),
+        ("dense_buf_bytes", ctypes.c_uint64),
+        ("slab_pool_bytes", ctypes.c_uint64),
+        ("enable_k1_megakernels", ctypes.c_int32),
+        ("enable_spec_prefetch", ctypes.c_int32),
+        ("spec_prefetch_max_per_layer", ctypes.c_uint32),
+        ("spec_prefetch_min_score", ctypes.c_float),
+        ("slab_class_counts", ctypes.c_uint32 * 3),
+        ("slab_class_cache_caps", ctypes.c_uint32 * 3),
+        ("slab_class_slot_bytes", ctypes.c_uint64 * 3),
     ]
 
 
@@ -1616,6 +1651,10 @@ class Nc16DecodePerfStats(ctypes.Structure):
         ("verify_k_tokens_accepted", ctypes.c_uint64),
         ("verify_k_mid_truncations", ctypes.c_uint64),
         ("verify_k_gdp_rollbacks", ctypes.c_uint64),
+        ("spec_prefetch_issued", ctypes.c_uint64),
+        ("spec_prefetch_hits_ready", ctypes.c_uint64),
+        ("spec_prefetch_hits_inflight", ctypes.c_uint64),
+        ("spec_prefetch_wasted", ctypes.c_uint64),
     ]
 
 
@@ -1662,6 +1701,30 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
         ctypes.c_char_p,
     ]
     lib.nc16_decode_init_penumbra_lm_head.restype = ctypes.c_int
+    lib.nc16_k1_ensure_zskip_file_from_nc16.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.nc16_k1_ensure_zskip_file_from_nc16.restype = ctypes.c_int
+    lib.nc16_decode_estimate_k1_bytes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.nc16_decode_estimate_k1_bytes.restype = ctypes.c_int
+    lib.nc16_decode_init_k1_fast_path.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+    ]
+    lib.nc16_decode_init_k1_fast_path.restype = ctypes.c_int
     lib.nc16_decode_reset_state.argtypes = [ctypes.c_void_p]
     lib.nc16_decode_reset_state.restype = None
     lib.nc16_decode_run_block.argtypes = [
@@ -1748,6 +1811,27 @@ def decode_verify_k_ws_bytes(max_k: int, vocab_size: int = 262144) -> int:
     return int(lib.nc16_decode_verify_k_ws_bytes(int(max_k), int(vocab_size)))
 
 
+def k1_ensure_zskip_file_from_nc16(
+    nc16_path: str | Path,
+    zskip_cache_path: str | Path,
+) -> int:
+    """Ensures a 3-strip K-major ZSKIP cache file (.k1zskip) exists for all 32
+    SHIFT_COL w2 tensors in nc16_path, returning exact required HAL bytes."""
+    lib = load_decode_lib()
+    out_bytes = ctypes.c_uint64(0)
+    rc = int(
+        lib.nc16_k1_ensure_zskip_file_from_nc16(
+            str(nc16_path).encode("utf-8"),
+            str(zskip_cache_path).encode("utf-8"),
+            ctypes.byref(out_bytes),
+        )
+    )
+    if rc != 0:
+        err = lib.nc16_decode_last_error().decode("utf-8", errors="replace")
+        raise RuntimeError(f"nc16_k1_ensure_zskip_file_from_nc16 failed: {err}")
+    return int(out_bytes.value)
+
+
 class DecodeStepBridge:
     """Single-call C++ 72-sublayer decode token step (zero Python per-layer overhead)."""
 
@@ -1800,6 +1884,41 @@ class DecodeStepBridge:
             raise RuntimeError(
                 f"nc16_decode_init_penumbra_lm_head failed: {self.last_error()}"
             )
+
+    def estimate_k1_bytes(self, zskip_cache_path: Optional[str | Path] = None) -> Tuple[int, int]:
+        aux_b = ctypes.c_uint64(0)
+        zs_b = ctypes.c_uint64(0)
+        zp = str(zskip_cache_path).encode("utf-8") if zskip_cache_path else b""
+        rc = int(
+            self._lib.nc16_decode_estimate_k1_bytes(
+                self._handle, zp, ctypes.byref(aux_b), ctypes.byref(zs_b)
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_estimate_k1_bytes failed: {self.last_error()}")
+        return int(aux_b.value), int(zs_b.value)
+
+    def init_k1_fast_path(
+        self,
+        k1_aux_buf: HalBuffer,
+        k1_zskip_buf: Optional[HalBuffer] = None,
+        zskip_cache_path: Optional[str | Path] = None,
+    ) -> None:
+        zp = str(zskip_cache_path).encode("utf-8") if zskip_cache_path else b""
+        rc = int(
+            self._lib.nc16_decode_init_k1_fast_path(
+                self._handle,
+                ctypes.c_void_p(k1_aux_buf.handle),
+                ctypes.c_void_p(k1_aux_buf.host_ptr),
+                int(k1_aux_buf.nbytes),
+                ctypes.c_void_p(k1_zskip_buf.handle) if k1_zskip_buf is not None else ctypes.c_void_p(0),
+                ctypes.c_void_p(k1_zskip_buf.host_ptr) if k1_zskip_buf is not None else ctypes.c_void_p(0),
+                int(k1_zskip_buf.nbytes) if k1_zskip_buf is not None else 0,
+                zp,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_init_k1_fast_path failed: {self.last_error()}")
 
     def reset_state(self) -> None:
         if self._handle:
@@ -1926,6 +2045,10 @@ class DecodeStepBridge:
             "verify_k_tokens_accepted": int(st.verify_k_tokens_accepted),
             "verify_k_mid_truncations": int(st.verify_k_mid_truncations),
             "verify_k_gdp_rollbacks": int(st.verify_k_gdp_rollbacks),
+            "spec_prefetch_issued": int(st.spec_prefetch_issued),
+            "spec_prefetch_hits_ready": int(st.spec_prefetch_hits_ready),
+            "spec_prefetch_hits_inflight": int(st.spec_prefetch_hits_inflight),
+            "spec_prefetch_wasted": int(st.spec_prefetch_wasted),
         }
 
     def reset_perf_stats(self) -> None:

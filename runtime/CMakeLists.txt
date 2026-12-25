@@ -56,6 +56,7 @@ add_library(nc16_runtime_c SHARED
   dsa_exact_prune.cc
   ssd_kv_pager.cc
   prefix_ckpt.cc
+  k1_repack.cc
   nc16_c_api.cc
 )
 target_include_directories(nc16_runtime_c PUBLIC
@@ -175,6 +176,7 @@ if(NC16_BUILD_LOOM_HAL AND EXISTS "${LOOM_BUILD_DIR}/libamdf/libamdf_static.a")
   # Full C++ 72-sublayer decode token step (zero-copy io_uring + GPU overlap + lm_head_cs)
   add_library(nc16_decode SHARED
     nc16_decode_step.cc
+    k1_repack.cc
   )
   target_include_directories(nc16_decode PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}

@@ -509,16 +509,26 @@ OnlineGeometricRls::OnlineGeometricRls(const RlsPredictorConfig& config)
   layer_step_.assign(L, 0);
 
   front_batch_.block_len = 0;
-  front_batch_.x.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
-  front_batch_.xbar.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
+  if (cfg_.compact_fp16_state) {
+    front_batch_.x_u16.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0);
+    front_batch_.xbar_u16.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0);
+  } else {
+    front_batch_.x_f32.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
+    front_batch_.xbar_f32.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
+  }
   front_batch_.idx.assign(static_cast<size_t>(L) * cfg_.update_every * 16, -1);
   front_batch_.topk.assign(static_cast<size_t>(L) * cfg_.update_every, 0);
 
   if (cfg_.async_background_solve) {
     // Pre-allocate 1 spare batch so 128-tok handoff does 0 allocations/page-faults
     SolveBatch spare;
-    spare.x.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
-    spare.xbar.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
+    if (cfg_.compact_fp16_state) {
+      spare.x_u16.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0);
+      spare.xbar_u16.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0);
+    } else {
+      spare.x_f32.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
+      spare.xbar_f32.assign(static_cast<size_t>(L) * cfg_.update_every * D, 0.0f);
+    }
     spare.idx.assign(static_cast<size_t>(L) * cfg_.update_every * 16, -1);
     spare.topk.assign(static_cast<size_t>(L) * cfg_.update_every, 0);
     bg_free_batches_.push_back(std::move(spare));
@@ -575,8 +585,10 @@ uint64_t OnlineGeometricRls::TotalWorkingSetBytes() const {
   bytes += h_ring_bf16_.size() * sizeof(uint16_t);
   bytes += layer_step_.size() * sizeof(uint32_t);
   auto batch_bytes = [](const SolveBatch& b) -> uint64_t {
-    return b.x.capacity() * sizeof(float) +
-           b.xbar.capacity() * sizeof(float) +
+    return b.x_u16.capacity() * sizeof(uint16_t) +
+           b.xbar_u16.capacity() * sizeof(uint16_t) +
+           b.x_f32.capacity() * sizeof(float) +
+           b.xbar_f32.capacity() * sizeof(float) +
            b.idx.capacity() * sizeof(int32_t) +
            b.topk.capacity() * sizeof(uint8_t);
   };
@@ -685,10 +697,13 @@ void OnlineGeometricRls::ObserveLayer(uint32_t layer, const float* h_t,
 
   // Compute causal geometric xbar[step] using H[step - 1] (and removing
   // gamma^(H+1) * H[step - 1 - H] for exact finite horizon).
-  float* dst_xb =
-      front_batch_.xbar.data() + (static_cast<size_t>(layer) * U + bslot) * D;
+  const size_t slot_off = (static_cast<size_t>(layer) * U + bslot) * D;
   if (step == 0) {
-    std::memset(dst_xb, 0, D * sizeof(float));
+    if (cfg_.compact_fp16_state) {
+      std::memset(front_batch_.xbar_u16.data() + slot_off, 0, D * sizeof(uint16_t));
+    } else {
+      std::memset(front_batch_.xbar_f32.data() + slot_off, 0, D * sizeof(float));
+    }
   } else {
     const double r = static_cast<double>(cfg_.gamma);
     const double rp = (H > 0) ? std::pow(r, static_cast<double>(H + 1)) : 0.0;
@@ -704,6 +719,7 @@ void OnlineGeometricRls::ObserveLayer(uint32_t layer, const float* h_t,
     }
 
     if (!cfg_.compact_fp16_state) {
+      float* dst_xb = front_batch_.xbar_f32.data() + slot_off;
       double* cur = xbar_cur_f64_.data() + static_cast<size_t>(layer) * D;
       for (uint32_t i = 0; i < D; ++i) {
         double v = cur[i] * r + r * static_cast<double>(Bf16ToFloat(h_prev[i]));
@@ -715,6 +731,7 @@ void OnlineGeometricRls::ObserveLayer(uint32_t layer, const float* h_t,
       }
       ConvertF32ToFp16(dst_xb, xbar_fp16_.data() + static_cast<size_t>(layer) * D, D);
     } else {
+      uint16_t* dst_xb16 = front_batch_.xbar_u16.data() + slot_off;
       uint16_t* xbar_l = xbar_fp16_.data() + static_cast<size_t>(layer) * D;
       uint32_t i = 0;
 #if defined(__AVX512F__)
@@ -735,10 +752,9 @@ void OnlineGeometricRls::ObserveLayer(uint32_t layer, const float* h_t,
               _mm512_slli_epi32(_mm512_cvtepu16_epi32(ho16), 16));
           vv = _mm512_fnmadd_ps(vold, vrp, vv);
         }
-        _mm512_storeu_ps(dst_xb + i, vv);
-        _mm256_storeu_si256(
-            reinterpret_cast<__m256i*>(xbar_l + i),
-            _mm512_cvtps_ph(vv, _MM_FROUND_TO_NEAREST_INT));
+        __m256i h16 = _mm512_cvtps_ph(vv, _MM_FROUND_TO_NEAREST_INT);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_xb16 + i), h16);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(xbar_l + i), h16);
       }
 #endif
       for (; i < D; ++i) {
@@ -747,16 +763,14 @@ void OnlineGeometricRls::ObserveLayer(uint32_t layer, const float* h_t,
         if (drop_old) {
           v -= static_cast<float>(rp * Bf16ToFloat(h_old[i]));
         }
-        dst_xb[i] = v;
-        xbar_l[i] = FloatToFp16Scalar(v);
+        uint16_t h16 = FloatToFp16Scalar(v);
+        dst_xb16[i] = h16;
+        xbar_l[i] = h16;
       }
     }
   }
 
   // Record current h_t into mini-batch and ring buffer (BF16 = exact for BF16 h_t).
-  float* dst_x =
-      front_batch_.x.data() + (static_cast<size_t>(layer) * U + bslot) * D;
-  std::memcpy(dst_x, h_t, D * sizeof(float));
   const uint32_t cur_slot = step % ring_h;
   uint16_t* ring_dst =
       h_ring_bf16_.data() + (static_cast<size_t>(layer) * ring_h + cur_slot) * D;
@@ -770,6 +784,11 @@ void OnlineGeometricRls::ObserveLayer(uint32_t layer, const float* h_t,
 #endif
   for (; ri < D; ++ri) {
     ring_dst[ri] = FloatToBf16(h_t[ri]);
+  }
+  if (cfg_.compact_fp16_state) {
+    std::memcpy(front_batch_.x_u16.data() + slot_off, ring_dst, D * sizeof(uint16_t));
+  } else {
+    std::memcpy(front_batch_.x_f32.data() + slot_off, h_t, D * sizeof(float));
   }
 
   // Record sparse active expert indices (top-k <= 16).
@@ -793,8 +812,26 @@ void OnlineGeometricRls::UpdateLayerBlockFromBatch(uint32_t layer,
   const uint32_t U = cfg_.update_every;
   const float f_pow = std::pow(cfg_.forget, static_cast<float>(cfg_.update_every));
 
-  const float* x_blk = batch.x.data() + static_cast<size_t>(layer) * U * D;
-  const float* xb_blk = batch.xbar.data() + static_cast<size_t>(layer) * U * D;
+  std::vector<float> x_unpacked;
+  std::vector<float> xb_unpacked;
+  const float* x_blk = nullptr;
+  const float* xb_blk = nullptr;
+  if (cfg_.compact_fp16_state) {
+    const size_t n_el = static_cast<size_t>(block_len) * D;
+    x_unpacked.resize(n_el);
+    xb_unpacked.resize(n_el);
+    const uint16_t* xu = batch.x_u16.data() + static_cast<size_t>(layer) * U * D;
+    const uint16_t* xbu = batch.xbar_u16.data() + static_cast<size_t>(layer) * U * D;
+    for (size_t i = 0; i < n_el; ++i) {
+      x_unpacked[i] = Bf16ToFloat(xu[i]);
+    }
+    ConvertFp16ToF32(xbu, xb_unpacked.data(), static_cast<uint32_t>(n_el));
+    x_blk = x_unpacked.data();
+    xb_blk = xb_unpacked.data();
+  } else {
+    x_blk = batch.x_f32.data() + static_cast<size_t>(layer) * U * D;
+    xb_blk = batch.xbar_f32.data() + static_cast<size_t>(layer) * U * D;
+  }
   const int32_t* idx_blk = batch.idx.data() + static_cast<size_t>(layer) * U * 16;
   const uint8_t* k_blk = batch.topk.data() + static_cast<size_t>(layer) * U;
 
@@ -1024,10 +1061,17 @@ void OnlineGeometricRls::EndToken() {
           bg_free_batches_.pop_front();
         }
       }
-      if (next_front.x.empty()) {
+      const bool is_empty = cfg_.compact_fp16_state ? next_front.x_u16.empty()
+                                                    : next_front.x_f32.empty();
+      if (is_empty) {
         const uint32_t U = cfg_.update_every;
-        next_front.x.resize(static_cast<size_t>(L) * U * D);
-        next_front.xbar.resize(static_cast<size_t>(L) * U * D);
+        if (cfg_.compact_fp16_state) {
+          next_front.x_u16.resize(static_cast<size_t>(L) * U * D);
+          next_front.xbar_u16.resize(static_cast<size_t>(L) * U * D);
+        } else {
+          next_front.x_f32.resize(static_cast<size_t>(L) * U * D);
+          next_front.xbar_f32.resize(static_cast<size_t>(L) * U * D);
+        }
         next_front.idx.resize(static_cast<size_t>(L) * U * 16);
         next_front.topk.resize(static_cast<size_t>(L) * U);
       }
@@ -1063,8 +1107,13 @@ void OnlineGeometricRls::FlushUpdates() {
     const uint32_t L = cfg_.n_layers;
     const uint32_t D = cfg_.latent_dim;
     const uint32_t U = cfg_.update_every;
-    front_batch_.x.resize(static_cast<size_t>(L) * U * D);
-    front_batch_.xbar.resize(static_cast<size_t>(L) * U * D);
+    if (cfg_.compact_fp16_state) {
+      front_batch_.x_u16.resize(static_cast<size_t>(L) * U * D);
+      front_batch_.xbar_u16.resize(static_cast<size_t>(L) * U * D);
+    } else {
+      front_batch_.x_f32.resize(static_cast<size_t>(L) * U * D);
+      front_batch_.xbar_f32.resize(static_cast<size_t>(L) * U * D);
+    }
     front_batch_.idx.resize(static_cast<size_t>(L) * U * 16);
     front_batch_.topk.resize(static_cast<size_t>(L) * U);
     batch_len_ = 0;
@@ -1220,6 +1269,29 @@ UnifiedExpertCache::UnifiedExpertCache(const UnifiedCacheConfig& config,
   layer_refresh_buf_.reserve(512);
   guard_hold_buf_.reserve(64);
 
+  // Build per-layer CSR index for O(512) SpecPrefetch candidate selection
+  layer_items_off_.assign(cfg_.n_layers + 1, 0);
+  for (uint32_t i = 0; i < n_items; ++i) {
+    const int32_t l = item_layer_[i];
+    if (l >= 0 && static_cast<uint32_t>(l) < cfg_.n_layers) {
+      layer_items_off_[l + 1]++;
+    }
+  }
+  for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
+    layer_items_off_[l + 1] += layer_items_off_[l];
+  }
+  layer_items_.assign(layer_items_off_[cfg_.n_layers], -1);
+  {
+    std::vector<int32_t> cur_off(layer_items_off_.begin(),
+                                 layer_items_off_.begin() + cfg_.n_layers);
+    for (uint32_t i = 0; i < n_items; ++i) {
+      const int32_t l = item_layer_[i];
+      if (l >= 0 && static_cast<uint32_t>(l) < cfg_.n_layers) {
+        layer_items_[cur_off[l]++] = static_cast<int32_t>(i);
+      }
+    }
+  }
+
   // Burst-guarded SIEVE arrays
   sieve_in_.assign(n_items, 0);
   sieve_vis_.assign(n_items, 0);
@@ -1283,6 +1355,67 @@ void UnifiedExpertCache::SetLayerMultipliers(
   }
   RebuildSizeWeights();
   scores_dirty_ = true;
+}
+
+void UnifiedExpertCache::SetItemClasses(
+    const std::vector<uint8_t>& item_class,
+    const std::vector<uint32_t>& class_caps) {
+  if (item_class.size() != item_size_.size() || class_caps.empty()) {
+    use_item_classes_ = false;
+    return;
+  }
+  item_class_ = item_class;
+  class_cap_ = class_caps;
+  class_cnt_.assign(class_caps.size(), 0u);
+  for (uint32_t i = 0; i < item_class_.size(); ++i) {
+    if (in_c_[i] && item_class_[i] < class_cnt_.size()) {
+      class_cnt_[item_class_[i]]++;
+    }
+  }
+  use_item_classes_ = true;
+}
+
+double UnifiedExpertCache::EvictionFloorScore() const {
+  if (nc_ <= 0 || scores_dirty_) return 0.0;
+  return cscore_[0];
+}
+
+uint32_t UnifiedExpertCache::TopColdPrefetchCandidates(
+    uint32_t layer, uint32_t max_k, double min_score,
+    const uint8_t* exclude_item, int32_t* out_items, float* out_scores) const {
+  if (max_k == 0 || layer >= cfg_.n_layers || !out_items) return 0;
+  const double td = static_cast<double>(cur_tok_ >= 0 ? cur_tok_ : 0);
+  const int32_t beg = layer_items_off_[layer];
+  const int32_t end = layer_items_off_[layer + 1];
+
+  // Small fixed top-K insertion buffer (max_k <= 16) -> 0 heap allocs!
+  const uint32_t cap_k = std::min<uint32_t>(max_k, 16u);
+  int32_t best_id[16];
+  double best_sc[16];
+  uint32_t cnt = 0;
+
+  for (int32_t p = beg; p < end; ++p) {
+    const int32_t iid = layer_items_[p];
+    if (in_c_[iid]) continue;
+    if (exclude_item && exclude_item[iid]) continue;
+    const double sc = ComputeItemScore(iid, td);
+    if (sc < min_score) continue;
+    if (cnt < cap_k || sc > best_sc[cnt - 1]) {
+      uint32_t pos = (cnt < cap_k) ? cnt++ : (cap_k - 1);
+      best_id[pos] = iid;
+      best_sc[pos] = sc;
+      while (pos > 0 && best_sc[pos] > best_sc[pos - 1]) {
+        std::swap(best_sc[pos], best_sc[pos - 1]);
+        std::swap(best_id[pos], best_id[pos - 1]);
+        pos--;
+      }
+    }
+  }
+  for (uint32_t i = 0; i < cnt; ++i) {
+    out_items[i] = best_id[i];
+    if (out_scores) out_scores[i] = static_cast<float>(best_sc[i]);
+  }
+  return cnt;
 }
 
 void UnifiedExpertCache::BeginToken(int32_t tok, const float* pred_scores) {
@@ -1645,7 +1778,24 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
   stats_.miss_bytes += static_cast<uint64_t>(sz);
   if (sz > cap) return res;
 
-  if (used_bytes_ + sz > cap) {
+  const uint8_t x_cls = (use_item_classes_ && x >= 0 &&
+                         static_cast<size_t>(x) < item_class_.size())
+                            ? item_class_[x]
+                            : 0u;
+  auto need_evict = [&]() -> bool {
+    if (used_bytes_ + sz > cap) return true;
+    if (use_item_classes_ && x_cls < class_cap_.size() &&
+        class_cnt_[x_cls] >= class_cap_[x_cls]) {
+      return true;
+    }
+    return false;
+  };
+  auto need_class_evict = [&]() -> bool {
+    return use_item_classes_ && x_cls < class_cap_.size() &&
+           class_cnt_[x_cls] >= class_cap_[x_cls];
+  };
+
+  if (need_evict()) {
     if (scores_dirty_) {
       for (int32_t j = 0; j < nc_; ++j) {
         cscore_[j] = ComputeItemScore(clist_[j], td);
@@ -1656,7 +1806,7 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
       scores_dirty_ = false;
     }
     guard_hold_buf_.clear();
-    while (used_bytes_ + sz > cap && nc_ > 0) {
+    while (need_evict() && nc_ > 0) {
       const int32_t v = clist_[0];
       nc_--;
       if (nc_ > 0) {
@@ -1665,6 +1815,13 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
         cscore_[0] = cscore_[nc_];
         pos_[mv] = 0;
         HeapSiftDown(0);
+      }
+      // If we strictly need a slot of class x_cls (not just bytes), hold back
+      // other classes so we free a matching-class slot!
+      if (need_class_evict() && item_class_[v] != x_cls) {
+        pos_[v] = -1;
+        guard_hold_buf_.push_back(v);
+        continue;
       }
       // 4-token MoE burst guard: hold back recently admitted items if unguarded
       // candidates remain in the heap.
@@ -1678,26 +1835,39 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
       in_c_[v] = 0;
       pos_[v] = -1;
       used_bytes_ -= vsz;
+      if (use_item_classes_ && item_class_[v] < class_cnt_.size() &&
+          class_cnt_[item_class_[v]] > 0) {
+        class_cnt_[item_class_[v]]--;
+      }
       res.evicted_count++;
       res.evicted_bytes += static_cast<uint64_t>(vsz);
       stats_.evictions++;
       if (out_evicted) out_evicted->push_back(v);
     }
-    // If heap emptied while still over capacity, evict lowest-score guarded items first.
-    size_t reinsert_start = 0;
-    while (used_bytes_ + sz > cap && reinsert_start < guard_hold_buf_.size()) {
-      const int32_t v = guard_hold_buf_[reinsert_start++];
+    // If heap emptied while still needing eviction, evict lowest-score guarded
+    // items (preferring matching class first when class-capped).
+    for (size_t gi = 0; gi < guard_hold_buf_.size(); ++gi) {
+      if (!need_evict()) break;
+      const int32_t v = guard_hold_buf_[gi];
+      if (v < 0) continue;
+      if (need_class_evict() && item_class_[v] != x_cls) continue;
       const double vsz = item_size_[v];
       in_c_[v] = 0;
       pos_[v] = -1;
       used_bytes_ -= vsz;
+      if (use_item_classes_ && item_class_[v] < class_cnt_.size() &&
+          class_cnt_[item_class_[v]] > 0) {
+        class_cnt_[item_class_[v]]--;
+      }
       res.evicted_count++;
       res.evicted_bytes += static_cast<uint64_t>(vsz);
       stats_.evictions++;
       if (out_evicted) out_evicted->push_back(v);
+      guard_hold_buf_[gi] = -1;
     }
-    for (size_t gi = reinsert_start; gi < guard_hold_buf_.size(); ++gi) {
+    for (size_t gi = 0; gi < guard_hold_buf_.size(); ++gi) {
       const int32_t g = guard_hold_buf_[gi];
+      if (g < 0) continue;
       const int32_t idx = nc_++;
       pos_[g] = idx;
       clist_[idx] = g;
@@ -1707,10 +1877,13 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
     guard_hold_buf_.clear();
   }
 
-  if (used_bytes_ + sz <= cap) {
+  if (!need_evict()) {
     in_c_[x] = 1;
     ins_req_[x] = req_id;
     used_bytes_ += sz;
+    if (use_item_classes_ && x_cls < class_cnt_.size()) {
+      class_cnt_[x_cls]++;
+    }
     const int32_t idx = nc_++;
     pos_[x] = idx;
     clist_[idx] = x;

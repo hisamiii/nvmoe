@@ -104,6 +104,7 @@ from .runtime_bridge import (
     decode_verify_k_ws_bytes,
     f32_to_u64,
     i32_to_u64,
+    k1_ensure_zskip_file_from_nc16,
     penumbra_ensure_file_from_nc16,
 )
 from .radix_prefix import (
@@ -333,7 +334,7 @@ class NemoChonkEngine:
         npu_prefill_mode: str = "mock",
         device_uri: str = "rdna://0?completion_spin_ns=0",
         max_rss_gib: float = HARD_RSS_CAP_GIB,
-        max_hot_kv_tokens: int = 4096,
+        max_hot_kv_tokens: int = 2048,
         enable_lm_head_cs: bool = True,
         cs_index_path: Optional[str | Path] = None,
         enable_penumbra_lm_head: bool = True,
@@ -343,13 +344,18 @@ class NemoChonkEngine:
         suffix_use_repo_curve: bool = False,
         enable_warm_prefill: bool = True,
         use_v5_rls_cache: bool = True,
-        rls_burst_guard_reqs: int = 2240,
-        warm_prefill_radix_ram_mib: int = 128,
+        rls_burst_guard_reqs: int = 1120,
+        warm_prefill_radix_ram_mib: int = 32,
         warm_prefill_staging_mib: int = 64,
         enable_gdp_ring: bool = False,
         gdp_edit_ring_stride: int = 64,
         gdp_edit_ring_slots: int = 16,
         gdp_edit_ring_ram_mib: int = 32,
+        enable_k1_megakernels: bool = True,
+        enable_spec_prefetch: bool = True,
+        spec_prefetch_max_per_layer: int = 3,
+        spec_prefetch_min_score: float = 0.04,
+        enable_multiclass_slabs: bool = True,
     ):
         assert backend in ("loom_gpu", "cpu_mock"), f"invalid backend {backend!r}"
         self.cfg = ModelConfig()
@@ -378,6 +384,11 @@ class NemoChonkEngine:
         self.gdp_edit_ring_ram_mib = int(gdp_edit_ring_ram_mib)
         self.gdp_spec_ring: Optional[GdpSpecRing] = None
         self.gdp_edit_ring: Optional[GdpEditRing] = None
+        self.enable_k1_megakernels = bool(enable_k1_megakernels)
+        self.enable_spec_prefetch = bool(enable_spec_prefetch)
+        self.spec_prefetch_max_per_layer = int(spec_prefetch_max_per_layer)
+        self.spec_prefetch_min_score = float(spec_prefetch_min_score)
+        self.enable_multiclass_slabs = bool(enable_multiclass_slabs)
 
         # State directory for SSD-paged FP8 DSA KV ring & GDP/Radix prefix checkpoints
         self._tmp_state_dir: Optional[tempfile.TemporaryDirectory] = None
@@ -409,6 +420,15 @@ class NemoChonkEngine:
         self._penumbra_path: Optional[Path] = None
         self._penumbra_hal_bytes: int = 0
         self._exclude_output_weight_from_dense: bool = False
+        self._k1_zskip_path: Optional[Path] = None
+        self._k1_zskip_hal_bytes: int = 0
+        self._exclude_w2_from_dense: bool = False
+        self._k1_w2_excluded_names: set[str] = set()
+        self._k1_active: bool = False
+        self._slab_class_counts: Tuple[int, int, int] = (0, 0, 0)
+        self._slab_class_cache_caps: Tuple[int, int, int] = (0, 0, 0)
+        self._slab_class_slot_bytes: Tuple[int, int, int] = (0, 0, 0)
+        self._slab_total_slots: int = 0
         if (
             self.backend == "loom_gpu"
             and self.archive is not None
@@ -429,6 +449,33 @@ class NemoChonkEngine:
             )
             self._penumbra_path = pen_p
             self._exclude_output_weight_from_dense = True
+
+        # Prepare 3-strip K-major ZSKIP w2 cache BEFORE dense_buf allocation (pure K=1 v5)
+        # so the 32 raw SHIFT_COL w2 tensors (-637.3 MiB) are excluded from dense_buf!
+        if (
+            self.backend == "loom_gpu"
+            and self.archive is not None
+            and self.archive.is_v5
+            and self.enable_k1_megakernels
+            and (self.hsaco_dir / "nc16_k1_dense.hsaco").is_file()
+            and (self.hsaco_dir / "nc16_k1_moe_mix.hsaco").is_file()
+        ):
+            self._k1_active = True
+            use_k1_zskip = os.environ.get("NC16_K1_ZSKIP", "1") == "1"
+            if use_k1_zskip and not self.enable_suffix_spec:
+                default_zs = Path(str(self.archive.path) + ".k1zskip")
+                zs_p = default_zs if os.access(default_zs.parent, os.W_OK) else (self.state_dir / "w2.k1zskip")
+                zs_bytes = k1_ensure_zskip_file_from_nc16(self.archive.path, zs_p)
+                if zs_bytes > 0:
+                    self._k1_zskip_path = zs_p
+                    self._k1_zskip_hal_bytes = zs_bytes
+                    self._exclude_w2_from_dense = True
+                    for spec in self.schedule:
+                        p = f"layers.{spec.sub_idx}."
+                        if spec.ltype == "mlp":
+                            self._k1_w2_excluded_names.add(p + "ffn.ffn.w2.weight")
+                        elif spec.ltype in ("shortcut_moe_gdp", "shortcut_moe_attn"):
+                            self._k1_w2_excluded_names.add(p + "shared_experts.w2.weight")
 
         # C++ SSD KV pager + legacy PrefixCheckpointStore (kept for backward-compat API)
         self.kv_pager = SsdKvBridge(
@@ -505,22 +552,8 @@ class NemoChonkEngine:
                     if int(ed.moe_idx) < self.cfg.n_moe_layers and int(ed.expert_idx) < self.cfg.n_experts:
                         slabs_arr[int(ed.moe_idx), int(ed.expert_idx)] = int(ed.slab_bytes)
                 self.expert_pinner.set_slab_sizes(slabs_arr)
-                try:
-                    self.warm_prefill_engine = WarmPrefillEngine.open_nc16(
-                        self.archive.path,
-                        queue_depth=16,
-                        staging_slots=max(8, min(20, (self.warm_prefill_staging_mib * 1024 * 1024) // (3 * 1024 * 1024))),
-                        max_staging_bytes=self.warm_prefill_staging_mib * 1024 * 1024,
-                        use_o_direct=(backend == "loom_gpu"),
-                    )
-                except OSError:
-                    self.warm_prefill_engine = WarmPrefillEngine.open_nc16(
-                        self.archive.path,
-                        queue_depth=16,
-                        staging_slots=8,
-                        max_staging_bytes=self.warm_prefill_staging_mib * 1024 * 1024,
-                        use_o_direct=False,
-                    )
+                # Lazy-open WarmPrefillEngine staging ring (+64 MiB reclaimed for decode pool!)
+                self.warm_prefill_engine = None
 
         # Opt-in zero-weight SuffixDecoding engine (#878)
         self.suffix_spec: Optional[SuffixSpecEngine] = None
@@ -561,6 +594,8 @@ class NemoChonkEngine:
         self._dsa_hot_kv_buf: Optional[HalBuffer] = None
         self._cs_buf: Optional[HalBuffer] = None
         self._penumbra_buf: Optional[HalBuffer] = None
+        self._k1_aux_buf: Optional[HalBuffer] = None
+        self._k1_zskip_buf: Optional[HalBuffer] = None
         self._vk_ws_buf: Optional[HalBuffer] = None
         self.decode_step: Optional[DecodeStepBridge] = None
         self._ablit_buf: Optional[HalBuffer] = None
@@ -607,11 +642,12 @@ class NemoChonkEngine:
             self._cpu_gdp_conv_k = np.zeros((0,), dtype=np.float32)
             self._cpu_gdp_conv_q = np.zeros((0,), dtype=np.float32)
 
-        # Expert cache & RLS initialization
-        self._init_cache_and_rls(expert_cache_gib)
-
+        # For loom_gpu, initialize GPU buffers first so slab_pool_buf & cache are
+        # sized truthfully against live measured VmRSS + HAL device BOs!
         if self.backend == "loom_gpu":
             self._init_loom_gpu(expert_cache_gib)
+        else:
+            self._init_cache_and_rls(expert_cache_gib)
 
         assert_rss_within_cap(self.max_rss_gib, tag="engine_init")
 
@@ -660,12 +696,14 @@ class NemoChonkEngine:
         self.slab_pool_buf = None
         self.slab_alloc = None
         self._penumbra_buf = None
+        self._k1_aux_buf = None
+        self._k1_zskip_buf = None
         self._cs_buf = None
         self._vk_ws_buf = None
         self._gdp_state_buf = None
         self._dsa_hot_kv_buf = None
         self._ws_buf = None
-        self._f32_param_buf = None
+        self._param_f32_buf = None
         self._ablit_buf = None
         if self.hal is not None:
             self.hal.close()
@@ -917,6 +955,31 @@ class NemoChonkEngine:
                 ],
                 self.enable_suffix_spec and self.archive.is_v5,
             ),
+            "k1_dense": (
+                "nc16_k1_dense.hsaco",
+                [
+                    "nc16_k1_bf16_v5_cr",
+                    "nc16_k1_bf16_v5_multi",
+                    "nc16_k1_bf16_v5_multi_ks",
+                    "nc16_k1_bf16_v5_ksplit",
+                    "nc16_k1_ksplit_combine",
+                    "nc16_k1_bf16_v5_w2_zskip",
+                ],
+                self._k1_active,
+            ),
+            "k1_moe_mix": (
+                "nc16_k1_moe_mix.hsaco",
+                [
+                    "nc16_k1_e8m0_v5_batch",
+                    "nc16_k1_mxfp4_v5_w1_batch",
+                    "nc16_k1_mxfp4_v5_w2_zskip_batch",
+                    "nc16_k1_w2_combine_rmsnorm",
+                    "nc16_k1_hc_read_norm",
+                    "nc16_k1_gdp_step_fast",
+                    "nc16_k1_dsa_decode_coop",
+                ],
+                self._k1_active,
+            ),
         }
         for tag, (fname, exports, required) in hsacos.items():
             p = self.hsaco_dir / fname
@@ -929,29 +992,23 @@ class NemoChonkEngine:
                 self.kernels[sym] = self.hal.lookup_kernel(tag, sym)
 
         # 2. Stream dense BF16 tANS section straight into ONE unified HAL buffer
-        #    (excluding output.weight when zero-duplicate Penumbra is active -> +366.3 MiB saved!)
-        excl = {"output.weight"} if self._exclude_output_weight_from_dense else None
+        #    (excluding output.weight for Penumbra AND excluding 32 raw w2 tensors for K1 ZSKIP!)
+        excl: set[str] = set()
+        if self._exclude_output_weight_from_dense:
+            excl.add("output.weight")
+        if self._exclude_w2_from_dense:
+            excl |= self._k1_w2_excluded_names
         self.dense_buf, self.dense_views, self.lut_views = self.archive.load_dense_into_hal(
-            self.hal, max_dense_gib=MAX_DENSE_RAM_GIB, exclude_tensors=excl
+            self.hal, max_dense_gib=MAX_DENSE_RAM_GIB, exclude_tensors=excl if excl else None
         )
 
-        # 3. Extract tiny 1D BF16/F32 scalar params (read/write/ret logits, A_log, dt_bias, router_biases)
-        # into ONE tiny FP32 HAL buffer (~128 KiB total) so GPU kernels read exact FP32 directly.
+        # 3. Extract tiny 1D BF16/F32 scalar params into ONE tiny FP32 HAL buffer
         self._build_f32_param_table()
 
-        # 4. Allocate unified 4K-aligned expert slab cache pool via zero-copy host import
-        #    so O_DIRECT io_uring DMAs straight into GPU-visible unified RAM (0 bounce copy!)
-        cap_bytes, slot_bytes = self._compute_safe_cache_bytes(expert_cache_gib)
-        self.slab_pool_buf = self.hal.alloc_direct_io_buffer(cap_bytes, min_alignment=NC16_PAGE_ALIGN)
-        self.slab_alloc = _SlabSlotAllocator(self.slab_pool_buf, slot_bytes=slot_bytes)
-
-        # 5. Allocate single compact activation workspace buffer (~10 MiB total)
+        # 4. Allocate compact workspace, GDP state, DSA hot KV, Penumbra, K1 aux/zskip, and RLS FIRST
+        #    so slab_pool_buf is sized against LIVE measured VmRSS + HAL BOs (zero phantom headroom waste!)
         self._alloc_workspace()
-
-        # 6. Allocate GDP recurrent + conv state buffer (~30.2 MiB FP32 live)
         self._alloc_gdp_states()
-
-        # 6b. Allocate unified GPU-accessible DSA hot KV ring (8 layers * 2 * max_hot_kv * 256 * 4)
         dsa_kv_bytes = align_up(
             self.cfg.n_dsa_layers * 2 * self.max_hot_kv_tokens * self.cfg.dsa_head_dim * 4,
             NC16_PAGE_ALIGN,
@@ -959,17 +1016,129 @@ class NemoChonkEngine:
         self._dsa_hot_kv_buf = self.hal.alloc_buffer(dsa_kv_bytes, min_alignment=NC16_PAGE_ALIGN)
         self._dsa_hot_kv_buf.u8()[:] = 0
 
-        # 6c. Allocate opt-in Verify-K workspace buffer ONLY when --suffix-spec enabled
         if self.enable_suffix_spec and self.vk_max_k > 0:
             vk_bytes = decode_verify_k_ws_bytes(self.vk_max_k, self.cfg.vocab_size)
             self._vk_ws_buf = self.hal.alloc_buffer(vk_bytes, min_alignment=NC16_PAGE_ALIGN)
             self._vk_ws_buf.u8()[:] = 0
 
-        # 7. Upload optional <= 400 KB abliteration directions (only if --abliterate provided)
         if self.abliteration is not None and self.abliteration.layer_dirs_bf16:
             self._upload_abliteration_dirs()
 
-        # 8. Build C++ 72-sublayer decode step context + zero-dup Penumbra (or legacy CS) lm_head
+        if self._exclude_output_weight_from_dense and self._penumbra_hal_bytes > 0:
+            self._penumbra_buf = self.hal.alloc_buffer(
+                self._penumbra_hal_bytes, min_alignment=NC16_PAGE_ALIGN
+            )
+        if self._exclude_w2_from_dense and self._k1_zskip_hal_bytes > 0:
+            self._k1_zskip_buf = self.hal.alloc_buffer(
+                self._k1_zskip_hal_bytes, min_alignment=NC16_PAGE_ALIGN
+            )
+
+        # Initialize RLS now so its working set is already accounted in live VmRSS!
+        self.rls = RlsBridge(
+            n_layers=self.cfg.n_moe_layers,
+            n_experts=self.cfg.n_experts,
+            latent_dim=self.cfg.expert_latent_dim,
+            async_bg=True,
+            use_v5_default=self.use_v5_rls_cache,
+        )
+
+        # 5. Live-measured slab pool sizing (strictly <= max_rss_gib = 16.00 GiB, 0 swap!)
+        live_rss_gib = process_rss_gib()
+        hal_dev_gib = self.hal.total_allocated_bytes / (1024.0**3)
+        # Account for k1_aux (~25 MiB) + embed cache (3 MiB), legacy CS if active, KV hot cap, radix cap, and 97 MiB peak safety margin
+        extra_res_gib = (
+            (29.0 / 1024.0 if self._k1_active else 0.0)
+            + (0.40 if (self.enable_lm_head_cs and not self._exclude_output_weight_from_dense) else 0.0)
+            + (self.cfg.dsa_hot_ram_cap_bytes / (1024.0**3))
+            + (self.warm_prefill_radix_ram_mib / 1024.0 if self.enable_warm_prefill else 0.0)
+            + (0.07 if self.enable_suffix_spec else 0.0)
+            + 0.095  # ~97 MiB safety margin for Cholesky scratch, slot_hdrs, & Python GC
+        )
+        avail_gib = max(MIN_EXPERT_CACHE_GIB, self.max_rss_gib - live_rss_gib - hal_dev_gib - extra_res_gib)
+        chosen_gib = min(float(expert_cache_gib), avail_gib) if expert_cache_gib > 0 else avail_gib
+        avail_bytes = int(chosen_gib * (1024.0**3))
+
+        sizes_arr = np.array([int(ed.slab_bytes) for ed in self.archive.expert_toc], dtype=np.int64)
+        max_slab = int(sizes_arr.max()) if len(sizes_arr) > 0 else 3 * 1024 * 1024
+        uniform_slot = align_up(max(max_slab, 64 * 1024), NC16_PAGE_ALIGN)
+
+        # 3-class slab pool for v5 (eliminates fixed-slot padding -> +70..100 extra resident slots!)
+        use_mc = (
+            self.enable_multiclass_slabs
+            and self.archive.is_v5
+            and not self.enable_suffix_spec
+            and len(sizes_arr) > 0
+            and uniform_slot >= 2960 * 1024
+        )
+        if use_mc:
+            s0 = 2752 * 1024
+            s1 = 2956 * 1024
+            s2 = uniform_slot
+            n_outliers = int((sizes_arr > s1).sum())
+            n_small_avail = int((sizes_arr <= s0).sum())
+            n2 = max(1, min(n_outliers, 32))
+            est_tot = max(64, avail_bytes // s1)
+            # Allocate ~16.5% of slots to Class 0 (<=2752 KiB: M00..M03 Lagrange-boosted experts!)
+            n0 = min(n_small_avail, max(64, int(est_tot * 0.165)))
+            rem_bytes = avail_bytes - n2 * s2 - n0 * s0
+            if rem_bytes < 64 * s1:
+                use_mc = False
+            else:
+                n1 = rem_bytes // s1
+                spare0 = 16 if self.enable_spec_prefetch else 10
+                spare1 = 24 if self.enable_spec_prefetch else 10
+                cap0 = max(1, n0 - spare0)
+                cap1 = max(1, n1 - spare1)
+                cap2 = n2
+                pool_bytes = n0 * s0 + n1 * s1 + n2 * s2
+                self._slab_class_counts = (int(n0), int(n1), int(n2))
+                self._slab_class_cache_caps = (int(cap0), int(cap1), int(cap2))
+                self._slab_class_slot_bytes = (int(s0), int(s1), int(s2))
+                self._slab_total_slots = int(n0 + n1 + n2)
+                self.slab_slot_bytes = int(s2)
+                self.cache_capacity_bytes = int(cap0 * s0 + cap1 * s1 + cap2 * s2)
+                item_sizes = np.where(
+                    sizes_arr <= s0, float(s0), np.where(sizes_arr <= s1, float(s1), float(s2))
+                ).astype(np.float64)
+
+        if not use_mc:
+            self._slab_class_counts = (0, 0, 0)
+            self._slab_class_cache_caps = (0, 0, 0)
+            self._slab_class_slot_bytes = (0, 0, 0)
+            n_phys = max(16, avail_bytes // uniform_slot)
+            pool_bytes = n_phys * uniform_slot
+            spare = (
+                min(n_phys // 8, self.cfg.topk * max(1, self.vk_max_k))
+                if self.enable_suffix_spec
+                else (24 if self.enable_spec_prefetch else self.cfg.topk)
+            )
+            spare = max(self.cfg.topk, spare)
+            self._slab_total_slots = int(n_phys)
+            self.slab_slot_bytes = int(uniform_slot)
+            self.cache_capacity_bytes = int(max(1, n_phys - spare) * uniform_slot)
+            item_sizes = np.full(len(sizes_arr), float(uniform_slot), dtype=np.float64)
+
+        self.slab_pool_buf = self.hal.alloc_direct_io_buffer(pool_bytes, min_alignment=NC16_PAGE_ALIGN)
+        self.slab_alloc = _SlabSlotAllocator(self.slab_pool_buf, slot_bytes=self.slab_slot_bytes)
+
+        item_exp = np.array(
+            [int(ed.moe_idx) * self.cfg.n_experts + int(ed.expert_idx) for ed in self.archive.expert_toc],
+            dtype=np.int32,
+        )
+        item_layer = np.array([int(ed.moe_idx) for ed in self.archive.expert_toc], dtype=np.int32)
+        self.cache = ExpertCacheBridge(
+            capacity_bytes=self.cache_capacity_bytes,
+            n_layers=self.cfg.n_moe_layers,
+            n_experts=self.cfg.n_experts,
+            item_sizes=item_sizes,
+            item_exp=item_exp,
+            item_layer=item_layer,
+            policy_ema_rls=True,
+            use_v5_dual_ema=self.use_v5_rls_cache,
+            burst_guard_reqs=self.rls_burst_guard_reqs,
+        )
+
+        # 6. Build C++ 72-sublayer decode step context + Penumbra + K1 fast path
         self._init_cpp_decode_step()
 
         self.assert_total_ram_within_cap(tag="loom_gpu_init")
@@ -1012,14 +1181,20 @@ class NemoChonkEngine:
         )
         dense_bo = (self.dense_buf.nbytes / (1024.0**3)) if self.dense_buf is not None else 0.0
         pen_bo = (self._penumbra_buf.nbytes / (1024.0**3)) if self._penumbra_buf is not None else 0.0
+        k1_aux_bo = (self._k1_aux_buf.nbytes / (1024.0**3)) if self._k1_aux_buf is not None else 0.0
+        k1_zs_bo = (self._k1_zskip_buf.nbytes / (1024.0**3)) if self._k1_zskip_buf is not None else 0.0
         cs_bo = (self._cs_buf.nbytes / (1024.0**3)) if self._cs_buf is not None else 0.0
         slab_pool = (self.slab_pool_buf.nbytes / (1024.0**3)) if self.slab_pool_buf is not None else 0.0
         vk_bo = (self._vk_ws_buf.nbytes / (1024.0**3)) if self._vk_ws_buf is not None else 0.0
         # Host-imported BOs (slab_pool_buf) + RLS + KV + radix + suffix live inside Linux VmRSS;
-        # device-only HAL BOs (dense_buf, penumbra_buf, gdp_state, dsa_hot_kv, ws, vk_ws) are VM_PFNMAP.
-        # Add untouchable headroom gap if RLS working set is not yet fully faulted into VmRSS.
+        # device-only HAL BOs (dense_buf, penumbra_buf, k1_aux, k1_zskip, gdp_state, dsa_hot_kv, ws, vk_ws) are VM_PFNMAP.
         live_total = vm_rss + hal_dev
         peak_total = vm_hwm + hal_dev
+        n_slots = (
+            int(self._slab_total_slots)
+            if self._slab_total_slots > 0
+            else (int(self.slab_alloc.num_slots) if self.slab_alloc is not None else 0)
+        )
         return {
             "vm_rss_gib": round(vm_rss, 4),
             "vm_hwm_gib": round(vm_hwm, 4),
@@ -1030,9 +1205,15 @@ class NemoChonkEngine:
             "cap_gib": self.max_rss_gib,
             "dense_bo_gib": round(dense_bo, 4),
             "penumbra_bo_gib": round(pen_bo, 4),
+            "k1_aux_bo_gib": round(k1_aux_bo, 4),
+            "k1_zskip_bo_gib": round(k1_zs_bo, 4),
             "legacy_cs_bo_gib": round(cs_bo, 4),
             "slab_pool_gib": round(slab_pool, 4),
-            "slab_slots": int(self.slab_alloc.num_slots) if self.slab_alloc is not None else 0,
+            "slab_slots": n_slots,
+            "slab_cache_slots": int(sum(self._slab_class_cache_caps))
+            if self._slab_class_counts[0] > 0
+            else int(self.cache_capacity_bytes // max(1, self.slab_slot_bytes)),
+            "slab_multiclass": self._slab_class_counts if self._slab_class_counts[0] > 0 else None,
             "slab_slot_mib": round(self.slab_slot_bytes / (1024.0 * 1024.0), 3),
             "vk_ws_bo_gib": round(vk_bo, 4),
             "rls_persistent_mib": round(rls_persist * 1024.0, 2),
@@ -1164,6 +1345,19 @@ class NemoChonkEngine:
             ("pen_out_logit", 64),
             ("pen_full_ids", 16384 * 4),
             ("pen_full_cnt", 64),
+            ("k1_ks_partial", 128 * 3072 * 4),
+            ("k1_ks_partial2", 32 * 768 * 4),
+            ("k1_ks_partial3", 32 * 512 * 4),
+            ("k1_spec_routed_in", 3072 * 4),
+            ("k1_spec_router_logits", 512 * 4),
+            ("k1_gdp_multi_y", 18688 * 4),
+            ("k1_dsa_multi_y", 4608 * 4),
+            ("k1_dsa_po", 8 * 16 * 256 * 4),
+            ("k1_dsa_ml", 8 * 16 * 2 * 4),
+            ("k1_dsa_done", 64),
+            ("k1_e8_desc", 2048),
+            ("k1_w1_desc", 2048),
+            ("k1_w2_desc", 2048),
         ]
         cur = 0
         self._ws = {}
@@ -1217,6 +1411,23 @@ class NemoChonkEngine:
         assert self.cache is not None and self.rls is not None
 
         def _lin(name: str) -> Nc16DenseLinDesc:
+            if name not in self.dense_views:
+                td = self.archive.dense_toc[name]
+                return Nc16DenseLinDesc(
+                    n_out=int(td.shape[0]),
+                    k_in=int(td.shape[1]),
+                    codec=int(td.codec),
+                    table_id=int(td.table_id),
+                    flags=int(td.flags),
+                    reserved0=int(td.reserved0),
+                    pad0=0,
+                    s0_off=0,
+                    s0_len=0,
+                    s1_off=0,
+                    s1_len=0,
+                    s2_off=0,
+                    s2_len=0,
+                )
             v = self.dense_views[name]
             return Nc16DenseLinDesc(
                 n_out=int(v.shape[0]),
@@ -1486,6 +1697,19 @@ class NemoChonkEngine:
             vk_mxfp4_v5_w1_batch=k.get("nc16_mxfp4_v5_w1_verify_k_batch", 0),
             vk_mxfp4_v5_w2_zskip=k.get("nc16_mxfp4_v5_w2_zskip_verify_k", 0),
             vk_mxfp4_v5_w2_zskip_batch=k.get("nc16_mxfp4_v5_w2_zskip_verify_k_batch", 0),
+            k1_bf16_cr=k.get("nc16_k1_bf16_v5_cr", 0),
+            k1_bf16_multi=k.get("nc16_k1_bf16_v5_multi", 0),
+            k1_bf16_multi_ks=k.get("nc16_k1_bf16_v5_multi_ks", 0),
+            k1_bf16_ksplit=k.get("nc16_k1_bf16_v5_ksplit", 0),
+            k1_ksplit_combine=k.get("nc16_k1_ksplit_combine", 0),
+            k1_bf16_w2_zskip=k.get("nc16_k1_bf16_v5_w2_zskip", 0),
+            k1_e8m0_batch=k.get("nc16_k1_e8m0_v5_batch", 0),
+            k1_mxfp4_w1_batch=k.get("nc16_k1_mxfp4_v5_w1_batch", 0),
+            k1_mxfp4_w2_zskip_batch=k.get("nc16_k1_mxfp4_v5_w2_zskip_batch", 0),
+            k1_w2_combine_rmsnorm=k.get("nc16_k1_w2_combine_rmsnorm", 0),
+            k1_hc_read_norm=k.get("nc16_k1_hc_read_norm", 0),
+            k1_gdp_step_fast=k.get("nc16_k1_gdp_step_fast", 0),
+            k1_dsa_decode_coop=k.get("nc16_k1_dsa_decode_coop", 0),
         )
 
         init.ws = Nc16WsLayout(
@@ -1545,6 +1769,19 @@ class NemoChonkEngine:
             pen_out_logit=_ws_sl("pen_out_logit"),
             pen_full_ids=_ws_sl("pen_full_ids"),
             pen_full_cnt=_ws_sl("pen_full_cnt"),
+            k1_ks_partial=_ws_sl("k1_ks_partial"),
+            k1_ks_partial2=_ws_sl("k1_ks_partial2"),
+            k1_ks_partial3=_ws_sl("k1_ks_partial3"),
+            k1_spec_routed_in=_ws_sl("k1_spec_routed_in"),
+            k1_spec_router_logits=_ws_sl("k1_spec_router_logits"),
+            k1_gdp_multi_y=_ws_sl("k1_gdp_multi_y"),
+            k1_dsa_multi_y=_ws_sl("k1_dsa_multi_y"),
+            k1_dsa_po=_ws_sl("k1_dsa_po"),
+            k1_dsa_ml=_ws_sl("k1_dsa_ml"),
+            k1_dsa_done=_ws_sl("k1_dsa_done"),
+            k1_e8_desc=_ws_sl("k1_e8_desc"),
+            k1_w1_desc=_ws_sl("k1_w1_desc"),
+            k1_w2_desc=_ws_sl("k1_w2_desc"),
         )
 
         init.blocks = blocks_arr
@@ -1573,13 +1810,24 @@ class NemoChonkEngine:
                 s2_len=0,
             )
         init.output_weight_crc32 = int(out_td.crc32)
+        init.dense_buf_bytes = int(self.dense_buf.nbytes)
+        init.slab_pool_bytes = int(self.slab_pool_buf.nbytes)
+        init.enable_k1_megakernels = 1 if self._k1_active else 0
+        init.enable_spec_prefetch = 1 if self.enable_spec_prefetch else 0
+        init.spec_prefetch_max_per_layer = int(self.spec_prefetch_max_per_layer)
+        init.spec_prefetch_min_score = float(self.spec_prefetch_min_score)
+        for ci in range(3):
+            init.slab_class_counts[ci] = int(self._slab_class_counts[ci])
+            init.slab_class_cache_caps[ci] = int(self._slab_class_cache_caps[ci])
+            init.slab_class_slot_bytes[ci] = int(self._slab_class_slot_bytes[ci])
 
         self.decode_step = DecodeStepBridge(init, max_surv=16384)
 
         if self._exclude_output_weight_from_dense and self._penumbra_path is not None:
-            self._penumbra_buf = self.hal.alloc_buffer(
-                self._penumbra_hal_bytes, min_alignment=NC16_PAGE_ALIGN
-            )
+            if self._penumbra_buf is None:
+                self._penumbra_buf = self.hal.alloc_buffer(
+                    self._penumbra_hal_bytes, min_alignment=NC16_PAGE_ALIGN
+                )
             self.decode_step.init_penumbra_lm_head(self._penumbra_buf, self._penumbra_path)
         elif self.enable_lm_head_cs and "output.weight" in self.dense_views:
             out_v = self.dense_views["output.weight"]
@@ -1602,6 +1850,17 @@ class NemoChonkEngine:
                 else:
                     cache_p = self.state_dir / "lmh_cs.bin"
             self.decode_step.init_lm_head_cs(self._cs_buf, cache_p)
+
+        if self._k1_active:
+            aux_bytes, _zs_bytes = self.decode_step.estimate_k1_bytes(self._k1_zskip_path)
+            self._k1_aux_buf = self.hal.alloc_buffer(
+                max(4096, aux_bytes), min_alignment=NC16_PAGE_ALIGN
+            )
+            self.decode_step.init_k1_fast_path(
+                self._k1_aux_buf,
+                self._k1_zskip_buf,
+                self._k1_zskip_path,
+            )
 
     # -----------------------------------------------------------------------
     # State reset & 15.1 MiB GDP prefix checkpoint save / restore

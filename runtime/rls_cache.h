@@ -198,8 +198,12 @@ class OnlineGeometricRls {
  private:
   struct SolveBatch {
     uint32_t block_len = 0;
-    std::vector<float> x;
-    std::vector<float> xbar;
+    // Compact mode: x stored in exact BF16 (h_t is already BF16!), xbar in FP16 (-22 MiB RAM!).
+    // Non-compact parity mode (compact_fp16_state == false) uses x_f32/xbar_f32.
+    std::vector<uint16_t> x_u16;
+    std::vector<uint16_t> xbar_u16;
+    std::vector<float> x_f32;
+    std::vector<float> xbar_f32;
     std::vector<int32_t> idx;
     std::vector<uint8_t> topk;
   };
@@ -277,6 +281,23 @@ class UnifiedExpertCache {
                          const std::vector<double>& alpha_l);
   void SetLayerMultipliers(const std::vector<double>& layer_mult);
 
+  // Optional per-item size class enforcement (e.g. 3-class slab pool):
+  // guarantees resident count in class c <= class_caps[c] on every insertion.
+  void SetItemClasses(const std::vector<uint8_t>& item_class,
+                      const std::vector<uint32_t>& class_caps);
+
+  // Selects up to max_k non-resident (cold) experts in `layer` with highest
+  // Dual-EMA + RLS urgency score >= min_score, skipping items where
+  // exclude_item[iid] != 0. Uses cur_pred_ (k=1 geometric hazard from t-1!).
+  uint32_t TopColdPrefetchCandidates(uint32_t layer, uint32_t max_k,
+                                     double min_score,
+                                     const uint8_t* exclude_item,
+                                     int32_t* out_items,
+                                     float* out_scores) const;
+
+  // Current minimum eviction score in the resident heap (0.0 if empty/dirty).
+  double EvictionFloorScore() const;
+
   // Advance token counter and attach current token's RLS predictions
   // (length = n_layers * n_experts, or nullptr to disable predictor).
   void BeginToken(int32_t tok, const float* pred_scores);
@@ -334,6 +355,14 @@ class UnifiedExpertCache {
   std::vector<double> layer_mult_;
   std::vector<double> inv_sz_pow_;
   std::vector<double> log_sz_pen_;
+
+  // Optional size-class caps for multi-class slab pools (0 = disabled)
+  bool use_item_classes_ = false;
+  std::vector<uint8_t> item_class_;
+  std::vector<uint32_t> class_cap_;
+  std::vector<uint32_t> class_cnt_;
+  std::vector<int32_t> layer_items_off_;  // CSR start per layer for O(512) prefetch scan
+  std::vector<int32_t> layer_items_;      // flat item_ids grouped by layer
 
   // EMA + RLS state
   std::vector<uint8_t> in_c_;

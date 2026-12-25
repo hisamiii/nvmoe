@@ -306,7 +306,9 @@ int UringWeightProvider::ReapOneCqe(bool blocking, SlabReadCompletion* out_cqe) 
   return 0;
 }
 
-int UringWeightProvider::SubmitAsync(const std::vector<SlabReadRequest>& requests) {
+int UringWeightProvider::SubmitAsync(
+    const std::vector<SlabReadRequest>& requests,
+    std::vector<SlabReadCompletion>* out_reaped) {
   if (!IsOpen()) return -EBADF;
   if (requests.empty()) return 0;
 
@@ -317,14 +319,85 @@ int UringWeightProvider::SubmitAsync(const std::vector<SlabReadRequest>& request
       if (sub < 0) return sub;
     }
     while (in_flight_ >= config_.queue_depth) {
-      int rc = ReapOneCqe(/*blocking=*/true, nullptr);
+      SlabReadCompletion comp;
+      int rc = ReapOneCqe(/*blocking=*/true, &comp);
       if (rc < 0) return rc;
+      if (out_reaped) out_reaped->push_back(comp);
     }
     int rc = SubmitOneSqe(req);
     if (rc < 0) return rc;
   }
   int submitted = io_uring_submit(ring_.get());
   return (submitted < 0) ? submitted : 0;
+}
+
+int UringWeightProvider::ReapReadyCompletions(
+    std::vector<SlabReadCompletion>* out_completions) {
+  if (!IsOpen()) return -EBADF;
+  int first_err = 0;
+  while (in_flight_ > 0) {
+    SlabReadCompletion comp;
+    int rc = ReapOneCqe(/*blocking=*/false, &comp);
+    if (rc < 0) break;
+    if (comp.res < 0 && first_err == 0) first_err = comp.res;
+    if (out_completions) out_completions->push_back(comp);
+  }
+  return first_err;
+}
+
+int UringWeightProvider::WaitForTags(
+    const uint64_t* tags, uint32_t n_tags,
+    std::vector<SlabReadCompletion>* out_completions) {
+  if (!IsOpen()) return -EBADF;
+  if (n_tags == 0 || tags == nullptr) return 0;
+
+  uint32_t remaining = n_tags;
+  // Stack bitmap for up to 64 demand tags (K=1 MoE has <= 10 demand misses).
+  uint64_t done_mask = 0;
+  std::vector<uint8_t> done_vec;
+  if (n_tags > 64u) done_vec.assign(n_tags, 0u);
+
+  auto mark_tag = [&](uint64_t t) {
+    for (uint32_t i = 0; i < n_tags; ++i) {
+      const bool already = (n_tags <= 64u) ? (((done_mask >> i) & 1ULL) != 0ULL)
+                                           : (done_vec[i] != 0u);
+      if (!already && tags[i] == t) {
+        if (n_tags <= 64u) {
+          done_mask |= (1ULL << i);
+        } else {
+          done_vec[i] = 1u;
+        }
+        remaining--;
+        return;
+      }
+    }
+  };
+
+  int first_err = 0;
+  while (remaining > 0 && in_flight_ > 0) {
+    bool reaped_any = false;
+    while (in_flight_ > 0 && remaining > 0) {
+      SlabReadCompletion comp;
+      if (ReapOneCqe(/*blocking=*/false, &comp) < 0) break;
+      reaped_any = true;
+      if (comp.res < 0 && first_err == 0) first_err = comp.res;
+      if (out_completions) out_completions->push_back(comp);
+      mark_tag(comp.user_tag);
+    }
+    if (remaining == 0 || in_flight_ == 0) break;
+    if (!reaped_any) {
+      // Wait for at least 1 CQE (or remaining if all inflight are demand reads).
+      const uint32_t wait_nr = (in_flight_ == remaining) ? remaining : 1u;
+      io_uring_cqe* cqe = nullptr;
+      int rc = 0;
+      do {
+        stats_.wait_cqe_calls++;
+        rc = io_uring_wait_cqe_nr(ring_.get(), &cqe, wait_nr);
+      } while (rc == -EINTR);
+      if (rc < 0) return rc;
+    }
+  }
+  return first_err;
 }
 
 int UringWeightProvider::WaitCompletions(
