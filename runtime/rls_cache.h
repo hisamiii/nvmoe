@@ -28,7 +28,8 @@ namespace nc16 {
 
 enum class EvictionPolicy : uint8_t {
   kUS3Fifo = 0,       // O(1) byte-aware unified S3-FIFO fallback
-  kEmaRlsHazard = 1,  // Winning EMA + online geometric-hazard RLS
+  kEmaRlsHazard = 1,  // Winning EMA / Dual-EMA + online geometric-hazard RLS
+  kSieveGuarded = 2,  // O(1) SIEVE with 4-token (2240-req) MoE burst guard
 };
 
 enum class BlendMode : int32_t {
@@ -56,6 +57,17 @@ struct RlsPredictorConfig {
   // When true, stores persistent state strictly in fp16 (W_fp16 + G_fp16_tri + xbar_fp16 = 36.81 MiB).
   // When false, keeps fp32 G/C accumulators for bit-exact parity check against numpy/f32 reference.
   bool compact_fp16_state = true;
+
+  // #860 / NC16-v5 winning binary RLS preset (gamma=0.60, H=16, forget=0.999).
+  static RlsPredictorConfig V5Default() {
+    RlsPredictorConfig cfg;
+    cfg.gamma = 0.60f;
+    cfg.forget = 0.999f;
+    cfg.horizon = 16;
+    cfg.lambda = 10.0f;
+    cfg.update_every = 128;
+    return cfg;
+  }
 };
 
 struct UnifiedCacheConfig {
@@ -67,7 +79,7 @@ struct UnifiedCacheConfig {
 
   // EMA + RLS parameters
   double default_half_life = 16.0;
-  double default_alpha = 32.0;  // 32.0 for gamma=0.50, 16.0 for gamma=0.70
+  double default_alpha = 32.0;  // 32.0 for gamma=0.50, 48.0 for v5 dual-ema gamma=0.60
   double sz_beta = 0.5;
   double w_slow = 0.0;
   double slow_mult = 4.0;
@@ -75,11 +87,34 @@ struct UnifiedCacheConfig {
   int32_t pred_lag = 0;         // 0 (current h_t) or 1 (paranoid h_{t-1})
   int32_t start_pred_tok = 0;
 
+  // NC16-v5 (#860) Dual-EMA+RLS 3-band Lagrange & 4-token MoE burst guard:
+  //   - use_3band_lagrange: layers 0..4 get 1.15x priority multiplier, layers 5.. get 1.0x
+  //   - burst_guard_reqs  : protects items inserted within last N requests (2240 = 4 tok x 560 req/tok)
+  //                         from intra-token / burst eviction (0 = disabled, exact #842 parity).
+  bool use_3band_lagrange = false;
+  int64_t burst_guard_reqs = 0;
+
   // U-S3-FIFO parameters
   double s3_small_frac = 0.1;
   int32_t s3_promo_thresh = 1;
   double s3_ghost_mult = 1.0;
   bool s3_keep_freq = false;
+
+  // #860 / NC16-v5 winning Dual-EMA (HL=4,24) + g=0.60 RLS + 3-band Lagrange + 4-tok burst guard.
+  static UnifiedCacheConfig V5DualEmaRls(uint64_t cap_bytes,
+                                         int64_t guard_reqs = 2240) {
+    UnifiedCacheConfig cfg;
+    cfg.policy = EvictionPolicy::kEmaRlsHazard;
+    cfg.capacity_bytes = cap_bytes;
+    cfg.default_half_life = 4.0;   // fast EMA HL=4
+    cfg.w_slow = 1.0;              // mid EMA weight=1.0
+    cfg.slow_mult = 6.0;           // mid EMA HL=24 (4 * 6)
+    cfg.default_alpha = 48.0;      // paired with gamma=0.60 RLS
+    cfg.sz_beta = 1.0;
+    cfg.use_3band_lagrange = true;
+    cfg.burst_guard_reqs = guard_reqs;
+    return cfg;
+  }
 };
 
 struct CacheAccessResult {
@@ -118,6 +153,8 @@ class OnlineGeometricRls {
 
   // Exact persistent state RAM in bytes (36.81 MiB in compact_fp16_state mode).
   uint64_t PersistentStateBytes() const;
+  // Honest total working-set RAM incl. mini-batch buffers & h_ring (#882 F01).
+  uint64_t TotalWorkingSetBytes() const;
 
   // Predict near-term hazard scores for one layer: out_scores[0..n_experts-1].
   // h_t is float32[latent_dim].
@@ -177,6 +214,7 @@ class OnlineGeometricRls {
   RlsPredictorConfig cfg_;
   uint64_t tri_elems_ = 0;  // d*(d+1)/2
   std::atomic<uint64_t> solve_count_{0};
+  std::unique_ptr<std::atomic<uint32_t>[]> layer_solved_;
 
   // Persistent state (compact fp16: W_fp16 + G_fp16_tri + xbar_fp16 = 36.81 MiB).
   // W is stored per-layer as [n_experts][d] in uint16_t (IEEE fp16) behind
@@ -237,6 +275,7 @@ class UnifiedExpertCache {
 
   void SetPerLayerParams(const std::vector<double>& half_life_l,
                          const std::vector<double>& alpha_l);
+  void SetLayerMultipliers(const std::vector<double>& layer_mult);
 
   // Advance token counter and attach current token's RLS predictions
   // (length = n_layers * n_experts, or nullptr to disable predictor).
@@ -263,7 +302,9 @@ class UnifiedExpertCache {
 
  private:
   CacheAccessResult AccessS3Fifo(int32_t x, std::vector<int32_t>* out_evicted);
+  CacheAccessResult AccessSieveGuarded(int32_t x, std::vector<int32_t>* out_evicted);
   CacheAccessResult AccessEmaRls(int32_t x, std::vector<int32_t>* out_evicted);
+  void RebuildSizeWeights();
   double ComputeItemScore(int32_t x, double td) const;
   inline bool HeapLess(int32_t i, int32_t j) const {
     return (cscore_[i] < cscore_[j]) ||
@@ -290,6 +331,7 @@ class UnifiedExpertCache {
   std::vector<double> inv_h_;
   std::vector<double> inv_h2_;
   std::vector<double> alpha_l_;
+  std::vector<double> layer_mult_;
   std::vector<double> inv_sz_pow_;
   std::vector<double> log_sz_pen_;
 
@@ -300,7 +342,10 @@ class UnifiedExpertCache {
   std::vector<double> log_s_;
   std::vector<double> log_s2_;
   std::vector<int64_t> last_req_;
+  std::vector<int64_t> ins_req_;
   std::vector<double> cscore_;
+  std::vector<int32_t> layer_refresh_buf_;
+  std::vector<int32_t> guard_hold_buf_;
   int32_t nc_ = 0;
   double used_bytes_ = 0.0;
   int64_t req_seq_ = 0;
@@ -308,6 +353,16 @@ class UnifiedExpertCache {
   const float* cur_pred_ = nullptr;
   bool scores_dirty_ = true;
   bool use_slow_ = false;
+
+  // Burst-guarded SIEVE state (O(1) array-backed doubly-linked list + hand)
+  std::vector<uint8_t> sieve_in_;
+  std::vector<uint8_t> sieve_vis_;
+  std::vector<int32_t> sieve_prev_;
+  std::vector<int32_t> sieve_next_;
+  int32_t sieve_head_ = -1;
+  int32_t sieve_tail_ = -1;
+  int32_t sieve_hand_ = -1;
+  int32_t sieve_count_ = 0;
 
   // U-S3-FIFO state (O(1) array-backed doubly-linked lists S, M, G)
   struct Dll {

@@ -493,6 +493,10 @@ OnlineGeometricRls::OnlineGeometricRls(const RlsPredictorConfig& config)
   g_fp16_tri_.assign(static_cast<size_t>(L) * tri_elems_, 0);
   xbar_fp16_.assign(static_cast<size_t>(L) * D, 0);
   g_fp16_scale_.assign(L, 1.0f);
+  layer_solved_ = std::make_unique<std::atomic<uint32_t>[]>(L);
+  for (uint32_t l = 0; l < L; ++l) {
+    layer_solved_[l].store(0, std::memory_order_relaxed);
+  }
 
   if (!cfg_.compact_fp16_state) {
     g_fp32_.assign(static_cast<size_t>(L) * D * D, 0.0f);
@@ -565,10 +569,29 @@ uint64_t OnlineGeometricRls::PersistentStateBytes() const {
   return bytes;
 }
 
+uint64_t OnlineGeometricRls::TotalWorkingSetBytes() const {
+  uint64_t bytes = PersistentStateBytes();
+  bytes += g_fp16_scale_.size() * sizeof(float);
+  bytes += h_ring_bf16_.size() * sizeof(uint16_t);
+  bytes += layer_step_.size() * sizeof(uint32_t);
+  auto batch_bytes = [](const SolveBatch& b) -> uint64_t {
+    return b.x.capacity() * sizeof(float) +
+           b.xbar.capacity() * sizeof(float) +
+           b.idx.capacity() * sizeof(int32_t) +
+           b.topk.capacity() * sizeof(uint8_t);
+  };
+  bytes += batch_bytes(front_batch_);
+  if (cfg_.async_background_solve) {
+    // Account for the double-buffered spare SolveBatch (#882 F01).
+    bytes += batch_bytes(front_batch_);
+  }
+  return bytes;
+}
+
 void OnlineGeometricRls::PredictLayer(uint32_t layer, const float* h_t,
                                       float* out_scores) const {
   const uint32_t E = cfg_.n_experts;
-  if (solve_count_.load(std::memory_order_acquire) == 0) {
+  if (layer_solved_[layer].load(std::memory_order_acquire) == 0) {
     std::memset(out_scores, 0, static_cast<size_t>(E) * sizeof(float));
     return;
   }
@@ -913,6 +936,7 @@ void OnlineGeometricRls::UpdateLayerBlockFromBatch(uint32_t layer,
     std::lock_guard<std::mutex> lk(w_layer_mu_[layer]);
     w_layer_ptrs_[layer].swap(w_new);
   }
+  layer_solved_[layer].fetch_add(1, std::memory_order_release);
 }
 
 void OnlineGeometricRls::ExecuteBatchSolve(const SolveBatch& batch,
@@ -1172,17 +1196,17 @@ UnifiedExpertCache::UnifiedExpertCache(const UnifiedCacheConfig& config,
   inv_h_.assign(cfg_.n_layers, 1.0 / cfg_.default_half_life);
   inv_h2_.assign(cfg_.n_layers, 1.0 / (cfg_.default_half_life * cfg_.slow_mult));
   alpha_l_.assign(cfg_.n_layers, cfg_.default_alpha);
+  layer_mult_.assign(cfg_.n_layers, 1.0);
+  if (cfg_.use_3band_lagrange) {
+    for (uint32_t l = 0; l < cfg_.n_layers && l < 5U; ++l) {
+      layer_mult_[l] = 1.15;
+    }
+  }
   use_slow_ = (cfg_.w_slow > 0.0);
 
   inv_sz_pow_.resize(n_items);
   log_sz_pen_.resize(n_items);
-  for (uint32_t i = 0; i < n_items; ++i) {
-    double sz_mib = (item_size_[i] > 1.0) ? (item_size_[i] / 1048576.0) : 1.0;
-    inv_sz_pow_[i] =
-        (cfg_.sz_beta == 0.0) ? 1.0 : std::pow(sz_mib, -cfg_.sz_beta);
-    log_sz_pen_[i] =
-        (cfg_.sz_beta == 0.0) ? 0.0 : (cfg_.sz_beta * std::log2(sz_mib));
-  }
+  RebuildSizeWeights();
 
   // EMA + RLS arrays
   in_c_.assign(n_items, 0);
@@ -1191,7 +1215,20 @@ UnifiedExpertCache::UnifiedExpertCache(const UnifiedCacheConfig& config,
   log_s_.assign(n_items, -1.0e300);
   log_s2_.assign(n_items, -1.0e300);
   last_req_.assign(n_items, -1);
+  ins_req_.assign(n_items, -1);
   cscore_.assign(n_items, 0.0);
+  layer_refresh_buf_.reserve(512);
+  guard_hold_buf_.reserve(64);
+
+  // Burst-guarded SIEVE arrays
+  sieve_in_.assign(n_items, 0);
+  sieve_vis_.assign(n_items, 0);
+  sieve_prev_.assign(n_items, -1);
+  sieve_next_.assign(n_items, -1);
+  sieve_head_ = -1;
+  sieve_tail_ = -1;
+  sieve_hand_ = -1;
+  sieve_count_ = 0;
 
   // U-S3-FIFO arrays
   s3_loc_.assign(n_items, 0);
@@ -1207,6 +1244,25 @@ UnifiedExpertCache::UnifiedExpertCache(const UnifiedCacheConfig& config,
 
 UnifiedExpertCache::~UnifiedExpertCache() = default;
 
+void UnifiedExpertCache::RebuildSizeWeights() {
+  const uint32_t n_items = static_cast<uint32_t>(item_size_.size());
+  for (uint32_t i = 0; i < n_items; ++i) {
+    double sz_mib = (item_size_[i] > 1.0) ? (item_size_[i] / 1048576.0) : 1.0;
+    const int32_t lx = item_layer_[i];
+    const double lm =
+        (lx >= 0 && static_cast<size_t>(lx) < layer_mult_.size())
+            ? layer_mult_[lx]
+            : 1.0;
+    const double sz_w =
+        (cfg_.sz_beta == 0.0) ? 1.0 : std::pow(sz_mib, -cfg_.sz_beta);
+    inv_sz_pow_[i] = lm * sz_w;
+    const double log_lm = (lm > 0.0) ? std::log2(lm) : 0.0;
+    log_sz_pen_[i] =
+        ((cfg_.sz_beta == 0.0) ? 0.0 : (cfg_.sz_beta * std::log2(sz_mib))) -
+        log_lm;
+  }
+}
+
 void UnifiedExpertCache::SetPerLayerParams(
     const std::vector<double>& half_life_l,
     const std::vector<double>& alpha_l) {
@@ -1217,6 +1273,16 @@ void UnifiedExpertCache::SetPerLayerParams(
   for (uint32_t l = 0; l < cfg_.n_layers && l < alpha_l.size(); ++l) {
     alpha_l_[l] = alpha_l[l];
   }
+  scores_dirty_ = true;
+}
+
+void UnifiedExpertCache::SetLayerMultipliers(
+    const std::vector<double>& layer_mult) {
+  for (uint32_t l = 0; l < cfg_.n_layers && l < layer_mult.size(); ++l) {
+    layer_mult_[l] = layer_mult[l];
+  }
+  RebuildSizeWeights();
+  scores_dirty_ = true;
 }
 
 void UnifiedExpertCache::BeginToken(int32_t tok, const float* pred_scores) {
@@ -1234,21 +1300,28 @@ void UnifiedExpertCache::UpdateLayerPreds(int32_t layer,
                                           const float* pred_scores) {
   if (pred_scores == nullptr) return;
   cur_pred_ = pred_scores;
-  if (scores_dirty_ || cfg_.policy == EvictionPolicy::kUS3Fifo) return;
+  if (scores_dirty_ || cfg_.policy != EvictionPolicy::kEmaRlsHazard) return;
   const double td = static_cast<double>(cur_tok_ >= 0 ? cur_tok_ : 0);
-  // Refresh only resident items belonging to `layer` (~100 items -> ~1.5 us).
+  // Snapshot resident items in `layer` first so HeapSiftDown never skips an
+  // unvisited item swapped into slot j (F07 hardening).
+  layer_refresh_buf_.clear();
   for (int32_t j = 0; j < nc_; ++j) {
     const int32_t x = clist_[j];
     if (item_layer_[x] == layer) {
-      const double ns = ComputeItemScore(x, td);
-      if (ns != cscore_[j]) {
-        const double old_s = cscore_[j];
-        cscore_[j] = ns;
-        if (ns < old_s) {
-          HeapSiftUp(j);
-        } else {
-          HeapSiftDown(j);
-        }
+      layer_refresh_buf_.push_back(x);
+    }
+  }
+  for (int32_t x : layer_refresh_buf_) {
+    const int32_t j = pos_[x];
+    if (j < 0 || j >= nc_) continue;
+    const double ns = ComputeItemScore(x, td);
+    if (ns != cscore_[j]) {
+      const double old_s = cscore_[j];
+      cscore_[j] = ns;
+      if (ns < old_s) {
+        HeapSiftUp(j);
+      } else {
+        HeapSiftDown(j);
       }
     }
   }
@@ -1260,6 +1333,9 @@ bool UnifiedExpertCache::IsResident(int32_t item_id) const {
   }
   if (cfg_.policy == EvictionPolicy::kUS3Fifo) {
     return s3_loc_[item_id] == 1 || s3_loc_[item_id] == 2;
+  }
+  if (cfg_.policy == EvictionPolicy::kSieveGuarded) {
+    return sieve_in_[item_id] != 0;
   }
   return in_c_[item_id] != 0;
 }
@@ -1456,6 +1532,86 @@ void UnifiedExpertCache::HeapSiftDown(int32_t i) {
   }
 }
 
+CacheAccessResult UnifiedExpertCache::AccessSieveGuarded(
+    int32_t x, std::vector<int32_t>* out_evicted) {
+  CacheAccessResult res{};
+  const double cap = static_cast<double>(cfg_.capacity_bytes);
+  const double sz = item_size_[x];
+  const int64_t req_id = req_seq_++;
+  stats_.total_requests++;
+
+  if (sieve_in_[x]) {
+    res.hit = true;
+    stats_.hits++;
+    sieve_vis_[x] = 1;
+    return res;
+  }
+
+  res.hit = false;
+  stats_.misses++;
+  stats_.miss_bytes += static_cast<uint64_t>(sz);
+  if (sz > cap) return res;
+
+  while (used_bytes_ + sz > cap && sieve_tail_ >= 0) {
+    int32_t o = (sieve_hand_ >= 0) ? sieve_hand_ : sieve_tail_;
+    int wraps = 0;
+    while (sieve_vis_[o] ||
+           (cfg_.burst_guard_reqs > 0 &&
+            (req_id - ins_req_[o]) < cfg_.burst_guard_reqs && wraps < 2)) {
+      if (sieve_vis_[o]) sieve_vis_[o] = 0;
+      o = sieve_prev_[o];
+      if (o < 0) {
+        o = sieve_tail_;
+        wraps++;
+      }
+    }
+    sieve_hand_ = sieve_prev_[o];
+    if (sieve_prev_[o] >= 0) {
+      sieve_next_[sieve_prev_[o]] = sieve_next_[o];
+    } else {
+      sieve_head_ = sieve_next_[o];
+    }
+    if (sieve_next_[o] >= 0) {
+      sieve_prev_[sieve_next_[o]] = sieve_prev_[o];
+    } else {
+      sieve_tail_ = sieve_prev_[o];
+    }
+    sieve_prev_[o] = sieve_next_[o] = -1;
+    sieve_in_[o] = 0;
+    sieve_vis_[o] = 0;
+    const double osz = item_size_[o];
+    used_bytes_ -= osz;
+    sieve_count_--;
+    res.evicted_count++;
+    res.evicted_bytes += static_cast<uint64_t>(osz);
+    stats_.evictions++;
+    if (out_evicted) out_evicted->push_back(o);
+  }
+
+  if (used_bytes_ + sz <= cap) {
+    sieve_in_[x] = 1;
+    sieve_vis_[x] = 0;
+    ins_req_[x] = req_id;
+    used_bytes_ += sz;
+    sieve_count_++;
+    sieve_prev_[x] = -1;
+    sieve_next_[x] = sieve_head_;
+    if (sieve_head_ >= 0) {
+      sieve_prev_[sieve_head_] = x;
+    } else {
+      sieve_tail_ = x;
+    }
+    sieve_head_ = x;
+  }
+
+  stats_.resident_bytes = static_cast<uint64_t>(used_bytes_);
+  stats_.resident_items = static_cast<uint32_t>(sieve_count_);
+  if (stats_.resident_bytes > stats_.peak_resident_bytes) {
+    stats_.peak_resident_bytes = stats_.resident_bytes;
+  }
+  return res;
+}
+
 CacheAccessResult UnifiedExpertCache::AccessEmaRls(
     int32_t x, std::vector<int32_t>* out_evicted) {
   CacheAccessResult res{};
@@ -1499,12 +1655,9 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
       }
       scores_dirty_ = false;
     }
+    guard_hold_buf_.clear();
     while (used_bytes_ + sz > cap && nc_ > 0) {
       const int32_t v = clist_[0];
-      const double vsz = item_size_[v];
-      in_c_[v] = 0;
-      pos_[v] = -1;
-      used_bytes_ -= vsz;
       nc_--;
       if (nc_ > 0) {
         const int32_t mv = clist_[nc_];
@@ -1513,15 +1666,50 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
         pos_[mv] = 0;
         HeapSiftDown(0);
       }
+      // 4-token MoE burst guard: hold back recently admitted items if unguarded
+      // candidates remain in the heap.
+      if (cfg_.burst_guard_reqs > 0 &&
+          (req_id - ins_req_[v]) < cfg_.burst_guard_reqs) {
+        pos_[v] = -1;
+        guard_hold_buf_.push_back(v);
+        continue;
+      }
+      const double vsz = item_size_[v];
+      in_c_[v] = 0;
+      pos_[v] = -1;
+      used_bytes_ -= vsz;
       res.evicted_count++;
       res.evicted_bytes += static_cast<uint64_t>(vsz);
       stats_.evictions++;
       if (out_evicted) out_evicted->push_back(v);
     }
+    // If heap emptied while still over capacity, evict lowest-score guarded items first.
+    size_t reinsert_start = 0;
+    while (used_bytes_ + sz > cap && reinsert_start < guard_hold_buf_.size()) {
+      const int32_t v = guard_hold_buf_[reinsert_start++];
+      const double vsz = item_size_[v];
+      in_c_[v] = 0;
+      pos_[v] = -1;
+      used_bytes_ -= vsz;
+      res.evicted_count++;
+      res.evicted_bytes += static_cast<uint64_t>(vsz);
+      stats_.evictions++;
+      if (out_evicted) out_evicted->push_back(v);
+    }
+    for (size_t gi = reinsert_start; gi < guard_hold_buf_.size(); ++gi) {
+      const int32_t g = guard_hold_buf_[gi];
+      const int32_t idx = nc_++;
+      pos_[g] = idx;
+      clist_[idx] = g;
+      cscore_[idx] = ComputeItemScore(g, td);
+      HeapSiftUp(idx);
+    }
+    guard_hold_buf_.clear();
   }
 
   if (used_bytes_ + sz <= cap) {
     in_c_[x] = 1;
+    ins_req_[x] = req_id;
     used_bytes_ += sz;
     const int32_t idx = nc_++;
     pos_[x] = idx;
@@ -1544,6 +1732,9 @@ CacheAccessResult UnifiedExpertCache::Access(
     int32_t item_id, std::vector<int32_t>* out_evicted) {
   if (cfg_.policy == EvictionPolicy::kUS3Fifo) {
     return AccessS3Fifo(item_id, out_evicted);
+  }
+  if (cfg_.policy == EvictionPolicy::kSieveGuarded) {
+    return AccessSieveGuarded(item_id, out_evicted);
   }
   return AccessEmaRls(item_id, out_evicted);
 }
@@ -1642,6 +1833,61 @@ void nc16_cache_run_s3fifo(
   cfg.s3_promo_thresh = promo_thresh;
   cfg.s3_ghost_mult = ghost_mult;
   cfg.s3_keep_freq = (keep_freq != 0);
+
+  std::vector<double> sz_v(item_size, item_size + n_items);
+  std::vector<int32_t> exp_v(n_items, 0);
+  std::vector<int32_t> lyr_v(n_items, 0);
+  nc16::UnifiedExpertCache cache(cfg, sz_v, exp_v, lyr_v);
+  std::vector<int32_t> dummy_tok(static_cast<size_t>(n_reqs), 0);
+  cache.RunTrace(n_reqs, items, dummy_tok.data(), 1, nullptr, out_miss);
+}
+
+void nc16_cache_run_dual_ema_rls(
+    int64_t n_reqs, const int32_t* items, const double* item_size,
+    const int32_t* item_exp, const int32_t* item_layer,
+    const int32_t* tok_of_req, int32_t n_items, int32_t n_layers,
+    int32_t n_experts, int32_t n_tok, double cap_bytes,
+    const double* half_life_l, const double* alpha_l,
+    const double* layer_mult_l, double sz_beta, double w_slow,
+    double slow_mult, int64_t burst_guard_reqs, const float* pred_all,
+    int32_t pred_lag, int32_t mode, int32_t start_pred_tok,
+    uint8_t* out_miss) {
+  nc16::UnifiedCacheConfig cfg;
+  cfg.policy = nc16::EvictionPolicy::kEmaRlsHazard;
+  cfg.capacity_bytes = static_cast<uint64_t>(cap_bytes);
+  cfg.n_layers = static_cast<uint32_t>(n_layers);
+  cfg.n_experts = static_cast<uint32_t>(n_experts);
+  cfg.n_items = static_cast<uint32_t>(n_items);
+  cfg.sz_beta = sz_beta;
+  cfg.w_slow = w_slow;
+  cfg.slow_mult = slow_mult;
+  cfg.burst_guard_reqs = burst_guard_reqs;
+  cfg.blend_mode = static_cast<nc16::BlendMode>(mode);
+  cfg.pred_lag = pred_lag;
+  cfg.start_pred_tok = start_pred_tok;
+
+  std::vector<double> sz_v(item_size, item_size + n_items);
+  std::vector<int32_t> exp_v(item_exp, item_exp + n_items);
+  std::vector<int32_t> lyr_v(item_layer, item_layer + n_items);
+  nc16::UnifiedExpertCache cache(cfg, sz_v, exp_v, lyr_v);
+  cache.SetPerLayerParams(
+      std::vector<double>(half_life_l, half_life_l + n_layers),
+      std::vector<double>(alpha_l, alpha_l + n_layers));
+  if (layer_mult_l != nullptr) {
+    cache.SetLayerMultipliers(
+        std::vector<double>(layer_mult_l, layer_mult_l + n_layers));
+  }
+  cache.RunTrace(n_reqs, items, tok_of_req, n_tok, pred_all, out_miss);
+}
+
+void nc16_cache_run_sieve_guarded(
+    int64_t n_reqs, const int32_t* items, const double* item_size,
+    int32_t n_items, double cap_bytes, int64_t guard_reqs, uint8_t* out_miss) {
+  nc16::UnifiedCacheConfig cfg;
+  cfg.policy = nc16::EvictionPolicy::kSieveGuarded;
+  cfg.capacity_bytes = static_cast<uint64_t>(cap_bytes);
+  cfg.n_items = static_cast<uint32_t>(n_items);
+  cfg.burst_guard_reqs = guard_reqs;
 
   std::vector<double> sz_v(item_size, item_size + n_items);
   std::vector<int32_t> exp_v(n_items, 0);

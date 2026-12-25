@@ -354,6 +354,171 @@ int tans_v4_decode_w2_rm_w64(const tans_v4_dual_table_t *dtbl,
                              const uint32_t *stream, size_t stream_words,
                              uint8_t *w2_nib_alive_out);
 
+/* ========================================================================== */
+/* NC16-v5 Codec API (100% bit-exact, 0 bit error, explicit -0.0 canon F12)   */
+/*   1. Dense BF16 Shift+K2: neuron-axis shift + joint (delta_e, m6, m5)      */
+/*      single shared table_log=10 (4 KiB LDS) + coalesced 6-bit sm6          */
+/*   2. Routed MXFP4 v5: table_log=8 4-bucket (2-E8M0 x 2-quad_seen67 =       */
+/*      exact 4 KiB LDS) + order-1 wave64 E8M0 scales + u16 wave64 streams +  */
+/*      6 B/row w1 meta + compact grp64/u8 ZSKIP-1L & ROWMAJOR                */
+/* ========================================================================== */
+
+typedef struct tans_bf16_v5_table {
+    uint16_t       alpha_size;                    /* NC16_V5_BFK2_ALPHA (61) */
+    uint16_t       pad0;
+    int16_t        norm_freq[64];                 /* [0..60] sums strictly to 1024 */
+    uint32_t       lut[NC16_TABLE_SIZE];          /* 4096 B LDS: [31]=esc | [29:24]=sym | [22:14]=mask | [13:10]=nb | [9:0]=base */
+    uint8_t        sym_at[NC16_TABLE_SIZE];
+    tans_enc_sym_t esym[64];
+    uint16_t       enc_state[NC16_TABLE_SIZE];
+} tans_bf16_v5_table_t;
+
+typedef struct tans_v5_table {
+    uint16_t       alpha_size;
+    uint16_t       is_mxfp4;
+    int16_t        norm_freq[NC16_MAX_ALPHA];
+    uint32_t       lut[NC16_V5_TABLE_SIZE];       /* 1024 B: [31:24]=kval/sym | [21:14]=mask | [13:10]=nb | [8]=is_ge67 | [7:0]=base */
+    uint8_t        sym_at[NC16_V5_TABLE_SIZE];
+    tans_enc_sym_t esym[NC16_MAX_ALPHA];
+    uint16_t       enc_state[NC16_V5_TABLE_SIZE];
+} tans_v5_table_t;
+
+typedef struct tans_v5_quad_table {
+    tans_v5_table_t bkt[4];
+    uint32_t        lut_combined[NC16_TABLE_SIZE]; /* exact 4096 B LDS: [0..255]=b0, [256..511]=b1, [512..767]=b2, [768..1023]=b3 */
+} tans_v5_quad_table_t;
+
+/* BF16 Shift+K2 table construction & symbol counting */
+void tans_bf16_v5_count_syms(const uint16_t *w_bf16, size_t n, size_t k,
+                             int shift_mode, const uint8_t *base_arr,
+                             uint64_t counts_out[64]);
+int tans_bf16_v5_build_table(tans_bf16_v5_table_t *tbl, const uint64_t *counts,
+                             uint32_t min_freq);
+int tans_bf16_v5_build_from_norm(tans_bf16_v5_table_t *tbl, const int16_t *norm_freq);
+
+/* BF16 Shift+K2 pack / decode (k % 16 == 0, 100% bit-exact u16 round-trip).
+ * Outputs:
+ *   row_meta2_out  : [n * 2] u32 (m0 = st0|(st1<<10)|(st2<<20), m1 = st3|(orig_row<<10))
+ *   grp_base_out   : [ceil(n/64)] u32
+ *   stream_out     : wave64-interleaved u32 ([esc0..3, ops0..3] per quad + 128 u32 sentinel)
+ *   sm6_out        : [ceil(n/64) * (k/16) * 3 * 64] u32 coalesced 6-bit (sign|mant[4:0])
+ *   base_sorted_out: optional shift vector aligned with output rows (len 1 / n / k) */
+size_t tans_bf16_v5_stream_bound(size_t n, size_t k);
+size_t tans_bf16_v5_sm6_u32_count(size_t n, size_t k);
+int tans_pack_bf16_v5(const tans_bf16_v5_table_t *tbl, const uint16_t *w_bf16,
+                      size_t n, size_t k,
+                      int shift_mode, const uint8_t *base_arr, int sort_rows,
+                      uint32_t *row_meta2_out,
+                      uint32_t *grp_base_out,
+                      uint32_t *stream_out, size_t stream_cap_words,
+                      size_t *stream_words_out,
+                      uint32_t *sm6_out,
+                      uint8_t *base_sorted_out);
+int tans_decode_bf16_v5(const tans_bf16_v5_table_t *tbl, size_t n, size_t k,
+                        int shift_mode, const uint8_t *base_sorted,
+                        const uint32_t *row_meta2, const uint32_t *grp_base,
+                        const uint32_t *stream, size_t stream_words,
+                        const uint32_t *sm6,
+                        uint16_t *dst_bf16);
+
+/* MXFP4 v5 table_log=8 table & 4-bucket quad table construction */
+int tans_v5_build_table(tans_v5_table_t *tbl, const uint64_t *counts,
+                        uint32_t alpha_size, uint32_t min_freq, uint32_t is_mxfp4);
+int tans_v5_build_table_from_norm(tans_v5_table_t *tbl, const int16_t *norm_freq,
+                                  uint32_t alpha_size, uint32_t is_mxfp4);
+int tans_v5_build_quad_table(tans_v5_quad_table_t *qt,
+                             const uint64_t *c0, const uint64_t *c1,
+                             const uint64_t *c2, const uint64_t *c3,
+                             uint32_t min_freq);
+int tans_v5_build_quad_from_norm(tans_v5_quad_table_t *qt,
+                                 const int16_t *norm_freq_64);
+
+/* Wave64 order-1 / order-0 table_log=8 E8M0 scale tANS (u16 wave64 stream).
+ * Set n_blk_reset=24 and sc_ctx0/sc_ctx1 for w1 order-1; n_blk_reset=0 (or base=255) for w2 order-0. */
+size_t tans_v5_scales_w64_bound(size_t n_per_lane);
+int tans_v5_pack_scales_w64(const tans_v5_table_t *sc_ctx0,
+                            const tans_v5_table_t *sc_ctx1,
+                            const uint8_t *scales_n_x_64, size_t n_per_lane,
+                            size_t n_blk_reset, uint8_t base_e8m0,
+                            uint8_t init_states_out[64],
+                            uint16_t *stream_out, size_t cap_u16,
+                            size_t *u16_out);
+int tans_v5_decode_scales_w64(const tans_v5_table_t *sc_ctx0,
+                              const tans_v5_table_t *sc_ctx1,
+                              size_t n_per_lane, size_t n_blk_reset,
+                              uint8_t base_e8m0,
+                              const uint8_t init_states[64],
+                              const uint16_t *stream, size_t stream_u16,
+                              uint8_t *scales_out);
+
+/* Routed MXFP4 v5 w1: table_log=8 4-bucket quad-seen67, u16 wave64, 4B states + 2B orig_col.
+ * Canonicalizes -0.0 (nibble 8) -> +0.0 (0) internally per #882 F12. */
+size_t tans_v5_w1_stream_bound(size_t n_rows, size_t n_blocks);
+int tans_v5_pack_w1_w64_u16(const tans_v5_quad_table_t *qt,
+                            const uint8_t *nibbles, const uint8_t *scales_e8m0,
+                            size_t n_rows, size_t n_blocks, uint8_t base_e8m0,
+                            const uint16_t *orig_col_map,
+                            uint32_t *row_st_out,
+                            uint16_t *orig_col_out,
+                            uint32_t *grp_base_out,
+                            uint16_t *stream_out, size_t cap_u16,
+                            size_t *u16_out,
+                            uint32_t *sort_order_out,
+                            uint32_t *neg0_canon_out);
+int tans_v5_decode_w1_w64_u16(const tans_v5_quad_table_t *qt,
+                              size_t n_rows, size_t n_blocks, uint8_t base_e8m0,
+                              const uint8_t *scales_coal,
+                              const uint32_t *row_st,
+                              const uint32_t *grp_base,
+                              const uint16_t *stream, size_t stream_u16,
+                              uint8_t *nibbles_out);
+
+/* Routed MXFP4 v5 w2 ZSKIP-1L: table_log=8 2-bucket, grp64_off[64] u32 + col_u16len[4096] u8 + u16 stream.
+ * Canonicalizes -0.0 (nibble 8) -> +0.0 (0) internally per #882 F12. */
+size_t tans_v5_w2_zskip_1l_bound(uint16_t n_alive);
+int tans_v5_pack_w2_zskip_1l(const tans_v5_quad_table_t *qt,
+                             const uint8_t *w2_nib_alive,
+                             const uint8_t *w2_scales,
+                             const uint16_t *alive_idx, uint16_t n_alive,
+                             uint8_t base_e8m0,
+                             uint32_t grp64_off_out[64],
+                             uint8_t col_u16len_out[4096],
+                             uint16_t *stream_out, size_t cap_u16,
+                             size_t *u16_out,
+                             uint32_t *neg0_canon_out);
+int tans_v5_decode_w2_zskip_1l(const tans_v5_quad_table_t *qt,
+                               const uint8_t *w2_scales,
+                               const uint16_t *alive_idx, uint16_t n_alive,
+                               uint8_t base_e8m0,
+                               const uint32_t grp64_off[64],
+                               const uint8_t col_u16len[4096],
+                               const uint16_t *stream, size_t stream_u16,
+                               uint8_t *w2_nib_alive_out);
+
+/* Routed MXFP4 v5 w2 ROWMAJOR: table_log=8 4-bucket quad-seen67, u16 wave64, 4B states + 2B orig_row.
+ * Canonicalizes -0.0 (nibble 8) -> +0.0 (0) internally per #882 F12. */
+size_t tans_v5_w2_rm_bound(uint16_t n_alive);
+int tans_v5_pack_w2_rm_w64_u16(const tans_v5_quad_table_t *qt,
+                               const uint8_t *w2_nib_alive,
+                               const uint8_t *w2_scales,
+                               const uint16_t *alive_idx, uint16_t n_alive,
+                               uint8_t base_e8m0,
+                               uint32_t row_st_out[768],
+                               uint16_t orig_row_out[768],
+                               uint32_t grp_base_out[12],
+                               uint16_t *stream_out, size_t cap_u16,
+                               size_t *u16_out,
+                               uint32_t *neg0_canon_out);
+int tans_v5_decode_w2_rm_w64_u16(const tans_v5_quad_table_t *qt,
+                                 const uint8_t *w2_scales,
+                                 const uint16_t *alive_idx, uint16_t n_alive,
+                                 uint8_t base_e8m0,
+                                 const uint32_t row_st[768],
+                                 const uint16_t orig_row[768],
+                                 const uint32_t grp_base[12],
+                                 const uint16_t *stream, size_t stream_u16,
+                                 uint8_t *w2_nib_alive_out);
+
 #ifdef __cplusplus
 }
 #endif

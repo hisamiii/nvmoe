@@ -1928,10 +1928,14 @@ int tans_v4_pack_w1_w64_sorted(const tans_v4_dual_table_t *dtbl,
                 size_t q = qi - 1U;
                 size_t idx = b * 8U + q;
                 size_t off = b * 32U + q * 4U;
-                if (v4_enc_step(t, rn[off + 0], &st[0], &ops0[idx]) != 0 ||
-                    v4_enc_step(t, rn[off + 1], &st[1], &ops1[idx]) != 0 ||
-                    v4_enc_step(t, rn[off + 2], &st[2], &ops2[idx]) != 0 ||
-                    v4_enc_step(t, rn[off + 3], &st[3], &ops3[idx]) != 0) {
+                uint8_t n0 = (rn[off + 0] & 0x0FU); if (n0 == 8U) n0 = 0U;
+                uint8_t n1 = (rn[off + 1] & 0x0FU); if (n1 == 8U) n1 = 0U;
+                uint8_t n2 = (rn[off + 2] & 0x0FU); if (n2 == 8U) n2 = 0U;
+                uint8_t n3 = (rn[off + 3] & 0x0FU); if (n3 == 8U) n3 = 0U;
+                if (v4_enc_step(t, n0, &st[0], &ops0[idx]) != 0 ||
+                    v4_enc_step(t, n1, &st[1], &ops1[idx]) != 0 ||
+                    v4_enc_step(t, n2, &st[2], &ops2[idx]) != 0 ||
+                    v4_enc_step(t, n3, &st[3], &ops3[idx]) != 0) {
                     rc = -3;
                     break;
                 }
@@ -2112,8 +2116,12 @@ int tans_v4_pack_w2_zskip_1l(const tans_v4_dual_table_t *dtbl,
             uint32_t r1 = (uint32_t)(2 * p + 1);
             const tans_v4_table_t *t0 = &dtbl->bkt[(w2_scales[r0 * 128U + blk] > base_e8m0) ? 1U : 0U];
             const tans_v4_table_t *t1 = &dtbl->bkt[(w2_scales[r1 * 128U + blk] > base_e8m0) ? 1U : 0U];
-            if (v4_enc_step(t0, w2_nib_alive[(size_t)r0 * n_alive + a], &st0, &ops0[p]) != 0 ||
-                v4_enc_step(t1, w2_nib_alive[(size_t)r1 * n_alive + a], &st1, &ops1[p]) != 0) {
+            uint8_t s0 = w2_nib_alive[(size_t)r0 * n_alive + a] & 0x0FU;
+            uint8_t s1 = w2_nib_alive[(size_t)r1 * n_alive + a] & 0x0FU;
+            if (s0 == 8U) s0 = 0U;
+            if (s1 == 8U) s1 = 0U;
+            if (v4_enc_step(t0, s0, &st0, &ops0[p]) != 0 ||
+                v4_enc_step(t1, s1, &st1, &ops1[p]) != 0) {
                 return -2;
             }
         }
@@ -2233,6 +2241,8 @@ int tans_v4_pack_w2_rm_w64(const tans_v4_dual_table_t *dtbl,
                     nib = w2_nib_alive[(size_t)r * n_alive + a];
                     bkt = (w2_scales[r * 128U + (ok >> 5)] > base_e8m0) ? 1U : 0U;
                 }
+                nib &= 0x0FU;
+                if (nib == 8U) nib = 0U;
                 bit_op_t *dst_op = (w == 0) ? &ops0[qi] : (w == 1 ? &ops1[qi] : (w == 2 ? &ops2[qi] : &ops3[qi]));
                 if (v4_enc_step(&dtbl->bkt[bkt], nib, &st[w], dst_op) != 0) { rc = -3; break; }
             }
@@ -2343,6 +2353,1338 @@ int tans_v4_decode_w2_rm_w64(const tans_v4_dual_table_t *dtbl,
                 }
             }
             if (qi + 1U < n_q) { bb >>= tot; ba -= (int32_t)tot; }
+        }
+    }
+    return 0;
+}
+
+/* ========================================================================== */
+/* NC16-v5 Codec Implementation (100% Bit-Exact, 0 Bit Error, F12 -0.0 Canon) */
+/* ========================================================================== */
+
+static inline uint8_t bfk2_map_sym(uint8_t delta_e, uint8_t m2) {
+    int8_t d = (int8_t)delta_e;
+    if (d >= NC16_V5_BFK2_DMIN && d <= NC16_V5_BFK2_DMAX) {
+        return (uint8_t)((d - NC16_V5_BFK2_DMIN) * 4 + (int)(m2 & 3U));
+    }
+    return (uint8_t)NC16_V5_BFK2_ESC_SYM;
+}
+
+static inline uint8_t v5_canon_nib(uint8_t nib, uint32_t *neg0_cnt) {
+    uint8_t n = nib & 0x0FU;
+    if (n == 8U) {
+        if (neg0_cnt) (*neg0_cnt)++;
+        return 0U;
+    }
+    return n;
+}
+
+typedef struct u16_bitwriter {
+    uint64_t  bb;
+    uint32_t  ba;
+    uint16_t *w;
+    size_t    len;
+    size_t    cap;
+} u16_bitwriter_t;
+
+static inline void bw16_init(u16_bitwriter_t *b, uint16_t *buf, size_t cap) {
+    b->bb = 0; b->ba = 0; b->w = buf; b->len = 0; b->cap = cap;
+}
+
+static inline int bw16_put(u16_bitwriter_t *b, uint32_t val, uint32_t nb) {
+    if (nb == 0U) return 0;
+    uint32_t mask = (nb >= 32U) ? 0xFFFFFFFFU : ((1U << nb) - 1U);
+    b->bb |= ((uint64_t)(val & mask)) << b->ba;
+    b->ba += nb;
+    while (b->ba >= 16U) {
+        if (b->len >= b->cap) return -1;
+        b->w[b->len++] = (uint16_t)(b->bb & 0xFFFFULL);
+        b->bb >>= 16;
+        b->ba -= 16U;
+    }
+    return 0;
+}
+
+static inline int bw16_flush(u16_bitwriter_t *b) {
+    if (b->ba > 0U) {
+        if (b->len >= b->cap) return -1;
+        b->w[b->len++] = (uint16_t)(b->bb & 0xFFFFULL);
+        b->bb = 0; b->ba = 0;
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 1. BF16 Shift+K2 (table_log=10, 4096 B shared LDS LUT, 6-bit coalesced sm) */
+/* -------------------------------------------------------------------------- */
+
+void tans_bf16_v5_count_syms(const uint16_t *w_bf16, size_t n, size_t k,
+                             int shift_mode, const uint8_t *base_arr,
+                             uint64_t counts_out[64]) {
+    if (!w_bf16 || !base_arr || !counts_out) return;
+    for (size_t r = 0; r < n; r++) {
+        const uint16_t *row = w_bf16 + r * k;
+        uint8_t rb = (shift_mode == NC16_BFK2_SHIFT_CONST) ? base_arr[0]
+                   : ((shift_mode == NC16_BFK2_SHIFT_ROW) ? base_arr[r] : 0U);
+        for (size_t c = 0; c < k; c++) {
+            uint16_t v = row[c];
+            uint8_t e = (uint8_t)((v >> 7) & 0xFFU);
+            uint8_t m2 = (uint8_t)((v >> 5) & 0x3U);
+            uint8_t b = (shift_mode == NC16_BFK2_SHIFT_COL) ? base_arr[c] : rb;
+            uint8_t sym = bfk2_map_sym((uint8_t)(e - b), m2);
+            counts_out[sym]++;
+        }
+    }
+}
+
+int tans_bf16_v5_build_from_norm(tans_bf16_v5_table_t *tbl, const int16_t *norm_freq) {
+    if (!tbl || !norm_freq) return -1;
+    const uint32_t L = NC16_TABLE_SIZE;
+    memset(tbl, 0, sizeof(*tbl));
+    tbl->alpha_size = (uint16_t)NC16_V5_BFK2_ALPHA;
+
+    int32_t csum = 0;
+    uint16_t cum[64], occ[64];
+    for (uint32_t s = 0; s < NC16_V5_BFK2_ALPHA; s++) {
+        int16_t f = norm_freq[s];
+        if (f < 0) return -2;
+        tbl->norm_freq[s] = f;
+        cum[s] = (uint16_t)csum;
+        occ[s] = (uint16_t)f;
+        csum += f;
+        if (f > 0) {
+            tbl->esym[s].cum = cum[s];
+            tbl->esym[s].freq = (uint16_t)f;
+            tbl->esym[s].nb_base = (uint8_t)(NC16_TABLE_LOG - tans_highbit((uint32_t)f));
+        }
+    }
+    if (csum != (int32_t)L || tbl->norm_freq[NC16_V5_BFK2_ESC_SYM] <= 0) return -3;
+
+    uint32_t pos = 0;
+    const uint32_t tmask = L - 1U;
+    for (uint32_t s = 0; s < NC16_V5_BFK2_ALPHA; s++) {
+        for (int32_t c = 0; c < tbl->norm_freq[s]; c++) {
+            tbl->sym_at[pos] = (uint8_t)s;
+            pos = (pos + NC16_SPREAD_STEP) & tmask;
+        }
+    }
+    for (uint32_t x = 0; x < L; x++) {
+        uint8_t s = tbl->sym_at[x];
+        uint32_t f = (uint32_t)tbl->norm_freq[s];
+        uint32_t y = (uint32_t)occ[s]++;
+        uint32_t nb = NC16_TABLE_LOG - tans_highbit(y);
+        if (nb > 9U) return -4; /* min_freq >= 2 guarantees nb <= 9 */
+        uint32_t base = (y << nb) - L;
+        uint32_t mask = (1U << nb) - 1U;
+        uint32_t esc_bit = (s == NC16_V5_BFK2_ESC_SYM) ? 0x80000000U : 0U;
+        tbl->lut[x] = esc_bit | ((uint32_t)s << 24) | (mask << 14) | (nb << 10) | base;
+        tbl->enc_state[cum[s] + (y - f)] = (uint16_t)x;
+    }
+    return 0;
+}
+
+int tans_bf16_v5_build_table(tans_bf16_v5_table_t *tbl, const uint64_t *counts,
+                             uint32_t min_freq) {
+    if (!tbl || !counts) return -1;
+    const uint32_t L = NC16_TABLE_SIZE;
+    if (min_freq < 2U) min_freq = 2U; /* guarantees nb_bits <= 9 and 9-bit mask */
+
+    uint64_t c_use[64];
+    uint32_t active[64];
+    uint32_t n_act = 0;
+    uint64_t total = 0;
+    for (uint32_t s = 0; s < NC16_V5_BFK2_ALPHA; s++) {
+        c_use[s] = counts[s];
+        if (s == NC16_V5_BFK2_ESC_SYM && c_use[s] == 0) c_use[s] = 1;
+        if (c_use[s] > 0) {
+            active[n_act++] = s;
+            total += c_use[s];
+        }
+    }
+    if (n_act == 0 || total == 0) return -2;
+    if (n_act * min_freq > L) min_freq = 2U;
+
+    int64_t scaled[64];
+    int64_t sum = 0;
+    double sc = (double)L / (double)total;
+    for (uint32_t i = 0; i < n_act; i++) {
+        int64_t v = (int64_t)llrint((double)c_use[active[i]] * sc);
+        if (v < (int64_t)min_freq) v = (int64_t)min_freq;
+        scaled[i] = v;
+        sum += v;
+    }
+    int64_t diff = (int64_t)L - sum;
+    if (diff > 0) {
+        uint32_t ord[64];
+        for (uint32_t i = 0; i < n_act; i++) ord[i] = i;
+        for (uint32_t i = 1; i < n_act; i++) {
+            uint32_t key = ord[i]; uint64_t kc = c_use[active[key]]; uint32_t j = i;
+            while (j > 0 && c_use[active[ord[j - 1]]] < kc) { ord[j] = ord[j - 1]; j--; }
+            ord[j] = key;
+        }
+        for (int64_t k = 0; k < diff; k++) scaled[ord[(uint32_t)(k % (int64_t)n_act)]] += 1;
+    } else if (diff < 0) {
+        uint32_t ord[64];
+        for (uint32_t i = 0; i < n_act; i++) ord[i] = i;
+        for (uint32_t i = 1; i < n_act; i++) {
+            uint32_t key = ord[i]; int64_t ks = scaled[key]; uint32_t j = i;
+            while (j > 0 && scaled[ord[j - 1]] < ks) { ord[j] = ord[j - 1]; j--; }
+            ord[j] = key;
+        }
+        int64_t rem = -diff;
+        uint32_t idx = 0;
+        while (rem > 0) {
+            uint32_t p = ord[idx % n_act];
+            if (scaled[p] > (int64_t)min_freq) { scaled[p]--; rem--; }
+            idx++;
+        }
+    }
+    int16_t norm[64];
+    memset(norm, 0, sizeof(norm));
+    for (uint32_t i = 0; i < n_act; i++) norm[active[i]] = (int16_t)scaled[i];
+    return tans_bf16_v5_build_from_norm(tbl, norm);
+}
+
+static inline int bfk2_v5_enc_step(const tans_bf16_v5_table_t *t, uint8_t s,
+                                   uint32_t *state, bit_op_t *op) {
+    const tans_enc_sym_t es = t->esym[s];
+    if (es.freq == 0) return -1;
+    uint32_t f = (uint32_t)es.freq;
+    uint32_t x_full = (*state) + NC16_TABLE_SIZE;
+    uint32_t nb = (uint32_t)es.nb_base;
+    uint32_t y = x_full >> nb;
+    if (y >= 2U * f) { nb++; y = x_full >> nb; }
+    else if (y < f)  { nb--; y = x_full >> nb; }
+    uint32_t bits = x_full & ((1U << nb) - 1U);
+    *state = t->enc_state[es.cum + (y - f)];
+    op->val = (uint16_t)bits;
+    op->nb  = (uint8_t)nb;
+    return 0;
+}
+
+size_t tans_bf16_v5_stream_bound(size_t n, size_t k) {
+    size_t n_grp = (n + 63U) / 64U;
+    /* Worst case: every weight escaped (19 bits/wt) + 2 flush words/row + 128 sentinel */
+    size_t max_w = (k * 20U + 31U) / 32U + 4U;
+    return n_grp * 64U * max_w + 128U;
+}
+
+size_t tans_bf16_v5_sm6_u32_count(size_t n, size_t k) {
+    size_t n_grp = (n + 63U) / 64U;
+    return n_grp * (k >> 4) * 3U * 64U;
+}
+
+int tans_pack_bf16_v5(const tans_bf16_v5_table_t *tbl, const uint16_t *w_bf16,
+                      size_t n, size_t k,
+                      int shift_mode, const uint8_t *base_arr, int sort_rows,
+                      uint32_t *row_meta2_out,
+                      uint32_t *grp_base_out,
+                      uint32_t *stream_out, size_t stream_cap_words,
+                      size_t *stream_words_out,
+                      uint32_t *sm6_out,
+                      uint8_t *base_sorted_out) {
+    if (!tbl || !w_bf16 || !base_arr || !row_meta2_out || !grp_base_out ||
+        !stream_out || !stream_words_out || !sm6_out)
+        return -1;
+    if (n == 0 || k == 0 || (k & 15U) != 0) return -2;
+    if (n > (1U << 22)) return -3;
+    if (shift_mode != NC16_BFK2_SHIFT_CONST &&
+        shift_mode != NC16_BFK2_SHIFT_ROW &&
+        shift_mode != NC16_BFK2_SHIFT_COL)
+        return -4;
+
+    const size_t k4 = k >> 2;
+    const size_t k16 = k >> 4;
+    const size_t n_grp = (n + 63U) / 64U;
+    const size_t max_row_w = (k * 20U + 31U) / 32U + 4U;
+
+    /* Flat growable arena for per-row encoded u32 words (low RSS even for 262K x 3072) */
+    size_t arena_cap = n * ((k >> 5) + 8U);
+    if (arena_cap < max_row_w) arena_cap = max_row_w;
+    size_t arena_len = 0;
+    uint32_t *arena = (uint32_t *)malloc(arena_cap * sizeof(uint32_t));
+    size_t *row_off = (size_t *)malloc(n * sizeof(size_t));
+    uint32_t *all_m0 = (uint32_t *)malloc(n * sizeof(uint32_t));
+    uint32_t *all_m1 = (uint32_t *)malloc(n * sizeof(uint32_t));
+    v4_row_len_t *rlens = (v4_row_len_t *)malloc(n * sizeof(v4_row_len_t));
+    uint32_t *tmp_row = (uint32_t *)malloc(max_row_w * sizeof(uint32_t));
+    bit_op_t *ops = (bit_op_t *)malloc(k * sizeof(bit_op_t));
+    uint16_t *esc_raw = (uint16_t *)malloc(k * sizeof(uint16_t));
+    uint8_t *is_esc = (uint8_t *)malloc(k);
+
+    if (!arena || !row_off || !all_m0 || !all_m1 || !rlens ||
+        !tmp_row || !ops || !esc_raw || !is_esc) {
+        free(arena); free(row_off); free(all_m0); free(all_m1); free(rlens);
+        free(tmp_row); free(ops); free(esc_raw); free(is_esc);
+        return -5;
+    }
+
+    int rc = 0;
+    for (size_t r = 0; r < n && rc == 0; r++) {
+        const uint16_t *row = w_bf16 + r * k;
+        uint8_t rb = (shift_mode == NC16_BFK2_SHIFT_CONST) ? base_arr[0]
+                   : ((shift_mode == NC16_BFK2_SHIFT_ROW) ? base_arr[r] : 0U);
+        uint32_t st[4] = {0, 0, 0, 0};
+
+        for (int lane = 0; lane < 4 && rc == 0; lane++) {
+            for (size_t i = k4; i > 0; i--) {
+                size_t c = (i - 1U) * 4U + (size_t)lane;
+                uint16_t v = row[c];
+                uint8_t e = (uint8_t)((v >> 7) & 0xFFU);
+                uint8_t m2 = (uint8_t)((v >> 5) & 0x3U);
+                uint8_t b = (shift_mode == NC16_BFK2_SHIFT_COL) ? base_arr[c] : rb;
+                uint8_t de = (uint8_t)(e - b);
+                uint8_t sym = bfk2_map_sym(de, m2);
+                if (tbl->esym[sym].freq == 0) sym = (uint8_t)NC16_V5_BFK2_ESC_SYM;
+                is_esc[c] = (sym == NC16_V5_BFK2_ESC_SYM) ? 1U : 0U;
+                esc_raw[c] = (uint16_t)(((uint16_t)de << 2) | (uint16_t)m2);
+                if (bfk2_v5_enc_step(tbl, sym, &st[lane], &ops[c]) != 0) {
+                    rc = -6;
+                    break;
+                }
+            }
+        }
+        if (rc != 0) break;
+
+        all_m0[r] = (st[0] & 0x3FFU) | ((st[1] & 0x3FFU) << 10) | ((st[2] & 0x3FFU) << 20);
+        all_m1[r] = (st[3] & 0x3FFU) | (((uint32_t)r & 0x3FFFFFU) << 10);
+
+        u32_bitwriter_t bw;
+        bw_init(&bw, tmp_row, max_row_w);
+        /* Per quad: emit any inline 10-bit escapes FIRST, then the 4 tANS ops (matches GPU wave64!) */
+        for (size_t qi = 0; qi < k4 && rc == 0; qi++) {
+            size_t base_c = qi << 2;
+            for (size_t lane = 0; lane < 4U; lane++) {
+                if (is_esc[base_c + lane]) {
+                    if (bw_put(&bw, esc_raw[base_c + lane], 10U) != 0) { rc = -7; break; }
+                }
+            }
+            if (rc != 0) break;
+            if (bw_put(&bw, ops[base_c + 0].val, ops[base_c + 0].nb) != 0 ||
+                bw_put(&bw, ops[base_c + 1].val, ops[base_c + 1].nb) != 0 ||
+                bw_put(&bw, ops[base_c + 2].val, ops[base_c + 2].nb) != 0 ||
+                bw_put(&bw, ops[base_c + 3].val, ops[base_c + 3].nb) != 0) {
+                rc = -7;
+                break;
+            }
+        }
+        if (rc == 0 && bw_flush(&bw) != 0) rc = -8;
+        if (rc != 0) break;
+
+        if (arena_len + bw.len > arena_cap) {
+            size_t new_cap = arena_cap * 2U;
+            if (new_cap < arena_len + bw.len) new_cap = arena_len + bw.len;
+            uint32_t *na = (uint32_t *)realloc(arena, new_cap * sizeof(uint32_t));
+            if (!na) { rc = -9; break; }
+            arena = na;
+            arena_cap = new_cap;
+        }
+        row_off[r] = arena_len;
+        memcpy(arena + arena_len, tmp_row, bw.len * sizeof(uint32_t));
+        arena_len += bw.len;
+        rlens[r].row_idx = (uint32_t)r;
+        rlens[r].n_words = (uint32_t)bw.len;
+    }
+
+    if (rc == 0) {
+        if (sort_rows) {
+            qsort(rlens, n, sizeof(v4_row_len_t), cmp_v4_row_len);
+        }
+        if (base_sorted_out) {
+            if (shift_mode == NC16_BFK2_SHIFT_CONST) {
+                base_sorted_out[0] = base_arr[0];
+            } else if (shift_mode == NC16_BFK2_SHIFT_COL) {
+                memcpy(base_sorted_out, base_arr, k);
+            } else {
+                for (size_t i = 0; i < n; i++) {
+                    base_sorted_out[i] = base_arr[rlens[i].row_idx];
+                }
+            }
+        }
+
+        memset(sm6_out, 0, n_grp * k16 * 3U * 64U * sizeof(uint32_t));
+        size_t cur = 0;
+        for (size_t g = 0; g < n_grp && rc == 0; g++) {
+            size_t r0 = g * 64U;
+            size_t r1 = (r0 + 64U < n) ? (r0 + 64U) : n;
+            uint32_t ml = 0;
+            for (size_t i = r0; i < r1; i++) {
+                if (rlens[i].n_words > ml) ml = rlens[i].n_words;
+            }
+            size_t tile_words = (size_t)ml * 64U;
+            if (cur + tile_words + 128U > stream_cap_words) { rc = -10; break; }
+            grp_base_out[g] = (uint32_t)cur;
+            uint32_t *tile = stream_out + cur;
+            memset(tile, 0, tile_words * sizeof(uint32_t));
+
+            for (size_t i = r0; i < r1; i++) {
+                size_t l = i - r0;
+                uint32_t orig_r = rlens[i].row_idx;
+                row_meta2_out[i * 2U + 0] = all_m0[orig_r];
+                row_meta2_out[i * 2U + 1] = all_m1[orig_r];
+
+                const uint32_t *sw = arena + row_off[orig_r];
+                for (uint32_t wi = 0; wi < rlens[i].n_words; wi++) {
+                    tile[(size_t)wi * 64U + l] = sw[wi];
+                }
+
+                /* Coalesced 6-bit (sign | mant[4:0]) per K16 tile: [g, j, 0..2, l] */
+                const uint16_t *wrow = w_bf16 + (size_t)orig_r * k;
+                for (size_t j = 0; j < k16; j++) {
+                    const uint16_t *wt = wrow + (j << 4);
+                    uint32_t qv[4];
+                    for (int q = 0; q < 4; q++) {
+                        uint32_t a0 = ((wt[q*4 + 0] >> 10) & 0x20U) | (wt[q*4 + 0] & 0x1FU);
+                        uint32_t a1 = ((wt[q*4 + 1] >> 10) & 0x20U) | (wt[q*4 + 1] & 0x1FU);
+                        uint32_t a2 = ((wt[q*4 + 2] >> 10) & 0x20U) | (wt[q*4 + 2] & 0x1FU);
+                        uint32_t a3 = ((wt[q*4 + 3] >> 10) & 0x20U) | (wt[q*4 + 3] & 0x1FU);
+                        qv[q] = a0 | (a1 << 6) | (a2 << 12) | (a3 << 18);
+                    }
+                    uint32_t p0 = qv[0] | ((qv[1] & 0xFFU) << 24);
+                    uint32_t p1 = (qv[1] >> 8) | ((qv[2] & 0xFFFFU) << 16);
+                    uint32_t p2 = (qv[2] >> 16) | (qv[3] << 8);
+                    size_t base_sm = (g * k16 + j) * 3U * 64U + l;
+                    sm6_out[base_sm + 0U]   = p0;
+                    sm6_out[base_sm + 64U]  = p1;
+                    sm6_out[base_sm + 128U] = p2;
+                }
+            }
+            cur += tile_words;
+        }
+        if (rc == 0) {
+            memset(stream_out + cur, 0, 128U * sizeof(uint32_t));
+            cur += 128U;
+            *stream_words_out = cur;
+        }
+    }
+
+    free(arena); free(row_off); free(all_m0); free(all_m1); free(rlens);
+    free(tmp_row); free(ops); free(esc_raw); free(is_esc);
+    return rc;
+}
+
+int tans_decode_bf16_v5(const tans_bf16_v5_table_t *tbl, size_t n, size_t k,
+                        int shift_mode, const uint8_t *base_sorted,
+                        const uint32_t *row_meta2, const uint32_t *grp_base,
+                        const uint32_t *stream, size_t stream_words,
+                        const uint32_t *sm6,
+                        uint16_t *dst_bf16) {
+    if (!tbl || !base_sorted || !row_meta2 || !grp_base || !stream || !sm6 || !dst_bf16)
+        return -1;
+    if (n == 0 || k == 0 || (k & 15U) != 0) return -2;
+
+    const size_t k16 = k >> 4;
+    const size_t n_grp = (n + 63U) / 64U;
+
+    for (size_t g = 0; g < n_grp; g++) {
+        size_t r0 = g * 64U;
+        size_t r1 = (r0 + 64U < n) ? (r0 + 64U) : n;
+        size_t gbase = (size_t)grp_base[g];
+        for (size_t i = r0; i < r1; i++) {
+            size_t l = i - r0;
+            uint32_t m0 = row_meta2[i * 2U + 0];
+            uint32_t m1 = row_meta2[i * 2U + 1];
+            uint32_t st[4] = {
+                m0 & 0x3FFU,
+                (m0 >> 10) & 0x3FFU,
+                (m0 >> 20) & 0x3FFU,
+                m1 & 0x3FFU,
+            };
+            uint32_t orig_r = (m1 >> 10) & 0x3FFFFFU;
+            if (orig_r >= n) return -3;
+
+            uint8_t rb = (shift_mode == NC16_BFK2_SHIFT_CONST) ? base_sorted[0]
+                       : ((shift_mode == NC16_BFK2_SHIFT_ROW) ? base_sorted[i] : 0U);
+            uint16_t *out_row = dst_bf16 + (size_t)orig_r * k;
+
+            size_t pos = gbase + l;
+            uint64_t bb = 0;
+            int32_t ba = 0;
+
+            for (size_t j = 0; j < k16; j++) {
+                size_t base_sm = (g * k16 + j) * 3U * 64U + l;
+                uint32_t p0 = sm6[base_sm + 0U];
+                uint32_t p1 = sm6[base_sm + 64U];
+                uint32_t p2 = sm6[base_sm + 128U];
+                uint32_t qv[4] = {
+                    p0 & 0xFFFFFFU,
+                    (p0 >> 24) | ((p1 & 0xFFFFU) << 8),
+                    (p1 >> 16) | ((p2 & 0xFFU) << 16),
+                    p2 >> 8,
+                };
+                for (int q = 0; q < 4; q++) {
+                    uint32_t e[4] = {
+                        tbl->lut[st[0]], tbl->lut[st[1]], tbl->lut[st[2]], tbl->lut[st[3]]
+                    };
+                    uint8_t de[4], m2[4];
+                    /* Inline 10-bit escapes FIRST (if any lane hit ESC_SYM) */
+                    for (int lane = 0; lane < 4; lane++) {
+                        if (e[lane] & 0x80000000U) {
+                            if (ba < 10) {
+                                uint32_t w = (pos < stream_words) ? stream[pos] : 0U;
+                                pos += 64U;
+                                bb |= ((uint64_t)w) << (uint32_t)ba;
+                                ba += 32;
+                            }
+                            uint32_t raw10 = (uint32_t)bb & 0x3FFU;
+                            bb >>= 10;
+                            ba -= 10;
+                            de[lane] = (uint8_t)(raw10 >> 2);
+                            m2[lane] = (uint8_t)(raw10 & 3U);
+                        } else {
+                            uint32_t sym = (e[lane] >> 24) & 0x3FU;
+                            de[lane] = (uint8_t)((int)(sym >> 2) + NC16_V5_BFK2_DMIN);
+                            m2[lane] = (uint8_t)(sym & 3U);
+                        }
+                    }
+                    /* 4 tANS transitions (each nb <= 9 -> total <= 36 bits) */
+                    for (int lane = 0; lane < 4; lane++) {
+                        if (ba < 16) {
+                            uint32_t w = (pos < stream_words) ? stream[pos] : 0U;
+                            pos += 64U;
+                            bb |= ((uint64_t)w) << (uint32_t)ba;
+                            ba += 32;
+                        }
+                        uint32_t nb = (e[lane] >> 10) & 15U;
+                        uint32_t mk = (e[lane] >> 14) & 0x1FFU;
+                        st[lane] = (e[lane] & 0x3FFU) + ((uint32_t)bb & mk);
+                        bb >>= nb;
+                        ba -= (int32_t)nb;
+
+                        size_t c = (j << 4) + (size_t)q * 4U + (size_t)lane;
+                        uint8_t b = (shift_mode == NC16_BFK2_SHIFT_COL) ? base_sorted[c] : rb;
+                        uint8_t exp = (uint8_t)(de[lane] + b);
+                        uint32_t a = (qv[q] >> (lane * 6)) & 0x3FU;
+                        uint16_t sign = (uint16_t)((a & 0x20U) << 10);
+                        uint16_t mant5 = (uint16_t)(a & 0x1FU);
+                        out_row[c] = (uint16_t)(sign | ((uint16_t)exp << 7) | ((uint16_t)m2[lane] << 5) | mant5);
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 2. NC16-v5 MXFP4 table_log=8 (L=256) 4-bucket & E8M0 Scale Tables          */
+/* -------------------------------------------------------------------------- */
+
+int tans_v5_build_table_from_norm(tans_v5_table_t *tbl, const int16_t *norm_freq,
+                                  uint32_t alpha_size, uint32_t is_mxfp4) {
+    if (!tbl || !norm_freq || alpha_size == 0 || alpha_size > NC16_MAX_ALPHA) return -1;
+    const uint32_t L = NC16_V5_TABLE_SIZE;
+    memset(tbl, 0, sizeof(*tbl));
+    tbl->alpha_size = (uint16_t)alpha_size;
+    tbl->is_mxfp4 = (uint16_t)(is_mxfp4 ? 1U : 0U);
+
+    int32_t sum = 0;
+    uint16_t cum[NC16_MAX_ALPHA], occ[NC16_MAX_ALPHA];
+    for (uint32_t s = 0; s < alpha_size; s++) {
+        int16_t f = norm_freq[s];
+        if (f < 0) return -2;
+        tbl->norm_freq[s] = f;
+        cum[s] = (uint16_t)sum;
+        occ[s] = (uint16_t)f;
+        sum += f;
+        if (f > 0) {
+            tbl->esym[s].cum = cum[s];
+            tbl->esym[s].freq = (uint16_t)f;
+            tbl->esym[s].nb_base = (uint8_t)(NC16_V5_TABLE_LOG - tans_highbit((uint32_t)f));
+        }
+    }
+    if (sum != (int32_t)L) return -3;
+
+    uint32_t pos = 0;
+    for (uint32_t s = 0; s < alpha_size; s++) {
+        for (int32_t c = 0; c < tbl->norm_freq[s]; c++) {
+            tbl->sym_at[pos] = (uint8_t)s;
+            pos = (pos + NC16_V5_SPREAD_STEP) & NC16_V5_TABLE_MASK;
+        }
+    }
+    for (uint32_t x = 0; x < L; x++) {
+        uint8_t s = tbl->sym_at[x];
+        uint32_t f = (uint32_t)tbl->norm_freq[s];
+        uint32_t y = (uint32_t)occ[s]++;
+        uint32_t nb = NC16_V5_TABLE_LOG - tans_highbit(y);
+        if (nb > 8U) return -4;
+        uint32_t base = (y << nb) - L;
+        uint32_t mask = (1U << nb) - 1U;
+        uint32_t val_u8 = (is_mxfp4 && s < 16U) ? (uint32_t)(uint8_t)kMxfp4Kvalues[s] : (uint32_t)s;
+        uint32_t ge67 = (is_mxfp4 && ((s & 7U) >= 6U)) ? 256U : 0U;
+        tbl->lut[x] = (val_u8 << 24) | (mask << 14) | (nb << 10) | ge67 | base;
+        tbl->enc_state[cum[s] + (y - f)] = (uint16_t)x;
+    }
+    return 0;
+}
+
+int tans_v5_build_table(tans_v5_table_t *tbl, const uint64_t *counts,
+                        uint32_t alpha_size, uint32_t min_freq, uint32_t is_mxfp4) {
+    if (!tbl || !counts || alpha_size == 0 || alpha_size > NC16_MAX_ALPHA) return -1;
+    const uint32_t L = NC16_V5_TABLE_SIZE;
+    if (min_freq == 0U) min_freq = 1U;
+    uint32_t active[NC16_MAX_ALPHA];
+    uint32_t n_act = 0;
+    uint64_t total = 0;
+    for (uint32_t s = 0; s < alpha_size; s++) {
+        if (counts[s] > 0) {
+            active[n_act++] = s;
+            total += counts[s];
+        }
+    }
+    int16_t norm[NC16_MAX_ALPHA];
+    memset(norm, 0, sizeof(norm));
+    if (n_act == 0) {
+        norm[0] = (int16_t)L;
+    } else {
+        if (n_act > L) return -2;
+        if (n_act * min_freq > L) min_freq = 1U;
+        int64_t scaled[NC16_MAX_ALPHA];
+        int64_t sum = 0;
+        double sc = (double)L / (double)total;
+        for (uint32_t i = 0; i < n_act; i++) {
+            int64_t v = (int64_t)llrint((double)counts[active[i]] * sc);
+            if (v < (int64_t)min_freq) v = (int64_t)min_freq;
+            scaled[i] = v;
+            sum += v;
+        }
+        int64_t diff = (int64_t)L - sum;
+        if (diff > 0) {
+            uint32_t ord[NC16_MAX_ALPHA];
+            for (uint32_t i = 0; i < n_act; i++) ord[i] = i;
+            for (uint32_t i = 1; i < n_act; i++) {
+                uint32_t key = ord[i]; uint64_t kc = counts[active[key]]; uint32_t j = i;
+                while (j > 0 && counts[active[ord[j - 1]]] < kc) { ord[j] = ord[j - 1]; j--; }
+                ord[j] = key;
+            }
+            for (int64_t k = 0; k < diff; k++) scaled[ord[(uint32_t)(k % (int64_t)n_act)]] += 1;
+        } else if (diff < 0) {
+            uint32_t ord[NC16_MAX_ALPHA];
+            for (uint32_t i = 0; i < n_act; i++) ord[i] = i;
+            for (uint32_t i = 1; i < n_act; i++) {
+                uint32_t key = ord[i]; int64_t ks = scaled[key]; uint32_t j = i;
+                while (j > 0 && scaled[ord[j - 1]] < ks) { ord[j] = ord[j - 1]; j--; }
+                ord[j] = key;
+            }
+            int64_t rem = -diff;
+            uint32_t idx = 0;
+            while (rem > 0) {
+                uint32_t p = ord[idx % n_act];
+                if (scaled[p] > (int64_t)min_freq) { scaled[p]--; rem--; }
+                idx++;
+            }
+        }
+        for (uint32_t i = 0; i < n_act; i++) norm[active[i]] = (int16_t)scaled[i];
+    }
+    return tans_v5_build_table_from_norm(tbl, norm, alpha_size, is_mxfp4);
+}
+
+int tans_v5_build_quad_table(tans_v5_quad_table_t *qt,
+                             const uint64_t *c0, const uint64_t *c1,
+                             const uint64_t *c2, const uint64_t *c3,
+                             uint32_t min_freq) {
+    if (!qt || !c0 || !c1 || !c2 || !c3) return -1;
+    const uint64_t *cs[4] = {c0, c1, c2, c3};
+    for (int b = 0; b < 4; b++) {
+        if (tans_v5_build_table(&qt->bkt[b], cs[b], 16U, min_freq, 1U) != 0) return -(b + 2);
+        memcpy(qt->lut_combined + (size_t)b * NC16_V5_TABLE_SIZE,
+               qt->bkt[b].lut, NC16_V5_TABLE_SIZE * sizeof(uint32_t));
+    }
+    return 0;
+}
+
+int tans_v5_build_quad_from_norm(tans_v5_quad_table_t *qt, const int16_t *norm_freq_64) {
+    if (!qt || !norm_freq_64) return -1;
+    for (int b = 0; b < 4; b++) {
+        if (tans_v5_build_table_from_norm(&qt->bkt[b], norm_freq_64 + b * 16, 16U, 1U) != 0)
+            return -(b + 2);
+        memcpy(qt->lut_combined + (size_t)b * NC16_V5_TABLE_SIZE,
+               qt->bkt[b].lut, NC16_V5_TABLE_SIZE * sizeof(uint32_t));
+    }
+    return 0;
+}
+
+static inline int v5_enc_step(const tans_v5_table_t *t, uint8_t s,
+                              uint32_t *state, bit_op_t *op) {
+    const tans_enc_sym_t es = t->esym[s];
+    if (es.freq == 0) return -1;
+    uint32_t f = (uint32_t)es.freq;
+    uint32_t x_full = (*state) + NC16_V5_TABLE_SIZE;
+    uint32_t nb = (uint32_t)es.nb_base;
+    uint32_t y = x_full >> nb;
+    if (y >= 2U * f) { nb++; y = x_full >> nb; }
+    else if (y < f)  { nb--; y = x_full >> nb; }
+    uint32_t bits = x_full & ((1U << nb) - 1U);
+    *state = t->enc_state[es.cum + (y - f)];
+    op->val = (uint16_t)bits;
+    op->nb  = (uint8_t)nb;
+    return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 3. Wave64 Order-1 / Order-0 table_log=8 E8M0 Scale tANS (u16 wave64)       */
+/* -------------------------------------------------------------------------- */
+
+size_t tans_v5_scales_w64_bound(size_t n_per_lane) {
+    /* Worst case 8 bits/scale = 0.5 u16/scale + 2 flush + 128 sentinel */
+    size_t max_w = (n_per_lane * 8U + 15U) / 16U + 4U;
+    return max_w * 64U + 128U;
+}
+
+int tans_v5_pack_scales_w64(const tans_v5_table_t *sc_ctx0,
+                            const tans_v5_table_t *sc_ctx1,
+                            const uint8_t *scales_n_x_64, size_t n_per_lane,
+                            size_t n_blk_reset, uint8_t base_e8m0,
+                            uint8_t init_states_out[64],
+                            uint16_t *stream_out, size_t cap_u16,
+                            size_t *u16_out) {
+    if (!sc_ctx0 || !scales_n_x_64 || !init_states_out || !stream_out || !u16_out)
+        return -1;
+    if (n_per_lane == 0) {
+        memset(init_states_out, 0, 64);
+        *u16_out = 0;
+        return 0;
+    }
+    const tans_v5_table_t *t1 = sc_ctx1 ? sc_ctx1 : sc_ctx0;
+    const size_t max_w = (n_per_lane * 8U + 15U) / 16U + 4U;
+
+    bit_op_t *ops = (bit_op_t *)malloc(n_per_lane * sizeof(bit_op_t));
+    uint16_t *lane_w = (uint16_t *)malloc(64U * max_w * sizeof(uint16_t));
+    if (!ops || !lane_w) { free(ops); free(lane_w); return -2; }
+
+    size_t lane_lens[64];
+    size_t max_len = 0;
+    int rc = 0;
+
+    for (size_t l = 0; l < 64U && rc == 0; l++) {
+        uint32_t st = 0;
+        for (size_t ti = n_per_lane; ti > 0; ti--) {
+            size_t t = ti - 1U;
+            uint8_t sym = scales_n_x_64[t * 64U + l];
+            int use_ctx1 = 0;
+            if (n_blk_reset > 0U && (t % n_blk_reset) > 0U) {
+                if (scales_n_x_64[(t - 1U) * 64U + l] > base_e8m0) use_ctx1 = 1;
+            }
+            const tans_v5_table_t *tbl = use_ctx1 ? t1 : sc_ctx0;
+            if (v5_enc_step(tbl, sym, &st, &ops[t]) != 0) { rc = -3; break; }
+        }
+        if (rc != 0) break;
+        init_states_out[l] = (uint8_t)(st & 0xFFU);
+
+        u16_bitwriter_t bw;
+        bw16_init(&bw, lane_w + l * max_w, max_w);
+        /* Emit ops[0..n_per_lane-2] (last symbol needs no state transition) */
+        for (size_t t = 0; t + 1U < n_per_lane; t++) {
+            if (bw16_put(&bw, ops[t].val, ops[t].nb) != 0) { rc = -4; break; }
+        }
+        if (rc == 0 && bw16_flush(&bw) != 0) rc = -5;
+        lane_lens[l] = bw.len;
+        if (bw.len > max_len) max_len = bw.len;
+    }
+
+    if (rc == 0) {
+        size_t total_u16 = max_len * 64U + 128U;
+        if (total_u16 > cap_u16) {
+            rc = -6;
+        } else {
+            memset(stream_out, 0, total_u16 * sizeof(uint16_t));
+            for (size_t l = 0; l < 64U; l++) {
+                const uint16_t *lw = lane_w + l * max_w;
+                for (size_t wi = 0; wi < lane_lens[l]; wi++) {
+                    stream_out[wi * 64U + l] = lw[wi];
+                }
+            }
+            *u16_out = total_u16;
+        }
+    }
+
+    free(ops); free(lane_w);
+    return rc;
+}
+
+int tans_v5_decode_scales_w64(const tans_v5_table_t *sc_ctx0,
+                              const tans_v5_table_t *sc_ctx1,
+                              size_t n_per_lane, size_t n_blk_reset,
+                              uint8_t base_e8m0,
+                              const uint8_t init_states[64],
+                              const uint16_t *stream, size_t stream_u16,
+                              uint8_t *scales_out) {
+    if (!sc_ctx0 || !init_states || !stream || !scales_out) return -1;
+    const tans_v5_table_t *t1 = sc_ctx1 ? sc_ctx1 : sc_ctx0;
+    for (size_t l = 0; l < 64U; l++) {
+        uint32_t st = init_states[l];
+        uint64_t bb = 0;
+        int32_t ba = 0;
+        size_t pos = l;
+        uint8_t prev = 0;
+        size_t blk_pos = 0;
+        for (size_t t = 0; t < n_per_lane; t++) {
+            int use_ctx1 = (n_blk_reset > 0U && blk_pos > 0U && prev > base_e8m0) ? 1 : 0;
+            const tans_v5_table_t *tbl = use_ctx1 ? t1 : sc_ctx0;
+            uint8_t sym = tbl->sym_at[st];
+            scales_out[t * 64U + l] = sym;
+            prev = sym;
+            if (n_blk_reset > 0U) {
+                blk_pos++;
+                if (blk_pos == n_blk_reset) blk_pos = 0;
+            }
+            if (t + 1U < n_per_lane) {
+                if (ba < 16) {
+                    uint16_t w = (pos < stream_u16) ? stream[pos] : 0U;
+                    pos += 64U;
+                    bb |= ((uint64_t)w) << (uint32_t)ba;
+                    ba += 16;
+                }
+                uint32_t e = tbl->lut[st];
+                uint32_t nb = (e >> 10) & 15U;
+                uint32_t mk = (e >> 14) & 255U;
+                st = (e & NC16_V5_TABLE_MASK) + ((uint32_t)bb & mk);
+                bb >>= nb;
+                ba -= (int32_t)nb;
+            }
+        }
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 4. Routed MXFP4 v5 w1 (table_log=8 4-bucket quad-seen67, u16 wave64)       */
+/* -------------------------------------------------------------------------- */
+
+size_t tans_v5_w1_stream_bound(size_t n_rows, size_t n_blocks) {
+    size_t n_grp = (n_rows + 63U) / 64U;
+    size_t max_w = n_blocks * 16U + 8U; /* 32 nibs * 8b / 16b = 16 u16/blk */
+    return n_grp * 64U * max_w + 256U;
+}
+
+int tans_v5_pack_w1_w64_u16(const tans_v5_quad_table_t *qt,
+                            const uint8_t *nibbles, const uint8_t *scales_e8m0,
+                            size_t n_rows, size_t n_blocks, uint8_t base_e8m0,
+                            const uint16_t *orig_col_map,
+                            uint32_t *row_st_out,
+                            uint16_t *orig_col_out,
+                            uint32_t *grp_base_out,
+                            uint16_t *stream_out, size_t cap_u16,
+                            size_t *u16_out,
+                            uint32_t *sort_order_out,
+                            uint32_t *neg0_canon_out) {
+    if (!qt || !nibbles || !scales_e8m0 || !row_st_out || !orig_col_out ||
+        !grp_base_out || !stream_out || !u16_out || n_rows == 0 || n_blocks == 0)
+        return -1;
+    const size_t K = n_blocks * 32U;
+    const size_t k4 = K >> 2;
+    const size_t n_grp = (n_rows + 63U) / 64U;
+    const size_t max_w = n_blocks * 16U + 8U;
+
+    uint16_t *all_w = (uint16_t *)malloc(n_rows * max_w * sizeof(uint16_t));
+    uint32_t *all_st = (uint32_t *)malloc(n_rows * sizeof(uint32_t));
+    v4_row_len_t *rlens = (v4_row_len_t *)malloc(n_rows * sizeof(v4_row_len_t));
+    bit_op_t *ops = (bit_op_t *)malloc(K * sizeof(bit_op_t));
+    uint8_t *bkt_q = (uint8_t *)malloc(k4);
+    uint8_t *cnib = (uint8_t *)malloc(K);
+    if (!all_w || !all_st || !rlens || !ops || !bkt_q || !cnib) {
+        free(all_w); free(all_st); free(rlens); free(ops); free(bkt_q); free(cnib);
+        return -2;
+    }
+
+    uint32_t neg0_cnt = 0;
+    int rc = 0;
+    for (size_t r = 0; r < n_rows && rc == 0; r++) {
+        const uint8_t *rn = nibbles + r * K;
+        const uint8_t *rs = scales_e8m0 + r * n_blocks;
+        /* Canonicalize -0.0 (F12) & compute quad-level seen_max67 per 32-elem block */
+        for (size_t b = 0; b < n_blocks; b++) {
+            uint8_t eb = (rs[b] > base_e8m0) ? 2U : 0U;
+            uint8_t seen = 0U;
+            for (size_t q = 0; q < 8U; q++) {
+                size_t qi = b * 8U + q;
+                bkt_q[qi] = (uint8_t)(eb | seen);
+                uint8_t hit67 = 0U;
+                for (size_t lane = 0; lane < 4U; lane++) {
+                    size_t c = qi * 4U + lane;
+                    uint8_t s = v5_canon_nib(rn[c], &neg0_cnt);
+                    cnib[c] = s;
+                    if ((s & 7U) >= 6U) hit67 = 1U;
+                }
+                seen |= hit67;
+            }
+        }
+        uint32_t st[4] = {0, 0, 0, 0};
+        for (int lane = 0; lane < 4 && rc == 0; lane++) {
+            for (size_t qi = k4; qi > 0; qi--) {
+                size_t q = qi - 1U;
+                size_t c = q * 4U + (size_t)lane;
+                if (v5_enc_step(&qt->bkt[bkt_q[q]], cnib[c], &st[lane], &ops[c]) != 0) {
+                    rc = -3;
+                    break;
+                }
+            }
+        }
+        if (rc != 0) break;
+
+        all_st[r] = (st[0] & 0xFFU) | ((st[1] & 0xFFU) << 8) |
+                    ((st[2] & 0xFFU) << 16) | ((st[3] & 0xFFU) << 24);
+
+        u16_bitwriter_t bw;
+        bw16_init(&bw, all_w + r * max_w, max_w);
+        for (size_t c = 0; c < K; c++) {
+            if (bw16_put(&bw, ops[c].val, ops[c].nb) != 0) { rc = -4; break; }
+        }
+        if (rc == 0 && bw16_flush(&bw) != 0) rc = -5;
+        rlens[r].row_idx = (uint32_t)r;
+        rlens[r].n_words = (uint32_t)bw.len;
+    }
+
+    if (rc == 0) {
+        qsort(rlens, n_rows, sizeof(v4_row_len_t), cmp_v4_row_len);
+        if (sort_order_out) {
+            for (size_t i = 0; i < n_rows; i++) sort_order_out[i] = rlens[i].row_idx;
+        }
+        size_t cur = 0;
+        for (size_t g = 0; g < n_grp && rc == 0; g++) {
+            size_t r0 = g * 64U;
+            size_t r1 = (r0 + 64U < n_rows) ? (r0 + 64U) : n_rows;
+            uint32_t ml = 0;
+            for (size_t i = r0; i < r1; i++) {
+                if (rlens[i].n_words > ml) ml = rlens[i].n_words;
+            }
+            size_t tile_u16 = (size_t)ml * 64U;
+            if (cur + tile_u16 + 256U > cap_u16) { rc = -6; break; }
+            grp_base_out[g] = (uint32_t)cur;
+            uint16_t *tile = stream_out + cur;
+            memset(tile, 0, tile_u16 * sizeof(uint16_t));
+            for (size_t i = r0; i < r1; i++) {
+                size_t l = i - r0;
+                uint32_t orig_r = rlens[i].row_idx;
+                row_st_out[i] = all_st[orig_r];
+                orig_col_out[i] = orig_col_map ? orig_col_map[orig_r] : (uint16_t)orig_r;
+                const uint16_t *sw = all_w + (size_t)orig_r * max_w;
+                for (uint32_t wi = 0; wi < rlens[i].n_words; wi++) {
+                    tile[(size_t)wi * 64U + l] = sw[wi];
+                }
+            }
+            cur += tile_u16;
+        }
+        if (rc == 0) {
+            /* +4 wave64 rows (256 u16 = 512 B) zero sentinel for branchless paired-u16 refill */
+            memset(stream_out + cur, 0, 256U * sizeof(uint16_t));
+            cur += 256U;
+            *u16_out = cur;
+        }
+    }
+    if (neg0_canon_out) *neg0_canon_out = neg0_cnt;
+
+    free(all_w); free(all_st); free(rlens); free(ops); free(bkt_q); free(cnib);
+    return rc;
+}
+
+int tans_v5_decode_w1_w64_u16(const tans_v5_quad_table_t *qt,
+                              size_t n_rows, size_t n_blocks, uint8_t base_e8m0,
+                              const uint8_t *scales_coal,
+                              const uint32_t *row_st,
+                              const uint32_t *grp_base,
+                              const uint16_t *stream, size_t stream_u16,
+                              uint8_t *nibbles_out) {
+    if (!qt || !scales_coal || !row_st || !grp_base || !stream || !nibbles_out)
+        return -1;
+    const size_t K = n_blocks * 32U;
+    const size_t n_grp = (n_rows + 63U) / 64U;
+    for (size_t g = 0; g < n_grp; g++) {
+        size_t r0 = g * 64U;
+        size_t r1 = (r0 + 64U < n_rows) ? (r0 + 64U) : n_rows;
+        size_t gbase = (size_t)grp_base[g];
+        for (size_t i = r0; i < r1; i++) {
+            size_t l = i - r0;
+            uint32_t ps = row_st[i];
+            uint32_t st[4] = { ps & 0xFFU, (ps >> 8) & 0xFFU, (ps >> 16) & 0xFFU, (ps >> 24) & 0xFFU };
+            uint8_t *dst = nibbles_out + i * K;
+            uint64_t bb = 0;
+            int32_t ba = 0;
+            size_t pos = gbase + l;
+            for (size_t b = 0; b < n_blocks; b++) {
+                uint8_t sc = scales_coal[(g * n_blocks + b) * 64U + l];
+                uint8_t eb = (sc > base_e8m0) ? 2U : 0U;
+                uint8_t seen = 0U;
+                for (size_t q = 0; q < 8U; q++) {
+                    while (ba < 32) {
+                        uint16_t w = (pos < stream_u16) ? stream[pos] : 0U;
+                        pos += 64U;
+                        bb |= ((uint64_t)w) << (uint32_t)ba;
+                        ba += 16;
+                    }
+                    const tans_v5_table_t *t = &qt->bkt[eb | seen];
+                    uint32_t ge67_or = 0U;
+                    for (int lane = 0; lane < 4; lane++) {
+                        uint32_t s = st[lane];
+                        dst[b * 32U + q * 4U + (size_t)lane] = t->sym_at[s];
+                        uint32_t e = t->lut[s];
+                        ge67_or |= e;
+                        uint32_t nb = (e >> 10) & 15U;
+                        uint32_t mk = (e >> 14) & 255U;
+                        st[lane] = (e & NC16_V5_TABLE_MASK) + ((uint32_t)bb & mk);
+                        bb >>= nb;
+                        ba -= (int32_t)nb;
+                    }
+                    if (ge67_or & 256U) seen = 1U;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 5. Routed MXFP4 v5 w2 ZSKIP-1L (table_log=8 2-bucket, grp64 + u8 col_len)  */
+/* -------------------------------------------------------------------------- */
+
+size_t tans_v5_w2_zskip_1l_bound(uint16_t n_alive) {
+    /* Max 255 u16 words/col + 4 sentinel words */
+    return (size_t)n_alive * 256U + 16U;
+}
+
+int tans_v5_pack_w2_zskip_1l(const tans_v5_quad_table_t *qt,
+                             const uint8_t *w2_nib_alive,
+                             const uint8_t *w2_scales,
+                             const uint16_t *alive_idx, uint16_t n_alive,
+                             uint8_t base_e8m0,
+                             uint32_t grp64_off_out[64],
+                             uint8_t col_u16len_out[4096],
+                             uint16_t *stream_out, size_t cap_u16,
+                             size_t *u16_out,
+                             uint32_t *neg0_canon_out) {
+    if (!qt || !w2_nib_alive || !w2_scales || !alive_idx || !grp64_off_out ||
+        !col_u16len_out || !stream_out || !u16_out)
+        return -1;
+    memset(grp64_off_out, 0, 64U * sizeof(uint32_t));
+    memset(col_u16len_out, 0, 4096U);
+
+    /* Verify ascending alive_idx so original-column group offsets are monotonic */
+    for (uint16_t a = 1; a < n_alive; a++) {
+        if (alive_idx[a] <= alive_idx[a - 1] || alive_idx[a] >= 4096U) return -2;
+    }
+    if (n_alive > 0 && alive_idx[0] >= 4096U) return -2;
+
+    bit_op_t ops0[384], ops1[384];
+    uint16_t tmp[512];
+    uint32_t neg0_cnt = 0;
+    size_t wpos = 0;
+    uint16_t ai = 0;
+
+    for (uint32_t g = 0; g < 64U; g++) {
+        grp64_off_out[g] = (uint32_t)wpos;
+        uint32_t c_end = (g + 1U) * 64U;
+        while (ai < n_alive && (uint32_t)alive_idx[ai] < c_end) {
+            uint32_t orig_c = alive_idx[ai];
+            uint32_t sb = orig_c >> 5;
+            uint32_t st0 = 0, st1 = 0;
+            for (int p = 383; p >= 0; p--) {
+                size_t r0 = (size_t)p * 2U;
+                size_t r1 = r0 + 1U;
+                const tans_v5_table_t *t0 = &qt->bkt[(w2_scales[r0 * 128U + sb] > base_e8m0) ? 2U : 0U];
+                const tans_v5_table_t *t1 = &qt->bkt[(w2_scales[r1 * 128U + sb] > base_e8m0) ? 2U : 0U];
+                uint8_t s0 = v5_canon_nib(w2_nib_alive[r0 * (size_t)n_alive + (size_t)ai], &neg0_cnt);
+                uint8_t s1 = v5_canon_nib(w2_nib_alive[r1 * (size_t)n_alive + (size_t)ai], &neg0_cnt);
+                if (v5_enc_step(t0, s0, &st0, &ops0[p]) != 0 ||
+                    v5_enc_step(t1, s1, &st1, &ops1[p]) != 0)
+                    return -3;
+            }
+            u16_bitwriter_t bw;
+            bw16_init(&bw, tmp, 512U);
+            /* First u16 word holds packed (st0[7:0], st1[7:0]); followed by 383 pair transitions */
+            if (bw16_put(&bw, st0 & 0xFFU, 8U) != 0 ||
+                bw16_put(&bw, st1 & 0xFFU, 8U) != 0)
+                return -4;
+            for (int p = 0; p < 383; p++) {
+                if (bw16_put(&bw, ops0[p].val, ops0[p].nb) != 0 ||
+                    bw16_put(&bw, ops1[p].val, ops1[p].nb) != 0)
+                    return -4;
+            }
+            if (bw16_flush(&bw) != 0) return -4;
+            if (bw.len == 0 || bw.len > 255U || wpos + bw.len + 4U > cap_u16) return -5;
+            col_u16len_out[orig_c] = (uint8_t)bw.len;
+            memcpy(stream_out + wpos, tmp, bw.len * sizeof(uint16_t));
+            wpos += bw.len;
+            ai++;
+        }
+    }
+    /* +4 u16 sentinel words at stream end */
+    memset(stream_out + wpos, 0, 4U * sizeof(uint16_t));
+    wpos += 4U;
+    *u16_out = wpos;
+    if (neg0_canon_out) *neg0_canon_out = neg0_cnt;
+    return 0;
+}
+
+int tans_v5_decode_w2_zskip_1l(const tans_v5_quad_table_t *qt,
+                               const uint8_t *w2_scales,
+                               const uint16_t *alive_idx, uint16_t n_alive,
+                               uint8_t base_e8m0,
+                               const uint32_t grp64_off[64],
+                               const uint8_t col_u16len[4096],
+                               const uint16_t *stream, size_t stream_u16,
+                               uint8_t *w2_nib_alive_out) {
+    if (!qt || !w2_scales || !alive_idx || !grp64_off || !col_u16len ||
+        !stream || !w2_nib_alive_out)
+        return -1;
+    for (uint16_t ai = 0; ai < n_alive; ai++) {
+        uint32_t orig_c = alive_idx[ai];
+        if (orig_c >= 4096U || col_u16len[orig_c] == 0U) return -2;
+        uint32_t g = orig_c >> 6;
+        uint32_t off = grp64_off[g];
+        for (uint32_t k = g << 6; k < orig_c; k++) off += col_u16len[k];
+        uint32_t end_wp = off + col_u16len[orig_c];
+        if (end_wp > stream_u16) return -3;
+
+        uint32_t sb = orig_c >> 5;
+        uint32_t wp = off;
+        uint16_t init16 = stream[wp++];
+        uint32_t st0 = init16 & 0xFFU;
+        uint32_t st1 = (init16 >> 8) & 0xFFU;
+        uint64_t bb = 0;
+        int32_t ba = 0;
+        for (int p = 0; p < 384; p++) {
+            size_t r0 = (size_t)p * 2U;
+            size_t r1 = r0 + 1U;
+            const tans_v5_table_t *t0 = &qt->bkt[(w2_scales[r0 * 128U + sb] > base_e8m0) ? 2U : 0U];
+            const tans_v5_table_t *t1 = &qt->bkt[(w2_scales[r1 * 128U + sb] > base_e8m0) ? 2U : 0U];
+            w2_nib_alive_out[r0 * (size_t)n_alive + (size_t)ai] = t0->sym_at[st0];
+            w2_nib_alive_out[r1 * (size_t)n_alive + (size_t)ai] = t1->sym_at[st1];
+            if (p < 383) {
+                while (ba < 16 && wp < end_wp) {
+                    bb |= ((uint64_t)stream[wp++]) << (uint32_t)ba;
+                    ba += 16;
+                }
+                uint32_t e0 = t0->lut[st0];
+                uint32_t nb0 = (e0 >> 10) & 15U;
+                uint32_t mk0 = (e0 >> 14) & 255U;
+                st0 = (e0 & NC16_V5_TABLE_MASK) + ((uint32_t)bb & mk0);
+                bb >>= nb0;
+                ba -= (int32_t)nb0;
+
+                uint32_t e1 = t1->lut[st1];
+                uint32_t nb1 = (e1 >> 10) & 15U;
+                uint32_t mk1 = (e1 >> 14) & 255U;
+                st1 = (e1 & NC16_V5_TABLE_MASK) + ((uint32_t)bb & mk1);
+                bb >>= nb1;
+                ba -= (int32_t)nb1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 6. Routed MXFP4 v5 w2 ROWMAJOR (table_log=8 4-bucket quad-seen67, u16 w64) */
+/* -------------------------------------------------------------------------- */
+
+size_t tans_v5_w2_rm_bound(uint16_t n_alive) {
+    size_t pad_na = ((size_t)n_alive + 3U) & ~3U;
+    size_t max_w = (pad_na * 8U + 15U) / 16U + 8U;
+    return 768U * max_w + 256U;
+}
+
+int tans_v5_pack_w2_rm_w64_u16(const tans_v5_quad_table_t *qt,
+                               const uint8_t *w2_nib_alive,
+                               const uint8_t *w2_scales,
+                               const uint16_t *alive_idx, uint16_t n_alive,
+                               uint8_t base_e8m0,
+                               uint32_t row_st_out[768],
+                               uint16_t orig_row_out[768],
+                               uint32_t grp_base_out[12],
+                               uint16_t *stream_out, size_t cap_u16,
+                               size_t *u16_out,
+                               uint32_t *neg0_canon_out) {
+    if (!qt || !w2_nib_alive || !w2_scales || !alive_idx || !row_st_out ||
+        !orig_row_out || !grp_base_out || !stream_out || !u16_out || n_alive == 0)
+        return -1;
+    const size_t M = 768U;
+    const size_t pad_na = ((size_t)n_alive + 3U) & ~3U;
+    const size_t k4 = pad_na >> 2;
+    const size_t max_w = (pad_na * 8U + 15U) / 16U + 8U;
+
+    uint16_t *all_w = (uint16_t *)malloc(M * max_w * sizeof(uint16_t));
+    uint32_t *all_st = (uint32_t *)malloc(M * sizeof(uint32_t));
+    v4_row_len_t *rlens = (v4_row_len_t *)malloc(M * sizeof(v4_row_len_t));
+    bit_op_t *ops = (bit_op_t *)malloc(pad_na * sizeof(bit_op_t));
+    uint8_t *bkt_seq = (uint8_t *)malloc(pad_na);
+    uint8_t *cnib = (uint8_t *)malloc(pad_na);
+    if (!all_w || !all_st || !rlens || !ops || !bkt_seq || !cnib) {
+        free(all_w); free(all_st); free(rlens); free(ops); free(bkt_seq); free(cnib);
+        return -2;
+    }
+
+    uint32_t neg0_cnt = 0;
+    int rc = 0;
+    for (size_t r = 0; r < M && rc == 0; r++) {
+        const uint8_t *rn = w2_nib_alive + r * (size_t)n_alive;
+        const uint8_t *rs = w2_scales + r * 128U;
+        /* Quad-level parallel seen67 rule (zero intra-quad dependency on GPU!) */
+        uint8_t prev_sb = 255U;
+        uint8_t prev_seen = 0U;
+        for (size_t qi = 0; qi < k4; qi++) {
+            uint8_t last_sb = prev_sb;
+            uint8_t sb_q[4] = {255U, 255U, 255U, 255U};
+            for (int lane = 0; lane < 4; lane++) {
+                size_t c = qi * 4U + (size_t)lane;
+                if (c < (size_t)n_alive) {
+                    uint8_t sb = (uint8_t)(alive_idx[c] >> 5);
+                    sb_q[lane] = sb;
+                    last_sb = sb;
+                    uint8_t eb = (rs[sb] > base_e8m0) ? 2U : 0U;
+                    uint8_t sn = (sb == prev_sb) ? prev_seen : 0U;
+                    bkt_seq[c] = (uint8_t)(eb | sn);
+                    cnib[c] = v5_canon_nib(rn[c], &neg0_cnt);
+                } else {
+                    bkt_seq[c] = 0U;
+                    cnib[c] = 0U;
+                }
+            }
+            uint8_t next_seen = (last_sb == prev_sb) ? prev_seen : 0U;
+            for (int lane = 0; lane < 4; lane++) {
+                size_t c = qi * 4U + (size_t)lane;
+                if (c < (size_t)n_alive && sb_q[lane] == last_sb && (cnib[c] & 7U) >= 6U) {
+                    next_seen = 1U;
+                }
+            }
+            prev_sb = last_sb;
+            prev_seen = next_seen;
+        }
+
+        uint32_t st[4] = {0, 0, 0, 0};
+        for (int lane = 0; lane < 4 && rc == 0; lane++) {
+            for (size_t qi = k4; qi > 0; qi--) {
+                size_t c = (qi - 1U) * 4U + (size_t)lane;
+                if (v5_enc_step(&qt->bkt[bkt_seq[c]], cnib[c], &st[lane], &ops[c]) != 0) {
+                    rc = -3;
+                    break;
+                }
+            }
+        }
+        if (rc != 0) break;
+
+        all_st[r] = (st[0] & 0xFFU) | ((st[1] & 0xFFU) << 8) |
+                    ((st[2] & 0xFFU) << 16) | ((st[3] & 0xFFU) << 24);
+
+        u16_bitwriter_t bw;
+        bw16_init(&bw, all_w + r * max_w, max_w);
+        for (size_t c = 0; c < pad_na; c++) {
+            if (bw16_put(&bw, ops[c].val, ops[c].nb) != 0) { rc = -4; break; }
+        }
+        if (rc == 0 && bw16_flush(&bw) != 0) rc = -5;
+        rlens[r].row_idx = (uint32_t)r;
+        rlens[r].n_words = (uint32_t)bw.len;
+    }
+
+    if (rc == 0) {
+        qsort(rlens, M, sizeof(v4_row_len_t), cmp_v4_row_len);
+        size_t cur = 0;
+        for (size_t g = 0; g < 12U && rc == 0; g++) {
+            size_t r0 = g * 64U;
+            uint32_t ml = 0;
+            for (size_t l = 0; l < 64U; l++) {
+                if (rlens[r0 + l].n_words > ml) ml = rlens[r0 + l].n_words;
+            }
+            size_t tile_u16 = (size_t)ml * 64U;
+            if (cur + tile_u16 + 256U > cap_u16) { rc = -6; break; }
+            grp_base_out[g] = (uint32_t)cur;
+            uint16_t *tile = stream_out + cur;
+            memset(tile, 0, tile_u16 * sizeof(uint16_t));
+            for (size_t l = 0; l < 64U; l++) {
+                uint32_t orig_r = rlens[r0 + l].row_idx;
+                row_st_out[r0 + l] = all_st[orig_r];
+                orig_row_out[r0 + l] = (uint16_t)orig_r;
+                const uint16_t *sw = all_w + (size_t)orig_r * max_w;
+                for (uint32_t wi = 0; wi < rlens[r0 + l].n_words; wi++) {
+                    tile[(size_t)wi * 64U + l] = sw[wi];
+                }
+            }
+            cur += tile_u16;
+        }
+        if (rc == 0) {
+            memset(stream_out + cur, 0, 256U * sizeof(uint16_t));
+            cur += 256U;
+            *u16_out = cur;
+        }
+    }
+    if (neg0_canon_out) *neg0_canon_out = neg0_cnt;
+
+    free(all_w); free(all_st); free(rlens); free(ops); free(bkt_seq); free(cnib);
+    return rc;
+}
+
+int tans_v5_decode_w2_rm_w64_u16(const tans_v5_quad_table_t *qt,
+                                 const uint8_t *w2_scales,
+                                 const uint16_t *alive_idx, uint16_t n_alive,
+                                 uint8_t base_e8m0,
+                                 const uint32_t row_st[768],
+                                 const uint16_t orig_row[768],
+                                 const uint32_t grp_base[12],
+                                 const uint16_t *stream, size_t stream_u16,
+                                 uint8_t *w2_nib_alive_out) {
+    if (!qt || !w2_scales || !alive_idx || !row_st || !orig_row || !grp_base ||
+        !stream || !w2_nib_alive_out || n_alive == 0)
+        return -1;
+    const size_t pad_na = ((size_t)n_alive + 3U) & ~3U;
+    const size_t k4 = pad_na >> 2;
+    for (size_t g = 0; g < 12U; g++) {
+        size_t r0 = g * 64U;
+        size_t gbase = (size_t)grp_base[g];
+        for (size_t l = 0; l < 64U; l++) {
+            size_t sr = r0 + l;
+            uint32_t r = orig_row[sr];
+            if (r >= 768U) return -2;
+            uint32_t ps = row_st[sr];
+            uint32_t st[4] = { ps & 0xFFU, (ps >> 8) & 0xFFU, (ps >> 16) & 0xFFU, (ps >> 24) & 0xFFU };
+            const uint8_t *rs = w2_scales + (size_t)r * 128U;
+            uint8_t *dst = w2_nib_alive_out + (size_t)r * (size_t)n_alive;
+            uint64_t bb = 0;
+            int32_t ba = 0;
+            size_t pos = gbase + l;
+            uint8_t prev_sb = 255U;
+            uint8_t prev_seen = 0U;
+
+            for (size_t qi = 0; qi < k4; qi++) {
+                while (ba < 32) {
+                    uint16_t w = (pos < stream_u16) ? stream[pos] : 0U;
+                    pos += 64U;
+                    bb |= ((uint64_t)w) << (uint32_t)ba;
+                    ba += 16;
+                }
+                uint8_t last_sb = prev_sb;
+                uint8_t sb_q[4] = {255U, 255U, 255U, 255U};
+                uint32_t e_q[4];
+                for (int lane = 0; lane < 4; lane++) {
+                    size_t c = qi * 4U + (size_t)lane;
+                    uint8_t bkt = 0U;
+                    if (c < (size_t)n_alive) {
+                        uint8_t sb = (uint8_t)(alive_idx[c] >> 5);
+                        sb_q[lane] = sb;
+                        last_sb = sb;
+                        uint8_t eb = (rs[sb] > base_e8m0) ? 2U : 0U;
+                        uint8_t sn = (sb == prev_sb) ? prev_seen : 0U;
+                        bkt = (uint8_t)(eb | sn);
+                    }
+                    const tans_v5_table_t *t = &qt->bkt[bkt];
+                    uint32_t s = st[lane];
+                    if (c < (size_t)n_alive) dst[c] = t->sym_at[s];
+                    uint32_t e = t->lut[s];
+                    e_q[lane] = e;
+                    uint32_t nb = (e >> 10) & 15U;
+                    uint32_t mk = (e >> 14) & 255U;
+                    st[lane] = (e & NC16_V5_TABLE_MASK) + ((uint32_t)bb & mk);
+                    bb >>= nb;
+                    ba -= (int32_t)nb;
+                }
+                uint8_t next_seen = (last_sb == prev_sb) ? prev_seen : 0U;
+                for (int lane = 0; lane < 4; lane++) {
+                    size_t c = qi * 4U + (size_t)lane;
+                    if (c < (size_t)n_alive && sb_q[lane] == last_sb && (e_q[lane] & 256U)) {
+                        next_seen = 1U;
+                    }
+                }
+                prev_sb = last_sb;
+                prev_seen = next_seen;
+            }
         }
     }
     return 0;
