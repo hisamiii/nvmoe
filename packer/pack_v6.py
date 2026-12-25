@@ -81,6 +81,9 @@ NC16_HDR_FLAG_V6_SPLIT_W1W2 = 0x00080000
 NC16_HDR_FLAG_V6_W2_CHUNKED = 0x00100000
 NC16_HDR_FLAG_V6_W2_PAGED4K = 0x00200000
 NC16_HDR_FLAG_V6_SCALES_TANS = 0x00400000
+NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL = 0x00800000
+
+NC16_TD_FLAG_V6_LMHEAD_EXTERNAL = 0x0001
 
 NC16_BFK2_SHIFT_CONST = 0
 NC16_BFK2_SHIFT_ROW = 1
@@ -347,7 +350,8 @@ class Nc16V6Extension(ctypes.Structure):
         ("w2_chunk_bytes", ctypes.c_uint32),
         ("w1_split_align", ctypes.c_uint32),
         ("header_crc32c", ctypes.c_uint32),
-        ("reserved_v6", ctypes.c_uint32 * 51),
+        ("lmhead_sidecar", ctypes.c_char * 64),
+        ("reserved_v6", ctypes.c_uint32 * 35),
     ]
 
 
@@ -580,7 +584,7 @@ def load_sfc() -> ctypes.CDLL:
     lib.sfc_bf16_shk2_decode.argtypes = [vp, sz, sz, i32, vp, vp, vp, vp, vp, sz, vp, vp]
     lib.sfc_bf16_shk2_decode.restype = i32
 
-    lib.sfc_mx4_huf_pair_count.argtypes = [vp, vp, sz, sz, u8, i32, vp, sz, vp]
+    lib.sfc_mx4_huf_pair_count.argtypes = [vp, vp, sz, sz, u8, i32, vp, sz, i32, vp]
     lib.sfc_mx4_huf_pair_build.argtypes = [vp, vp]
     lib.sfc_mx4_huf_pair_build.restype = i32
     lib.sfc_mx4_huf_pair_stream_bound.argtypes = [sz, sz]
@@ -1482,6 +1486,8 @@ def pack_nc16_v6(
     dwz48_w2: bool = True,
     exact_prealloc: bool = True,
     sizing_only: bool = False,
+    lmhead_external: bool = False,
+    lmhead_sidecar: str = "",
 ) -> dict:
     """Pack a .nc16 v6 file. Supports partial packing for testing.
 
@@ -1495,6 +1501,14 @@ def pack_nc16_v6(
       - exact_prealloc: two-pass pack; pass 1 sizes the file exactly, then
         posix_fallocate(exact) runs before any byte is written (single-extent
         XFS allocation), pass 2 writes
+      - lmhead_external: output.weight is NOT stored in the file; the dense
+        TOC keeps a NC16_CODEC_PENUMBRA_LMHEAD descriptor (raw_bytes + crc32
+        of the original tensor, zero payload) flagged
+        NC16_TD_FLAG_V6_LMHEAD_EXTERNAL, the global header carries
+        NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL, and the v6 extension names the
+        Penumbra .penumbra sidecar that serves output.weight bit-exactly
+      - vision BF16 matrices eligible for SHK2_4W are packed with it (same
+        codec as text dense) instead of stored raw
     """
     t_start = time.monotonic()
     sfc = load_sfc()
@@ -1515,6 +1529,7 @@ def pack_nc16_v6(
             order_table=order_table, compress_scales=compress_scales,
             w2_paged4k=w2_paged4k, dwz48_w2=dwz48_w2,
             exact_prealloc=False, sizing_only=True,
+            lmhead_external=lmhead_external, lmhead_sidecar=lmhead_sidecar,
         )
         exact_bytes = int(size_stats["total_file_bytes"])
 
@@ -1590,16 +1605,53 @@ def pack_nc16_v6(
     table_id_counter += 1
     append_table_record(tables_blob, serialize_shk2_table(sfc, shk2_tbl, shk2_tid))
 
+    # Dedicated vision SHK2 table: vision BF16 exponent statistics differ from
+    # text dense, so vision matrices get their own codebook (one extra 16 KiB
+    # table record) instead of sharing the text-dense table.
+    vis_shk2_tid: Optional[int] = None
+    vis_shk2_tbl: Optional[SfcBf16Shk2Tbl] = None
+    if include_vision and selected_vision:
+        vis_pool = [k for k in selected_vision if _is_bf16_shk2_eligible(k)]
+        if vis_pool:
+            if len(vis_pool) > 24:
+                step = max(1, len(vis_pool) // 24)
+                vis_sample = vis_pool[::step][:24]
+            else:
+                vis_sample = vis_pool
+            vis_counts = (ctypes.c_uint64 * 64)()
+            for name in vis_sample:
+                raw, sh = _read_tensor(name)
+                n, k = sh[0], sh[1]
+                sm = choose_bfk2_shift_mode(name, sh)
+                base_buf = compute_bfk2_base(raw, n, k, sm)
+                w_arr = (ctypes.c_uint16 * (n * k)).from_buffer_copy(raw)
+                base_arr = (ctypes.c_uint8 * len(base_buf)).from_buffer_copy(base_buf)
+                sfc.sfc_bf16_shk2_count(w_arr, n, k, sm, base_arr, vis_counts)
+            vis_shk2_tbl = SfcBf16Shk2Tbl()
+            rc = sfc.sfc_bf16_shk2_build(ctypes.byref(vis_shk2_tbl), vis_counts)
+            if rc != 0:
+                raise RuntimeError(f"sfc_bf16_shk2_build (vision) failed: rc={rc}")
+            vis_shk2_tid = table_id_counter
+            table_id_counter += 1
+            append_table_record(tables_blob, serialize_shk2_table(sfc, vis_shk2_tbl, vis_shk2_tid))
+
     # Per-layer HUF_PAIR tables + v5 E8M0 scale tables (order-1 2-ctx w1,
     # order-0 w2) gathered over ALL selected experts of the layer (complete
     # histograms, mirroring the v5 packer)
     layer_huf: Dict[int, Tuple[int, SfcMx4HufPairTbl]] = {}
     layer_sc: Dict[int, Tuple[int, TansV5Table, int, TansV5Table, int, TansV5Table]] = {}
     for ml in selected_moe_layers:
+        # 16-expert strided sample is sufficient: measured on real experts the
+        # layer histograms converge by 16 experts (32-vs-16 sampling delta
+        # 0.00% of stream bytes), so full-512 gathering would only add a
+        # sequential read pass. the w2 pair layout must match the encoder
+        # (vertical for zskip, horizontal for rm) — measured +0.21..0.28%
+        # stream bytes vs the historical horizontal-only counting.
         nib_sample = list(selected_experts)
         if len(nib_sample) > 16:
             step = max(1, len(nib_sample) // 16)
             nib_sample = nib_sample[::step][:16]
+        w2_pair_mode = 1 if w2_mode == "zskip" else 0
         huf_counts = (ctypes.c_uint64 * (2 * 64))()
         for e in nib_sample:
             w1 = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
@@ -1614,13 +1666,13 @@ def pack_nc16_v6(
             # w1 counts (is_w2=0)
             sfc.sfc_mx4_huf_pair_count(
                 st["w1_nib"], st["w1s_out"], na, NC16_W1_SCALES_PER_ROW,
-                b0, 0, None, 0, huf_counts,
+                b0, 0, None, 0, 0, huf_counts,
             )
-            # w2 counts (is_w2=1)
+            # w2 counts (is_w2=1), pair layout must match the w2 encoder
             sfc.sfc_mx4_huf_pair_count(
                 st["w2_nib"], w2s_arr, NC16_EXPERT_IN_DIM,
                 NC16_W2_SCALES_PER_ROW, b1, 1,
-                st["alive_idx"], na, huf_counts,
+                st["alive_idx"], na, w2_pair_mode, huf_counts,
             )
         huf_tbl = SfcMx4HufPairTbl()
         rc = sfc.sfc_mx4_huf_pair_build(ctypes.byref(huf_tbl), huf_counts)
@@ -1737,9 +1789,36 @@ def pack_nc16_v6(
     dwz_packed_sum = 0
     dwz_count = 0
 
+    lmhead_emitted = False
     for name in selected_dense:
         _p0, _ao0, dt_str0, shape0, o0_0, o1_0 = idx.tensors[name]
         full_raw_len = o1_0 - o0_0
+        if name == "output.weight" and lmhead_external:
+            # lm_head served bit-exactly by the Penumbra .penumbra sidecar:
+            # keep a descriptor (raw_bytes + crc32 of the original tensor)
+            # but write ZERO payload bytes. crc is streamed (RSS hard cap).
+            lmhead_emitted = True
+            td = Nc16TensorDesc()
+            td.name = name.encode("utf-8")
+            td.file_offset = 0
+            td.raw_bytes = full_raw_len
+            td.ndim = len(shape0)
+            for si in range(min(4, len(shape0))):
+                td.shape[si] = shape0[si]
+            td.dtype = (NC16_DTYPE_BF16 if dt_str0 == "BF16"
+                        else (NC16_DTYPE_F32 if dt_str0 == "F32" else NC16_DTYPE_U8))
+            td.codec = NC16_CODEC_PENUMBRA_LMHEAD
+            td.flags = NC16_TD_FLAG_V6_LMHEAD_EXTERNAL
+            crc = 0
+            for chunk in idx.iter_chunks(name, STREAM_CHUNK):
+                crc = crc32c_update(sfc, crc, chunk)
+            td.crc32 = crc
+            td.stream0_bytes = 0
+            td.stream1_bytes = 0
+            td.stream2_bytes = 0
+            dense_raw_sum += full_raw_len
+            dense_descs.append(td)
+            continue
         if (name not in tensor_max_rows and name not in dwz_tables
                 and full_raw_len > RAW_STREAM_THRESHOLD):
             # giant tensor: stream RAW in bounded chunks (RSS hard cap)
@@ -2110,6 +2189,50 @@ def pack_nc16_v6(
         w.pad_to(vision_data_off)
         for name in selected_vision:
             _pv, _aov, dt_strv, shapev, o0v, o1v = idx.tensors[name]
+            if (vis_shk2_tid is not None and o1v - o0v <= RAW_STREAM_THRESHOLD
+                    and _is_bf16_shk2_eligible(name)):
+                # SHK2_4W (same codec as text dense) for eligible vision BF16
+                raw, shape = _read_tensor(name)
+                n, k = shape[0], shape[1]
+                off = align_up(w.tell(), NC16_PAGE_ALIGN)
+                w.pad_to(off)
+                td = Nc16TensorDesc()
+                td.name = name.encode("utf-8")
+                td.file_offset = off
+                td.raw_bytes = len(raw)
+                td.ndim = len(shape)
+                for si in range(min(4, len(shape))):
+                    td.shape[si] = shape[si]
+                td.crc32 = crc32c(sfc, raw)
+                td.dtype = NC16_DTYPE_BF16
+                td.codec = NC16_CODEC_BF16_SHK2_4W
+                td.table_id = vis_shk2_tid
+                sm_mode = choose_bfk2_shift_mode(name, shape)
+                base_buf = compute_bfk2_base(raw, n, k, sm_mode)
+                pk = pack_dense_shk2(sfc, vis_shk2_tbl, raw, n, k, sm_mode, base_buf, sort_rows=1)
+                td.flags = sm_mode | NC16_BFK2_FLAG_SORTED
+                td.reserved0 = pk["base_sorted_bytes"][0] if sm_mode == NC16_BFK2_SHIFT_CONST else 0
+                b0 = bytearray()
+                for part in (pk["init_st_bytes"], pk["orig_row_bytes"],
+                             pk["grp_base_bytes"], pk["base_sorted_bytes"]):
+                    b0 += part
+                    while len(b0) % NC16_STREAM_ALIGN:
+                        b0 += b"\x00"
+                b1 = pk["stream_bytes"]
+                b2 = pk["sm6_bytes"]
+                s1_off = align_up(len(b0), NC16_STREAM_ALIGN)
+                s2_off = align_up(s1_off + len(b1), NC16_STREAM_ALIGN)
+                w.write(bytes(b0))
+                w.pad_to(off + s1_off)
+                w.write(b1)
+                w.pad_to(off + s2_off)
+                w.write(b2)
+                td.stream0_bytes = len(b0)
+                td.stream1_bytes = len(b1)
+                td.stream1_off = s1_off
+                td.stream2_bytes = len(b2)
+                vision_descs.append(td)
+                continue
             if o1v - o0v > STREAM_CHUNK:
                 # chunked RAW copy (RSS hard cap)
                 off = align_up(w.tell(), NC16_PAGE_ALIGN)
@@ -2223,6 +2346,8 @@ def pack_nc16_v6(
         hdr.flags |= NC16_HDR_FLAG_V6_SCALES_TANS
     if order_table:
         hdr.flags |= NC16_HDR_FLAG_V6_ORDER_TABLE
+    if lmhead_external and lmhead_emitted:
+        hdr.flags |= NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL
     hdr.dense_toc_offset = dense_toc_off
     hdr.dense_data_offset = dense_data_off
     hdr.dense_data_bytes = dense_data_bytes
@@ -2256,6 +2381,14 @@ def pack_nc16_v6(
                           else (NC16_V6_W2_CHUNK_ALIGN if w2_chunked else 0))
     ext.w1_split_align = NC16_V6_W1_SPLIT_ALIGN if split_w1w2 else 0
     ext.header_crc32c = 0
+    if lmhead_external and lmhead_emitted:
+        if not lmhead_sidecar:
+            raise ValueError("lmhead_external requires lmhead_sidecar (penumbra sidecar basename)")
+        sb = lmhead_sidecar.encode("utf-8")
+        if len(sb) >= 64:
+            raise ValueError(f"lmhead_sidecar name too long ({len(sb)} >= 64 bytes)")
+        ctypes.memmove(ctypes.addressof(ext) + Nc16V6Extension.lmhead_sidecar.offset,
+                       sb, len(sb))
     hdr_bytes = bytearray(bytes(hdr))
     hdr_bytes[NC16_V6_EXT_OFFSET:NC16_V6_EXT_OFFSET + ctypes.sizeof(ext)] = bytes(ext)
     hdr_crc = crc32c(sfc, bytes(hdr_bytes))
@@ -2293,6 +2426,9 @@ def pack_nc16_v6(
         "scales_packed_bytes": scales_packed_sum,
         "scales_ratio": round(scales_packed_sum / max(1, scales_raw_sum), 4),
         "w2_page_table_pages": pg_pages_total,
+        "lmhead_external": bool(lmhead_external and lmhead_emitted),
+        "lmhead_sidecar": lmhead_sidecar if (lmhead_external and lmhead_emitted) else "",
+        "vision_shk2": vis_shk2_tid is not None,
     })
     return stats
 
@@ -2321,6 +2457,9 @@ def main() -> int:
     ap.add_argument("--no-w2-paged4k", action="store_true")
     ap.add_argument("--no-dwz48", action="store_true")
     ap.add_argument("--no-exact-prealloc", action="store_true")
+    ap.add_argument("--lmhead-external", metavar="SIDECAR_BASENAME", default=None,
+                    help="omit output.weight payload; mark lm_head as served bit-exactly by "
+                         "the named Penumbra .penumbra sidecar (basename, relative to the .nc16 dir)")
     ap.add_argument("--nice", type=int, default=10)
     args = ap.parse_args()
 
@@ -2363,6 +2502,8 @@ def main() -> int:
         w2_paged4k=not args.no_w2_paged4k,
         dwz48_w2=not args.no_dwz48,
         exact_prealloc=not args.no_exact_prealloc,
+        lmhead_external=args.lmhead_external is not None,
+        lmhead_sidecar=args.lmhead_external or "",
     )
     print(json.dumps(stats, indent=2))
     return 0

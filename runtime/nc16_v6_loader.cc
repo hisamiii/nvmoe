@@ -64,6 +64,7 @@ int Nc16V6Loader::open(const std::string& path) {
 
     if (parse_tables() != 0) { close(); return -6; }
     if (parse_dense_toc() != 0) { close(); return -7; }
+    if (parse_lmhead() != 0) { close(); return -9; }
     if (parse_expert_toc() != 0) { close(); return -8; }
     return 0;
 }
@@ -80,6 +81,7 @@ void Nc16V6Loader::close() {
     dense_index_.clear();
     experts_.clear();
     expert_index_.clear();
+    lmhead_desc_ = nullptr;
 }
 
 int Nc16V6Loader::read_at(uint64_t off, void* dst, size_t len) const {
@@ -154,6 +156,33 @@ int Nc16V6Loader::parse_dense_toc() {
         name_buf[64] = '\0';
         dense_index_[std::string(name_buf)] = i;
     }
+    return 0;
+}
+
+int Nc16V6Loader::parse_lmhead() {
+    lmhead_desc_ = nullptr;
+    const bool flag = (hdr_.flags & NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL) != 0;
+    const Nc16TensorDescriptor* td = find_tensor("output.weight");
+    if (!flag) {
+        /* no external lm_head declared: an output.weight descriptor must not
+         * claim the penumbra codec (which carries no in-file payload) */
+        if (td && td->codec == NC16_CODEC_PENUMBRA_LMHEAD) return -1;
+        return 0;
+    }
+    if (!td) return -2;
+    if (td->codec != NC16_CODEC_PENUMBRA_LMHEAD) return -3;
+    if (!(td->flags & NC16_TD_FLAG_V6_LMHEAD_EXTERNAL)) return -4;
+    if (td->file_offset != 0) return -5;
+    if (td->stream0_bytes != 0 || td->stream1_bytes != 0 || td->stream2_bytes != 0) return -6;
+    if (td->raw_bytes == 0) return -7;
+    if (v6_ext_.lmhead_sidecar[0] == '\0') return -8;
+    /* sidecar must be a plain basename (no path separators, bounded scan) */
+    for (size_t i = 0; i < sizeof(v6_ext_.lmhead_sidecar); ++i) {
+        const char c = v6_ext_.lmhead_sidecar[i];
+        if (c == '\0') break;
+        if (c == '/' || c == '\\') return -9;
+    }
+    lmhead_desc_ = td;
     return 0;
 }
 

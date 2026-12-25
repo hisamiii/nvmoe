@@ -119,6 +119,24 @@ class Nc16V6Loader {
     /* Validates header CRC32C. Returns true if match. */
     bool verify_header_crc32c() const;
 
+    /* True when NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL is set: output.weight is NOT
+     * stored in this file and is served bit-exactly by the Penumbra sidecar. */
+    bool lmhead_external() const {
+        return (hdr_.flags & NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL) != 0;
+    }
+
+    /* Basename of the Penumbra .penumbra sidecar serving output.weight
+     * (relative to the .nc16 directory). Empty when lmhead_external() is
+     * false. Validated against the dense TOC at open() time. */
+    const char* lmhead_sidecar() const { return v6_ext_.lmhead_sidecar; }
+
+    /* Descriptor of the external lm_head tensor, or nullptr. When present it
+     * has codec == NC16_CODEC_PENUMBRA_LMHEAD, flags &
+     * NC16_TD_FLAG_V6_LMHEAD_EXTERNAL, file_offset == 0 and all stream sizes
+     * 0; raw_bytes/crc32 describe the original output.weight so a runtime can
+     * verify the sidecar reconstructs to the same bytes. */
+    const Nc16TensorDescriptor* lmhead_desc() const { return lmhead_desc_; }
+
     /* File path and size. */
     const std::string& path() const { return path_; }
     uint64_t file_bytes() const { return file_bytes_; }
@@ -127,6 +145,7 @@ class Nc16V6Loader {
     int read_at(uint64_t off, void* dst, size_t len) const;
     int parse_tables();
     int parse_dense_toc();
+    int parse_lmhead();
     int parse_expert_toc();
     int parse_expert_slab_header(V6ExpertInfo& info) const;
 
@@ -135,6 +154,7 @@ class Nc16V6Loader {
     uint64_t file_bytes_ = 0;
     Nc16GlobalHeader hdr_{};
     Nc16V6Extension v6_ext_{};
+    const Nc16TensorDescriptor* lmhead_desc_ = nullptr;
     std::vector<V6TableInfo> tables_;
     std::vector<Nc16TensorDescriptor> dense_toc_;
     std::unordered_map<std::string, size_t> dense_index_;

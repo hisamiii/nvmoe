@@ -82,6 +82,26 @@ int main(int argc, char** argv) {
                td.stream0_bytes, td.stream1_bytes, td.stream2_bytes);
     }
 
+    /* external lm_head (Penumbra sidecar) validation */
+    if (loader.lmhead_external()) {
+        const Nc16TensorDescriptor* lh = loader.lmhead_desc();
+        if (!lh) {
+            fprintf(stderr, "lmhead external flag set but no descriptor!\n");
+            return 1;
+        }
+        if (lh->codec != NC16_CODEC_PENUMBRA_LMHEAD ||
+            !(lh->flags & NC16_TD_FLAG_V6_LMHEAD_EXTERNAL) ||
+            lh->file_offset != 0 || lh->stream0_bytes != 0 ||
+            lh->stream1_bytes != 0 || lh->stream2_bytes != 0) {
+            fprintf(stderr, "lmhead external descriptor malformed!\n");
+            return 1;
+        }
+        printf("lmhead: EXTERNAL sidecar=%s raw=%llu crc32=%#010x (served by .penumbra)\n",
+               loader.lmhead_sidecar(), (unsigned long long)lh->raw_bytes, lh->crc32);
+    } else {
+        printf("lmhead: in-file\n");
+    }
+
     /* validate experts */
     for (const auto& e : loader.experts()) {
         if (e.desc.file_offset % 4096 != 0) {

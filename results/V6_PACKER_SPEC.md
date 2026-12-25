@@ -430,3 +430,129 @@ w2 went DWZ-48; covered by unit tests only), cluC_allH permutation and
 Zipf/CoAct-TSP ordering (no real trace in 9dc5e0c; perm_mode=0 + identity
 order table), penumbra lm_head integration (sidecar still used), full-file
 decode of every tensor (spot checks: 13/1055 dense, 24/14336 experts).
+
+## A.9 v6-slim repack — measured results (2026-12-26, flowz13, feat/v6-pack-slim)
+
+Output: `/home/q/Development/Projects/nemochonk-16g/models/nemochonk-nano-95b-mxfp4-v6.nc16`
+(50,963,992,576 B, packed to `.new` then atomically `mv`; v5.nc16 and all
+.penumbra sidecars verified untouched via size+mtime before/after; .nc16 files
+are gitignored and were never `git add`ed).
+
+### Changes vs A.8 file
+
+1. **lm_head external (output.weight omitted, -1.5000 GiB).** The dense TOC
+   keeps an `output.weight` descriptor with `codec=NC16_CODEC_PENUMBRA_LMHEAD`,
+   `flags&NC16_TD_FLAG_V6_LMHEAD_EXTERNAL`, `file_offset=0`, all stream sizes 0,
+   `raw_bytes` + `crc32` (CRC32C) of the original tensor. Global header carries
+   `NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL` (0x00800000); the v6 extension names the
+   serving sidecar in the new `lmhead_sidecar[64]` field
+   (`nemochonk-nano-95b-mxfp4.nc16.penumbra`). `runtime/nc16_v6_loader`
+   validates the marking at open() (`parse_lmhead`) and exposes
+   `lmhead_external()` / `lmhead_sidecar()` / `lmhead_desc()`.
+   Sidecar bit-exactness verified independently before relying on it: both
+   existing .penumbra files are byte-identical (crc32 0xd2a5a496), their
+   NCPBCRC1 record (ieee crc32 0xdfde3cf8) matches a streamed ieee crc32 of the
+   raw safetensors output.weight, and a full chunked reconstruct of all
+   262,144 rows from the sidecar matched the raw bytes with **0 diffs**
+   (peak VmHWM 1.25 GiB). Phase A 397.0 MiB + Phase B 685.1 MiB = 1082.1 MiB.
+2. **Vision SHK2_4W (-1.0306 GiB).** 213/276 vision tensors (99.9% of vision
+   bytes) are BF16-SHK2 eligible and now pack with a dedicated vision SHK2
+   table (146 table records total, was 145). Vision 3.1099 -> 2.0793 GiB
+   (v5 packed vision to 2.0809 GiB). Spot-checked b/wt: 10.66-10.70 (w1/w2/
+   merger), 14.88 (attention CONST shift).
+3. **HUF_PAIR w2 count layout fix (-0.0757 GiB experts).** `sfc_mx4_huf_pair_count`
+   gained a `pair_mode` argument: mode 1 counts vertical (r, r+1) pairs per
+   alive column with eh from the even row's block scale, exactly matching
+   `sfc_mx4_huf_pair_pack_w2_zskip`; mode 0 keeps the historical horizontal
+   layout that matches `pack_w2_rm`. Previously zskip streams were trained on
+   the wrong (horizontal) pair distribution. Measured on 32 real experts x 4
+   layers: -0.21..-0.28% stream bytes. Full-512-expert histogram gathering was
+   measured and **not adopted**: 32-vs-16 expert sampling delta is 0.00% of
+   stream bytes (layer histograms converge by 16 experts), so it would only
+   add a sequential read pass.
+
+### Measured size breakdown
+
+| section | old v6 (A.8) | new v6 (A.9) | delta | v5 ref |
+|---|---:|---:|---:|---:|
+| dense_data | 5.7667 GiB | 4.2667 GiB | -1.5000 | 5.2062 |
+| expert_data | 39.6918 GiB | 39.6161 GiB | -0.0757 | 39.5113 |
+| embed | 1.5000 GiB | 1.5000 GiB | 0 | 1.5000 |
+| vision | 3.1099 GiB | 2.0793 GiB | -1.0306 | 2.0809 |
+| **total** | **50.0702 GiB** | **47.4639 GiB** | **-2.6063** | **48.3000** |
+
+Mean expert slab 2.8297 MiB/expert (14,336 experts). E8M0 scales 0.325 GiB
+packed (ratio 0.1251, unchanged). 146 table records. 90 XFS extents via exact
+two-pass posix_fallocate (old v6: 21; v5: 14,956; the old 50 GiB file still
+occupied space during allocation, which splits the new file's extents more).
+Pack: 1543.3 s wall, `HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES=""`
+`nice -n 10 ionice -c 2 -n 7`, peak observed VmHWM 671,440 kB (~656 MiB,
+sampled every 30 s; hard cap 2.0 GiB), 0 GPU/NPU fds at every sample,
+0 stray processes after exit.
+
+### Expert size target: honest entropy-bound finding
+
+The A.8-era projection "experts should be ~36.3 GiB after scale compression"
+does not hold; **36.5 GiB is below the first-order entropy of the expert
+nibble data and is unreachable at 100% bit-exact parity.** Evidence
+(8 real experts across layers 5/21/41/66, C histogram probe):
+
+- MXFP4 sign bits are perfectly random (H = 1.0000 bit/sign, p(nonzero)
+  0.72-0.91) — incompressible.
+- Magnitude-pair H0 is 5.76-5.80 of max 6 bits (w1) and 5.28-5.80 (w2);
+  production streams measure 3.802 b/nibble vs a pooled per-expert H0 of
+  ~3.7-3.79 — within ~1.5-2.5% of the bound already.
+- Context modeling does not break the bound: scale-conditioned pair entropy
+  gains 0.0000-0.0008 bits/pair at 4/16 scale buckets and at most 0.11
+  bits/pair even with 256 exact-scale contexts; order-1 (previous pair
+  class) gains <= 0.012 bits/pair; joint 256-symbol nibble-pair coding is
+  strictly worse.
+- Streams-only Shannon floor is therefore ~38.2-38.5 GiB at mean
+  n_alive 4007; 36.5 GiB would require ~3.43 b/nibble, 7-10% below the
+  measured first-order entropy. Reaching it needs lossy methods
+  (re-quantization/pruning), which violate the bit-exact requirement.
+- The old 38.57 GiB projection sampled only layers 5/21 (early layers are
+  measurably sparser: w2 p(nonzero) 0.72-0.83 vs 0.90 in layers 41/66,
+  mean n_alive 3355 vs 4095) with per-expert tables and raw scales, which
+  biased it low; the same methodology on the current code projects 38.47 GiB
+  including 2.60 GiB raw scales.
+
+### Routing traces (found on disk, wiring deferred)
+
+Real traces exist at `/home/q/Development/Scratch/mxfp4-entropy-probe/`:
+`routing_28L_{decode,prefill}.npz` (IDX [28,4096,10] i16 top-10 expert ids,
+W [28,4096,10] f32 weights, w2_active_frac_layer) and
+`H_28L_{decode,prefill}.npy` ([28,4096,768] u2 hidden states). Wiring was
+**deferred deliberately**:
+- cluC_allH column permutation (perm_mode=1) changes the w2 stream column
+  order, so GPU kernel decode must apply the inverse permutation; under the
+  strict 0% GPU/NPU redline that kernel change cannot be built or verified,
+  and shipping it unverified would silently corrupt GPU decode.
+- Zipf/CoAct-TSP expert ordering has no size benefit and no v6 runtime
+  consumer yet (engine/archive.py supports only nc16 v2/3/5; the v6 order
+  table is currently identity). Kept clean natural order + identity table.
+
+### Checks run on the real generated file (all from-file unless noted)
+
+- Unit suite 148/148 pass (incl. new vision SHK2 roundtrip and lmhead
+  external marking tests); C++ loader `-Wall -Wextra -Werror` C++20, 0 warnings.
+- C++ loader on the real file: header CRC32C OK, 146 tables, 1055 dense,
+  14336 experts, every W2V6 header valid, lmhead EXTERNAL reported,
+  ALL CHECKS PASSED (re-run after the atomic mv on the final path).
+- 78/78 from-file verification checks pass: header flags/sidecar/crc32c;
+  all 146 table-record CRC32Cs; output.weight external desc (codec 9, zero
+  payload, crc32 0xbe344272 == streamed CRC32C of raw safetensors);
+  3 dense SHK2 + 1 DWZ-48 tensors decoded purely from file bytes and
+  memcmp'd vs raw safetensors; 4 vision SHK2 tensors (incl. the 32 MiB
+  patch_merger) decoded from file and bit-exact; 6 routed experts across
+  layers 5/21/41/66 with w1+w2 E8M0 scales, 4 KiB page table (vs independent
+  python recomputation), and w1+w2 nibble decode from file streams all
+  bit-exact vs in-memory reference re-packs; filefrag 90 extents.
+- Penumbra sidecar: full 262,144-row reconstruct vs raw output.weight,
+  0 diffs (see change 1).
+
+Not exercised in the full file: SHK2 COL shift mode on text dense (vision w2
+uses COL and is covered), cluC_allH permutation and Zipf/CoAct-TSP ordering
+(deferred, see above), engine-side v6 consumption (engine/archive.py rejects
+v6; no engine change was in scope), full-file decode of every tensor (spot
+checks: 4 dense + 4 vision + 6/14336 experts + all table records + header).

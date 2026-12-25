@@ -170,14 +170,14 @@ def test_synthetic_mxfp4() -> None:
     w2s_arr = (ctypes.c_uint8 * len(w2s)).from_buffer_copy(w2s)
     b0 = v6.best_base_e8m0(tans, st["w1s_out"], na_actual * 24)
     b1 = v6.best_base_e8m0(tans, w2s_arr, len(w2s))
-    huf_counts = (ctypes.c_uint64 * (2 * 64))()
-    sfc.sfc_mx4_huf_pair_count(st["w1_nib"], st["w1s_out"], na_actual, 24, b0, 0, None, 0, huf_counts)
-    sfc.sfc_mx4_huf_pair_count(st["w2_nib"], w2s_arr, 768, 128, b1, 1, st["alive_idx"], na_actual, huf_counts)
-    tbl = v6.SfcMx4HufPairTbl()
-    rc = sfc.sfc_mx4_huf_pair_build(ctypes.byref(tbl), huf_counts)
-    check("huf_pair_build", rc == 0, f"rc={rc}")
-
     for w2_mode in ("zskip", "rm"):
+        pair_mode = 1 if w2_mode == "zskip" else 0
+        huf_counts = (ctypes.c_uint64 * (2 * 64))()
+        sfc.sfc_mx4_huf_pair_count(st["w1_nib"], st["w1s_out"], na_actual, 24, b0, 0, None, 0, 0, huf_counts)
+        sfc.sfc_mx4_huf_pair_count(st["w2_nib"], w2s_arr, 768, 128, b1, 1, st["alive_idx"], na_actual, pair_mode, huf_counts)
+        tbl = v6.SfcMx4HufPairTbl()
+        rc = sfc.sfc_mx4_huf_pair_build(ctypes.byref(tbl), huf_counts)
+        check(f"huf_pair_build w2={w2_mode}", rc == 0, f"rc={rc}")
         pk = v6.pack_expert_huf_pair(sfc, tans, tbl, w1_raw, w1s, w2_raw, w2s,
                                       w2_mode=w2_mode, ksplit=4)
         w1_rec, w2_rec = v6.decode_expert_huf_pair(sfc, tbl, pk)
@@ -294,24 +294,27 @@ def test_real_experts() -> None:
     total_wire = 0
 
     for ml in test_layers:
-        # build per-layer table from sampled experts
-        huf_counts = (ctypes.c_uint64 * (2 * 64))()
-        for e in [0, 64, 128, 256]:
-            w1 = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
-            w1s = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale")
-            w2 = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight")
-            w2s = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight_scale")
-            st = v6.strip_expert(tans, w1, w1s, w2)
-            na = st["n_alive"]
-            w2s_arr = (ctypes.c_uint8 * len(w2s)).from_buffer_copy(w2s)
-            b0 = v6.best_base_e8m0(tans, st["w1s_out"], na * 24)
-            b1 = v6.best_base_e8m0(tans, w2s_arr, len(w2s))
-            sfc.sfc_mx4_huf_pair_count(st["w1_nib"], st["w1s_out"], na, 24, b0, 0, None, 0, huf_counts)
-            sfc.sfc_mx4_huf_pair_count(st["w2_nib"], w2s_arr, 768, 128, b1, 1, st["alive_idx"], na, huf_counts)
+        # build per-layer tables from sampled experts (one per w2 pair layout)
+        tbls = {}
+        for pair_mode, mode_name in ((1, "zskip"), (0, "rm")):
+            huf_counts = (ctypes.c_uint64 * (2 * 64))()
+            for e in [0, 64, 128, 256]:
+                w1 = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
+                w1s = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale")
+                w2 = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight")
+                w2s = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight_scale")
+                st = v6.strip_expert(tans, w1, w1s, w2)
+                na = st["n_alive"]
+                w2s_arr = (ctypes.c_uint8 * len(w2s)).from_buffer_copy(w2s)
+                b0 = v6.best_base_e8m0(tans, st["w1s_out"], na * 24)
+                b1 = v6.best_base_e8m0(tans, w2s_arr, len(w2s))
+                sfc.sfc_mx4_huf_pair_count(st["w1_nib"], st["w1s_out"], na, 24, b0, 0, None, 0, 0, huf_counts)
+                sfc.sfc_mx4_huf_pair_count(st["w2_nib"], w2s_arr, 768, 128, b1, 1, st["alive_idx"], na, pair_mode, huf_counts)
 
-        tbl = v6.SfcMx4HufPairTbl()
-        rc = sfc.sfc_mx4_huf_pair_build(ctypes.byref(tbl), huf_counts)
-        check(f"real huf_build L{ml}", rc == 0, f"rc={rc}")
+            tbl = v6.SfcMx4HufPairTbl()
+            rc = sfc.sfc_mx4_huf_pair_build(ctypes.byref(tbl), huf_counts)
+            check(f"real huf_build L{ml} {mode_name}", rc == 0, f"rc={rc}")
+            tbls[mode_name] = tbl
 
         for e in test_experts:
             w1 = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
@@ -324,6 +327,7 @@ def test_real_experts() -> None:
             na = st["n_alive"]
 
             for w2_mode in ("zskip", "rm"):
+                tbl = tbls[w2_mode]
                 t0 = time.monotonic()
                 pk = v6.pack_expert_huf_pair(sfc, tans, tbl, w1, w1s, w2, w2s,
                                               w2_mode=w2_mode, ksplit=4)
@@ -701,8 +705,8 @@ def test_bench() -> None:
         w2s_arr = (ctypes.c_uint8 * len(w2s)).from_buffer_copy(w2s)
         b0 = v6.best_base_e8m0(tans, st["w1s_out"], na * 24)
         b1 = v6.best_base_e8m0(tans, w2s_arr, len(w2s))
-        sfc.sfc_mx4_huf_pair_count(st["w1_nib"], st["w1s_out"], na, 24, b0, 0, None, 0, huf_counts)
-        sfc.sfc_mx4_huf_pair_count(st["w2_nib"], w2s_arr, 768, 128, b1, 1, st["alive_idx"], na, huf_counts)
+        sfc.sfc_mx4_huf_pair_count(st["w1_nib"], st["w1s_out"], na, 24, b0, 0, None, 0, 0, huf_counts)
+        sfc.sfc_mx4_huf_pair_count(st["w2_nib"], w2s_arr, 768, 128, b1, 1, st["alive_idx"], na, 1, huf_counts)
         htbl = v6.SfcMx4HufPairTbl()
         sfc.sfc_mx4_huf_pair_build(ctypes.byref(htbl), huf_counts)
 
@@ -843,9 +847,9 @@ def _build_scale_tables_from_experts(sfc, tans, idx, ml, experts):
         w2s_arr = (ctypes.c_uint8 * len(w2s)).from_buffer_copy(w2s)
         b0 = v6.best_base_e8m0(tans, st["w1s_out"], na * 24)
         b1 = v6.best_base_e8m0(tans, w2s_arr, len(w2s))
-        sfc.sfc_mx4_huf_pair_count(st["w1_nib"], st["w1s_out"], na, 24, b0, 0, None, 0, huf_counts)
+        sfc.sfc_mx4_huf_pair_count(st["w1_nib"], st["w1s_out"], na, 24, b0, 0, None, 0, 0, huf_counts)
         sfc.sfc_mx4_huf_pair_count(st["w2_nib"], w2s_arr, 768, 128, b1, 1,
-                                   st["alive_idx"], na, huf_counts)
+                                   st["alive_idx"], na, 1, huf_counts)
     htbl = v6.SfcMx4HufPairTbl()
     assert sfc.sfc_mx4_huf_pair_build(ctypes.byref(htbl), huf_counts) == 0
 
@@ -1002,6 +1006,158 @@ def test_real_scales_tans() -> None:
                   packed_scales < 0.25 * raw_scales,
                   f"{packed_scales / 1024:.1f}KiB vs {raw_scales / 1024:.1f}KiB raw "
                   f"({packed_scales / raw_scales:.4f})")
+    idx.close()
+
+
+# ---------------------------------------------------------------------------
+# 12b. real vision BF16 SHK2_4W roundtrip (vision packs with SHK2 now)
+# ---------------------------------------------------------------------------
+
+def test_vision_shk2() -> None:
+    print("\n=== 12b. real vision BF16 SHK2_4W roundtrip ===", flush=True)
+    sfc = v6.load_sfc()
+    idx = v6.SafetensorsIndex(v6.DEFAULT_MODEL_DIR)
+    _dense, vision, _embed = idx.classify()
+
+    # representative vision tensors: feed_forward w1 (ROW shift), w2 (COL
+    # shift), and an attention matrix (CONST shift)
+    picks: List[str] = []
+    for want in (".feed_forward.w1.weight", ".feed_forward.w2.weight", ".attention."):
+        for name in vision:
+            _p, _ao, dt, shape, _o0, _o1 = idx.tensors[name]
+            if want in name and dt == "BF16" and len(shape) == 2 and shape[1] % 16 == 0:
+                picks.append(name)
+                break
+    check("vision picks found", len(picks) == 3, f"picks={picks}")
+
+    # dedicated vision table from the picks (mirrors packer phase 1)
+    vis_counts = (ctypes.c_uint64 * 64)()
+    raws: Dict[str, Tuple[bytes, List[int]]] = {}
+    for name in picks:
+        raw = idx.read_bytes(name)
+        shape = list(idx.tensors[name][3])
+        raws[name] = (raw, shape)
+        n, k = shape[0], shape[1]
+        sm = v6.choose_bfk2_shift_mode(name, shape)
+        base_buf = v6.compute_bfk2_base(raw, n, k, sm)
+        w_arr = (ctypes.c_uint16 * (n * k)).from_buffer_copy(raw)
+        base_arr = (ctypes.c_uint8 * len(base_buf)).from_buffer_copy(base_buf)
+        sfc.sfc_bf16_shk2_count(w_arr, n, k, sm, base_arr, vis_counts)
+    vtbl = v6.SfcBf16Shk2Tbl()
+    rc = sfc.sfc_bf16_shk2_build(ctypes.byref(vtbl), vis_counts)
+    check("vision shk2_build", rc == 0, f"rc={rc}")
+
+    tot_raw = 0
+    tot_wire = 0
+    for name in picks:
+        raw, shape = raws[name]
+        n, k = shape[0], shape[1]
+        sm = v6.choose_bfk2_shift_mode(name, shape)
+        base_buf = v6.compute_bfk2_base(raw, n, k, sm)
+        pk = v6.pack_dense_shk2(sfc, vtbl, raw, n, k, sm, base_buf, sort_rows=1)
+        rec = v6.decode_dense_shk2(sfc, vtbl, pk)
+        wire = (len(pk["init_st_bytes"]) + len(pk["orig_row_bytes"])
+                + len(pk["grp_base_bytes"]) + len(pk["base_sorted_bytes"])
+                + len(pk["stream_bytes"]) + len(pk["sm6_bytes"]))
+        tot_raw += len(raw)
+        tot_wire += wire
+        check(f"vision shk2 roundtrip {name.split('.')[-2]}", rec == raw,
+              f"{n}x{k} wire={wire / MIB:.2f}MiB raw={len(raw) / MIB:.2f}MiB "
+              f"b/wt={wire * 8 / (n * k):.4f} shift={sm}")
+    check("vision shk2 aggregate b/wt <= 13.5", tot_wire * 16 / tot_raw <= 13.5,
+          f"agg={tot_wire * 16 / tot_raw:.4f} b/wt ({tot_wire / MIB:.1f}MiB / {tot_raw / MIB:.1f}MiB)")
+    idx.close()
+
+
+# ---------------------------------------------------------------------------
+# 12c. lm_head external (Penumbra sidecar) pack + header/TOC marking
+# ---------------------------------------------------------------------------
+
+def test_lmhead_external() -> None:
+    print("\n=== 12c. lm_head external (penumbra sidecar) marking ===", flush=True)
+    import os
+    import tempfile
+    sfc = v6.load_sfc()
+    idx = v6.SafetensorsIndex(v6.DEFAULT_MODEL_DIR)
+
+    sidecar = "nemochonk-nano-95b-mxfp4.nc16.penumbra"
+    out_path = os.path.join(tempfile.gettempdir(), "test_lmhead_external.nc16")
+
+    # expected crc32c of the raw output.weight (streamed, independent)
+    crc = 0
+    for chunk in idx.iter_chunks("output.weight", v6.STREAM_CHUNK):
+        crc = v6.crc32c_update(sfc, crc, chunk)
+    raw_len = idx.tensors["output.weight"][5] - idx.tensors["output.weight"][4]
+
+    stats = v6.pack_nc16_v6(
+        model_dir=v6.DEFAULT_MODEL_DIR,
+        out_path=out_path,
+        layers_subset=[5],
+        experts_subset=[0],
+        dense_names=["output.weight"],
+        include_embed=False,
+        include_vision=False,
+        exact_prealloc=False,
+        lmhead_external=True,
+        lmhead_sidecar=sidecar,
+    )
+    check("lmhead stats flag", stats.get("lmhead_external") is True, f"stats={stats.get('lmhead_external')}")
+
+    with open(out_path, "rb") as f:
+        hdr_bytes = f.read(4096)
+        hdr = v6.Nc16GlobalHeader.from_buffer_copy(hdr_bytes)
+        ext = v6.Nc16V6Extension.from_buffer_copy(hdr_bytes[v6.NC16_V6_EXT_OFFSET:
+                                                            v6.NC16_V6_EXT_OFFSET + 256])
+        check("hdr LMHEAD_EXTERNAL flag",
+              bool(hdr.flags & v6.NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL), f"flags={hdr.flags:#x}")
+        sc = bytes(ext.lmhead_sidecar).split(b"\0")[0].decode()
+        check("ext sidecar name", sc == sidecar, f"got={sc!r}")
+        check("ext v6_flags mirror",
+              bool(ext.v6_flags & v6.NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL), f"v6_flags={ext.v6_flags:#x}")
+
+        # dense TOC: exactly one desc (output.weight), external-marked, zero payload
+        f.seek(hdr.dense_toc_offset)
+        descs = [v6.Nc16TensorDesc.from_buffer_copy(f.read(128))
+                 for _ in range(hdr.dense_toc_count)]
+        check("dense toc count == 1", hdr.dense_toc_count == 1, f"n={hdr.dense_toc_count}")
+        td = descs[0]
+        name = bytes(td.name).split(b"\0")[0].decode()
+        check("desc is output.weight", name == "output.weight", f"name={name}")
+        check("desc codec PENUMBRA_LMHEAD", td.codec == v6.NC16_CODEC_PENUMBRA_LMHEAD,
+              f"codec={td.codec}")
+        check("desc external flag", bool(td.flags & v6.NC16_TD_FLAG_V6_LMHEAD_EXTERNAL),
+              f"flags={td.flags:#x}")
+        check("desc zero payload", td.file_offset == 0 and td.stream0_bytes == 0
+              and td.stream1_bytes == 0 and td.stream2_bytes == 0,
+              f"off={td.file_offset} s0={td.stream0_bytes} s1={td.stream1_bytes} s2={td.stream2_bytes}")
+        check("desc raw_bytes", td.raw_bytes == raw_len, f"{td.raw_bytes} vs {raw_len}")
+        check("desc crc32 matches raw", td.crc32 == crc, f"{td.crc32:#010x} vs {crc:#010x}")
+        check("no output.weight payload in file",
+              hdr.total_file_bytes < 64 * 1024 * 1024,
+              f"total={hdr.total_file_bytes} ({hdr.total_file_bytes / MIB:.1f} MiB)")
+
+    # negative: without lmhead_external the flag must stay clear
+    out_path2 = os.path.join(tempfile.gettempdir(), "test_lmhead_inline.nc16")
+    v6.pack_nc16_v6(
+        model_dir=v6.DEFAULT_MODEL_DIR,
+        out_path=out_path2,
+        layers_subset=[5],
+        experts_subset=[0],
+        dense_names=[],
+        include_embed=False,
+        include_vision=False,
+        exact_prealloc=False,
+    )
+    with open(out_path2, "rb") as f:
+        hdr2 = v6.Nc16GlobalHeader.from_buffer_copy(f.read(4096))
+    check("inline pack flag clear",
+          not (hdr2.flags & v6.NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL), f"flags={hdr2.flags:#x}")
+
+    for p in (out_path, out_path2):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
     idx.close()
 
 
@@ -1228,6 +1384,8 @@ def main() -> int:
         test_real_experts()
         test_real_dwz48()
         test_real_scales_tans()
+        test_vision_shk2()
+        test_lmhead_external()
     if args.mode in ("all", "file"):
         test_file_structure()
         test_file_roundtrip()

@@ -253,6 +253,7 @@ typedef struct sfc_mx4_huf_pair_tbl {
 void sfc_mx4_huf_pair_count(const uint8_t *nib, const uint8_t *scales,
                             size_t n_rows, size_t n_blocks, uint8_t base_e8m0,
                             int is_w2, const uint16_t *alive_idx, size_t n_alive,
+                            int pair_mode, /* 0 = horizontal (w2_rm), 1 = vertical (w2_zskip) */
                             uint64_t counts_out[2][64]);
 int  sfc_mx4_huf_pair_build(sfc_mx4_huf_pair_tbl_t *tbl, const uint64_t counts[2][64]);
 size_t sfc_mx4_huf_pair_stream_bound(size_t n_rows, size_t n_cols);

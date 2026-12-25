@@ -143,6 +143,9 @@ enum nc16_codec {
 #define NC16_HDR_FLAG_V6_W2_CHUNKED          0x00100000U /* all expert slabs use 512 KiB w2 column chunks */
 #define NC16_HDR_FLAG_V6_W2_PAGED4K          0x00200000U /* all expert slabs carry 4 KiB w2 page tables */
 #define NC16_HDR_FLAG_V6_SCALES_TANS         0x00400000U /* all expert slabs use compressed E8M0 scales */
+#define NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL     0x00800000U /* output.weight NOT stored in this file; served
+                                                           * bit-exactly by the Penumbra .penumbra sidecar
+                                                           * named in nc16_v6_extension.lmhead_sidecar */
 
 /* NC16-v6 table codec tags (nc16_v6_table_hdr.codec) */
 #define NC16_V6_TBL_CODEC_SHK2     1U  /* BF16-SHK2-4W: 4352 B meta + 8192 B u32 LUT */
@@ -182,7 +185,10 @@ typedef struct nc16_v6_extension {
     uint32_t w2_chunk_bytes;      /* 512 KiB default column-chunk size */
     uint32_t w1_split_align;      /* 4096 default split w1 extent alignment */
     uint32_t header_crc32c;       /* CRC32C of 4096 B header (this field zeroed) */
-    uint32_t reserved_v6[51];     /* pad to 256 B total */
+    char     lmhead_sidecar[64];  /* NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL: basename of the
+                                   * Penumbra .penumbra sidecar (relative to the .nc16
+                                   * directory) that serves output.weight bit-exactly */
+    uint32_t reserved_v6[35];     /* pad to 256 B total */
 } nc16_v6_extension_t;
 
 /* V6 per-expert split-extent descriptor (stored in expert TOC reserved[] when
@@ -243,6 +249,12 @@ typedef struct nc16_v6_w2_hdr {
 #define NC16_BFK2_SHIFT_ROW   1U  /* 1 B/row shift vector (sorted order when SORTED set) */
 #define NC16_BFK2_SHIFT_COL   2U  /* 1 B/col shift vector (length K) */
 #define NC16_BFK2_FLAG_SORTED 4U  /* bit [2]: length-sorted rows, orig_row in row_meta2[r*2+1]>>10 */
+
+/* tensor_desc.flags bit for NC16_CODEC_PENUMBRA_LMHEAD descriptors:
+ * the tensor payload is NOT in this file (file_offset == 0, all stream
+ * sizes 0); raw_bytes and crc32 describe the original tensor and the
+ * bit-exact payload lives in the Penumbra sidecar named by the v6 extension. */
+#define NC16_TD_FLAG_V6_LMHEAD_EXTERNAL 0x0001U
 
 /* Header flags */
 #define NC16_HDR_FLAG_PARTIAL_PACK  1U /* subset of layers/experts (e.g. unit test pack) */

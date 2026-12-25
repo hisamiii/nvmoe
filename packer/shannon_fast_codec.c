@@ -1761,7 +1761,7 @@ int sfc_bf16_huf_decode(const sfc_bf16_huf_tbl_t *tbl, size_t n, size_t k,
 void sfc_mx4_huf_pair_count(const uint8_t *nib, const uint8_t *scales,
                             size_t n_rows, size_t n_blocks, uint8_t base_e8m0,
                             int is_w2, const uint16_t *alive_idx, size_t n_alive,
-                            uint64_t counts_out[2][64]) {
+                            int pair_mode, uint64_t counts_out[2][64]) {
     if (!is_w2) {
         for (size_t r = 0; r < n_rows; r++) {
             for (size_t b = 0; b < n_blocks; b++) {
@@ -1772,6 +1772,20 @@ void sfc_mx4_huf_pair_count(const uint8_t *nib, const uint8_t *scales,
                     uint8_t m1 = sfc_canon_nib(p[j + 1U]) & 7U;
                     counts_out[eh][(m0 << 3) | m1]++;
                 }
+            }
+        }
+    } else if (pair_mode == 1) {
+        /* vertical pairs (r, r+1) within each alive column, matching
+         * sfc_mx4_huf_pair_pack_w2_zskip exactly (eh from the even row's
+         * block scale). pair_mode 0 keeps the historical horizontal
+         * (c, c+1) layout that matches sfc_mx4_huf_pair_pack_w2_rm. */
+        for (size_t c = 0; c < n_alive; c++) {
+            uint32_t sb = (uint32_t)alive_idx[c] >> 5;
+            for (size_t r = 0; r + 1U < 768U; r += 2U) {
+                int eh = (scales[r * 128U + sb] > base_e8m0) ? 1 : 0;
+                uint8_t m0 = sfc_canon_nib(nib[r * n_alive + c]) & 7U;
+                uint8_t m1 = sfc_canon_nib(nib[(r + 1U) * n_alive + c]) & 7U;
+                counts_out[eh][(m0 << 3) | m1]++;
             }
         }
     } else {
