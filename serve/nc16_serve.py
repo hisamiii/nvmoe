@@ -67,6 +67,8 @@ class ChatCompletionRequest(BaseModel):
     # Optional per-request toggle; has 0 effect unless server loaded --abliterate
     abliterate: bool = False
     use_prefix_cache: bool = True
+    # Optional per-request toggle for opt-in --suffix-spec (None inherits server default)
+    suffix_spec: Optional[bool] = None
 
 
 class ServerState:
@@ -197,7 +199,10 @@ def create_app(
 
                     with state.gen_lock:
                         for tid, st in state.engine.generate_stream(
-                            prompt_ids, params=params, use_prefix_cache=req.use_prefix_cache
+                            prompt_ids,
+                            params=params,
+                            use_prefix_cache=req.use_prefix_cache,
+                            use_suffix_spec=req.suffix_spec,
                         ):
                             last_stats = st
                             if tid == state.tokenizer.eos_id:
@@ -279,10 +284,14 @@ def create_app(
                         },
                         "nc16_stats": {
                             "prefix_cached_tokens": cached_toks,
+                            "warm_prefill_restored_tokens": last_stats.warm_prefill_restored_tokens if last_stats else 0,
                             "decode_tok_s": round(last_stats.decode_tok_s, 3) if last_stats else 0.0,
                             "rls_hit_rate": round(last_stats.rls_hit_rate, 4) if last_stats else 0.0,
                             "peak_rss_gib": round(last_stats.peak_rss_gib, 4) if last_stats else 0.0,
                             "prefill_gpu_dispatches": last_stats.prefill_gpu_dispatches if last_stats else 0,
+                            "suffix_spec_active": bool(last_stats.suffix_spec_active) if last_stats else False,
+                            "suffix_spec_accepted_draft": last_stats.suffix_spec_accepted_draft if last_stats else 0,
+                            "suffix_spec_drafted": last_stats.suffix_spec_drafted if last_stats else 0,
                         },
                     }
                     yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n"
@@ -302,7 +311,10 @@ def create_app(
 
             with state.gen_lock:
                 for tid, st in state.engine.generate_stream(
-                    prompt_ids, params=params, use_prefix_cache=req.use_prefix_cache
+                    prompt_ids,
+                    params=params,
+                    use_prefix_cache=req.use_prefix_cache,
+                    use_suffix_spec=req.suffix_spec,
                 ):
                     last_stats = st
                     if tid == state.tokenizer.eos_id:
@@ -355,10 +367,14 @@ def create_app(
                 },
                 "nc16_stats": {
                     "prefix_cached_tokens": cached_toks,
+                    "warm_prefill_restored_tokens": last_stats.warm_prefill_restored_tokens if last_stats else 0,
                     "decode_tok_s": round(last_stats.decode_tok_s, 3) if last_stats else 0.0,
                     "rls_hit_rate": round(last_stats.rls_hit_rate, 4) if last_stats else 0.0,
                     "peak_rss_gib": round(last_stats.peak_rss_gib, 4) if last_stats else 0.0,
                     "prefill_gpu_dispatches": last_stats.prefill_gpu_dispatches if last_stats else 0,
+                    "suffix_spec_active": bool(last_stats.suffix_spec_active) if last_stats else False,
+                    "suffix_spec_accepted_draft": last_stats.suffix_spec_accepted_draft if last_stats else 0,
+                    "suffix_spec_drafted": last_stats.suffix_spec_drafted if last_stats else 0,
                 },
             }
             return JSONResponse(content=resp)
@@ -387,6 +403,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Optional <= 400 KB gated abliteration .npz path (disabled by default)",
     )
     ap.add_argument("--device", type=str, default="rdna://0?completion_spin_ns=0")
+    ap.add_argument(
+        "--suffix-spec",
+        action="store_true",
+        default=False,
+        help="Opt-in 100%% bit-exact SuffixDecoding (#878) + K=4/8/16 GPU verify (#884)",
+    )
+    ap.add_argument("--suffix-max-draft", type=int, default=8, help="Max suffix draft length (1..15)")
+    ap.add_argument("--suffix-repo-curve", action="store_true", default=False)
+    ap.add_argument("--no-penumbra", action="store_true", default=False, help="Disable zero-dup Penumbra lm_head")
+    ap.add_argument("--no-warm-prefill", action="store_true", default=False, help="Disable WarmPrefillEngine / FP32 RadixPrefix")
+    ap.add_argument("--legacy-rls", action="store_true", default=False, help="Use legacy v3 EMA+RLS instead of v5 dual-ema+rls")
     return ap.parse_args(argv)
 
 
@@ -405,6 +432,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         npu_prefill_mode=args.npu_prefill,
         device_uri=args.device,
         max_rss_gib=args.max_rss_gib,
+        enable_penumbra_lm_head=(not args.no_penumbra),
+        enable_suffix_spec=bool(args.suffix_spec),
+        suffix_max_draft_len=int(args.suffix_max_draft),
+        suffix_use_repo_curve=bool(args.suffix_repo_curve),
+        enable_warm_prefill=(not args.no_warm_prefill),
+        use_v5_rls_cache=(not args.legacy_rls),
     )
     tokenizer = TekkenTokenizer(args.tokenizer if args.tokenizer.is_file() else None)
     app = create_app(engine=engine, tokenizer=tokenizer)

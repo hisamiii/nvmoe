@@ -34,14 +34,19 @@ import numpy as np
 from .archive import (
     AbliterationHookData,
     DenseTensorView,
+    NC16_CODEC_BF16_SHIFT_K2,
     NC16_CODEC_BF16_TANS_W64,
     NC16_CODEC_BF16_W2_ZSKIP,
     NC16_CODEC_RAW,
     NC16_DTYPE_BF16,
     NC16_DTYPE_F32,
     NC16_PAGE_ALIGN,
+    NC16_SLAB_FLAG_W1_V5_QUAD8,
     NC16_SLAB_FLAG_W2_RAW_KM,
+    NC16_SLAB_FLAG_W2_V5_ROWMAJOR,
+    NC16_SLAB_FLAG_W2_V5_ZSKIP_1L,
     NC16_SLAB_FLAG_W2_ZSKIP,
+    NC16_VERSION_V5,
     Nc16Archive,
     Nc16ExpertSlabHdr,
     align_up,
@@ -80,8 +85,10 @@ from .runtime_bridge import (
     NC16_BLOCK_SHORTCUT_MOE_GDP,
     NC16_DECODE_FULL_LOGITS,
     NC16_DECODE_GREEDY_CS,
+    NC16_DECODE_MAX_TABLES,
     NC16_DECODE_NO_LOGITS,
     NC16_DECODE_SHORTLIST_CS,
+    NC16_VERIFY_MAX_K,
     Nc16BlockDesc,
     Nc16BufSlice,
     Nc16DecodeInit,
@@ -93,8 +100,24 @@ from .runtime_bridge import (
     PrefixCkptBridge,
     RlsBridge,
     SsdKvBridge,
+    decode_verify_k_ws_bytes,
     f32_to_u64,
     i32_to_u64,
+    penumbra_ensure_file_from_nc16,
+)
+from .suffix_spec import (
+    ExactRng,
+    SuffixSpecConfig,
+    SuffixSpecEngine,
+    compute_target_probs,
+    verify_stochastic_leviathan,
+)
+from .warm_prefill import (
+    DualHorizonExpertPinner,
+    ExactRadixStateCache,
+    GDP_PRECISION_FP32_EXACT,
+    GDP_STATE_FP32_BYTES as GDP_FP32_BYTES,
+    WarmPrefillEngine,
 )
 
 
@@ -234,6 +257,11 @@ class GenerationStats:
     rls_hit_rate: float = 0.0
     rls_hits: int = 0
     rls_misses: int = 0
+    suffix_spec_active: bool = False
+    suffix_spec_steps: int = 0
+    suffix_spec_accepted_draft: int = 0
+    suffix_spec_drafted: int = 0
+    warm_prefill_restored_tokens: int = 0
 
     @property
     def decode_tok_s(self) -> float:
@@ -299,6 +327,16 @@ class NemoChonkEngine:
         max_hot_kv_tokens: int = 4096,
         enable_lm_head_cs: bool = True,
         cs_index_path: Optional[str | Path] = None,
+        enable_penumbra_lm_head: bool = True,
+        penumbra_index_path: Optional[str | Path] = None,
+        enable_suffix_spec: bool = False,
+        suffix_max_draft_len: int = 8,
+        suffix_use_repo_curve: bool = False,
+        enable_warm_prefill: bool = True,
+        use_v5_rls_cache: bool = True,
+        rls_burst_guard_reqs: int = 2240,
+        warm_prefill_radix_ram_mib: int = 128,
+        warm_prefill_staging_mib: int = 64,
     ):
         assert backend in ("loom_gpu", "cpu_mock"), f"invalid backend {backend!r}"
         self.cfg = ModelConfig()
@@ -310,8 +348,19 @@ class NemoChonkEngine:
         self.max_hot_kv_tokens = int(max_hot_kv_tokens)
         self.enable_lm_head_cs = bool(enable_lm_head_cs)
         self.cs_index_path = Path(cs_index_path) if cs_index_path else None
+        self.enable_penumbra_lm_head = bool(enable_penumbra_lm_head)
+        self.penumbra_index_path = Path(penumbra_index_path) if penumbra_index_path else None
+        self.enable_suffix_spec = bool(enable_suffix_spec)
+        self.suffix_max_draft_len = max(1, min(int(suffix_max_draft_len), NC16_VERIFY_MAX_K - 1))
+        self.vk_max_k = (self.suffix_max_draft_len + 1) if self.enable_suffix_spec else 0
+        self.suffix_use_repo_curve = bool(suffix_use_repo_curve)
+        self.enable_warm_prefill = bool(enable_warm_prefill)
+        self.use_v5_rls_cache = bool(use_v5_rls_cache)
+        self.rls_burst_guard_reqs = int(rls_burst_guard_reqs)
+        self.warm_prefill_radix_ram_mib = int(warm_prefill_radix_ram_mib)
+        self.warm_prefill_staging_mib = int(warm_prefill_staging_mib)
 
-        # State directory for SSD-paged FP8 DSA KV ring & 15.1 MiB GDP prefix checkpoints
+        # State directory for SSD-paged FP8 DSA KV ring & GDP/Radix prefix checkpoints
         self._tmp_state_dir: Optional[tempfile.TemporaryDirectory] = None
         if state_dir is None:
             self._tmp_state_dir = tempfile.TemporaryDirectory(prefix="nc16_state_")
@@ -330,12 +379,39 @@ class NemoChonkEngine:
             XdnaNpuPrefillDriver() if npu_prefill_mode == "xdna" else MockNpuPrefillDriver()
         )
 
-        # Open .nc16 archive (optional for pure cpu_mock synthetic tests)
+        # Open .nc16 archive (auto-detects v2 / v3 / v5 from header)
         self.archive: Optional[Nc16Archive] = (
             Nc16Archive(nc16_path) if nc16_path is not None else None
         )
 
-        # C++ SSD KV pager + PrefixCheckpointStore (15.1 MiB GDP prefix checkpoints)
+        # Prepare zero-duplicate progressive Penumbra file BEFORE allocating dense/slab
+        # pools so output.weight is excluded from dense_buf (+366.3 MiB freed RAM ->
+        # automatically enlarges the resident expert slab pool inside <= 16.00 GiB!).
+        self._penumbra_path: Optional[Path] = None
+        self._penumbra_hal_bytes: int = 0
+        self._exclude_output_weight_from_dense: bool = False
+        if (
+            self.backend == "loom_gpu"
+            and self.archive is not None
+            and self.enable_penumbra_lm_head
+            and "output.weight" in self.archive.dense_toc
+            and (self.hsaco_dir / "nc16_penumbra_lmhead.hsaco").is_file()
+        ):
+            pen_p = self.penumbra_index_path
+            if pen_p is None:
+                default_pen = Path(str(self.archive.path) + ".penumbra")
+                if os.access(default_pen.parent, os.W_OK):
+                    pen_p = default_pen
+                else:
+                    pen_p = self.state_dir / "lmh.penumbra"
+            out_crc = int(self.archive.dense_toc["output.weight"].crc32)
+            self._penumbra_hal_bytes = penumbra_ensure_file_from_nc16(
+                self.archive.path, pen_p, expected_crc32=out_crc
+            )
+            self._penumbra_path = pen_p
+            self._exclude_output_weight_from_dense = True
+
+        # C++ SSD KV pager + legacy PrefixCheckpointStore (kept for backward-compat API)
         self.kv_pager = SsdKvBridge(
             kv_path=self.state_dir / "dsa_kv_ring.bin",
             ckpt_path="",
@@ -355,6 +431,70 @@ class NemoChonkEngine:
             use_o_direct=(backend == "loom_gpu"),
             truncate=False,
         )
+
+        # WarmPrefillEngine (#886): FP32-exact GDP + full 8L DSA KV RadixPrefix cache +
+        # Dual-Horizon Expert Pinner + zero-bubble io_uring streaming engine.
+        self.radix_cache: Optional[ExactRadixStateCache] = None
+        self.expert_pinner: Optional[DualHorizonExpertPinner] = None
+        self.warm_prefill_engine: Optional[WarmPrefillEngine] = None
+        if self.enable_warm_prefill:
+            self.radix_cache = ExactRadixStateCache(
+                chunk_tokens=128,
+                max_ram_bytes=self.warm_prefill_radix_ram_mib * 1024 * 1024,
+                verify_crc=True,
+                dsa_n_layers=self.cfg.n_dsa_layers,
+                dsa_bytes_per_tok=self.cfg.dsa_kv_bytes_per_tok_per_layer,
+                dsa_tokens_per_page=self.cfg.dsa_kv_tokens_per_page,
+            )
+            try:
+                self.radix_cache.open_kv_backing(
+                    self.state_dir / "warm_radix_kv.bin",
+                    use_o_direct=(backend == "loom_gpu"),
+                    truncate=True,
+                )
+            except OSError:
+                self.radix_cache.open_kv_backing(
+                    self.state_dir / "warm_radix_kv.bin",
+                    use_o_direct=False,
+                    truncate=True,
+                )
+            self.expert_pinner = DualHorizonExpertPinner(
+                n_layers=self.cfg.n_moe_layers,
+                n_experts=self.cfg.n_experts,
+            )
+            if self.archive is not None and len(self.archive.expert_toc) > 0:
+                slabs_arr = np.zeros((self.cfg.n_moe_layers, self.cfg.n_experts), dtype=np.uint32)
+                for ed in self.archive.expert_toc:
+                    if int(ed.moe_idx) < self.cfg.n_moe_layers and int(ed.expert_idx) < self.cfg.n_experts:
+                        slabs_arr[int(ed.moe_idx), int(ed.expert_idx)] = int(ed.slab_bytes)
+                self.expert_pinner.set_slab_sizes(slabs_arr)
+                try:
+                    self.warm_prefill_engine = WarmPrefillEngine.open_nc16(
+                        self.archive.path,
+                        queue_depth=16,
+                        staging_slots=max(8, min(20, (self.warm_prefill_staging_mib * 1024 * 1024) // (3 * 1024 * 1024))),
+                        max_staging_bytes=self.warm_prefill_staging_mib * 1024 * 1024,
+                        use_o_direct=(backend == "loom_gpu"),
+                    )
+                except OSError:
+                    self.warm_prefill_engine = WarmPrefillEngine.open_nc16(
+                        self.archive.path,
+                        queue_depth=16,
+                        staging_slots=8,
+                        max_staging_bytes=self.warm_prefill_staging_mib * 1024 * 1024,
+                        use_o_direct=False,
+                    )
+
+        # Opt-in zero-weight SuffixDecoding engine (#878)
+        self.suffix_spec: Optional[SuffixSpecEngine] = None
+        if self.enable_suffix_spec:
+            scfg = SuffixSpecConfig(
+                max_depth=32,
+                max_draft_len=self.suffix_max_draft_len,
+                enable_speculation=True,
+                use_repo_curve=self.suffix_use_repo_curve,
+            )
+            self.suffix_spec = SuffixSpecEngine(scfg)
 
         # Runtime stats
         self.total_tokens_decoded = 0
@@ -383,6 +523,8 @@ class NemoChonkEngine:
         self._gdp_offs: List[Dict[str, Tuple[int, int]]] = []
         self._dsa_hot_kv_buf: Optional[HalBuffer] = None
         self._cs_buf: Optional[HalBuffer] = None
+        self._penumbra_buf: Optional[HalBuffer] = None
+        self._vk_ws_buf: Optional[HalBuffer] = None
         self.decode_step: Optional[DecodeStepBridge] = None
         self._ablit_buf: Optional[HalBuffer] = None
         self._ablit_offs: Dict[int, Tuple[int, int, int]] = {}  # block_idx -> (off, bytes, rank)
@@ -443,6 +585,18 @@ class NemoChonkEngine:
         if self.decode_step is not None:
             self.decode_step.close()
             self.decode_step = None
+        if self.suffix_spec is not None:
+            self.suffix_spec.close()
+            self.suffix_spec = None
+        if self.warm_prefill_engine is not None:
+            self.warm_prefill_engine.close()
+            self.warm_prefill_engine = None
+        if self.expert_pinner is not None:
+            self.expert_pinner.close()
+            self.expert_pinner = None
+        if self.radix_cache is not None:
+            self.radix_cache.close()
+            self.radix_cache = None
         if self.rls is not None:
             self.rls.close()
             self.rls = None
@@ -455,6 +609,19 @@ class NemoChonkEngine:
         if self.ckpt_store is not None:
             self.ckpt_store.close()
             self.ckpt_store = None
+        self.dense_views.clear()
+        self.lut_views.clear()
+        self.dense_buf = None
+        self.slab_pool_buf = None
+        self.slab_alloc = None
+        self._penumbra_buf = None
+        self._cs_buf = None
+        self._vk_ws_buf = None
+        self._gdp_state_buf = None
+        self._dsa_hot_kv_buf = None
+        self._ws_buf = None
+        self._f32_param_buf = None
+        self._ablit_buf = None
         if self.hal is not None:
             self.hal.close()
             self.hal = None
@@ -473,25 +640,60 @@ class NemoChonkEngine:
     # -----------------------------------------------------------------------
 
     def _compute_safe_cache_bytes(self, requested_gib: float) -> Tuple[int, int]:
-        """Dynamically clamps expert slab pool so total RAM (VmRSS + HAL GPU BOs) <= 16.0 GiB.
+        """Dynamically clamps expert slab pool so truthful total RAM (VmRSS + HAL GPU BOs
+        + RLS working set + KV + staging ring + verify-K ws) <= max_rss_gib (<= 16.00 GiB, #882 F01).
+        Automatically enlarges the resident pool when zero-duplicate Penumbra (+366.3 MiB)
+        or NC16-v5 (~+700 MiB) frees dense RAM!
         Returns (pool_bytes, slot_bytes) where slot_bytes >= max(ed.slab_bytes) (4K-aligned).
         """
+        excl = {"output.weight"} if self._exclude_output_weight_from_dense else None
         dense_gib = (
-            self.archive.dense_data_bytes / (1024.0**3) if self.archive is not None else 0.0
+            self.archive.estimate_dense_pool_bytes(exclude_tensors=excl) / (1024.0**3)
+            if self.archive is not None
+            else 0.0
         )
         max_slab = (
             max((int(ed.slab_bytes) for ed in self.archive.expert_toc), default=3 * 1024 * 1024)
             if self.archive is not None
             else 3 * 1024 * 1024
         )
-        slot_bytes = align_up(max(max_slab, 3 * 1024 * 1024), NC16_PAGE_ALIGN)
-        # Reserve honestly for KV hot window + HAL GDP states + real RLS (~115 MiB incl.
-        # double-buffered mini-batch + bg solve scratch) + workspace + Python/HAL/ROCr
-        # + optional 397 MiB Q4_G128 Cauchy-Schwarz lm_head index so total RAM <= 16.00 GiB strictly!
-        cs_gib = 0.40 if (self.backend == "loom_gpu" and self.enable_lm_head_cs) else 0.0
-        reserved_gib = 0.90 + cs_gib
+        slot_bytes = align_up(max(max_slab, 64 * 1024), NC16_PAGE_ALIGN)
+
+        # Truthful #882 F01 overhead accounting:
+        #   - Penumbra Phase A+B (~1.057 GiB, zero duplicate!) OR legacy Q4_CS (0.39 GiB)
+        #   - RLS working set (~115 MiB incl. front_batch + bg_free + h_ring + scratch)
+        #   - Live FP32 HAL GDP state (30.2 MiB) + DSA hot KV ring + workspace (~10 MiB)
+        #   - SsdKvPager hot RAM cap + WarmPrefill staging ring + ExactRadix cache cap
+        #   - Optional --suffix-spec (verify_k ws + 30.2 MiB GDP backup + 32 MiB trie)
+        #   - OS/Python/ROCr/IREE/HSACO process overhead (~0.48 GiB)
+        if self.backend == "loom_gpu":
+            if self._exclude_output_weight_from_dense and self._penumbra_hal_bytes > 0:
+                lmh_gib = self._penumbra_hal_bytes / (1024.0**3)
+            elif self.enable_lm_head_cs:
+                lmh_gib = 0.40
+            else:
+                lmh_gib = 0.0
+            dsa_hot_gib = (
+                self.cfg.n_dsa_layers * 2 * self.max_hot_kv_tokens * self.cfg.dsa_head_dim * 4
+            ) / (1024.0**3)
+            rls_ws_gib = 0.115
+            kv_hot_gib = (self.cfg.dsa_hot_ram_cap_bytes / (1024.0**3))
+            warm_gib = (
+                (self.warm_prefill_radix_ram_mib + self.warm_prefill_staging_mib) / 1024.0
+                if self.enable_warm_prefill
+                else 0.0
+            )
+            vk_gib = 0.0
+            if self.enable_suffix_spec and self.vk_max_k > 0:
+                vk_ws_b = decode_verify_k_ws_bytes(self.vk_max_k, self.cfg.vocab_size)
+                vk_gib = (vk_ws_b + 32 * 1024 * 1024 + 32 * 1024 * 1024) / (1024.0**3)
+            os_rocm_state_gib = 0.56  # Python/ROCr/IREE/HSACO + 30.2 MiB GDP + 10 MiB ws + margin
+            reserved_gib = lmh_gib + dsa_hot_gib + rls_ws_gib + kv_hot_gib + warm_gib + vk_gib + os_rocm_state_gib
+        else:
+            reserved_gib = 0.90
+
         avail_gib = max(MIN_EXPERT_CACHE_GIB, self.max_rss_gib - dense_gib - reserved_gib)
-        chosen_gib = min(float(requested_gib), avail_gib)
+        chosen_gib = min(float(requested_gib), avail_gib) if requested_gib > 0 else avail_gib
         n_slots = max(16, int((chosen_gib * (1024.0**3)) // slot_bytes))
         return n_slots * slot_bytes, slot_bytes
 
@@ -500,10 +702,16 @@ class NemoChonkEngine:
             n_items = len(self.archive.expert_toc)
             cap_bytes, slot_bytes = self._compute_safe_cache_bytes(expert_cache_gib)
             self.slab_slot_bytes = slot_bytes
-            # Reserve topk (10) physical spare slots inside slab_pool_buf so
-            # intra-layer eviction can NEVER overwrite an active expert slot!
+            # Reserve physical spare slots inside slab_pool_buf so intra-layer
+            # eviction can NEVER overwrite an active expert slot!
             n_phys_slots = cap_bytes // slot_bytes
-            self.cache_capacity_bytes = max(1, n_phys_slots - self.cfg.topk) * slot_bytes
+            spare = (
+                min(n_phys_slots // 8, self.cfg.topk * max(1, self.vk_max_k))
+                if self.enable_suffix_spec
+                else self.cfg.topk
+            )
+            spare = max(self.cfg.topk, spare)
+            self.cache_capacity_bytes = max(1, n_phys_slots - spare) * slot_bytes
             # Charge each cached item its physical slot_bytes so resident_items <= num_slots strictly.
             # item_exp MUST be flat index moe_idx * n_experts + expert_idx (0..14335) for RLS indexing!
             item_sizes = np.full(n_items, float(slot_bytes), dtype=np.float64)
@@ -528,12 +736,15 @@ class NemoChonkEngine:
             item_exp=item_exp,
             item_layer=item_layer,
             policy_ema_rls=True,
+            use_v5_dual_ema=self.use_v5_rls_cache,
+            burst_guard_reqs=self.rls_burst_guard_reqs,
         )
         self.rls = RlsBridge(
             n_layers=self.cfg.n_moe_layers,
             n_experts=self.cfg.n_experts,
             latent_dim=self.cfg.expert_latent_dim,
             async_bg=True,
+            use_v5_default=self.use_v5_rls_cache,
         )
 
     def _init_loom_gpu(self, expert_cache_gib: float) -> None:
@@ -545,50 +756,113 @@ class NemoChonkEngine:
 
         self.hal = LoomGpuHal(self.device_uri)
 
-        # 1. Load pre-compiled gfx1151 HSACO executables
-        hsacos = {
-            "bf16": ("nc16_tans_bf16.hsaco", [
-                "nc16_tans_bf16_gemv",
-                "nc16_tans_bf16_w2_zskip",
-                "nc16_tans_bf16_w2_zskip_combine",
-            ]),
-            "mxfp4": ("nc16_tans_mxfp4.hsaco", [
-                "nc16_tans_mxfp4_w1_act",
-                "nc16_tans_mxfp4_w1_act_compact",
-                "nc16_tans_mxfp4_w2_zskip",
-                "nc16_tans_mxfp4_w2_raw_zskip",
-                "nc16_tans_mxfp4_w2_raw_compact",
-                "nc16_tans_mxfp4_w2_combine",
-            ]),
-            "decode": ("nc16_decode_ops.hsaco", [
-                "nc16_read_streams_rmsnorm",
-                "nc16_write_streams",
-                "nc16_rmsnorm_f32",
-                "nc16_clamped_relu2",
-                "nc16_vec_add_f32",
-                "nc16_gdp_step",
-                "nc16_dsa_decode",
-                "nc16_dsa_kv_append_bf16",
-            ]),
-            "ablit": ("nc16_abliterate.hsaco", ["nc16_abliterate"]),
-            "lmh": ("nc16_lm_head_cs.hsaco", [
-                "nc16_lm_head_cs_screen",
-                "nc16_lm_head_cs_eval_tau",
-                "nc16_lm_head_cs_collect",
-                "nc16_lm_head_cs_tans_eval_ids",
-            ]),
+        # 1. Load pre-compiled gfx1151 HSACO executables (v3 + optional v5, Penumbra, Verify-K)
+        hsacos: Dict[str, Tuple[str, List[str], bool]] = {
+            "bf16": (
+                "nc16_tans_bf16.hsaco",
+                [
+                    "nc16_tans_bf16_gemv",
+                    "nc16_tans_bf16_w2_zskip",
+                    "nc16_tans_bf16_w2_zskip_combine",
+                ],
+                True,
+            ),
+            "mxfp4": (
+                "nc16_tans_mxfp4.hsaco",
+                [
+                    "nc16_tans_mxfp4_w1_act",
+                    "nc16_tans_mxfp4_w1_act_compact",
+                    "nc16_tans_mxfp4_w2_zskip",
+                    "nc16_tans_mxfp4_w2_raw_zskip",
+                    "nc16_tans_mxfp4_w2_raw_compact",
+                    "nc16_tans_mxfp4_w2_combine",
+                ],
+                True,
+            ),
+            "decode": (
+                "nc16_decode_ops.hsaco",
+                [
+                    "nc16_read_streams_rmsnorm",
+                    "nc16_write_streams",
+                    "nc16_rmsnorm_f32",
+                    "nc16_clamped_relu2",
+                    "nc16_vec_add_f32",
+                    "nc16_gdp_step",
+                    "nc16_dsa_decode",
+                    "nc16_dsa_kv_append_bf16",
+                ],
+                True,
+            ),
+            "ablit": ("nc16_abliterate.hsaco", ["nc16_abliterate"], True),
+            "lmh": (
+                "nc16_lm_head_cs.hsaco",
+                [
+                    "nc16_lm_head_cs_screen",
+                    "nc16_lm_head_cs_eval_tau",
+                    "nc16_lm_head_cs_collect",
+                    "nc16_lm_head_cs_tans_eval_ids",
+                ],
+                not self._exclude_output_weight_from_dense,
+            ),
+            "v5": (
+                "nc16_tans_v5.hsaco",
+                [
+                    "nc16_tans_bf16_v5",
+                    "nc16_tans_e8m0_v5_decode",
+                    "nc16_tans_mxfp4_v5_w1",
+                    "nc16_tans_mxfp4_v5_w2_zskip",
+                    "nc16_tans_mxfp4_v5_w2_rm",
+                    "nc16_tans_mxfp4_v5_w2_combine",
+                ],
+                self.archive.is_v5,
+            ),
+            "penumbra": (
+                "nc16_penumbra_lmhead.hsaco",
+                [
+                    "nc16_penumbra_screen",
+                    "nc16_penumbra_eval_tau",
+                    "nc16_penumbra_collect",
+                    "nc16_penumbra_eval_ids",
+                    "nc16_penumbra_fallback_scan",
+                    "nc16_penumbra_argmax",
+                ],
+                self._exclude_output_weight_from_dense,
+            ),
+            "verify_k": (
+                "nc16_verify_k.hsaco",
+                [
+                    "nc16_tans_bf16_verify_k4",
+                    "nc16_tans_bf16_verify_k8",
+                    "nc16_tans_bf16_verify_k16",
+                    "nc16_tans_bf16_w2_zskip_verify_k4",
+                    "nc16_tans_bf16_w2_zskip_verify_k8",
+                    "nc16_mxfp4_w1_verify_k",
+                    "nc16_mxfp4_w2_raw_verify_k",
+                    "nc16_lm_head_verify_k4_screen_q4",
+                    "nc16_lm_head_verify_k8_screen_q4",
+                    "nc16_lm_head_verify_k16_screen_q4",
+                    "nc16_lm_head_verify_k_eval_tau",
+                    "nc16_lm_head_verify_k_collect_union",
+                    "nc16_lm_head_verify_k_tans_eval_union",
+                ],
+                self.enable_suffix_spec,
+            ),
         }
-        for tag, (fname, exports) in hsacos.items():
+        for tag, (fname, exports, required) in hsacos.items():
             p = self.hsaco_dir / fname
             if not p.is_file():
-                raise FileNotFoundError(f"missing compiled HSACO {p}; run loom-compile first")
+                if required:
+                    raise FileNotFoundError(f"missing compiled HSACO {p}; run loom-compile first")
+                continue
             self.hal.load_hsaco(tag, p)
             for sym in exports:
                 self.kernels[sym] = self.hal.lookup_kernel(tag, sym)
 
-        # 2. Stream dense BF16 tANS section straight into ONE unified HAL buffer (<= 5.5 GiB!)
+        # 2. Stream dense BF16 tANS section straight into ONE unified HAL buffer
+        #    (excluding output.weight when zero-duplicate Penumbra is active -> +366.3 MiB saved!)
+        excl = {"output.weight"} if self._exclude_output_weight_from_dense else None
         self.dense_buf, self.dense_views, self.lut_views = self.archive.load_dense_into_hal(
-            self.hal, max_dense_gib=MAX_DENSE_RAM_GIB
+            self.hal, max_dense_gib=MAX_DENSE_RAM_GIB, exclude_tensors=excl
         )
 
         # 3. Extract tiny 1D BF16/F32 scalar params (read/write/ret logits, A_log, dt_bias, router_biases)
@@ -601,10 +875,10 @@ class NemoChonkEngine:
         self.slab_pool_buf = self.hal.alloc_direct_io_buffer(cap_bytes, min_alignment=NC16_PAGE_ALIGN)
         self.slab_alloc = _SlabSlotAllocator(self.slab_pool_buf, slot_bytes=slot_bytes)
 
-        # 5. Allocate single compact activation workspace buffer (~8 MiB total)
+        # 5. Allocate single compact activation workspace buffer (~10 MiB total)
         self._alloc_workspace()
 
-        # 6. Allocate GDP recurrent + conv state buffer (~27 MiB FP32 live; 15.1 MiB BF16 ckpt)
+        # 6. Allocate GDP recurrent + conv state buffer (~30.2 MiB FP32 live)
         self._alloc_gdp_states()
 
         # 6b. Allocate unified GPU-accessible DSA hot KV ring (8 layers * 2 * max_hot_kv * 256 * 4)
@@ -615,14 +889,78 @@ class NemoChonkEngine:
         self._dsa_hot_kv_buf = self.hal.alloc_buffer(dsa_kv_bytes, min_alignment=NC16_PAGE_ALIGN)
         self._dsa_hot_kv_buf.u8()[:] = 0
 
+        # 6c. Allocate opt-in Verify-K workspace buffer ONLY when --suffix-spec enabled
+        if self.enable_suffix_spec and self.vk_max_k > 0:
+            vk_bytes = decode_verify_k_ws_bytes(self.vk_max_k, self.cfg.vocab_size)
+            self._vk_ws_buf = self.hal.alloc_buffer(vk_bytes, min_alignment=NC16_PAGE_ALIGN)
+            self._vk_ws_buf.u8()[:] = 0
+
         # 7. Upload optional <= 400 KB abliteration directions (only if --abliterate provided)
         if self.abliteration is not None and self.abliteration.layer_dirs_bf16:
             self._upload_abliteration_dirs()
 
-        # 8. Build C++ 72-sublayer decode step context + optional 397 MiB Cauchy-Schwarz lm_head
+        # 8. Build C++ 72-sublayer decode step context + zero-dup Penumbra (or legacy CS) lm_head
         self._init_cpp_decode_step()
 
         self.assert_total_ram_within_cap(tag="loom_gpu_init")
+
+    def memory_budget_breakdown(self) -> dict:
+        """Truthful #882 F01 total memory breakdown (VmRSS + HAL device BOs + RLS working set
+        + KV pager + WarmPrefill staging/radix + Verify-K workspace; zero hidden buffers!)."""
+        vm_rss = process_rss_gib()
+        vm_hwm = process_hwm_gib()
+        hal_dev = (self.hal.total_allocated_bytes / (1024.0**3)) if self.hal is not None else 0.0
+        hal_imp = (self.hal.total_imported_bytes / (1024.0**3)) if self.hal is not None else 0.0
+        rls_persist = (self.rls.ram_bytes / (1024.0**3)) if self.rls is not None else 0.0
+        rls_ws = (self.rls.working_set_bytes / (1024.0**3)) if self.rls is not None else 0.0
+        kv_hot = (self.kv_pager.stats().get("hot_resident_bytes", 0) / (1024.0**3)) if self.kv_pager else 0.0
+        warm_staging = (
+            (self.warm_prefill_engine.staging_ring_bytes / (1024.0**3))
+            if self.warm_prefill_engine is not None
+            else 0.0
+        )
+        radix_ram = (
+            (self.radix_cache.stats().get("ram_bytes", 0) / (1024.0**3))
+            if self.radix_cache is not None
+            else 0.0
+        )
+        suffix_ram = (
+            (self.suffix_spec.stats().memory_bytes / (1024.0**3))
+            if self.suffix_spec is not None
+            else 0.0
+        )
+        dense_bo = (self.dense_buf.nbytes / (1024.0**3)) if self.dense_buf is not None else 0.0
+        pen_bo = (self._penumbra_buf.nbytes / (1024.0**3)) if self._penumbra_buf is not None else 0.0
+        cs_bo = (self._cs_buf.nbytes / (1024.0**3)) if self._cs_buf is not None else 0.0
+        slab_pool = (self.slab_pool_buf.nbytes / (1024.0**3)) if self.slab_pool_buf is not None else 0.0
+        vk_bo = (self._vk_ws_buf.nbytes / (1024.0**3)) if self._vk_ws_buf is not None else 0.0
+        # Host-imported BOs (slab_pool_buf) + RLS + KV + radix + suffix live inside Linux VmRSS;
+        # device-only HAL BOs (dense_buf, penumbra_buf, gdp_state, dsa_hot_kv, ws, vk_ws) are VM_PFNMAP.
+        # Add untouchable headroom gap if RLS working set is not yet fully faulted into VmRSS.
+        live_total = vm_rss + hal_dev
+        peak_total = vm_hwm + hal_dev
+        return {
+            "vm_rss_gib": round(vm_rss, 4),
+            "vm_hwm_gib": round(vm_hwm, 4),
+            "hal_device_bo_gib": round(hal_dev, 4),
+            "hal_host_imported_gib": round(hal_imp, 4),
+            "live_total_gib": round(live_total, 4),
+            "peak_total_gib": round(peak_total, 4),
+            "cap_gib": self.max_rss_gib,
+            "dense_bo_gib": round(dense_bo, 4),
+            "penumbra_bo_gib": round(pen_bo, 4),
+            "legacy_cs_bo_gib": round(cs_bo, 4),
+            "slab_pool_gib": round(slab_pool, 4),
+            "slab_slots": int(self.slab_alloc.num_slots) if self.slab_alloc is not None else 0,
+            "slab_slot_mib": round(self.slab_slot_bytes / (1024.0 * 1024.0), 3),
+            "vk_ws_bo_gib": round(vk_bo, 4),
+            "rls_persistent_mib": round(rls_persist * 1024.0, 2),
+            "rls_working_set_mib": round(rls_ws * 1024.0, 2),
+            "kv_pager_hot_mib": round(kv_hot * 1024.0, 2),
+            "warm_staging_ring_mib": round(warm_staging * 1024.0, 2),
+            "warm_radix_ram_mib": round(radix_ram * 1024.0, 2),
+            "suffix_trie_mib": round(suffix_ram * 1024.0, 2),
+        }
 
     def total_ram_gib(self) -> Tuple[float, float, float]:
         """Returns (vm_rss_gib, hal_gpu_gib, total_ram_gib) including unified GPU BOs."""
@@ -734,6 +1072,16 @@ class NemoChonkEngine:
             ("cs_overflow", 64),
             ("cs_surv_ids", 16384 * 4),
             ("cs_surv_logits", 16384 * 4),
+            ("v5_sc_desc", 320 * 64),
+            ("v5_w1_scales", 10 * 64 * 24 * 64),
+            ("v5_w2_scales", 10 * 768 * 128),
+            ("v5_alive_idx", 10 * 4096 * 2),
+            ("pen_fb_ids", 256 * 4),
+            ("pen_fb_logits", 256 * 4),
+            ("pen_out_id", 64),
+            ("pen_out_logit", 64),
+            ("pen_full_ids", 16384 * 4),
+            ("pen_full_cnt", 64),
         ]
         cur = 0
         self._ws = {}
@@ -793,6 +1141,9 @@ class NemoChonkEngine:
                 k_in=int(v.shape[1]),
                 codec=int(v.codec),
                 table_id=int(v.table_id),
+                flags=int(v.flags),
+                reserved0=int(v.reserved0),
+                pad0=0,
                 s0_off=int(v.stream0_off),
                 s0_len=int(v.stream0_bytes),
                 s1_off=int(v.stream1_off),
@@ -917,6 +1268,7 @@ class NemoChonkEngine:
         init.cache = self.cache._handle
         init.rls = self.rls._handle
         init.kv_pager = self.kv_pager._handle
+        init.suffix_trie = self.suffix_spec._handle if self.suffix_spec is not None else 0
         init.dense_buf = self.dense_buf.handle
         init.dense_host_ptr = self.dense_buf.host_ptr
         init.param_f32_buf = self._param_f32_buf.handle
@@ -926,9 +1278,16 @@ class NemoChonkEngine:
         init.ws_buf = self._ws_buf.handle
         init.ws_host_ptr = self._ws_buf.host_ptr
         init.gdp_state_buf = self._gdp_state_buf.handle
+        init.gdp_state_host_ptr = self._gdp_state_buf.host_ptr
+        init.gdp_state_bytes = int(self._gdp_state_buf.nbytes)
         init.dsa_hot_kv_buf = self._dsa_hot_kv_buf.handle
         init.dsa_hot_kv_host_ptr = self._dsa_hot_kv_buf.host_ptr
         init.ablit_buf = self._ablit_buf.handle if self._ablit_buf is not None else 0
+        init.vk_ws_buf = self._vk_ws_buf.handle if self._vk_ws_buf is not None else 0
+        init.vk_ws_host_ptr = self._vk_ws_buf.host_ptr if self._vk_ws_buf is not None else 0
+        init.vk_ws_bytes = int(self._vk_ws_buf.nbytes) if self._vk_ws_buf is not None else 0
+        init.vk_max_k = int(self.vk_max_k) if self._vk_ws_buf is not None else 0
+        init.archive_version = int(self.archive.version)
 
         init.slab_slot_bytes = int(self.slab_alloc.slot_bytes)
         init.slab_num_slots = int(self.slab_alloc.num_slots)
@@ -964,7 +1323,7 @@ class NemoChonkEngine:
             init.ablit_norm_preserve = 1 if self.abliteration.norm_preserve else 0
 
         for tid, (_buf, off) in self.lut_views.items():
-            if 0 <= tid < 128:
+            if 0 <= tid < NC16_DECODE_MAX_TABLES:
                 init.lut_offs[tid] = int(off)
                 init.lut_valid[tid] = 1
 
@@ -979,28 +1338,53 @@ class NemoChonkEngine:
 
         k = self.kernels
         init.kernels = Nc16DecodeKernels(
-            tans_bf16_gemv=k["nc16_tans_bf16_gemv"],
-            tans_bf16_w2_zskip=k["nc16_tans_bf16_w2_zskip"],
-            tans_bf16_w2_zskip_combine=k["nc16_tans_bf16_w2_zskip_combine"],
-            tans_mxfp4_w1_act=k["nc16_tans_mxfp4_w1_act"],
-            tans_mxfp4_w1_act_compact=k["nc16_tans_mxfp4_w1_act_compact"],
-            tans_mxfp4_w2_zskip=k["nc16_tans_mxfp4_w2_zskip"],
-            tans_mxfp4_w2_raw_zskip=k["nc16_tans_mxfp4_w2_raw_zskip"],
-            tans_mxfp4_w2_raw_compact=k["nc16_tans_mxfp4_w2_raw_compact"],
-            tans_mxfp4_w2_combine=k["nc16_tans_mxfp4_w2_combine"],
-            read_streams_rmsnorm=k["nc16_read_streams_rmsnorm"],
-            write_streams=k["nc16_write_streams"],
-            rmsnorm_f32=k["nc16_rmsnorm_f32"],
-            clamped_relu2=k["nc16_clamped_relu2"],
-            vec_add_f32=k["nc16_vec_add_f32"],
-            gdp_step=k["nc16_gdp_step"],
-            dsa_decode=k["nc16_dsa_decode"],
-            dsa_kv_append_bf16=k["nc16_dsa_kv_append_bf16"],
-            abliterate=k["nc16_abliterate"],
-            lmh_cs_screen=k["nc16_lm_head_cs_screen"],
-            lmh_cs_eval_tau=k["nc16_lm_head_cs_eval_tau"],
-            lmh_cs_collect=k["nc16_lm_head_cs_collect"],
-            lmh_cs_tans_eval_ids=k["nc16_lm_head_cs_tans_eval_ids"],
+            tans_bf16_gemv=k.get("nc16_tans_bf16_gemv", 0),
+            tans_bf16_w2_zskip=k.get("nc16_tans_bf16_w2_zskip", 0),
+            tans_bf16_w2_zskip_combine=k.get("nc16_tans_bf16_w2_zskip_combine", 0),
+            tans_mxfp4_w1_act=k.get("nc16_tans_mxfp4_w1_act", 0),
+            tans_mxfp4_w1_act_compact=k.get("nc16_tans_mxfp4_w1_act_compact", 0),
+            tans_mxfp4_w2_zskip=k.get("nc16_tans_mxfp4_w2_zskip", 0),
+            tans_mxfp4_w2_raw_zskip=k.get("nc16_tans_mxfp4_w2_raw_zskip", 0),
+            tans_mxfp4_w2_raw_compact=k.get("nc16_tans_mxfp4_w2_raw_compact", 0),
+            tans_mxfp4_w2_combine=k.get("nc16_tans_mxfp4_w2_combine", 0),
+            read_streams_rmsnorm=k.get("nc16_read_streams_rmsnorm", 0),
+            write_streams=k.get("nc16_write_streams", 0),
+            rmsnorm_f32=k.get("nc16_rmsnorm_f32", 0),
+            clamped_relu2=k.get("nc16_clamped_relu2", 0),
+            vec_add_f32=k.get("nc16_vec_add_f32", 0),
+            gdp_step=k.get("nc16_gdp_step", 0),
+            dsa_decode=k.get("nc16_dsa_decode", 0),
+            dsa_kv_append_bf16=k.get("nc16_dsa_kv_append_bf16", 0),
+            abliterate=k.get("nc16_abliterate", 0),
+            lmh_cs_screen=k.get("nc16_lm_head_cs_screen", 0),
+            lmh_cs_eval_tau=k.get("nc16_lm_head_cs_eval_tau", 0),
+            lmh_cs_collect=k.get("nc16_lm_head_cs_collect", 0),
+            lmh_cs_tans_eval_ids=k.get("nc16_lm_head_cs_tans_eval_ids", 0),
+            tans_bf16_v5=k.get("nc16_tans_bf16_v5", 0),
+            tans_e8m0_v5_decode=k.get("nc16_tans_e8m0_v5_decode", 0),
+            tans_mxfp4_v5_w1=k.get("nc16_tans_mxfp4_v5_w1", 0),
+            tans_mxfp4_v5_w2_zskip=k.get("nc16_tans_mxfp4_v5_w2_zskip", 0),
+            tans_mxfp4_v5_w2_rm=k.get("nc16_tans_mxfp4_v5_w2_rm", 0),
+            tans_mxfp4_v5_w2_combine=k.get("nc16_tans_mxfp4_v5_w2_combine", 0),
+            pen_screen=k.get("nc16_penumbra_screen", 0),
+            pen_eval_tau=k.get("nc16_penumbra_eval_tau", 0),
+            pen_collect=k.get("nc16_penumbra_collect", 0),
+            pen_eval_ids=k.get("nc16_penumbra_eval_ids", 0),
+            pen_fallback_scan=k.get("nc16_penumbra_fallback_scan", 0),
+            pen_argmax=k.get("nc16_penumbra_argmax", 0),
+            vk_bf16_k4=k.get("nc16_tans_bf16_verify_k4", 0),
+            vk_bf16_k8=k.get("nc16_tans_bf16_verify_k8", 0),
+            vk_bf16_k16=k.get("nc16_tans_bf16_verify_k16", 0),
+            vk_bf16_w2_zskip_k4=k.get("nc16_tans_bf16_w2_zskip_verify_k4", 0),
+            vk_bf16_w2_zskip_k8=k.get("nc16_tans_bf16_w2_zskip_verify_k8", 0),
+            vk_mxfp4_w1=k.get("nc16_mxfp4_w1_verify_k", 0),
+            vk_mxfp4_w2_raw=k.get("nc16_mxfp4_w2_raw_verify_k", 0),
+            vk_lmh_screen_k4=k.get("nc16_lm_head_verify_k4_screen_q4", 0),
+            vk_lmh_screen_k8=k.get("nc16_lm_head_verify_k8_screen_q4", 0),
+            vk_lmh_screen_k16=k.get("nc16_lm_head_verify_k16_screen_q4", 0),
+            vk_lmh_eval_tau=k.get("nc16_lm_head_verify_k_eval_tau", 0),
+            vk_lmh_collect_union=k.get("nc16_lm_head_verify_k_collect_union", 0),
+            vk_lmh_tans_eval_union=k.get("nc16_lm_head_verify_k_tans_eval_union", 0),
         )
 
         init.ws = Nc16WsLayout(
@@ -1050,6 +1434,16 @@ class NemoChonkEngine:
             cs_overflow=_ws_sl("cs_overflow"),
             cs_surv_ids=_ws_sl("cs_surv_ids"),
             cs_surv_logits=_ws_sl("cs_surv_logits"),
+            v5_sc_desc=_ws_sl("v5_sc_desc"),
+            v5_w1_scales=_ws_sl("v5_w1_scales"),
+            v5_w2_scales=_ws_sl("v5_w2_scales"),
+            v5_alive_idx=_ws_sl("v5_alive_idx"),
+            pen_fb_ids=_ws_sl("pen_fb_ids"),
+            pen_fb_logits=_ws_sl("pen_fb_logits"),
+            pen_out_id=_ws_sl("pen_out_id"),
+            pen_out_logit=_ws_sl("pen_out_logit"),
+            pen_full_ids=_ws_sl("pen_full_ids"),
+            pen_full_cnt=_ws_sl("pen_full_cnt"),
         )
 
         init.blocks = blocks_arr
@@ -1058,12 +1452,35 @@ class NemoChonkEngine:
         init.n_expert_items = len(self.archive.expert_toc)
         init.final_read_logit = _p32_sl("wide_residual_readout.read_logit")
         init.final_norm_w = _raw_sl("norm.weight")
-        init.output_weight = _lin("output.weight")
-        init.output_weight_crc32 = int(self.archive.dense_toc["output.weight"].crc32)
+        out_td = self.archive.dense_toc["output.weight"]
+        if "output.weight" in self.dense_views:
+            init.output_weight = _lin("output.weight")
+        else:
+            init.output_weight = Nc16DenseLinDesc(
+                n_out=int(out_td.shape[0]),
+                k_in=int(out_td.shape[1]),
+                codec=int(out_td.codec),
+                table_id=int(out_td.table_id),
+                flags=int(out_td.flags),
+                reserved0=int(out_td.reserved0),
+                pad0=0,
+                s0_off=0,
+                s0_len=0,
+                s1_off=0,
+                s1_len=0,
+                s2_off=0,
+                s2_len=0,
+            )
+        init.output_weight_crc32 = int(out_td.crc32)
 
         self.decode_step = DecodeStepBridge(init, max_surv=16384)
 
-        if self.enable_lm_head_cs:
+        if self._exclude_output_weight_from_dense and self._penumbra_path is not None:
+            self._penumbra_buf = self.hal.alloc_buffer(
+                self._penumbra_hal_bytes, min_alignment=NC16_PAGE_ALIGN
+            )
+            self.decode_step.init_penumbra_lm_head(self._penumbra_buf, self._penumbra_path)
+        elif self.enable_lm_head_cs and "output.weight" in self.dense_views:
             out_v = self.dense_views["output.weight"]
             v_dim, k_dim = int(out_v.shape[0]), int(out_v.shape[1])
             n_blk = k_dim // 128
@@ -1161,11 +1578,176 @@ class NemoChonkEngine:
                 self._cpu_gdp_conv_q[g] = (u16[pos : pos + cq_n].astype(np.uint32) << 16).view(np.float32).reshape(24, 128, 3)
                 pos += cq_n
 
+    def serialize_gdp_state_fp32_bytes(self) -> bytes:
+        """Packs all 32 GDP recurrent states + conv states in bit-exact FP32 (30.19 MiB, #886)."""
+        chunks: List[np.ndarray] = []
+        if self.backend == "loom_gpu" and self._gdp_state_buf is not None:
+            for g in range(self.cfg.n_gdp_layers):
+                for key in ("S", "cv", "ck", "cq"):
+                    off, sz = self._gdp_offs[g][key]
+                    chunks.append(self._gdp_state_buf.f32(off, sz // 4).copy())
+        else:
+            for g in range(self.cfg.n_gdp_layers):
+                chunks.append(self._cpu_gdp_S[g].astype(np.float32, copy=False).ravel())
+                chunks.append(self._cpu_gdp_conv_v[g].astype(np.float32, copy=False).ravel())
+                chunks.append(self._cpu_gdp_conv_k[g].astype(np.float32, copy=False).ravel())
+                chunks.append(self._cpu_gdp_conv_q[g].astype(np.float32, copy=False).ravel())
+        packed = np.concatenate(chunks).view(np.uint8)
+        assert packed.nbytes == GDP_FP32_BYTES, (
+            f"FP32 GDP bytes {packed.nbytes} != expected {GDP_FP32_BYTES}"
+        )
+        return packed.tobytes()
+
+    def restore_gdp_state_fp32_bytes(self, blob: bytes | np.ndarray) -> None:
+        f32 = np.frombuffer(blob, dtype=np.float32)
+        assert f32.nbytes == GDP_FP32_BYTES
+        pos = 0
+        s_n = 24 * 128 * 64
+        cv_n = 24 * 3 * 64 * 3
+        ck_n = 24 * 3 * 128 * 3
+        cq_n = 24 * 128 * 3
+        if self.backend == "loom_gpu" and self._gdp_state_buf is not None:
+            for g in range(self.cfg.n_gdp_layers):
+                for key, cnt in (("S", s_n), ("cv", cv_n), ("ck", ck_n), ("cq", cq_n)):
+                    off, _ = self._gdp_offs[g][key]
+                    self._gdp_state_buf.f32(off, cnt)[:] = f32[pos : pos + cnt]
+                    pos += cnt
+        else:
+            for g in range(self.cfg.n_gdp_layers):
+                self._cpu_gdp_S[g] = f32[pos : pos + s_n].reshape(24, 128, 64)
+                pos += s_n
+                self._cpu_gdp_conv_v[g] = f32[pos : pos + cv_n].reshape(24, 3, 64, 3)
+                pos += cv_n
+                self._cpu_gdp_conv_k[g] = f32[pos : pos + ck_n].reshape(24, 3, 128, 3)
+                pos += ck_n
+                self._cpu_gdp_conv_q[g] = f32[pos : pos + cq_n].reshape(24, 128, 3)
+                pos += cq_n
+
+    def save_warm_prefix_checkpoint(self, token_ids: Sequence[int]) -> int:
+        """Saves 0-ULP FP32 GDP state + full 8-layer DSA KV pages into ExactRadixStateCache (#886)."""
+        if self.radix_cache is None or len(token_ids) < 128:
+            return 0
+        n_tok = (len(token_ids) // 128) * 128
+        if n_tok <= 0:
+            return 0
+        gdp_fp32 = self.serialize_gdp_state_fp32_bytes()
+        tpp = self.cfg.dsa_kv_tokens_per_page  # 64
+        bpt = self.cfg.dsa_kv_bytes_per_tok_per_layer  # 512
+        n_pages = n_tok // tpp
+        handles = []
+        # Save exact hot FP32/BF16 DSA KV window (when n_tok <= max_hot_kv_tokens) in dsa_hot_tail_kv
+        # AND persist paged FP8 DSA KV pages via radix_cache.write_kv_page!
+        hot_tail_chunks: List[np.ndarray] = []
+        idx_tail_chunks: List[np.ndarray] = []
+        for d in range(self.cfg.n_dsa_layers):
+            for p_idx in range(n_pages):
+                tok0 = p_idx * tpp
+                page_u8 = np.zeros((tpp, bpt), dtype=np.uint8)
+                slots = np.arange(tok0, tok0 + tpp, dtype=np.int64) % self.max_hot_kv_tokens
+                hk, hv = self._read_hot_dsa_kv_slots(d, slots)
+                for j in range(tpp):
+                    page_u8[j] = _fp8_e4m3_pack_kv(hk[j], hv[j])
+                handles.append(self.radix_cache.write_kv_page(d, p_idx, tpp, page_u8))
+            if n_tok <= self.max_hot_kv_tokens:
+                slots_all = np.arange(n_tok, dtype=np.int64)
+                hk_all, hv_all = self._read_hot_dsa_kv_slots(d, slots_all)
+                hot_tail_chunks.append(np.ascontiguousarray(hk_all, dtype=np.float32).view(np.uint8).ravel())
+                hot_tail_chunks.append(np.ascontiguousarray(hv_all, dtype=np.float32).view(np.uint8).ravel())
+                if self._dsa_idx_k.size:
+                    idx_tail_chunks.append(
+                        np.ascontiguousarray(self._dsa_idx_k[d, :n_tok], dtype=np.float32).view(np.uint8).ravel()
+                    )
+        hot_tail_bytes = np.concatenate(hot_tail_chunks).tobytes() if hot_tail_chunks else None
+        idx_tail_bytes = np.concatenate(idx_tail_chunks).tobytes() if idx_tail_chunks else None
+        return self.radix_cache.save_checkpoint(
+            token_ids[:n_tok],
+            gdp_fp32,
+            handles,
+            gdp_precision=GDP_PRECISION_FP32_EXACT,
+            dsa_hot_tail_kv=hot_tail_bytes,
+            indexer_tail=idx_tail_bytes,
+        )
+
+    def try_restore_warm_prefix_checkpoint(self, token_ids: Sequence[int]) -> int:
+        """Restores 0-ULP FP32 GDP state + full 8-layer DSA KV pages from ExactRadixStateCache (#886)."""
+        if self.radix_cache is None or len(token_ids) < 128:
+            return 0
+        m = self.radix_cache.match_prefix(token_ids)
+        if not m.found or m.matched_tokens <= 0:
+            return 0
+        restored = self.radix_cache.restore(m)
+        if restored.gdp_precision == GDP_PRECISION_FP32_EXACT and len(restored.gdp_state) == GDP_FP32_BYTES:
+            self.restore_gdp_state_fp32_bytes(restored.gdp_state)
+        else:
+            self.restore_gdp_checkpoint_bytes(restored.gdp_state)
+
+        n_tok = int(m.matched_tokens)
+        tpp = self.cfg.dsa_kv_tokens_per_page
+        # 1. Rehydrate paged FP8 KV into SsdKvPager (and hot window if no FP32 hot tail)
+        if restored.dsa_handles:
+            pages_u8 = self.radix_cache.rehydrate_kv_pages(restored.dsa_handles)
+            for idx_h, h in enumerate(restored.dsa_handles):
+                pg = pages_u8[idx_h].reshape(tpp, self.cfg.dsa_kv_bytes_per_tok_per_layer)
+                base_tp = int(h.page_index) * tpp
+                for j in range(int(h.valid_tokens)):
+                    tp = base_tp + j
+                    self.kv_pager.append_token(int(h.layer_id), tp, pg[j])
+                    if restored.dsa_hot_tail_kv is None or len(restored.dsa_hot_tail_kv) == 0:
+                        k_f32, v_f32 = _fp8_e4m3_unpack_kv(pg[j])
+                        self._write_hot_dsa_kv(int(h.layer_id), tp % self.max_hot_kv_tokens, k_f32, v_f32)
+
+        # 2. If exact FP32 hot tail was saved, restore 0-ULP bit-exact FP32 hot DSA KV directly!
+        expected_hot_bytes = self.cfg.n_dsa_layers * 2 * n_tok * self.cfg.dsa_head_dim * 4
+        if restored.dsa_hot_tail_kv is not None and len(restored.dsa_hot_tail_kv) == expected_hot_bytes:
+            f32_all = np.frombuffer(restored.dsa_hot_tail_kv, dtype=np.float32).reshape(
+                self.cfg.n_dsa_layers, 2, n_tok, self.cfg.dsa_head_dim
+            )
+            for d in range(self.cfg.n_dsa_layers):
+                for tp in range(n_tok):
+                    self._write_hot_dsa_kv(d, tp % self.max_hot_kv_tokens, f32_all[d, 0, tp], f32_all[d, 1, tp])
+        expected_idx_bytes = self.cfg.n_dsa_layers * n_tok * self.cfg.dsa_idx_dim * 4
+        if (
+            self._dsa_idx_k.size
+            and restored.indexer_tail is not None
+            and len(restored.indexer_tail) == expected_idx_bytes
+        ):
+            idx_all = np.frombuffer(restored.indexer_tail, dtype=np.float32).reshape(
+                self.cfg.n_dsa_layers, n_tok, self.cfg.dsa_idx_dim
+            )
+            self._dsa_idx_k[:, :n_tok] = idx_all
+
+        self.seq_len = n_tok
+        self.token_history = list(token_ids[:n_tok])
+        return n_tok
+
+    def warm_prefill_stats(self) -> dict:
+        return {
+            "enabled": self.enable_warm_prefill,
+            "radix_cache": self.radix_cache.stats() if self.radix_cache is not None else {},
+            "warm_engine_open": self.warm_prefill_engine is not None,
+            "staging_ring_mib": round(
+                self.warm_prefill_engine.staging_ring_bytes / (1024.0 * 1024.0), 2
+            )
+            if self.warm_prefill_engine is not None
+            else 0.0,
+            "fixed_buffers_registered": bool(
+                self.warm_prefill_engine.fixed_buffers_registered
+            )
+            if self.warm_prefill_engine is not None
+            else False,
+        }
+
     def save_prefix_checkpoint(self, token_ids: Sequence[int]) -> None:
         gdp_bytes = self.serialize_gdp_checkpoint_bytes()
         self.ckpt_store.save(token_ids, gdp_bytes)
+        if self.radix_cache is not None and len(token_ids) >= 128:
+            self.save_warm_prefix_checkpoint(token_ids)
 
     def try_restore_prefix_checkpoint(self, token_ids: Sequence[int]) -> int:
+        if self.radix_cache is not None and len(token_ids) >= 128:
+            matched = self.try_restore_warm_prefix_checkpoint(token_ids)
+            if matched > 0:
+                return matched
         meta = self.ckpt_store.match(token_ids)
         if meta is None:
             return 0
@@ -2024,7 +2606,7 @@ class NemoChonkEngine:
         if not compute_logits:
             return None
         lg_off, _ = self._ws["logits"]
-        v_rows = self.dense_views["output.weight"].shape[0]
+        v_rows = int(self.archive.dense_toc["output.weight"].shape[0])
         return self._ws_buf.f32(lg_off, v_rows).copy()
 
     def _sample_from_shortlist(
@@ -2101,7 +2683,7 @@ class NemoChonkEngine:
             if not used_full and s_ids is not None and s_lgs is not None and len(s_ids) > 0:
                 return self._sample_from_shortlist(s_ids, s_lgs, params, rng)
             lg_off, _ = self._ws["logits"]
-            v_rows = self.dense_views["output.weight"].shape[0]
+            v_rows = int(self.archive.dense_toc["output.weight"].shape[0])
             return self.sample_next_token(self._ws_buf.f32(lg_off, v_rows), params, rng)
 
         logits = self.forward_token(token_id, token_pos, abliterate=abliterate, compute_logits=True)
@@ -2147,16 +2729,22 @@ class NemoChonkEngine:
         prompt_ids: Sequence[int],
         params: Optional[SamplingParams] = None,
         use_prefix_cache: bool = True,
+        use_suffix_spec: Optional[bool] = None,
     ) -> Iterator[Tuple[int, GenerationStats]]:
-        """Runs 100% NPU-only prefill (with GDP prefix checkpoint restore) followed by
-        pure K=1 event-driven gfx1151 GPU decode, yielding (token_id, stats)."""
+        """Runs prefill (with ExactRadix FP32 GDP + DSA KV restore when warm-prefill
+        is enabled) followed by either pure K=1 decode (default) OR opt-in 100% bit-exact
+        --suffix-spec (SuffixDecoding #878 + K=4/8/16 GPU verify #884)."""
         if not prompt_ids:
             raise ValueError("prompt_ids must be non-empty")
         params = params or SamplingParams()
         rng = np.random.default_rng(params.seed)
-        stats = GenerationStats(prompt_tokens=len(prompt_ids))
+        spec_on = (
+            bool(self.enable_suffix_spec if use_suffix_spec is None else use_suffix_spec)
+            and self.suffix_spec is not None
+        )
+        stats = GenerationStats(prompt_tokens=len(prompt_ids), suffix_spec_active=spec_on)
 
-        # 1. Try restoring longest 15.1 MiB GDP prefix checkpoint
+        # 1. Try restoring longest prefix checkpoint (FP32 GDP + DSA KV via WarmPrefillEngine!)
         self.reset_state()
         start_pos = 0
         if use_prefix_cache and len(prompt_ids) >= 128:
@@ -2164,15 +2752,15 @@ class NemoChonkEngine:
             if matched > 0:
                 start_pos = matched
                 stats.cached_tokens = matched
+                stats.warm_prefill_restored_tokens = matched
 
-        # 2. 100% NPU-only prefill on prompt_ids[start_pos:-1] (0% GPU prefill!)
+        # 2. Prefill on prompt_ids[start_pos:-1]
         ablit = bool(params.abliterate and self.abliteration is not None)
         prefill_ids = list(prompt_ids[:-1])
         if len(prefill_ids) > start_pos:
             def _prefill_step(tid: int, pos: int) -> np.ndarray:
                 if self.backend == "cpu_mock":
                     return self._step_cpu_mock(tid, pos, abliterate=ablit)
-                # For single-token/short prompt bridge until npu/opt-4k graph lands:
                 self.forward_token(tid, pos, abliterate=ablit, compute_logits=False)
                 st_off, _ = self._ws["streams"]
                 return self._ws_buf.f32(st_off, 3 * self.cfg.dim).reshape(3, self.cfg.dim).copy()
@@ -2184,47 +2772,186 @@ class NemoChonkEngine:
             self.token_history = list(prefill_ids)
             self.seq_len = len(prefill_ids)
 
-            # Persist 15.1 MiB GDP checkpoint at 128-token boundary
-            if use_prefix_cache and self.seq_len >= 128 and (self.seq_len % 128 == 0):
-                self.save_prefix_checkpoint(self.token_history)
+            # Persist exact FP32 GDP + DSA KV prefix checkpoint at 128-token boundary
+            if use_prefix_cache and self.seq_len >= 128:
+                if self.seq_len % 128 == 0:
+                    self.save_prefix_checkpoint(self.token_history)
+                elif self.radix_cache is not None:
+                    self.save_warm_prefix_checkpoint(self.token_history)
         else:
             stats.prefill_mode = self.npu_driver.mode
             stats.prefill_gpu_dispatches = 0
 
-        # 3. Pure K=1 autoregressive decode starting from last prompt token
+        # Seed SuffixDecoding trie with full prompt (reset session history, keep corpus)
+        if spec_on and self.suffix_spec is not None:
+            self.suffix_spec.reset(clear_corpus=False)
+            self.suffix_spec.append_session(list(prompt_ids))
+
+        # 3. Autoregressive decode (pure K=1 default OR bit-exact opt-in --suffix-spec)
         cur_tok = int(prompt_ids[-1])
         cur_pos = len(prompt_ids) - 1
+        max_new = int(params.max_tokens)
+        emitted_total = 0
         t_dec0 = time.monotonic()
+        exact_rng: Optional[ExactRng] = None
+        if spec_on and params.temperature > 0.0:
+            exact_rng = ExactRng(
+                seed=int(params.seed) if params.seed is not None else 0x5EED123456789ABC
+            )
 
-        for _step in range(int(params.max_tokens)):
-            next_tok = self.step_and_sample(cur_tok, cur_pos, params, rng, abliterate=ablit)
-            self.token_history.append(cur_tok)
-            cur_pos += 1
-            self.seq_len = cur_pos
+        try:
+            while emitted_total < max_new:
+                did_spec = False
+                if spec_on and self.suffix_spec is not None and (max_new - emitted_total) >= 2:
+                    prop = self.suffix_spec.propose()
+                    max_d = min(
+                        prop.draft_len,
+                        max_new - emitted_total - 1,
+                        max(0, self.vk_max_k - 1) if self.backend == "loom_gpu" else prop.draft_len,
+                    )
+                    if max_d >= 1 and not (self.backend == "loom_gpu" and params.temperature > 0.0):
+                        did_spec = True
+                        draft_toks = [int(t) for t in prop.tokens[:max_d]]
+                        batch_toks = [cur_tok] + draft_toks
 
-            now = time.monotonic()
-            stats.completion_tokens += 1
-            stats.decode_sec = now - t_dec0
-            self.total_tokens_decoded += 1
-            self.total_decode_sec += (stats.decode_sec / stats.completion_tokens) if stats.completion_tokens == 1 else 0.0
+                        if self.backend == "loom_gpu" and self.decode_step is not None and self._vk_ws_buf is not None:
+                            k_exec, argmax_ids, _lgs, _uf = self.decode_step.verify_k(
+                                batch_toks,
+                                cur_pos,
+                                abliterate=ablit,
+                                mode=NC16_DECODE_GREEDY_CS,
+                                cs_margin=-1e-4,
+                                match_len=prop.match_len,
+                            )
+                            emitted: List[int] = []
+                            acc = 0
+                            for i in range(k_exec - 1):
+                                pred_t = int(argmax_ids[i])
+                                if pred_t == int(batch_toks[i + 1]):
+                                    emitted.append(pred_t)
+                                    acc += 1
+                                else:
+                                    emitted.append(pred_t)
+                                    break
+                            else:
+                                emitted.append(int(argmax_ids[k_exec - 1]))
+                            self.decode_step.verify_commit(acc + 1, cur_pos)
+                        else:
+                            # CPU mock backend: snapshot state, run K steps, verify, exact rollback
+                            snap_gdp = self.serialize_gdp_state_fp32_bytes()
+                            k_exec = len(batch_toks)
+                            logits_k = np.empty((k_exec, self.cfg.vocab_size), dtype=np.float32)
+                            for i, bt in enumerate(batch_toks):
+                                lg_i = self.forward_token(bt, cur_pos + i, abliterate=ablit, compute_logits=True)
+                                assert lg_i is not None
+                                logits_k[i] = lg_i
+                            if params.temperature <= 0.0:
+                                emitted = []
+                                acc = 0
+                                for i in range(k_exec - 1):
+                                    pred_t = int(np.argmax(logits_k[i]))
+                                    if pred_t == int(batch_toks[i + 1]):
+                                        emitted.append(pred_t)
+                                        acc += 1
+                                    else:
+                                        emitted.append(pred_t)
+                                        break
+                                else:
+                                    emitted.append(int(np.argmax(logits_k[k_exec - 1])))
+                            else:
+                                assert exact_rng is not None
+                                probs_k = np.stack(
+                                    [
+                                        compute_target_probs(
+                                            logits_k[i],
+                                            temperature=params.temperature,
+                                            top_k=params.top_k,
+                                            top_p=params.top_p,
+                                            min_p=params.min_p,
+                                        )
+                                        for i in range(k_exec)
+                                    ],
+                                    axis=0,
+                                )
+                                vo = verify_stochastic_leviathan(
+                                    draft_toks[: k_exec - 1], probs_k, exact_rng
+                                )
+                                emitted = [int(x) for x in vo.emitted_tokens]
+                                acc = int(vo.accepted_draft_count)
+                            if acc + 1 < k_exec:
+                                self.restore_gdp_state_fp32_bytes(snap_gdp)
+                                for i in range(acc + 1):
+                                    self._step_cpu_mock(batch_toks[i], cur_pos + i, abliterate=ablit)
 
-            _, tot_peak = self.assert_total_ram_within_cap(tag=f"decode_step_{_step}")
-            stats.peak_rss_gib = tot_peak
-            if self.cache is not None:
-                cs = self.cache.stats()
-                stats.rls_hit_rate = cs["hit_rate"]
-                stats.rls_hits = cs["hits"]
-                stats.rls_misses = cs["misses"]
+                        self.suffix_spec.observe(prop.match_len, k_exec - 1, acc, len(emitted))
+                        self.suffix_spec.append_session(emitted)
+                        stats.suffix_spec_steps += 1
+                        stats.suffix_spec_drafted += (k_exec - 1)
+                        stats.suffix_spec_accepted_draft += acc
 
-            yield next_tok, stats
+                        stopped = False
+                        for j_e, tok_out in enumerate(emitted):
+                            if emitted_total >= max_new:
+                                stopped = True
+                                break
+                            in_tok = batch_toks[j_e] if j_e < len(batch_toks) else cur_tok
+                            self.token_history.append(in_tok)
+                            cur_pos += 1
+                            self.seq_len = cur_pos
+                            emitted_total += 1
+                            stats.completion_tokens = emitted_total
+                            stats.decode_sec = time.monotonic() - t_dec0
+                            self.total_tokens_decoded += 1
+                            _, tot_peak = self.assert_total_ram_within_cap(tag=f"decode_spec_{emitted_total}")
+                            stats.peak_rss_gib = tot_peak
+                            if self.cache is not None:
+                                cs = self.cache.stats()
+                                stats.rls_hit_rate = cs["hit_rate"]
+                                stats.rls_hits = cs["hits"]
+                                stats.rls_misses = cs["misses"]
+                            yield tok_out, stats
+                            cur_tok = tok_out
+                            if tok_out in params.stop_token_ids:
+                                stopped = True
+                                break
+                        if stopped:
+                            break
+                        continue
 
-            if next_tok in params.stop_token_ids:
-                break
-            cur_tok = next_tok
+                if not did_spec:
+                    next_tok = self.step_and_sample(cur_tok, cur_pos, params, rng, abliterate=ablit)
+                    if spec_on and self.suffix_spec is not None:
+                        self.suffix_spec.append_session([next_tok])
+                    self.token_history.append(cur_tok)
+                    cur_pos += 1
+                    self.seq_len = cur_pos
+                    emitted_total += 1
+
+                    now = time.monotonic()
+                    stats.completion_tokens = emitted_total
+                    stats.decode_sec = now - t_dec0
+                    self.total_tokens_decoded += 1
+
+                    _, tot_peak = self.assert_total_ram_within_cap(tag=f"decode_step_{emitted_total}")
+                    stats.peak_rss_gib = tot_peak
+                    if self.cache is not None:
+                        cs = self.cache.stats()
+                        stats.rls_hit_rate = cs["hit_rate"]
+                        stats.rls_hits = cs["hits"]
+                        stats.rls_misses = cs["misses"]
+
+                    yield next_tok, stats
+
+                    if next_tok in params.stop_token_ids:
+                        break
+                    cur_tok = next_tok
+        finally:
+            if exact_rng is not None:
+                exact_rng.close()
 
         # Update cumulative decode timer accurately
         if stats.completion_tokens > 0:
-            self.total_decode_sec = max(self.total_decode_sec, stats.decode_sec)
+            self.total_decode_sec += stats.decode_sec
 
     def health_snapshot(self) -> dict:
         cache_st = self.cache.stats() if self.cache is not None else {}
@@ -2237,31 +2964,43 @@ class NemoChonkEngine:
             if self.total_decode_sec > 0
             else 0.0
         )
-        vm_rss, hal_gib, tot_ram = self.total_ram_gib()
+        mem = self.memory_budget_breakdown()
+        suf_st = dataclasses.asdict(self.suffix_spec.stats()) if self.suffix_spec is not None else {}
         return {
             "status": "ok",
             "backend": self.backend,
             "model": "NemoChonk-Nano-95B-A7B",
+            "nc16_version": self.archive.version if self.archive is not None else 0,
             "sublayers": self.cfg.n_sublayers,
-            "k_decode": 1,
+            "k_decode": self.vk_max_k if self.enable_suffix_spec else 1,
+            "suffix_spec_enabled": self.enable_suffix_spec,
+            "suffix_spec": suf_st,
             "mtp_enabled": False,
-            "rss_gib": round(tot_ram, 4),
-            "vm_rss_gib": round(vm_rss, 4),
-            "hal_gpu_gib": round(hal_gib, 4),
-            "peak_rss_gib": round(process_hwm_gib() + hal_gib, 4),
+            "rss_gib": mem["live_total_gib"],
+            "vm_rss_gib": mem["vm_rss_gib"],
+            "hal_gpu_gib": mem["hal_device_bo_gib"],
+            "peak_rss_gib": mem["peak_total_gib"],
             "rss_cap_gib": self.max_rss_gib,
+            "memory_breakdown": mem,
+            "rls_policy": "v5_dual_ema_rls" if self.use_v5_rls_cache else "v3_ema_rls",
             "rls_hit_rate": round(float(cache_st.get("hit_rate", 0.0)), 4),
             "rls_cache": cache_st,
-            "rls_ram_mib": round(self.rls.ram_bytes / (1024.0 * 1024.0), 2) if self.rls else 0.0,
+            "rls_ram_mib": mem["rls_persistent_mib"],
+            "rls_working_set_mib": mem["rls_working_set_mib"],
+            "resident_expert_slots": mem["slab_slots"],
             "decode_tok_s": round(tok_s, 3),
             "total_tokens_decoded": self.total_tokens_decoded,
             "gdp_checkpoints": ckpt_st.get("num_checkpoints", 0),
             "gdp_checkpoint_stats": ckpt_st,
+            "warm_prefill": self.warm_prefill_stats(),
             "kv_pager": kv_st,
             "io_uring": uring_st,
             "cpp_decode": self.decode_step.perf_stats() if self.decode_step is not None else {},
             "slab_direct_io_safe": bool(self.slab_pool_buf.is_direct_io_safe) if self.slab_pool_buf else False,
-            "lm_head_cs_enabled": bool(self.enable_lm_head_cs and self._cs_buf is not None),
+            "penumbra_lm_head_enabled": bool(self._penumbra_buf is not None),
+            "lm_head_cs_enabled": bool(
+                (self._penumbra_buf is not None) or (self.enable_lm_head_cs and self._cs_buf is not None)
+            ),
             "abliteration_loaded": self.abliteration is not None,
             "abliteration_bytes": self.abliteration.total_bytes if self.abliteration else 0,
             "npu_prefill_mode": self.npu_driver.mode,

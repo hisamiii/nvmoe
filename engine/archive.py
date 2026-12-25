@@ -1,16 +1,19 @@
-"""Bit-exact .nc16 v2 + v3 archive loader over C++ O_DIRECT io_uring.
+"""Bit-exact .nc16 v2 + v3 + v5 archive loader over C++ O_DIRECT io_uring.
 
-Handles BOTH:
+Auto-detects format version from the 4096-byte global header and supports:
+  - v5 (NC16_VERSION_V5): Shift+K2 dense BF16 (NC16_CODEC_BF16_SHIFT_K2) +
+    table_log=8 4-bucket MXFP4 w1/w2 (W1_V5_QUAD8, W2_V5_ZSKIP_1L / W2_V5_ROWMAJOR,
+    order-1/order-0 E8M0 scale streams).
   - v3 (NC16_SLAB_FLAG_W2_RAW_KM): raw K-major column-contiguous MXFP4 w2 +
     u16 alive-rank table + per-class min_freq dense BF16 tANS.
   - v2 legacy (NC16_SLAB_FLAG_W2_ZSKIP): K-major wave64 tANS MXFP4 w2 + i32 col_off.
 
 Memory discipline:
   - Dense BF16 tANS + raw 1D params packed into ONE contiguous unified pool
-    (<= 5.5 GiB enforced).
+    (optionally excluding output.weight when zero-duplicate Penumbra lm_head is active,
+    freeing +366.3 MiB RAM inside <= 16.00 GiB!).
   - tok_embeddings stays 0 GiB RAM (O_DIRECT 8 KiB row read per token).
   - vision_mm stays 0 GiB RAM (not loaded during text turns).
-  - mtp_layers.0 is never present / never loaded (pure K=1).
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ import ctypes
 import dataclasses
 import struct
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -27,12 +30,16 @@ from .config import MAX_DENSE_RAM_GIB, process_rss_gib
 from .runtime_bridge import HalBuffer, LoomGpuHal, UringReader
 
 NC16_MAGIC = b"NC16\x00\x00\x00\x01"
+NC16_VERSION_V3 = 3
+NC16_VERSION_V4 = 4
+NC16_VERSION_V5 = 5
 NC16_SLAB_MAGIC = 0x3253434E  # "NCS2"
 NC16_PAGE_ALIGN = 4096
 NC16_STREAM_ALIGN = 64
 NC16_TABLE_LOG = 10
 NC16_TABLE_SIZE = 1024
 NC16_MAX_ALPHA = 256
+NC16_MAX_TABLES = 192
 NC16_N_MOE_LAYERS = 28
 
 NC16_DTYPE_BF16 = 1
@@ -42,10 +49,37 @@ NC16_DTYPE_U8 = 3
 NC16_CODEC_RAW = 0
 NC16_CODEC_BF16_TANS_W64 = 1
 NC16_CODEC_BF16_W2_ZSKIP = 2
+NC16_CODEC_BF16_TANS_V4 = 3
+NC16_CODEC_BF16_SHIFT_K2 = 4
+
+NC16_BFK2_SHIFT_MASK = 3
+NC16_BFK2_SHIFT_CONST = 0
+NC16_BFK2_SHIFT_ROW = 1
+NC16_BFK2_SHIFT_COL = 2
+NC16_BFK2_FLAG_SORTED = 4
+
+NC16_TANS_FLAG_MXFP4_NIB = 1
+NC16_TANS_FLAG_BF16_EXP = 2
+NC16_TANS_FLAG_BF16_EXP_ESC = 4
+NC16_TANS_FLAG_MXFP4_DUAL9 = 8
+NC16_TANS_FLAG_E8M0_SC9 = 16
+NC16_TANS_FLAG_BF16_SHIFT_K2 = 32
+NC16_TANS_FLAG_MXFP4_QUAD8 = 64
+NC16_TANS_FLAG_E8M0_SC8 = 128
 
 NC16_SLAB_FLAG_W1_SCATTER = 1
 NC16_SLAB_FLAG_W2_ZSKIP = 2
 NC16_SLAB_FLAG_W2_RAW_KM = 4
+NC16_SLAB_FLAG_W1_V4_SORTED = 8
+NC16_SLAB_FLAG_W1_SCALES_TANS = 16
+NC16_SLAB_FLAG_W2_V4_ZSKIP_1L = 32
+NC16_SLAB_FLAG_W2_V4_ROWMAJOR = 64
+NC16_SLAB_FLAG_W2_SCALES_TANS = 128
+NC16_SLAB_FLAG_W1_V5_QUAD8 = 256
+NC16_SLAB_FLAG_W1_SCALES_ORD1 = 512
+NC16_SLAB_FLAG_W2_V5_ZSKIP_1L = 1024
+NC16_SLAB_FLAG_W2_V5_ROWMAJOR = 2048
+NC16_SLAB_FLAG_W2_SCALES_V5 = 4096
 NC16_TBL_NONE = 0xFFFF
 
 
@@ -158,7 +192,17 @@ class Nc16ExpertSlabHdr(ctypes.Structure):
         ("w2_stream_len", ctypes.c_uint32),
         ("neg0_canon_count", ctypes.c_uint32),
         ("payload_bytes", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32 * 15),
+        ("w2_base_e8m0", ctypes.c_uint16),
+        ("tbl_w1_scale", ctypes.c_uint16),
+        ("tbl_w2_scale", ctypes.c_uint16),
+        ("tbl_w1_scale_ctx1", ctypes.c_uint16),
+        ("w1_scales_off", ctypes.c_uint32),
+        ("w1_scales_len", ctypes.c_uint32),
+        ("w1_grp_base_off", ctypes.c_uint32),
+        ("w2_grp_base_off", ctypes.c_uint32),
+        ("w1_orig_col_off", ctypes.c_uint32),
+        ("w2_orig_row_off", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 7),
         ("alive_bitmap", ctypes.c_uint64 * 64),
     ]
 
@@ -216,6 +260,8 @@ class DenseTensorView:
     stream1_bytes: int
     stream2_off: int
     stream2_bytes: int
+    flags: int = 0
+    reserved0: int = 0
 
 
 @dataclasses.dataclass
@@ -259,7 +305,7 @@ def load_abliteration_file(path: str | Path) -> AbliterationHookData:
 
 
 class Nc16Archive:
-    """Opened .nc16 v2/v3 archive backed by C++ O_DIRECT io_uring."""
+    """Opened .nc16 v2/v3/v5 archive backed by C++ O_DIRECT io_uring."""
 
     def __init__(self, path: str | Path, use_o_direct: bool = True, queue_depth: int = 16):
         self.path = Path(path)
@@ -271,13 +317,14 @@ class Nc16Archive:
         self.hdr = Nc16GlobalHeader.from_buffer_copy(hdr_bytes)
         if hdr_bytes[:8] != NC16_MAGIC:
             raise ValueError(f"bad .nc16 magic: {hdr_bytes[:8]!r}")
-        if int(self.hdr.version) not in (2, 3):
-            raise ValueError(f"unsupported .nc16 version: {self.hdr.version} (expected 2 or 3)")
+        if int(self.hdr.version) not in (2, 3, 5):
+            raise ValueError(f"unsupported .nc16 version: {self.hdr.version} (expected 2, 3, or 5)")
         if int(self.hdr.table_log) != NC16_TABLE_LOG:
             raise ValueError(f"unsupported table_log={self.hdr.table_log} (expected 10)")
 
         self.version = int(self.hdr.version)
         self.luts: Dict[int, np.ndarray] = {}
+        self.table_flags: Dict[int, int] = {}
         self.dense_toc: Dict[str, Nc16TensorDesc] = {}
         self.expert_toc: List[Nc16ExpertDesc] = []
         self.expert_map: Dict[Tuple[int, int], int] = {}  # (moe_idx, expert_idx) -> item_id
@@ -306,6 +353,7 @@ class Nc16Archive:
                     tbl_blob[pos + th_sz : pos + th_sz + int(th.dtable_bytes)], dtype=np.int32
                 ).copy()
                 self.luts[int(th.table_id)] = lut
+                self.table_flags[int(th.table_id)] = int(th.flags)
                 pos += align_up(th_sz + int(th.dtable_bytes), NC16_STREAM_ALIGN)
 
         # 2. Dense TOC
@@ -329,14 +377,45 @@ class Nc16Archive:
                 self.expert_map[(int(ed.moe_idx), int(ed.expert_idx))] = i
 
     @property
+    def is_v5(self) -> bool:
+        return self.version == NC16_VERSION_V5
+
+    @property
     def uses_raw_w2(self) -> bool:
         if not self.expert_toc:
-            return self.version >= 3
+            return self.version == NC16_VERSION_V3
         return bool(int(self.expert_toc[0].flags) & NC16_SLAB_FLAG_W2_RAW_KM)
+
+    @property
+    def uses_v5_zskip(self) -> bool:
+        if not self.expert_toc:
+            return self.version == NC16_VERSION_V5
+        return bool(int(self.expert_toc[0].flags) & NC16_SLAB_FLAG_W2_V5_ZSKIP_1L)
+
+    @property
+    def uses_v5_rowmajor(self) -> bool:
+        if not self.expert_toc:
+            return False
+        return bool(int(self.expert_toc[0].flags) & NC16_SLAB_FLAG_W2_V5_ROWMAJOR)
 
     @property
     def dense_data_bytes(self) -> int:
         return int(self.hdr.dense_data_bytes)
+
+    def estimate_dense_pool_bytes(self, exclude_tensors: Optional[Set[str]] = None) -> int:
+        """Exact byte size of the unified dense+LUTs HAL pool (accounting for excluded tensors)."""
+        lut_bytes = len(self.luts) * 4096
+        if not exclude_tensors:
+            return align_up(align_up(int(self.hdr.dense_data_bytes), NC16_PAGE_ALIGN) + lut_bytes, NC16_PAGE_ALIGN)
+        cur = 0
+        for name, td in sorted(self.dense_toc.items(), key=lambda kv: int(kv[1].file_offset)):
+            if name in exclude_tensors:
+                continue
+            tot = tensor_total_packed_bytes(td)
+            al = NC16_PAGE_ALIGN if tot >= (1 << 20) else NC16_STREAM_ALIGN
+            cur = align_up(cur, al) + tot
+        luts_base = align_up(cur, NC16_PAGE_ALIGN)
+        return align_up(luts_base + lut_bytes, NC16_PAGE_ALIGN)
 
     def read_embedding_row_f32(self, token_id: int) -> np.ndarray:
         """Zero-RAM O_DIRECT lookup of one tok_embeddings row [3072] -> float32."""
@@ -354,37 +433,87 @@ class Nc16Archive:
         return u32.view(np.float32).copy()
 
     def load_dense_into_hal(
-        self, hal: LoomGpuHal, max_dense_gib: float = MAX_DENSE_RAM_GIB
+        self,
+        hal: LoomGpuHal,
+        max_dense_gib: float = MAX_DENSE_RAM_GIB,
+        exclude_tensors: Optional[Set[str]] = None,
     ) -> Tuple[HalBuffer, Dict[str, DenseTensorView], Dict[int, Tuple[HalBuffer, int]]]:
-        """Streams the entire dense section from .nc16 straight into ONE unified HAL buffer
-        via O_DIRECT io_uring (<= 5.5 GiB enforced, zero duplicate CPU copy!)."""
-        dense_bytes = int(self.hdr.dense_data_bytes)
-        if dense_bytes / (1024.0**3) > max_dense_gib:
-            raise MemoryError(
-                f"dense section {dense_bytes / (1024.0**3):.3f} GiB exceeds {max_dense_gib:.2f} GiB cap"
-            )
-
-        # Pack LUTs at the tail of the dense buffer so everything lives in ONE allocation.
+        """Streams the dense section from .nc16 straight into ONE unified HAL buffer
+        via O_DIRECT io_uring (zero duplicate CPU copy!).
+        When `exclude_tensors` is provided (e.g. {'output.weight'} with Penumbra lm_head),
+        excluded tensors are completely skipped so zero duplicate RAM is allocated."""
+        excl = set(exclude_tensors) if exclude_tensors else set()
         lut_ids = sorted(self.luts.keys())
-        luts_base = align_up(dense_bytes, NC16_PAGE_ALIGN)
-        total_alloc = align_up(luts_base + len(lut_ids) * 4096, NC16_PAGE_ALIGN)
-        if total_alloc / (1024.0**3) > max_dense_gib:
-            raise MemoryError(
-                f"dense+LUTs {total_alloc / (1024.0**3):.3f} GiB exceeds {max_dense_gib:.2f} GiB cap"
-            )
-
-        dense_buf = hal.alloc_buffer(total_alloc, min_alignment=NC16_PAGE_ALIGN)
-
-        # Stream dense_data in 16 MiB chunks via O_DIRECT io_uring (aligned bounce -> HAL buffer)
-        chunk_sz = 16 * 1024 * 1024
         src_base = int(self.hdr.dense_data_offset)
-        done = 0
-        while done < dense_bytes:
-            n = min(chunk_sz, dense_bytes - done)
-            self.uring.read_into_ptr(
-                src_base + done, n, dense_buf.host_ptr + done, direct=False
-            )
-            done += n
+        chunk_sz = 16 * 1024 * 1024
+
+        if not excl:
+            dense_bytes = int(self.hdr.dense_data_bytes)
+            if dense_bytes / (1024.0**3) > max_dense_gib:
+                raise MemoryError(
+                    f"dense section {dense_bytes / (1024.0**3):.3f} GiB exceeds {max_dense_gib:.2f} GiB cap"
+                )
+            luts_base = align_up(dense_bytes, NC16_PAGE_ALIGN)
+            total_alloc = align_up(luts_base + len(lut_ids) * 4096, NC16_PAGE_ALIGN)
+            if total_alloc / (1024.0**3) > max_dense_gib:
+                raise MemoryError(
+                    f"dense+LUTs {total_alloc / (1024.0**3):.3f} GiB exceeds {max_dense_gib:.2f} GiB cap"
+                )
+
+            dense_buf = hal.alloc_buffer(total_alloc, min_alignment=NC16_PAGE_ALIGN)
+            done = 0
+            while done < dense_bytes:
+                n = min(chunk_sz, dense_bytes - done)
+                self.uring.read_into_ptr(
+                    src_base + done, n, dense_buf.host_ptr + done, direct=False
+                )
+                done += n
+
+            rel_offsets = {name: int(td.file_offset) - src_base for name, td in self.dense_toc.items()}
+        else:
+            # Compact layout skipping excluded tensors while preserving alignment & coalescing I/O runs
+            ordered = [
+                (name, td)
+                for name, td in sorted(self.dense_toc.items(), key=lambda kv: int(kv[1].file_offset))
+                if name not in excl
+            ]
+            rel_offsets: Dict[str, int] = {}
+            io_runs: List[Tuple[int, int, int]] = []  # (file_off, dst_off, length)
+            cur = 0
+            for name, td in ordered:
+                tot = tensor_total_packed_bytes(td)
+                al = NC16_PAGE_ALIGN if tot >= (1 << 20) else NC16_STREAM_ALIGN
+                dst_off = align_up(cur, al)
+                f_off = int(td.file_offset)
+                # Preserve contiguous disk runs when file gap == buffer gap (zero extra syscalls)
+                if io_runs:
+                    prev_f, prev_d, prev_l = io_runs[-1]
+                    file_gap = f_off - (prev_f + prev_l)
+                    buf_gap = dst_off - (prev_d + prev_l)
+                    if file_gap >= 0 and file_gap == buf_gap:
+                        io_runs[-1] = (prev_f, prev_d, (dst_off + tot) - prev_d)
+                    else:
+                        io_runs.append((f_off, dst_off, tot))
+                else:
+                    io_runs.append((f_off, dst_off, tot))
+                rel_offsets[name] = dst_off
+                cur = dst_off + tot
+
+            luts_base = align_up(cur, NC16_PAGE_ALIGN)
+            total_alloc = align_up(luts_base + len(lut_ids) * 4096, NC16_PAGE_ALIGN)
+            if total_alloc / (1024.0**3) > max_dense_gib:
+                raise MemoryError(
+                    f"dense+LUTs {total_alloc / (1024.0**3):.3f} GiB exceeds {max_dense_gib:.2f} GiB cap"
+                )
+            dense_buf = hal.alloc_buffer(total_alloc, min_alignment=NC16_PAGE_ALIGN)
+            for f_off, dst_off, run_len in io_runs:
+                done = 0
+                while done < run_len:
+                    n = min(chunk_sz, run_len - done)
+                    self.uring.read_into_ptr(
+                        f_off + done, n, dense_buf.host_ptr + dst_off + done, direct=False
+                    )
+                    done += n
 
         # Copy 4 KiB LUTs at luts_base
         lut_views: Dict[int, Tuple[HalBuffer, int]] = {}
@@ -393,10 +522,12 @@ class Nc16Archive:
             dense_buf.i32(off, 1024)[:] = self.luts[tid]
             lut_views[tid] = (dense_buf, off)
 
-        # Build exact relative views for every dense tensor
+        # Build exact relative views for every loaded dense tensor
         views: Dict[str, DenseTensorView] = {}
         for name, td in self.dense_toc.items():
-            rel_off = int(td.file_offset) - src_base
+            if name in excl:
+                continue
+            rel_off = rel_offsets[name]
             assert rel_off >= 0, f"dense tensor {name} offset before dense_data_offset"
             s2_off = tensor_stream2_off(td) if td.codec != NC16_CODEC_RAW else 0
             tot = tensor_total_packed_bytes(td)
@@ -414,6 +545,8 @@ class Nc16Archive:
                 stream1_bytes=int(td.stream1_bytes),
                 stream2_off=rel_off + s2_off,
                 stream2_bytes=int(td.stream2_bytes),
+                flags=int(td.flags),
+                reserved0=int(td.reserved0),
             )
 
         return dense_buf, views, lut_views
@@ -425,10 +558,18 @@ class Nc16Archive:
         return sh
 
     def summary(self) -> dict:
+        if self.uses_v5_zskip:
+            w2_fmt = "v5_zskip_1l"
+        elif self.uses_v5_rowmajor:
+            w2_fmt = "v5_rowmajor"
+        elif self.uses_raw_w2:
+            w2_fmt = "raw_km_v3"
+        else:
+            w2_fmt = "tans_zskip_v2"
         return {
             "path": str(self.path),
             "version": self.version,
-            "w2_format": "raw_km_v3" if self.uses_raw_w2 else "tans_zskip_v2",
+            "w2_format": w2_fmt,
             "tans_tables": len(self.luts),
             "dense_tensors": len(self.dense_toc),
             "dense_data_gib": round(self.dense_data_bytes / (1024.0**3), 3),

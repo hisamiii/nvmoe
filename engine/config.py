@@ -22,7 +22,7 @@ DEFAULT_HSACO_DIR = REPO_ROOT / "runtime" / "build" / "kernels"
 # Hard non-negotiable memory limits (flowz13, 0 swap).
 HARD_RSS_CAP_GIB = 16.0
 MAX_DENSE_RAM_GIB = 6.0
-DEFAULT_EXPERT_CACHE_GIB = 8.8
+DEFAULT_EXPERT_CACHE_GIB = 10.5  # Auto-clamped truthfully inside <= 16.00 GiB total RAM
 MIN_EXPERT_CACHE_GIB = 0.25
 
 # Exact NemoChonk-Nano-95B-A7B hybrid 72-sublayer pattern:

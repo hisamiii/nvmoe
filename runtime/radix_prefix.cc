@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <cstring>
 #if defined(__SSE4_2__)
 #include <nmmintrin.h>
 #endif

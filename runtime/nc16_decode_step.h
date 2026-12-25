@@ -37,6 +37,10 @@ enum nc16_decode_mode {
   NC16_DECODE_FULL_LOGITS = 3,    // Full exact output.weight GEMV into ws.logits
 };
 
+// Maximum shared tANS LUTs (matches NC16_MAX_TABLES in include/nc16_format.h).
+#define NC16_DECODE_MAX_TABLES 192U
+#define NC16_VERIFY_MAX_K 16U
+
 typedef struct nc16_buf_slice {
   uint64_t off;
   uint64_t len;
@@ -45,8 +49,11 @@ typedef struct nc16_buf_slice {
 typedef struct nc16_dense_lin_desc {
   uint32_t n_out;
   uint32_t k_in;
-  uint32_t codec;       // NC16_CODEC_BF16_TANS_W64 or NC16_CODEC_BF16_W2_ZSKIP
+  uint32_t codec;       // NC16_CODEC_BF16_TANS_W64, W2_ZSKIP, or SHIFT_K2 (v5)
   uint32_t table_id;
+  uint16_t flags;       // v5: shift_mode in [1:0], SORTED in [2]
+  uint16_t reserved0;   // v5: scalar shift when SHIFT_CONST
+  uint32_t pad0;
   uint64_t s0_off;
   uint64_t s0_len;
   uint64_t s1_off;
@@ -143,6 +150,34 @@ typedef struct nc16_decode_kernels {
   void* lmh_cs_eval_tau;
   void* lmh_cs_collect;
   void* lmh_cs_tans_eval_ids;
+  // NC16-v5 kernels (nc16_tans_v5.hsaco, optional when v3)
+  void* tans_bf16_v5;
+  void* tans_e8m0_v5_decode;
+  void* tans_mxfp4_v5_w1;
+  void* tans_mxfp4_v5_w2_zskip;
+  void* tans_mxfp4_v5_w2_rm;
+  void* tans_mxfp4_v5_w2_combine;
+  // Zero-duplicate progressive Penumbra lm_head kernels (nc16_penumbra_lmhead.hsaco)
+  void* pen_screen;
+  void* pen_eval_tau;
+  void* pen_collect;
+  void* pen_eval_ids;
+  void* pen_fallback_scan;
+  void* pen_argmax;
+  // Batched K=4/8/16 GPU verify kernels (nc16_verify_k.hsaco, opt-in --suffix-spec)
+  void* vk_bf16_k4;
+  void* vk_bf16_k8;
+  void* vk_bf16_k16;
+  void* vk_bf16_w2_zskip_k4;
+  void* vk_bf16_w2_zskip_k8;
+  void* vk_mxfp4_w1;
+  void* vk_mxfp4_w2_raw;
+  void* vk_lmh_screen_k4;
+  void* vk_lmh_screen_k8;
+  void* vk_lmh_screen_k16;
+  void* vk_lmh_eval_tau;
+  void* vk_lmh_collect_union;
+  void* vk_lmh_tans_eval_union;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {
@@ -193,6 +228,18 @@ typedef struct nc16_ws_layout {
   nc16_buf_slice_t cs_overflow;
   nc16_buf_slice_t cs_surv_ids;
   nc16_buf_slice_t cs_surv_logits;
+  // NC16-v5 MoE decoded scales & alive index scratch (~2.1 MiB)
+  nc16_buf_slice_t v5_sc_desc;
+  nc16_buf_slice_t v5_w1_scales;
+  nc16_buf_slice_t v5_w2_scales;
+  nc16_buf_slice_t v5_alive_idx;
+  // Penumbra lm_head scratch (zero-dup Phase B fallback & argmax)
+  nc16_buf_slice_t pen_fb_ids;
+  nc16_buf_slice_t pen_fb_logits;
+  nc16_buf_slice_t pen_out_id;
+  nc16_buf_slice_t pen_out_logit;
+  nc16_buf_slice_t pen_full_ids;
+  nc16_buf_slice_t pen_full_cnt;
 } nc16_ws_layout_t;
 
 typedef struct nc16_expert_toc_entry {
@@ -209,6 +256,7 @@ typedef struct nc16_decode_init {
   void* cache;
   void* rls;
   void* kv_pager;
+  void* suffix_trie;         // Optional nc16::SuffixTrie* for Stage-2 mid-layer truncation
 
   // Unified HAL buffer handles & persistent host pointers
   void* dense_buf;
@@ -220,9 +268,16 @@ typedef struct nc16_decode_init {
   void* ws_buf;
   void* ws_host_ptr;
   void* gdp_state_buf;
+  void* gdp_state_host_ptr;  // Host pointer to gdp_state_buf (for exact verify rollback)
+  uint64_t gdp_state_bytes;  // Total bytes of gdp_state_buf
   void* dsa_hot_kv_buf;      // [8][2][max_hot_kv_tokens][256] f32 (K then V per layer)
   void* dsa_hot_kv_host_ptr;
   void* ablit_buf;
+  void* vk_ws_buf;           // Optional Verify-K workspace buffer (NULL when pure K=1)
+  void* vk_ws_host_ptr;
+  uint64_t vk_ws_bytes;
+  uint32_t vk_max_k;         // Max K for batched verify (0 when pure K=1, up to 16)
+  uint32_t archive_version;  // 2, 3, or 5 (auto-detected from .nc16 header)
 
   // Slab pool configuration
   uint64_t slab_slot_bytes;
@@ -262,9 +317,9 @@ typedef struct nc16_decode_init {
   float ablit_tau;
   int32_t ablit_norm_preserve;
 
-  // LUT table offsets inside dense_buf (indexed by table_id < 128)
-  uint64_t lut_offs[128];
-  uint8_t lut_valid[128];
+  // LUT table offsets inside dense_buf (indexed by table_id < 192)
+  uint64_t lut_offs[NC16_DECODE_MAX_TABLES];
+  uint8_t lut_valid[NC16_DECODE_MAX_TABLES];
 
   // GDP per-layer state offsets (32 layers)
   nc16_gdp_state_offs_t gdp_offs[32];
@@ -303,19 +358,45 @@ typedef struct nc16_decode_perf_stats {
   uint64_t cs_lmh_hits;
   uint64_t cs_lmh_fallbacks;
   uint64_t cs_total_survivors;
+  uint64_t penumbra_lmh_hits;
+  uint64_t penumbra_lmh_fallbacks;
+  uint64_t verify_k_calls;
+  uint64_t verify_k_tokens_eval;
+  uint64_t verify_k_tokens_accepted;
+  uint64_t verify_k_mid_truncations;
+  uint64_t verify_k_gdp_rollbacks;
 } nc16_decode_perf_stats_t;
 
 const char* nc16_decode_last_error(void);
 
+// Ensures a zero-duplicate progressive Penumbra .penumbra file exists for the
+// given .nc16 (v3 or v5) archive by decoding output.weight on CPU (peak ~2.6 GiB)
+// and packing via PenumbraLmHead::PackFromBf16 if not already cached on disk.
+// Writes exact required unified HAL buffer bytes to *out_total_hal_bytes.
+int nc16_penumbra_ensure_file_from_nc16(const char* nc16_path,
+                                        const char* penumbra_path,
+                                        uint32_t expected_crc32,
+                                        uint64_t* out_total_hal_bytes);
+
+// Returns exact byte requirement for Verify-K workspace buffer for `max_k` (<= 16).
+uint64_t nc16_decode_verify_k_ws_bytes(uint32_t max_k, uint32_t vocab_size);
+
 void* nc16_decode_ctx_create(const nc16_decode_init_t* init);
 void nc16_decode_ctx_destroy(void* ctx);
 
-// Loads or builds the exact Q4_G128 Cauchy-Schwarz lm_head index (397 MiB) into
+// Loads or builds the legacy Q4_G128 Cauchy-Schwarz lm_head index (397 MiB) into
 // cs_buf (allocated by caller on HAL) directly from output.weight tANS streams
 // in dense_buf, optionally caching to disk at cache_path.
 int nc16_decode_init_lm_head_cs(void* ctx, void* cs_buf_handle,
                                 void* cs_host_ptr, uint64_t cs_bytes,
                                 const char* cache_path);
+
+// Streams a zero-duplicate progressive Penumbra lm_head file (.penumbra)
+// straight into unified HAL buffer pen_buf_handle (Phase A + Phase B, ~1.057 GiB,
+// freeing +366.3 MiB RAM when output.weight is excluded from dense_buf!).
+int nc16_decode_init_penumbra_lm_head(void* ctx, void* pen_buf_handle,
+                                      void* pen_host_ptr, uint64_t pen_bytes,
+                                      const char* penumbra_path);
 
 // Resets sequence-level transient state (keeps expert slab cache warm!).
 void nc16_decode_reset_state(void* ctx);
@@ -331,6 +412,23 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
                            int32_t* out_used_full_logits,
                            int32_t* out_surv_cnt, int32_t* out_surv_ids,
                            float* out_surv_logits, int32_t max_surv_out);
+
+// Executes ONE batched K-token (K in 2..vk_max_k) bit-exact 72-sublayer GPU
+// verification step (for --suffix-spec, using #884 verify_k / #893 v5 / #896
+// Penumbra kernels + optional #878 Stage-2 mid-layer causal prefix truncation).
+// Must be followed by nc16_decode_verify_commit(n_accepted_inputs, token_pos_start)!
+int nc16_decode_verify_k(void* ctx, const int32_t* token_ids, uint32_t k_tokens,
+                         int32_t token_pos_start, int32_t abliterate,
+                         int32_t mode, float cs_margin, uint32_t match_len,
+                         uint32_t* out_k_executed, int32_t* out_argmax_ids,
+                         float* out_argmax_logits,
+                         int32_t* out_used_full_logits);
+
+// Commits the first `n_accepted_inputs` (1..k_executed) tokens from the last
+// nc16_decode_verify_k call: commits DSA KV & RLS observations and performs
+// exact 0.0-ULP GDP state rollback (0.0 ms no-op when n_accepted == k_executed!).
+int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
+                              int32_t token_pos_start);
 
 void nc16_decode_get_perf_stats(void* ctx, nc16_decode_perf_stats_t* out_stats);
 void nc16_decode_reset_perf_stats(void* ctx);

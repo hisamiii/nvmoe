@@ -107,6 +107,17 @@ def load_runtime_lib(so_path: Path = RUNTIME_C_SO) -> ctypes.CDLL:
         ctypes.c_int,
     ]
     lib.nc16_cache_create.restype = ctypes.c_void_p
+    lib.nc16_cache_create_v5.argtypes = [
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.c_int64,
+    ]
+    lib.nc16_cache_create_v5.restype = ctypes.c_void_p
     lib.nc16_cache_destroy.argtypes = [ctypes.c_void_p]
     lib.nc16_cache_destroy.restype = None
     lib.nc16_cache_begin_token.argtypes = [
@@ -115,6 +126,12 @@ def load_runtime_lib(so_path: Path = RUNTIME_C_SO) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_float),
     ]
     lib.nc16_cache_begin_token.restype = None
+    lib.nc16_cache_update_layer_preds.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.nc16_cache_update_layer_preds.restype = None
     lib.nc16_cache_access.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int32,
@@ -144,10 +161,19 @@ def load_runtime_lib(so_path: Path = RUNTIME_C_SO) -> ctypes.CDLL:
         ctypes.c_int,
     ]
     lib.nc16_rls_create.restype = ctypes.c_void_p
+    lib.nc16_rls_create_v5.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_int,
+    ]
+    lib.nc16_rls_create_v5.restype = ctypes.c_void_p
     lib.nc16_rls_destroy.argtypes = [ctypes.c_void_p]
     lib.nc16_rls_destroy.restype = None
     lib.nc16_rls_ram_bytes.argtypes = [ctypes.c_void_p]
     lib.nc16_rls_ram_bytes.restype = ctypes.c_uint64
+    lib.nc16_rls_working_set_bytes.argtypes = [ctypes.c_void_p]
+    lib.nc16_rls_working_set_bytes.restype = ctypes.c_uint64
     lib.nc16_rls_predict_layer.argtypes = [
         ctypes.c_void_p,
         ctypes.c_uint32,
@@ -548,7 +574,7 @@ class UringReader:
 
 
 class ExpertCacheBridge:
-    """Wrapper around C++ UnifiedExpertCache (EMA + Online Geometric-Hazard RLS)."""
+    """Wrapper around C++ UnifiedExpertCache (EMA / v5 Dual-EMA + Online Geometric-Hazard RLS)."""
 
     def __init__(
         self,
@@ -559,21 +585,37 @@ class ExpertCacheBridge:
         item_exp: np.ndarray,
         item_layer: np.ndarray,
         policy_ema_rls: bool = True,
+        use_v5_dual_ema: bool = False,
+        burst_guard_reqs: int = 2240,
     ):
         self._lib = load_runtime_lib()
+        self.use_v5_dual_ema = bool(use_v5_dual_ema)
+        self.burst_guard_reqs = int(burst_guard_reqs)
         sz = np.ascontiguousarray(item_sizes, dtype=np.float64)
         ex = np.ascontiguousarray(item_exp, dtype=np.int32)
         ly = np.ascontiguousarray(item_layer, dtype=np.int32)
-        self._handle = self._lib.nc16_cache_create(
-            int(capacity_bytes),
-            int(n_layers),
-            int(n_experts),
-            sz.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ex.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            ly.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            len(sz),
-            1 if policy_ema_rls else 0,
-        )
+        if use_v5_dual_ema:
+            self._handle = self._lib.nc16_cache_create_v5(
+                int(capacity_bytes),
+                int(n_layers),
+                int(n_experts),
+                sz.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ex.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ly.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                len(sz),
+                int(burst_guard_reqs),
+            )
+        else:
+            self._handle = self._lib.nc16_cache_create(
+                int(capacity_bytes),
+                int(n_layers),
+                int(n_experts),
+                sz.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ex.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ly.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                len(sz),
+                1 if policy_ema_rls else 0,
+            )
         if not self._handle:
             raise RuntimeError("nc16_cache_create failed")
         self._ev_buf = np.empty(64, dtype=np.int32)
@@ -593,6 +635,13 @@ class ExpertCacheBridge:
             self._pred_ref = np.ascontiguousarray(pred_scores, dtype=np.float32)
             ptr = self._pred_ref.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self._lib.nc16_cache_begin_token(self._handle, int(tok), ptr)
+
+    def update_layer_preds(self, layer: int, pred_scores: Optional[np.ndarray]) -> None:
+        ptr = None
+        if pred_scores is not None:
+            self._pred_ref = np.ascontiguousarray(pred_scores, dtype=np.float32)
+            ptr = self._pred_ref.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        self._lib.nc16_cache_update_layer_preds(self._handle, int(layer), ptr)
 
     def access(self, item_id: int) -> Tuple[bool, List[int]]:
         hit = int(
@@ -638,10 +687,19 @@ class ExpertCacheBridge:
 class RlsBridge:
     """Wrapper around C++ OnlineGeometricRls (36.8 MiB compact fp16 + async Cholesky)."""
 
-    def __init__(self, n_layers: int = 28, n_experts: int = 512, latent_dim: int = 768, async_bg: bool = True):
+    def __init__(
+        self,
+        n_layers: int = 28,
+        n_experts: int = 512,
+        latent_dim: int = 768,
+        async_bg: bool = True,
+        use_v5_default: bool = False,
+    ):
         self._lib = load_runtime_lib()
         self._n_experts = n_experts
-        self._handle = self._lib.nc16_rls_create(
+        self.use_v5_default = bool(use_v5_default)
+        fn = self._lib.nc16_rls_create_v5 if use_v5_default else self._lib.nc16_rls_create
+        self._handle = fn(
             int(n_layers), int(n_experts), int(latent_dim), 1 if async_bg else 0
         )
         if not self._handle:
@@ -659,6 +717,10 @@ class RlsBridge:
     @property
     def ram_bytes(self) -> int:
         return int(self._lib.nc16_rls_ram_bytes(self._handle))
+
+    @property
+    def working_set_bytes(self) -> int:
+        return int(self._lib.nc16_rls_working_set_bytes(self._handle))
 
     def predict_layer(self, layer: int, h_t: np.ndarray, out_scores: Optional[np.ndarray] = None) -> np.ndarray:
         hf = np.ascontiguousarray(h_t, dtype=np.float32)
@@ -1234,6 +1296,10 @@ NC16_DECODE_SHORTLIST_CS = 2
 NC16_DECODE_FULL_LOGITS = 3
 
 
+NC16_DECODE_MAX_TABLES = 192
+NC16_VERIFY_MAX_K = 16
+
+
 class Nc16BufSlice(ctypes.Structure):
     _fields_ = [("off", ctypes.c_uint64), ("len", ctypes.c_uint64)]
 
@@ -1244,6 +1310,9 @@ class Nc16DenseLinDesc(ctypes.Structure):
         ("k_in", ctypes.c_uint32),
         ("codec", ctypes.c_uint32),
         ("table_id", ctypes.c_uint32),
+        ("flags", ctypes.c_uint16),
+        ("reserved0", ctypes.c_uint16),
+        ("pad0", ctypes.c_uint32),
         ("s0_off", ctypes.c_uint64),
         ("s0_len", ctypes.c_uint64),
         ("s1_off", ctypes.c_uint64),
@@ -1336,6 +1405,31 @@ class Nc16DecodeKernels(ctypes.Structure):
         ("lmh_cs_eval_tau", ctypes.c_void_p),
         ("lmh_cs_collect", ctypes.c_void_p),
         ("lmh_cs_tans_eval_ids", ctypes.c_void_p),
+        ("tans_bf16_v5", ctypes.c_void_p),
+        ("tans_e8m0_v5_decode", ctypes.c_void_p),
+        ("tans_mxfp4_v5_w1", ctypes.c_void_p),
+        ("tans_mxfp4_v5_w2_zskip", ctypes.c_void_p),
+        ("tans_mxfp4_v5_w2_rm", ctypes.c_void_p),
+        ("tans_mxfp4_v5_w2_combine", ctypes.c_void_p),
+        ("pen_screen", ctypes.c_void_p),
+        ("pen_eval_tau", ctypes.c_void_p),
+        ("pen_collect", ctypes.c_void_p),
+        ("pen_eval_ids", ctypes.c_void_p),
+        ("pen_fallback_scan", ctypes.c_void_p),
+        ("pen_argmax", ctypes.c_void_p),
+        ("vk_bf16_k4", ctypes.c_void_p),
+        ("vk_bf16_k8", ctypes.c_void_p),
+        ("vk_bf16_k16", ctypes.c_void_p),
+        ("vk_bf16_w2_zskip_k4", ctypes.c_void_p),
+        ("vk_bf16_w2_zskip_k8", ctypes.c_void_p),
+        ("vk_mxfp4_w1", ctypes.c_void_p),
+        ("vk_mxfp4_w2_raw", ctypes.c_void_p),
+        ("vk_lmh_screen_k4", ctypes.c_void_p),
+        ("vk_lmh_screen_k8", ctypes.c_void_p),
+        ("vk_lmh_screen_k16", ctypes.c_void_p),
+        ("vk_lmh_eval_tau", ctypes.c_void_p),
+        ("vk_lmh_collect_union", ctypes.c_void_p),
+        ("vk_lmh_tans_eval_union", ctypes.c_void_p),
     ]
 
 
@@ -1387,6 +1481,16 @@ class Nc16WsLayout(ctypes.Structure):
         ("cs_overflow", Nc16BufSlice),
         ("cs_surv_ids", Nc16BufSlice),
         ("cs_surv_logits", Nc16BufSlice),
+        ("v5_sc_desc", Nc16BufSlice),
+        ("v5_w1_scales", Nc16BufSlice),
+        ("v5_w2_scales", Nc16BufSlice),
+        ("v5_alive_idx", Nc16BufSlice),
+        ("pen_fb_ids", Nc16BufSlice),
+        ("pen_fb_logits", Nc16BufSlice),
+        ("pen_out_id", Nc16BufSlice),
+        ("pen_out_logit", Nc16BufSlice),
+        ("pen_full_ids", Nc16BufSlice),
+        ("pen_full_cnt", Nc16BufSlice),
     ]
 
 
@@ -1406,6 +1510,7 @@ class Nc16DecodeInit(ctypes.Structure):
         ("cache", ctypes.c_void_p),
         ("rls", ctypes.c_void_p),
         ("kv_pager", ctypes.c_void_p),
+        ("suffix_trie", ctypes.c_void_p),
         ("dense_buf", ctypes.c_void_p),
         ("dense_host_ptr", ctypes.c_void_p),
         ("param_f32_buf", ctypes.c_void_p),
@@ -1415,9 +1520,16 @@ class Nc16DecodeInit(ctypes.Structure):
         ("ws_buf", ctypes.c_void_p),
         ("ws_host_ptr", ctypes.c_void_p),
         ("gdp_state_buf", ctypes.c_void_p),
+        ("gdp_state_host_ptr", ctypes.c_void_p),
+        ("gdp_state_bytes", ctypes.c_uint64),
         ("dsa_hot_kv_buf", ctypes.c_void_p),
         ("dsa_hot_kv_host_ptr", ctypes.c_void_p),
         ("ablit_buf", ctypes.c_void_p),
+        ("vk_ws_buf", ctypes.c_void_p),
+        ("vk_ws_host_ptr", ctypes.c_void_p),
+        ("vk_ws_bytes", ctypes.c_uint64),
+        ("vk_max_k", ctypes.c_uint32),
+        ("archive_version", ctypes.c_uint32),
         ("slab_slot_bytes", ctypes.c_uint64),
         ("slab_num_slots", ctypes.c_uint32),
         ("slab_direct_io_safe", ctypes.c_int32),
@@ -1446,8 +1558,8 @@ class Nc16DecodeInit(ctypes.Structure):
         ("ablit_alpha", ctypes.c_float),
         ("ablit_tau", ctypes.c_float),
         ("ablit_norm_preserve", ctypes.c_int32),
-        ("lut_offs", ctypes.c_uint64 * 128),
-        ("lut_valid", ctypes.c_uint8 * 128),
+        ("lut_offs", ctypes.c_uint64 * NC16_DECODE_MAX_TABLES),
+        ("lut_valid", ctypes.c_uint8 * NC16_DECODE_MAX_TABLES),
         ("gdp_offs", Nc16GdpStateOffs * 32),
         ("kernels", Nc16DecodeKernels),
         ("ws", Nc16WsLayout),
@@ -1478,6 +1590,13 @@ class Nc16DecodePerfStats(ctypes.Structure):
         ("cs_lmh_hits", ctypes.c_uint64),
         ("cs_lmh_fallbacks", ctypes.c_uint64),
         ("cs_total_survivors", ctypes.c_uint64),
+        ("penumbra_lmh_hits", ctypes.c_uint64),
+        ("penumbra_lmh_fallbacks", ctypes.c_uint64),
+        ("verify_k_calls", ctypes.c_uint64),
+        ("verify_k_tokens_eval", ctypes.c_uint64),
+        ("verify_k_tokens_accepted", ctypes.c_uint64),
+        ("verify_k_mid_truncations", ctypes.c_uint64),
+        ("verify_k_gdp_rollbacks", ctypes.c_uint64),
     ]
 
 
@@ -1492,6 +1611,18 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
 
     lib.nc16_decode_last_error.argtypes = []
     lib.nc16_decode_last_error.restype = ctypes.c_char_p
+    lib.nc16_penumbra_ensure_file_from_nc16.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.nc16_penumbra_ensure_file_from_nc16.restype = ctypes.c_int
+    lib.nc16_decode_verify_k_ws_bytes.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.nc16_decode_verify_k_ws_bytes.restype = ctypes.c_uint64
     lib.nc16_decode_ctx_create.argtypes = [ctypes.POINTER(Nc16DecodeInit)]
     lib.nc16_decode_ctx_create.restype = ctypes.c_void_p
     lib.nc16_decode_ctx_destroy.argtypes = [ctypes.c_void_p]
@@ -1504,6 +1635,14 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
         ctypes.c_char_p,
     ]
     lib.nc16_decode_init_lm_head_cs.restype = ctypes.c_int
+    lib.nc16_decode_init_penumbra_lm_head.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+    ]
+    lib.nc16_decode_init_penumbra_lm_head.restype = ctypes.c_int
     lib.nc16_decode_reset_state.argtypes = [ctypes.c_void_p]
     lib.nc16_decode_reset_state.restype = None
     lib.nc16_decode_run_block.argtypes = [
@@ -1528,6 +1667,27 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
         ctypes.c_int32,
     ]
     lib.nc16_decode_step_token.restype = ctypes.c_int
+    lib.nc16_decode_verify_k.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.nc16_decode_verify_k.restype = ctypes.c_int
+    lib.nc16_decode_verify_commit.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+    ]
+    lib.nc16_decode_verify_commit.restype = ctypes.c_int
     lib.nc16_decode_get_perf_stats.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(Nc16DecodePerfStats),
@@ -1539,6 +1699,34 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
     if so_path == DECODE_SO:
         _DECODE_LIB = lib
     return lib
+
+
+def penumbra_ensure_file_from_nc16(
+    nc16_path: str | Path,
+    penumbra_path: str | Path,
+    expected_crc32: int = 0,
+) -> int:
+    """Ensures zero-duplicate .penumbra file exists for .nc16 (v3 or v5).
+    Returns exact required unified HAL buffer bytes."""
+    lib = load_decode_lib()
+    out_bytes = ctypes.c_uint64(0)
+    rc = int(
+        lib.nc16_penumbra_ensure_file_from_nc16(
+            str(nc16_path).encode("utf-8"),
+            str(penumbra_path).encode("utf-8"),
+            ctypes.c_uint32(int(expected_crc32) & 0xFFFFFFFF),
+            ctypes.byref(out_bytes),
+        )
+    )
+    if rc != 0:
+        err = lib.nc16_decode_last_error().decode("utf-8", errors="replace")
+        raise RuntimeError(f"nc16_penumbra_ensure_file_from_nc16 failed: {err}")
+    return int(out_bytes.value)
+
+
+def decode_verify_k_ws_bytes(max_k: int, vocab_size: int = 262144) -> int:
+    lib = load_decode_lib()
+    return int(lib.nc16_decode_verify_k_ws_bytes(int(max_k), int(vocab_size)))
 
 
 class DecodeStepBridge:
@@ -1578,6 +1766,21 @@ class DecodeStepBridge:
         )
         if rc != 0:
             raise RuntimeError(f"nc16_decode_init_lm_head_cs failed: {self.last_error()}")
+
+    def init_penumbra_lm_head(self, pen_buf: HalBuffer, penumbra_path: str | Path) -> None:
+        rc = int(
+            self._lib.nc16_decode_init_penumbra_lm_head(
+                self._handle,
+                ctypes.c_void_p(pen_buf.handle),
+                ctypes.c_void_p(pen_buf.host_ptr),
+                int(pen_buf.nbytes),
+                str(penumbra_path).encode("utf-8"),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"nc16_decode_init_penumbra_lm_head failed: {self.last_error()}"
+            )
 
     def reset_state(self) -> None:
         if self._handle:
@@ -1631,6 +1834,51 @@ class DecodeStepBridge:
             return int(out_tok.value), False, self._surv_ids_buf[:n], self._surv_logits_buf[:n]
         return int(out_tok.value), bool(used_full.value), None, None
 
+    def verify_k(
+        self,
+        token_ids: Sequence[int],
+        token_pos_start: int,
+        abliterate: bool = False,
+        mode: int = NC16_DECODE_GREEDY_CS,
+        cs_margin: float = -1e-4,
+        match_len: int = 0,
+    ) -> Tuple[int, np.ndarray, np.ndarray, bool]:
+        toks = np.ascontiguousarray(token_ids, dtype=np.int32)
+        k = int(len(toks))
+        out_k = ctypes.c_uint32(0)
+        out_ids = np.empty(k, dtype=np.int32)
+        out_lgs = np.empty(k, dtype=np.float32)
+        used_full = ctypes.c_int32(0)
+        rc = int(
+            self._lib.nc16_decode_verify_k(
+                self._handle,
+                toks.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                k,
+                int(token_pos_start),
+                1 if abliterate else 0,
+                int(mode),
+                ctypes.c_float(cs_margin),
+                int(match_len),
+                ctypes.byref(out_k),
+                out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                out_lgs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.byref(used_full),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_verify_k failed: {self.last_error()}")
+        ke = int(out_k.value)
+        return ke, out_ids[:ke], out_lgs[:ke], bool(used_full.value)
+
+    def verify_commit(self, n_accepted_inputs: int, token_pos_start: int) -> None:
+        rc = int(
+            self._lib.nc16_decode_verify_commit(
+                self._handle, int(n_accepted_inputs), int(token_pos_start)
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_verify_commit failed: {self.last_error()}")
+
     def perf_stats(self) -> dict:
         st = Nc16DecodePerfStats()
         self._lib.nc16_decode_get_perf_stats(self._handle, ctypes.byref(st))
@@ -1652,6 +1900,13 @@ class DecodeStepBridge:
             "cs_avg_survivors": round(
                 st.cs_total_survivors / max(1, int(st.cs_lmh_hits)), 1
             ),
+            "penumbra_lmh_hits": int(st.penumbra_lmh_hits),
+            "penumbra_lmh_fallbacks": int(st.penumbra_lmh_fallbacks),
+            "verify_k_calls": int(st.verify_k_calls),
+            "verify_k_tokens_eval": int(st.verify_k_tokens_eval),
+            "verify_k_tokens_accepted": int(st.verify_k_tokens_accepted),
+            "verify_k_mid_truncations": int(st.verify_k_mid_truncations),
+            "verify_k_gdp_rollbacks": int(st.verify_k_gdp_rollbacks),
         }
 
     def reset_perf_stats(self) -> None:
