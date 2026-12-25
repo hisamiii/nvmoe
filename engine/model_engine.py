@@ -106,6 +106,14 @@ from .runtime_bridge import (
     i32_to_u64,
     penumbra_ensure_file_from_nc16,
 )
+from .radix_prefix import (
+    GDP_PREC_BF16,
+    GDP_PREC_FP32,
+    GdpEditRing,
+    GdpEditRingConfig,
+    GdpSpecRing,
+    GdpSpecRingConfig,
+)
 from .suffix_spec import (
     ExactRng,
     SuffixSpecConfig,
@@ -338,6 +346,10 @@ class NemoChonkEngine:
         rls_burst_guard_reqs: int = 2240,
         warm_prefill_radix_ram_mib: int = 128,
         warm_prefill_staging_mib: int = 64,
+        enable_gdp_ring: bool = False,
+        gdp_edit_ring_stride: int = 64,
+        gdp_edit_ring_slots: int = 16,
+        gdp_edit_ring_ram_mib: int = 32,
     ):
         assert backend in ("loom_gpu", "cpu_mock"), f"invalid backend {backend!r}"
         self.cfg = ModelConfig()
@@ -360,6 +372,12 @@ class NemoChonkEngine:
         self.rls_burst_guard_reqs = int(rls_burst_guard_reqs)
         self.warm_prefill_radix_ram_mib = int(warm_prefill_radix_ram_mib)
         self.warm_prefill_staging_mib = int(warm_prefill_staging_mib)
+        self.enable_gdp_ring = bool(enable_gdp_ring)
+        self.gdp_edit_ring_stride = int(gdp_edit_ring_stride)
+        self.gdp_edit_ring_slots = int(gdp_edit_ring_slots)
+        self.gdp_edit_ring_ram_mib = int(gdp_edit_ring_ram_mib)
+        self.gdp_spec_ring: Optional[GdpSpecRing] = None
+        self.gdp_edit_ring: Optional[GdpEditRing] = None
 
         # State directory for SSD-paged FP8 DSA KV ring & GDP/Radix prefix checkpoints
         self._tmp_state_dir: Optional[tempfile.TemporaryDirectory] = None
@@ -435,6 +453,24 @@ class NemoChonkEngine:
 
         # WarmPrefillEngine (#886): FP32-exact GDP + full 8L DSA KV RadixPrefix cache +
         # Dual-Horizon Expert Pinner + zero-bubble io_uring streaming engine.
+        if self.enable_gdp_ring:
+            self.gdp_spec_ring = GdpSpecRing(
+                GdpSpecRingConfig(
+                    n_layers=self.cfg.n_gdp_layers,
+                    max_k=max(1, self.vk_max_k) if self.vk_max_k > 0 else 16,
+                    state_precision=GDP_PREC_BF16,
+                    delta_precision=GDP_PREC_BF16,
+                )
+            )
+            self.gdp_edit_ring = GdpEditRing(
+                GdpEditRingConfig(
+                    stride_tokens=self.gdp_edit_ring_stride,
+                    ring_slots=self.gdp_edit_ring_slots,
+                    max_ram_bytes=self.gdp_edit_ring_ram_mib * 1024 * 1024,
+                    spill_path=str(self.state_dir / "gdp_edit_ring_spill.bin"),
+                    spill_use_o_direct=(backend == "loom_gpu"),
+                )
+            )
         self.radix_cache: Optional[ExactRadixStateCache] = None
         self.expert_pinner: Optional[DualHorizonExpertPinner] = None
         self.warm_prefill_engine: Optional[WarmPrefillEngine] = None
@@ -597,6 +633,12 @@ class NemoChonkEngine:
         if self.expert_pinner is not None:
             self.expert_pinner.close()
             self.expert_pinner = None
+        if self.gdp_edit_ring is not None:
+            self.gdp_edit_ring.close()
+            self.gdp_edit_ring = None
+        if self.gdp_spec_ring is not None:
+            self.gdp_spec_ring.close()
+            self.gdp_spec_ring = None
         if self.radix_cache is not None:
             self.radix_cache.close()
             self.radix_cache = None
@@ -957,6 +999,17 @@ class NemoChonkEngine:
             if self.suffix_spec is not None
             else 0.0
         )
+        gdp_ring_ram = (
+            (
+                (self.gdp_spec_ring.total_ram_bytes if self.gdp_spec_ring is not None else 0)
+                + (
+                    self.gdp_edit_ring.stats().resident_ram_bytes
+                    if self.gdp_edit_ring is not None
+                    else 0
+                )
+            )
+            / (1024.0**3)
+        )
         dense_bo = (self.dense_buf.nbytes / (1024.0**3)) if self.dense_buf is not None else 0.0
         pen_bo = (self._penumbra_buf.nbytes / (1024.0**3)) if self._penumbra_buf is not None else 0.0
         cs_bo = (self._cs_buf.nbytes / (1024.0**3)) if self._cs_buf is not None else 0.0
@@ -988,6 +1041,7 @@ class NemoChonkEngine:
             "warm_staging_ring_mib": round(warm_staging * 1024.0, 2),
             "warm_radix_ram_mib": round(radix_ram * 1024.0, 2),
             "suffix_trie_mib": round(suffix_ram * 1024.0, 2),
+            "gdp_ring_ram_mib": round(gdp_ring_ram * 1024.0, 2),
         }
 
     def total_ram_gib(self) -> Tuple[float, float, float]:

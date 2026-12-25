@@ -76,11 +76,13 @@ target_include_directories(nc16_penumbra_lmhead PUBLIC
 target_compile_options(nc16_penumbra_lmhead PRIVATE -O3 -march=native -Wall -Wextra)
 target_link_libraries(nc16_penumbra_lmhead PUBLIC Threads::Threads m)
 
-# Zero-weight SuffixDecoding trie + Radix prefix cache (#878)
+# Zero-weight SuffixDecoding trie + Radix prefix cache (#878) + 2-level GDP Ring Buffer
 add_library(nc16_suffix_radix SHARED
   suffix_trie.cc
   radix_prefix.cc
+  gdp_ring.cc
 )
+set_source_files_properties(gdp_ring.cc PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 target_include_directories(nc16_suffix_radix PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../include
@@ -302,4 +304,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_radix_prefill_floor.cc")
   )
   target_compile_options(test_radix_prefill_floor PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra)
   target_link_libraries(test_radix_prefill_floor PRIVATE nc16_warm_prefill nc16_npu_repack PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_gdp_ring.cc")
+  add_executable(test_gdp_ring
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_gdp_ring.cc
+  )
+  target_include_directories(test_gdp_ring PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(test_gdp_ring PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra -Wpedantic)
+  target_link_libraries(test_gdp_ring PRIVATE nc16_suffix_radix PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
 endif()

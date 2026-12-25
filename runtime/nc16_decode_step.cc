@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "gdp_ring.h"
 #include "loom_gpu_hal.h"
 #include "nc16_format.h"
 #include "penumbra_lmhead.h"
@@ -535,6 +536,7 @@ struct DecodeContext {
 
   // Verify-K rollback & RLS commit scratch (allocated only when vk_max_k > 0)
   std::vector<uint8_t> gdp_state_backup;
+  nc16::GdpSpecRing* gdp_spec_ring = nullptr;  // Optional Level-1 GDP spec ring hook
   uint32_t vk_last_k_init = 0;
   uint32_t vk_last_k_executed = 0;
   uint32_t vk_cum_cold[NC16_VERIFY_MAX_K] = {};
@@ -5411,6 +5413,10 @@ struct DecodeContext {
       return -1;
     }
     std::memcpy(gdp_state_host, gdp_state_backup.data(), gdp_state_bytes);
+    return VkDispatchGpuReplaySteps(n_accepted_inputs);
+  }
+
+  int VkDispatchGpuReplaySteps(uint32_t n_accepted_inputs) {
     if (n_accepted_inputs == 0) return 0;
 
     if (nc16_hal_batch_begin(hal) != 0) {
@@ -6799,8 +6805,17 @@ int nc16_decode_verify_k(void* ctx, const int32_t* token_ids, uint32_t k_tokens,
 
   // 0. Snapshot FP32 GDP state (30.19 MiB -> 0.15 ms) for exact 0.0-ULP rollback!
   if (c->gdp_state_host && c->gdp_state_bytes > 0) {
-    std::memcpy(c->gdp_state_backup.data(), c->gdp_state_host,
-                c->gdp_state_bytes);
+    if (c->gdp_spec_ring &&
+        c->gdp_spec_ring->StateBytes() == c->gdp_state_bytes) {
+      if (c->gdp_spec_ring->BeginSpecStep(c->gdp_state_host,
+                                          c->gdp_state_bytes) != 0) {
+        SetDecodeError("gdp_spec_ring BeginSpecStep failed");
+        return -1;
+      }
+    } else {
+      std::memcpy(c->gdp_state_backup.data(), c->gdp_state_host,
+                  c->gdp_state_bytes);
+    }
   }
 
   // 1. O_DIRECT embedding lookups for token_ids[0..k_init-1] -> vk.streams[t]
@@ -6984,7 +6999,21 @@ int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
   //    with zero mid-layer truncation!). Must compare against vk_last_k_init
   //    because early GDP layers (blocks 0..4) ran at k_init before any
   //    Stage-2 MidLayerTruncate shrank k_cur!
-  if (n_accepted_inputs < c->vk_last_k_init) {
+  if (c->gdp_spec_ring && c->gdp_spec_ring->AnchorValid() &&
+      c->gdp_spec_ring->StateBytes() == c->gdp_state_bytes) {
+    if (n_accepted_inputs < c->vk_last_k_init) {
+      c->perf.verify_k_gdp_rollbacks++;
+    }
+    auto gpu_replay = [](void* user, uint32_t n_acc) -> int {
+      return static_cast<DecodeContext*>(user)->VkDispatchGpuReplaySteps(n_acc);
+    };
+    if (c->gdp_spec_ring->CommitOrRollback(c->gdp_state_host,
+                                           c->gdp_state_bytes,
+                                           n_accepted_inputs, c->vk_last_k_init,
+                                           nullptr, gpu_replay, c) != 0) {
+      return -1;
+    }
+  } else if (n_accepted_inputs < c->vk_last_k_init) {
     c->perf.verify_k_gdp_rollbacks++;
     if (c->VkReplayGdpRollback(n_accepted_inputs) != 0) return -1;
   }
@@ -7008,6 +7037,13 @@ int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
   c->perf.verify_k_tokens_accepted += n_accepted_inputs;
   c->vk_last_k_init = 0;
   c->vk_last_k_executed = 0;
+  return 0;
+}
+
+int nc16_decode_attach_gdp_spec_ring(void* ctx, void* gdp_spec_ring) {
+  if (!ctx) return -1;
+  static_cast<DecodeContext*>(ctx)->gdp_spec_ring =
+      static_cast<nc16::GdpSpecRing*>(gdp_spec_ring);
   return 0;
 }
 
