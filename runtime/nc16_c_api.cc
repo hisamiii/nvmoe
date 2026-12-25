@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "dsa_exact_prune.h"
 #include "prefix_ckpt.h"
 #include "rls_cache.h"
 #include "ssd_kv_pager.h"
@@ -239,6 +240,73 @@ int nc16_kv_append(void* handle, uint32_t layer_id, uint32_t token_pos,
       layer_id, token_pos, kv_bytes);
 }
 
+int nc16_kv_append_with_idx(void* handle, uint32_t layer_id, uint32_t token_pos,
+                            const uint8_t* kv_bytes, const float* ik_128) {
+  if (!handle || !kv_bytes) return -EINVAL;
+  return static_cast<nc16::SsdKvPager*>(handle)->AppendTokenKvAndIdx(
+      layer_id, token_pos, kv_bytes, ik_128);
+}
+
+int nc16_kv_get_page_canopy(void* handle, uint32_t layer_id, uint32_t page_index,
+                            float* out_mu_f32, float* out_radius,
+                            float* out_max_knorm, uint32_t* out_valid_tokens) {
+  if (!handle) return 0;
+  nc16::DsaPageCanopyMeta meta{};
+  if (!static_cast<nc16::SsdKvPager*>(handle)->GetPageCanopyMeta(
+          layer_id, page_index, &meta)) {
+    return 0;
+  }
+  if (out_mu_f32) {
+    memcpy(out_mu_f32, meta.mu_f32, nc16::kDsaIdxDim * sizeof(float));
+  }
+  if (out_radius) *out_radius = meta.radius;
+  if (out_max_knorm) *out_max_knorm = meta.max_knorm;
+  if (out_valid_tokens) *out_valid_tokens = meta.valid_tokens;
+  return 1;
+}
+
+int nc16_kv_select_topk(void* handle, uint32_t layer_id, const float* iq,
+                        const float* iw, uint32_t num_tokens, uint32_t topk,
+                        uint32_t* out_indices, float* out_scores,
+                        uint32_t* out_count, uint32_t* out_canopy_pruned_pages,
+                        uint32_t* out_total_pages,
+                        uint32_t* out_exact_scored_tokens) {
+  if (!handle || !iq || !iw) return -EINVAL;
+  nc16::DsaTopKResult res{};
+  int rc = static_cast<nc16::SsdKvPager*>(handle)->SelectTopKTokens(
+      layer_id, iq, iw, num_tokens, topk, &res);
+  if (rc != 0) return rc;
+  const uint32_t k = static_cast<uint32_t>(res.indices.size());
+  if (out_count) *out_count = k;
+  if (out_indices && k > 0) {
+    memcpy(out_indices, res.indices.data(), k * sizeof(uint32_t));
+  }
+  if (out_scores && k > 0) {
+    memcpy(out_scores, res.scores.data(), k * sizeof(float));
+  }
+  if (out_canopy_pruned_pages) {
+    *out_canopy_pruned_pages = res.stats.canopy_pruned_pages;
+  }
+  if (out_total_pages) *out_total_pages = res.stats.total_pages;
+  if (out_exact_scored_tokens) {
+    *out_exact_scored_tokens = res.stats.exact_scored_tokens;
+  }
+  return 0;
+}
+
+int nc16_kv_gather_tokens(void* handle, uint32_t layer_id,
+                          const uint32_t* token_indices, uint32_t count,
+                          uint8_t* out_kv_tokens) {
+  if (!handle) return -EINVAL;
+  return static_cast<nc16::SsdKvPager*>(handle)->GatherTopKTokens(
+      layer_id, token_indices, count, out_kv_tokens);
+}
+
+void nc16_kv_reset_indexer(void* handle) {
+  if (!handle) return;
+  static_cast<nc16::SsdKvPager*>(handle)->ResetIndexerState();
+}
+
 int nc16_kv_flush(void* handle) {
   if (!handle) return -1;
   return static_cast<nc16::SsdKvPager*>(handle)->FlushDirtyPages();
@@ -269,6 +337,91 @@ void nc16_kv_stats(void* handle, uint64_t* out_hot_hits,
   if (out_cold_fetches) *out_cold_fetches = s.cold_fetches;
   if (out_pages_flushed) *out_pages_flushed = s.pages_flushed;
   if (out_hot_resident_bytes) *out_hot_resident_bytes = s.hot_resident_bytes;
+}
+
+void nc16_kv_stats_ext(void* handle, uint64_t* out_hot_hits,
+                       uint64_t* out_cold_fetches, uint64_t* out_pages_flushed,
+                       uint64_t* out_hot_resident_bytes,
+                       uint64_t* out_pages_canopy_closed,
+                       uint64_t* out_unaligned_bounces) {
+  if (!handle) return;
+  const auto& s = static_cast<nc16::SsdKvPager*>(handle)->Stats();
+  if (out_hot_hits) *out_hot_hits = s.hot_hits;
+  if (out_cold_fetches) *out_cold_fetches = s.cold_fetches;
+  if (out_pages_flushed) *out_pages_flushed = s.pages_flushed;
+  if (out_hot_resident_bytes) *out_hot_resident_bytes = s.hot_resident_bytes;
+  if (out_pages_canopy_closed) *out_pages_canopy_closed = s.pages_canopy_closed;
+  if (out_unaligned_bounces) {
+    *out_unaligned_bounces = s.unaligned_gather_bounces;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Direct C-ABI exports for DsaExactPruner & F11/F12 exact conversion checks
+// ---------------------------------------------------------------------------
+float nc16_fp8_e4m3_to_f32_c(uint8_t b) { return nc16::Fp8E4M3ToFloat(b); }
+
+uint16_t nc16_f64_to_f16_round_up_c(double v) {
+  return nc16::FloatToFp16RoundUp(v);
+}
+
+float nc16_f16_to_f32_c(uint16_t h) { return nc16::Fp16ToFloat(h); }
+
+int nc16_dsa_canopy_build_page_c(const float* k_page, uint32_t valid_tokens,
+                                 int quant_fp8, int quant_bf16,
+                                 float* out_mu_f32, float* out_radius,
+                                 float* out_max_knorm) {
+  if (!k_page || valid_tokens == 0) return -EINVAL;
+  nc16::DsaPruneConfig cfg;
+  cfg.quantize_centroid_fp8 = (quant_fp8 != 0);
+  cfg.quantize_centroid_bf16 = (quant_bf16 != 0);
+  nc16::DsaExactPruner pruner(cfg);
+  nc16::DsaPageCanopyMeta m = pruner.BuildPageMeta(k_page, valid_tokens);
+  if (out_mu_f32) memcpy(out_mu_f32, m.mu_f32, nc16::kDsaIdxDim * sizeof(float));
+  if (out_radius) *out_radius = m.radius;
+  if (out_max_knorm) *out_max_knorm = m.max_knorm;
+  return 0;
+}
+
+int nc16_dsa_prune_topk_c(const float* iq, const float* iw, const float* k_all,
+                          uint32_t num_tokens, uint32_t topk, int quant_fp8,
+                          int quant_bf16, int use_aabb, int use_penumbra_4bit,
+                          uint32_t* out_indices, float* out_scores,
+                          uint32_t* out_count, uint32_t* out_pruned_pages,
+                          uint32_t* out_exact_tokens) {
+  if (!iq || !iw || !k_all) return -EINVAL;
+  nc16::DsaPruneConfig cfg;
+  cfg.topk = topk;
+  cfg.quantize_centroid_fp8 = (quant_fp8 != 0);
+  cfg.quantize_centroid_bf16 = (quant_bf16 != 0);
+  cfg.use_aabb = (use_aabb != 0);
+  cfg.use_penumbra_4bit = (use_penumbra_4bit != 0);
+  cfg.quantize_penumbra_fp16 = true;
+  nc16::DsaExactPruner pruner(cfg);
+  pruner.BuildIndex(k_all, num_tokens);
+  nc16::DsaTopKResult res = pruner.QueryExactTopK(iq, iw, k_all, num_tokens, topk);
+  const uint32_t k = static_cast<uint32_t>(res.indices.size());
+  if (out_count) *out_count = k;
+  if (out_indices && k > 0) memcpy(out_indices, res.indices.data(), k * sizeof(uint32_t));
+  if (out_scores && k > 0) memcpy(out_scores, res.scores.data(), k * sizeof(float));
+  if (out_pruned_pages) *out_pruned_pages = res.stats.canopy_pruned_pages;
+  if (out_exact_tokens) *out_exact_tokens = res.stats.exact_scored_tokens;
+  return 0;
+}
+
+int nc16_dsa_bruteforce_topk_c(const float* iq, const float* iw,
+                               const float* k_all, uint32_t num_tokens,
+                               uint32_t topk, uint32_t* out_indices,
+                               float* out_scores, uint32_t* out_count) {
+  if (!iq || !iw || !k_all) return -EINVAL;
+  std::vector<uint32_t> idx;
+  std::vector<float> sc;
+  nc16::BruteForceDsaTopK(iq, iw, k_all, num_tokens, topk, &idx, &sc);
+  const uint32_t k = static_cast<uint32_t>(idx.size());
+  if (out_count) *out_count = k;
+  if (out_indices && k > 0) memcpy(out_indices, idx.data(), k * sizeof(uint32_t));
+  if (out_scores && k > 0) memcpy(out_scores, sc.data(), k * sizeof(float));
+  return 0;
 }
 
 // ---------------------------------------------------------------------------

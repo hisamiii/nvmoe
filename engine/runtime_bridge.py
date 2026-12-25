@@ -29,6 +29,21 @@ def i32_to_u64(v: int) -> int:
     return int(v) & 0xFFFFFFFF
 
 
+def alloc_aligned_u8(nbytes: int, alignment: int = 4096) -> Tuple[np.ndarray, np.ndarray]:
+    """Allocates a contiguous uint8 numpy view strictly aligned to `alignment` bytes (e.g. 4096B O_DIRECT).
+    Caller must keep `base` alive for as long as `view` is used."""
+    if nbytes <= 0:
+        empty = np.empty(0, dtype=np.uint8)
+        return empty, empty
+    base = np.empty(nbytes + alignment, dtype=np.uint8)
+    addr = int(base.ctypes.data)
+    rem = addr % alignment
+    off = 0 if rem == 0 else (alignment - rem)
+    view = base[off : off + nbytes]
+    assert (int(view.ctypes.data) % alignment) == 0
+    return base, view
+
+
 def load_runtime_lib(so_path: Path = RUNTIME_C_SO) -> ctypes.CDLL:
     global _RUNTIME_LIB
     if _RUNTIME_LIB is not None and so_path == RUNTIME_C_SO:
@@ -177,6 +192,49 @@ def load_runtime_lib(so_path: Path = RUNTIME_C_SO) -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.nc16_kv_append.restype = ctypes.c_int
+    lib.nc16_kv_append_with_idx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.nc16_kv_append_with_idx.restype = ctypes.c_int
+    lib.nc16_kv_get_page_canopy.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.nc16_kv_get_page_canopy.restype = ctypes.c_int
+    lib.nc16_kv_select_topk.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.nc16_kv_select_topk.restype = ctypes.c_int
+    lib.nc16_kv_gather_tokens.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    lib.nc16_kv_gather_tokens.restype = ctypes.c_int
+    lib.nc16_kv_reset_indexer.argtypes = [ctypes.c_void_p]
+    lib.nc16_kv_reset_indexer.restype = None
     lib.nc16_kv_flush.argtypes = [ctypes.c_void_p]
     lib.nc16_kv_flush.restype = ctypes.c_int
     lib.nc16_kv_gather.argtypes = [
@@ -195,6 +253,62 @@ def load_runtime_lib(so_path: Path = RUNTIME_C_SO) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint64),
     ]
     lib.nc16_kv_stats.restype = None
+    lib.nc16_kv_stats_ext.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.nc16_kv_stats_ext.restype = None
+
+    # Direct DsaExactPruner & F11/F12 exact conversion checks
+    lib.nc16_fp8_e4m3_to_f32_c.argtypes = [ctypes.c_uint8]
+    lib.nc16_fp8_e4m3_to_f32_c.restype = ctypes.c_float
+    lib.nc16_f64_to_f16_round_up_c.argtypes = [ctypes.c_double]
+    lib.nc16_f64_to_f16_round_up_c.restype = ctypes.c_uint16
+    lib.nc16_f16_to_f32_c.argtypes = [ctypes.c_uint16]
+    lib.nc16_f16_to_f32_c.restype = ctypes.c_float
+    lib.nc16_dsa_canopy_build_page_c.argtypes = [
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.nc16_dsa_canopy_build_page_c.restype = ctypes.c_int
+    lib.nc16_dsa_prune_topk_c.argtypes = [
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.nc16_dsa_prune_topk_c.restype = ctypes.c_int
+    lib.nc16_dsa_bruteforce_topk_c.argtypes = [
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.nc16_dsa_bruteforce_topk_c.restype = ctypes.c_int
 
     # PrefixCheckpointStore
     lib.nc16_ckpt_open.argtypes = [
@@ -593,8 +707,10 @@ class SsdKvBridge:
         use_o_direct: bool = True,
     ):
         self._lib = load_runtime_lib()
+        self.bytes_per_tok_per_layer = bytes_per_tok_per_layer
         self.page_bytes = bytes_per_tok_per_layer * tokens_per_page
         self.tokens_per_page = tokens_per_page
+        self.use_o_direct = bool(use_o_direct)
         self._handle = self._lib.nc16_kv_open(
             str(kv_path).encode("utf-8"),
             str(ckpt_path).encode("utf-8") if ckpt_path else b"",
@@ -633,6 +749,139 @@ class SsdKvBridge:
         if rc != 0:
             raise OSError(f"nc16_kv_append(layer={layer_id}, pos={token_pos}) rc={rc}")
 
+    def append_token_with_idx(
+        self,
+        layer_id: int,
+        token_pos: int,
+        kv_bytes: np.ndarray,
+        ik_128: Optional[np.ndarray],
+    ) -> None:
+        arr = np.ascontiguousarray(kv_bytes, dtype=np.uint8)
+        ik_ptr = None
+        if ik_128 is not None:
+            ik_arr = np.ascontiguousarray(ik_128, dtype=np.float32).ravel()
+            assert ik_arr.size == 128, f"expected 128-dim ik, got {ik_arr.size}"
+            ik_ptr = ik_arr.ctypes.data
+        rc = int(
+            self._lib.nc16_kv_append_with_idx(
+                self._handle, int(layer_id), int(token_pos), arr.ctypes.data, ik_ptr
+            )
+        )
+        if rc != 0:
+            raise OSError(f"nc16_kv_append_with_idx(layer={layer_id}, pos={token_pos}) rc={rc}")
+
+    def get_page_canopy(self, layer_id: int, page_index: int) -> Optional[dict]:
+        mu = np.empty(128, dtype=np.float32)
+        rad = ctypes.c_float(0.0)
+        kn = ctypes.c_float(0.0)
+        vt = ctypes.c_uint32(0)
+        ok = int(
+            self._lib.nc16_kv_get_page_canopy(
+                self._handle,
+                int(layer_id),
+                int(page_index),
+                mu.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.byref(rad),
+                ctypes.byref(kn),
+                ctypes.byref(vt),
+            )
+        )
+        if ok != 1:
+            return None
+        return {
+            "mu_f32": mu,
+            "radius": float(rad.value),
+            "max_knorm": float(kn.value),
+            "valid_tokens": int(vt.value),
+        }
+
+    def select_topk(
+        self,
+        layer_id: int,
+        iq: np.ndarray,
+        iw: np.ndarray,
+        num_tokens: int,
+        topk: int = 2048,
+    ) -> Tuple[np.ndarray, np.ndarray, dict]:
+        iq_arr = np.ascontiguousarray(iq, dtype=np.float32).ravel()
+        iw_arr = np.ascontiguousarray(iw, dtype=np.float32).ravel()
+        assert iq_arr.size == 4 * 128, f"expected 4x128 iq, got {iq_arr.size}"
+        assert iw_arr.size == 4, f"expected 4 iw, got {iw_arr.size}"
+        cap = min(int(topk), int(num_tokens))
+        out_idx = np.empty(cap, dtype=np.uint32)
+        out_sc = np.empty(cap, dtype=np.float32)
+        out_cnt = ctypes.c_uint32(0)
+        out_pruned = ctypes.c_uint32(0)
+        out_tp = ctypes.c_uint32(0)
+        out_exact = ctypes.c_uint32(0)
+        rc = int(
+            self._lib.nc16_kv_select_topk(
+                self._handle,
+                int(layer_id),
+                iq_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                iw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                int(num_tokens),
+                int(topk),
+                out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.byref(out_cnt),
+                ctypes.byref(out_pruned),
+                ctypes.byref(out_tp),
+                ctypes.byref(out_exact),
+            )
+        )
+        if rc != 0:
+            raise OSError(f"nc16_kv_select_topk(layer={layer_id}, n={num_tokens}) rc={rc}")
+        k = int(out_cnt.value)
+        return (
+            out_idx[:k],
+            out_sc[:k],
+            {
+                "total_tokens": int(num_tokens),
+                "total_pages": int(out_tp.value),
+                "canopy_pruned_pages": int(out_pruned.value),
+                "exact_scored_tokens": int(out_exact.value),
+            },
+        )
+
+    def gather_tokens(self, layer_id: int, token_indices: Sequence[int] | np.ndarray) -> np.ndarray:
+        """Deduplicated, strictly 4096B-aligned batched O_DIRECT gather -> [count, bytes_per_tok] uint8."""
+        idx = np.ascontiguousarray(token_indices, dtype=np.uint32).ravel()
+        n = int(idx.size)
+        bpt = self.bytes_per_tok_per_layer
+        out = np.empty((n, bpt), dtype=np.uint8)
+        if n == 0:
+            return out
+        rc = int(
+            self._lib.nc16_kv_gather_tokens(
+                self._handle,
+                int(layer_id),
+                idx.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                n,
+                out.ctypes.data,
+            )
+        )
+        if rc != 0:
+            raise OSError(f"nc16_kv_gather_tokens(layer={layer_id}, n={n}) rc={rc}")
+        return out
+
+    def gather_pages_aligned(
+        self, layer_ids: Sequence[int], page_indices: Sequence[int]
+    ) -> np.ndarray:
+        """Batched O_DIRECT GatherPages using a strictly 4096B-aligned buffer (0 -EINVAL, 0 bounce)."""
+        n = len(layer_ids)
+        if n == 0:
+            return np.empty((0, self.page_bytes), dtype=np.uint8)
+        _base, aligned = alloc_aligned_u8(n * self.page_bytes, alignment=4096)
+        base_addr = int(aligned.ctypes.data)
+        ptrs = [base_addr + i * self.page_bytes for i in range(n)]
+        self.gather_pages(layer_ids, page_indices, ptrs)
+        return aligned.reshape(n, self.page_bytes).copy()
+
+    def reset_indexer(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.nc16_kv_reset_indexer(self._handle)
+
     def flush(self) -> None:
         rc = int(self._lib.nc16_kv_flush(self._handle))
         if rc != 0:
@@ -650,15 +899,23 @@ class SsdKvBridge:
             raise OSError(f"nc16_kv_gather(n={n}) rc={rc}")
 
     def stats(self) -> dict:
-        hh, cf, pf, hb = (ctypes.c_uint64(0) for _ in range(4))
-        self._lib.nc16_kv_stats(
-            self._handle, ctypes.byref(hh), ctypes.byref(cf), ctypes.byref(pf), ctypes.byref(hb)
+        hh, cf, pf, hb, pc, ub = (ctypes.c_uint64(0) for _ in range(6))
+        self._lib.nc16_kv_stats_ext(
+            self._handle,
+            ctypes.byref(hh),
+            ctypes.byref(cf),
+            ctypes.byref(pf),
+            ctypes.byref(hb),
+            ctypes.byref(pc),
+            ctypes.byref(ub),
         )
         return {
             "hot_hits": int(hh.value),
             "cold_fetches": int(cf.value),
             "pages_flushed": int(pf.value),
             "hot_resident_bytes": int(hb.value),
+            "pages_canopy_closed": int(pc.value),
+            "unaligned_gather_bounces": int(ub.value),
         }
 
 

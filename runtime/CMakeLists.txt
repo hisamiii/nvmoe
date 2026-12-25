@@ -15,6 +15,7 @@ pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing)
 add_library(nc16_runtime STATIC
   uring_provider.cc
   rls_cache.cc
+  dsa_exact_prune.cc
   ssd_kv_pager.cc
   prefix_ckpt.cc
 )
@@ -50,6 +51,7 @@ endif()
 add_library(nc16_runtime_c SHARED
   uring_provider.cc
   rls_cache.cc
+  dsa_exact_prune.cc
   ssd_kv_pager.cc
   prefix_ckpt.cc
   nc16_c_api.cc

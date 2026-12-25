@@ -126,6 +126,22 @@ int SsdKvPager::Open(const std::string& kv_ring_path,
   hot_fifo_.clear();
   page_table_.clear();
   ckpt_index_.clear();
+  layer_idx_keys_.assign(cfg_.n_dsa_layers, {});
+  layer_idx_tokens_.assign(cfg_.n_dsa_layers, 0);
+  layer_pruners_.clear();
+  layer_pruners_.reserve(cfg_.n_dsa_layers);
+  DsaPruneConfig pcfg;
+  pcfg.topk = kDsaDefaultTopK;
+  pcfg.page_tokens = cfg_.tokens_per_page;
+  pcfg.hot_window_tokens = cfg_.idx_hot_window_tokens;
+  pcfg.seed_pages = cfg_.idx_seed_pages;
+  pcfg.quantize_centroid_bf16 = cfg_.idx_quantize_centroid_bf16;
+  pcfg.quantize_centroid_fp8 = cfg_.idx_quantize_centroid_fp8;
+  pcfg.use_aabb = cfg_.idx_use_aabb;
+  pcfg.use_penumbra_4bit = false;
+  for (uint32_t l = 0; l < cfg_.n_dsa_layers; ++l) {
+    layer_pruners_.emplace_back(pcfg);
+  }
   next_ssd_offset_ = 0;
   next_ckpt_offset_ = 0;
   stats_ = SsdKvPagerStats{};
@@ -149,12 +165,20 @@ void SsdKvPager::Close() {
     free(hot_pool_);
     hot_pool_ = nullptr;
   }
+  if (gather_scratch_ != nullptr) {
+    free(gather_scratch_);
+    gather_scratch_ = nullptr;
+  }
+  gather_scratch_bytes_ = 0;
   hot_pool_bytes_ = 0;
   max_hot_slots_ = 0;
   free_hot_slots_.clear();
   hot_fifo_.clear();
   page_table_.clear();
   ckpt_index_.clear();
+  layer_idx_keys_.clear();
+  layer_idx_tokens_.clear();
+  layer_pruners_.clear();
 }
 
 int SsdKvPager::SubmitWriteBlocking(int fd, uint64_t offset, const void* buf,
@@ -309,6 +333,193 @@ int SsdKvPager::AppendTokenKv(uint32_t layer_id, uint32_t token_pos,
   return 0;
 }
 
+void SsdKvPager::FinalizePageCanopy(uint32_t layer_id, uint32_t page_index,
+                                    uint32_t valid_tokens) {
+  if (layer_id >= cfg_.n_dsa_layers || valid_tokens == 0) return;
+  const uint32_t start_tok = page_index * cfg_.tokens_per_page;
+  const size_t needed_floats =
+      static_cast<size_t>(start_tok + valid_tokens) * kDsaIdxDim;
+  if (layer_idx_keys_[layer_id].size() < needed_floats) return;
+
+  const float* k_page =
+      layer_idx_keys_[layer_id].data() + static_cast<size_t>(start_tok) * kDsaIdxDim;
+  const DsaPageCanopyMeta& cm =
+      layer_pruners_[layer_id].SetPage(page_index, k_page, valid_tokens);
+
+  const KvPageKey key{layer_id, page_index};
+  auto it = page_table_.find(key);
+  if (it != page_table_.end()) {
+    const bool was_closed = it->second.has_canopy &&
+                            it->second.canopy.valid_tokens == cfg_.tokens_per_page;
+    it->second.canopy = cm;
+    it->second.has_canopy = true;
+    it->second.canopy_dirty = false;
+    if (!was_closed && valid_tokens == cfg_.tokens_per_page) {
+      stats_.pages_canopy_closed++;
+    }
+  }
+}
+
+int SsdKvPager::AppendTokenKvAndIdx(uint32_t layer_id, uint32_t token_pos,
+                                    const uint8_t* kv_bytes,
+                                    const float* ik_128) {
+  int rc = AppendTokenKv(layer_id, token_pos, kv_bytes);
+  if (rc != 0) return rc;
+  if (ik_128 == nullptr) return 0;
+
+  auto& buf = layer_idx_keys_[layer_id];
+  const size_t req_floats = static_cast<size_t>(token_pos + 1) * kDsaIdxDim;
+  if (buf.size() < req_floats) {
+    buf.resize(req_floats, 0.0f);
+  }
+  std::memcpy(buf.data() + static_cast<size_t>(token_pos) * kDsaIdxDim, ik_128,
+              kDsaIdxDim * sizeof(float));
+  if (token_pos + 1 > layer_idx_tokens_[layer_id]) {
+    layer_idx_tokens_[layer_id] = token_pos + 1;
+  }
+
+  const uint32_t page_idx = token_pos / cfg_.tokens_per_page;
+  const uint32_t tok_in_page = token_pos % cfg_.tokens_per_page;
+  const KvPageKey key{layer_id, page_idx};
+  auto it = page_table_.find(key);
+  if (it != page_table_.end()) {
+    it->second.canopy_dirty = true;
+    // Close page bounds immediately when the 64-token page completes!
+    if (tok_in_page + 1 == cfg_.tokens_per_page ||
+        it->second.valid_tokens == cfg_.tokens_per_page) {
+      FinalizePageCanopy(layer_id, page_idx, it->second.valid_tokens);
+    }
+  }
+  return 0;
+}
+
+bool SsdKvPager::GetPageCanopyMeta(uint32_t layer_id, uint32_t page_index,
+                                   DsaPageCanopyMeta* out_meta) const {
+  auto it = page_table_.find(KvPageKey{layer_id, page_index});
+  if (it == page_table_.end() || !it->second.has_canopy) return false;
+  if (out_meta) *out_meta = it->second.canopy;
+  return true;
+}
+
+int SsdKvPager::SelectTopKTokens(uint32_t layer_id,
+                                 const float iq[kDsaIdxHeads * kDsaIdxDim],
+                                 const float iw[kDsaIdxHeads],
+                                 uint32_t num_tokens,
+                                 uint32_t topk,
+                                 DsaTopKResult* out_result) {
+  if (!IsOpen() || layer_id >= cfg_.n_dsa_layers || iq == nullptr ||
+      iw == nullptr || out_result == nullptr) {
+    return -EINVAL;
+  }
+  if (num_tokens == 0) {
+    *out_result = DsaTopKResult{};
+    return 0;
+  }
+  if (num_tokens > layer_idx_tokens_[layer_id]) {
+    return -ERANGE;
+  }
+
+  // Finalize any open/dirty pages up to num_tokens so every page [0..P-1] has
+  // exact sound (mu_B, r_B) Canopy metadata before pruning.
+  const uint32_t tpp = cfg_.tokens_per_page;
+  const uint32_t num_pages = (num_tokens + tpp - 1) / tpp;
+  auto& pruner = layer_pruners_[layer_id];
+  for (uint32_t p = 0; p < num_pages; ++p) {
+    const uint32_t start = p * tpp;
+    const uint32_t valid = std::min(tpp, num_tokens - start);
+    auto it = page_table_.find(KvPageKey{layer_id, p});
+    const bool need_update =
+        (p >= pruner.NumPages()) ||
+        (pruner.Pages()[p].valid_tokens != valid) ||
+        (it != page_table_.end() && (it->second.canopy_dirty || !it->second.has_canopy));
+    if (need_update) {
+      FinalizePageCanopy(layer_id, p, valid);
+    }
+  }
+
+  *out_result = pruner.QueryExactTopK(
+      iq, iw, layer_idx_keys_[layer_id].data(), num_tokens, topk);
+  return 0;
+}
+
+int SsdKvPager::EnsureGatherScratch(uint64_t required_bytes) {
+  const uint64_t aligned_req = nc16_align_up(required_bytes, kNc16Alignment);
+  if (gather_scratch_ != nullptr && gather_scratch_bytes_ >= aligned_req) {
+    return 0;
+  }
+  void* ptr = nullptr;
+  if (posix_memalign(&ptr, kNc16Alignment, aligned_req) != 0 || ptr == nullptr) {
+    return -ENOMEM;
+  }
+  if (gather_scratch_ != nullptr) {
+    free(gather_scratch_);
+  }
+  gather_scratch_ = static_cast<uint8_t*>(ptr);
+  gather_scratch_bytes_ = aligned_req;
+  return 0;
+}
+
+int SsdKvPager::GatherTopKTokens(uint32_t layer_id,
+                                 const uint32_t* token_indices,
+                                 uint32_t count,
+                                 uint8_t* out_kv_tokens) {
+  if (!IsOpen()) return -EBADF;
+  if (layer_id >= cfg_.n_dsa_layers) return -EINVAL;
+  if (count == 0) return 0;
+  if (token_indices == nullptr || out_kv_tokens == nullptr) return -EINVAL;
+
+  const uint32_t tpp = cfg_.tokens_per_page;
+  const uint32_t bpt = cfg_.bytes_per_tok_per_layer;
+  const uint32_t page_bytes = PageBytes();
+
+  // Deduplicate unique pages across all requested token indices so each cold
+  // page is fetched AT MOST ONCE in a single batched 4096B-aligned O_DIRECT call!
+  std::unordered_map<uint32_t, uint32_t> pg_to_slot;
+  pg_to_slot.reserve(count);
+  std::vector<KvPageKey> keys;
+  keys.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t pg = token_indices[i] / tpp;
+    auto [it, inserted] = pg_to_slot.emplace(pg, static_cast<uint32_t>(keys.size()));
+    if (inserted) {
+      keys.push_back(KvPageKey{layer_id, pg});
+    }
+  }
+
+  const uint64_t total_slab_bytes =
+      static_cast<uint64_t>(keys.size()) * static_cast<uint64_t>(page_bytes);
+  int rc = EnsureGatherScratch(total_slab_bytes);
+  if (rc != 0) return rc;
+
+  std::vector<uint8_t*> ptrs(keys.size());
+  for (size_t i = 0; i < keys.size(); ++i) {
+    ptrs[i] = gather_scratch_ + i * page_bytes;  // Strictly 4096B-aligned!
+  }
+
+  rc = GatherPages(keys, ptrs);
+  if (rc != 0) return rc;
+
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t tok = token_indices[i];
+    const uint32_t pg = tok / tpp;
+    const uint32_t in_pg = tok % tpp;
+    const uint32_t slot = pg_to_slot[pg];
+    const uint8_t* src = ptrs[slot] + static_cast<size_t>(in_pg) * bpt;
+    std::memcpy(out_kv_tokens + static_cast<size_t>(i) * bpt, src, bpt);
+  }
+  return 0;
+}
+
+void SsdKvPager::ResetIndexerState() {
+  for (auto& v : layer_idx_keys_) v.clear();
+  std::fill(layer_idx_tokens_.begin(), layer_idx_tokens_.end(), 0U);
+  for (auto& p : layer_pruners_) p.Clear();
+  for (auto& [k, m] : page_table_) {
+    m.has_canopy = false;
+    m.canopy_dirty = false;
+  }
+}
+
 int SsdKvPager::FlushDirtyPages() {
   if (!IsOpen()) return -EBADF;
   for (const auto& key : hot_fifo_) {
@@ -395,6 +606,7 @@ int SsdKvPager::GatherPages(const std::vector<KvPageKey>& keys,
       for (const auto& [dst_u8, b_idx] : unaligned_fixups) {
         std::memcpy(dst_u8, aligned_bounce + b_idx * page_bytes, page_bytes);
       }
+      stats_.unaligned_gather_bounces += unaligned_fixups.size();
       stats_.cold_fetches += cold_ops.size();
       stats_.bytes_fetched += cold_ops.size() * page_bytes;
     }

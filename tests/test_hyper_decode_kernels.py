@@ -351,14 +351,16 @@ def test_dsa_fp8_and_router() -> None:
     # 1. FP8 indexer scorer (seq_len=256)
     seq_len = 256
     q_idx = rng.normal(0.0, 0.3, size=(1, 4, 128)).astype(np.float32)
-    w_idx = rng.uniform(0.1, 1.0, size=(1, 4)).astype(np.float32)
+    # w_idx holds pre-scaled iw = (x @ weights_proj^T) / sqrt(4) (signed in real NemoChonk!)
+    w_raw = rng.normal(0.0, 0.6, size=(1, 4)).astype(np.float32)
+    w_idx = (w_raw * (4.0 ** -0.5)).astype(np.float32)
     # Valid non-NaN FP8 bytes (exclude 0x7F and 0xFF)
     k_u8 = rng.integers(0, 127, size=(seq_len, 128), dtype=np.uint8)
     k_u8 |= (rng.integers(0, 2, size=(seq_len, 128), dtype=np.uint8) << 7)
     k_scale = rng.uniform(0.05, 0.25, size=(seq_len,)).astype(np.float32)
     k_f32 = lut[k_u8] * k_scale[:, None]
     dots = np.einsum("hd,sd->hs", q_idx[0], k_f32)
-    sc_ref = ((1.0 / math.sqrt(512.0)) * (w_idx[0, :, None] * np.maximum(0.0, dots)).sum(axis=0)).astype(np.float32)
+    sc_ref = ((1.0 / math.sqrt(128.0)) * (w_idx[0, :, None] * np.maximum(0.0, dots)).sum(axis=0)).astype(np.float32)
 
     (sc_got,) = run_loom(
         KERNELS_DIR / "nc16_dsa_decode.loom",

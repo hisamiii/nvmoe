@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "dsa_exact_prune.h"
 #include "nc16_format.h"
 
 struct io_uring;
@@ -41,6 +42,13 @@ struct SsdKvPagerConfig {
   // Prefix checkpoint settings (128-256 token stride)
   uint32_t checkpoint_stride_tokens = 128;
   uint64_t gdp_state_bytes = 15ULL * 1024 * 1024;  // ~15 MiB GDP state
+
+  // 0-FN Canopy DSA Lightning Indexer pruning bounds (stored per closed 64-tok page)
+  bool idx_quantize_centroid_bf16 = true;
+  bool idx_quantize_centroid_fp8 = false;
+  bool idx_use_aabb = true;
+  uint32_t idx_hot_window_tokens = 2048;
+  uint32_t idx_seed_pages = 64;
 };
 
 struct KvPageKey {
@@ -64,6 +72,11 @@ struct KvPageMeta {
   uint32_t valid_tokens = 0;         // 0..tokens_per_page
   bool dirty = false;
   bool on_ssd = false;
+  // Exact Canopy (mu_B, r_B) bounds populated whenever a 64-token page closes
+  // (or is finalized before a pruned top-k query).
+  bool has_canopy = false;
+  bool canopy_dirty = false;
+  DsaPageCanopyMeta canopy{};
 };
 
 struct PrefixCheckpointEntry {
@@ -84,6 +97,8 @@ struct SsdKvPagerStats {
   uint64_t hot_resident_bytes = 0;
   uint64_t checkpoints_saved = 0;
   uint64_t checkpoints_restored = 0;
+  uint64_t pages_canopy_closed = 0;
+  uint64_t unaligned_gather_bounces = 0;
 };
 
 // Rolling 64-bit prefix hash (splitmix64-based) for 128-256 tok checkpoints.
@@ -116,6 +131,41 @@ class SsdKvPager {
   int AppendTokenKv(uint32_t layer_id, uint32_t token_pos,
                     const uint8_t* kv_bytes);
 
+  // Append one token's FP8 KV slice AND 128-dim DSA indexer key.
+  // Automatically computes & stores exact quantized (mu_B, r_B) Canopy bounds
+  // on KvPageMeta and the per-layer DsaExactPruner whenever a 64-tok page closes.
+  int AppendTokenKvAndIdx(uint32_t layer_id, uint32_t token_pos,
+                          const uint8_t* kv_bytes, const float* ik_128);
+
+  // Read stored Canopy (mu_B, r_B) bounds for a closed/finalized page.
+  bool GetPageCanopyMeta(uint32_t layer_id, uint32_t page_index,
+                         DsaPageCanopyMeta* out_meta) const;
+
+  // Number of indexer tokens recorded for layer_id.
+  uint32_t IndexedTokens(uint32_t layer_id) const {
+    return layer_id < layer_idx_tokens_.size() ? layer_idx_tokens_[layer_id] : 0;
+  }
+
+  // Exact 0-FN Canopy top-k token selection over [0..num_tokens-1] using the
+  // per-page (mu_B, r_B) bounds stored in SsdKvPager.
+  int SelectTopKTokens(uint32_t layer_id,
+                       const float iq[kDsaIdxHeads * kDsaIdxDim],
+                       const float iw[kDsaIdxHeads],
+                       uint32_t num_tokens,
+                       uint32_t topk,
+                       DsaTopKResult* out_result);
+
+  // Deduplicated, strictly 4096B-aligned batched O_DIRECT gather of arbitrary
+  // selected token positions into out_kv_tokens[count * bytes_per_tok_per_layer].
+  // Zero -EINVAL, zero unaligned bounce copies, zero redundant page reads.
+  int GatherTopKTokens(uint32_t layer_id,
+                       const uint32_t* token_indices,
+                       uint32_t count,
+                       uint8_t* out_kv_tokens);
+
+  // Reset per-layer indexer keys and Canopy page bounds (e.g., on reset_state).
+  void ResetIndexerState();
+
   // Flush all dirty hot pages to SSD sequentially via batched O_DIRECT io_uring.
   int FlushDirtyPages();
 
@@ -145,6 +195,8 @@ class SsdKvPager {
  private:
   int AllocateHotSlot(const KvPageKey& key);
   int FlushPageToSsd(const KvPageKey& key, KvPageMeta* meta);
+  void FinalizePageCanopy(uint32_t layer_id, uint32_t page_index, uint32_t valid_tokens);
+  int EnsureGatherScratch(uint64_t required_bytes);
   int SubmitWriteBlocking(int fd, uint64_t offset, const void* buf, uint64_t len);
   int SubmitReadBatchBlocking(int fd,
                               const std::vector<std::tuple<uint64_t, void*, uint64_t>>& ops);
@@ -162,11 +214,21 @@ class SsdKvPager {
   std::vector<uint32_t> free_hot_slots_;
   std::deque<KvPageKey> hot_fifo_;  // Oldest hot pages evicted/flushed first
 
+  // Reusable 4K-aligned staging slab for batched O_DIRECT GatherTopKTokens (0 -EINVAL).
+  uint8_t* gather_scratch_ = nullptr;
+  uint64_t gather_scratch_bytes_ = 0;
+
   uint64_t next_ssd_offset_ = 0;
   uint64_t next_ckpt_offset_ = 0;
 
   std::unordered_map<KvPageKey, KvPageMeta, KvPageKeyHash> page_table_;
   std::unordered_map<uint64_t, PrefixCheckpointEntry> ckpt_index_;
+
+  // Per-layer exact DSA Lightning Indexer key buffers + Canopy pruners.
+  std::vector<std::vector<float>> layer_idx_keys_;
+  std::vector<uint32_t> layer_idx_tokens_;
+  std::vector<DsaExactPruner> layer_pruners_;
+
   SsdKvPagerStats stats_;
 };
 

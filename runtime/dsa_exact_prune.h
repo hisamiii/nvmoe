@@ -6,8 +6,11 @@
 // exact pruning certificates proved in results/npu_dsa_frontier.md:
 //
 // Exact NemoChonk-Nano-95B DSA Lightning Indexer score:
-//   I(t, s) = sum_{h=0..3} w_{t,h} * ReLU((q_{t,h}^T k_s) / sqrt(128))
-//   where w_{t,h} is SIGNED (56.45% negative on real Layer 5).
+//   I(t, s) = sum_{h=0..3} iw_{t,h} * ReLU((q_{t,h}^T k_s) / sqrt(128))
+//   where iw_{t,h} = (x_t @ weights_proj^T)[h] / sqrt(4) is SIGNED (56.45%
+//   negative on real Layer 5; total factor on raw weights_proj is 1/sqrt(512),
+//   unified with Automodel Nemotron4MultiHeadIndexer, gen_dsa_prefill.py,
+//   nc16_dsa_decode.loom, and nc16_dsa_exact_prune.loom).
 //
 // Certified Upper Bounds (all mathematically sound with IEEE-754 ULP slack):
 //   1. Signed Two-Sided Per-Head Bound:
@@ -45,9 +48,23 @@ inline constexpr double kDsaIdxScale = 0.08838834764831845;  // 1 / sqrt(128)
 inline constexpr float kDsaFp32RelSlack = 2.0e-5f;
 inline constexpr float kDsaFp32AbsSlack = 1.0e-4f;
 
-// Rounding-safe BF16 conversion helpers (round-to-nearest-even).
+// Rounding-safe BF16 / OCP FP8 E4M3FN / upward-rounded FP16 conversion helpers.
 uint16_t FloatToBf16Rne(float x);
 float Bf16ToFloat(uint16_t b);
+
+// Exact OCP FP8 E4M3FN conversion (0x7F -> +qNaN, 0xFF -> -qNaN, max +-448.0).
+uint8_t FloatToFp8E4M3Rne(float x);
+float Fp8E4M3ToFloat(uint8_t b);
+void QuantizeFp8E4M3Vec128(const float in[kDsaIdxDim],
+                           uint8_t out_fp8[kDsaIdxDim],
+                           float* out_scale,
+                           float out_dequant[kDsaIdxDim]);
+
+// IEEE-754 binary16 conversion with strict upward rounding (Guarantees
+// Fp16ToFloat(FloatToFp16RoundUp(v)) >= v for all v >= 0; kills Mutant M2).
+uint16_t FloatToFp16Rne(float x);
+uint16_t FloatToFp16RoundUp(double x);
+float Fp16ToFloat(uint16_t h);
 
 // Exact deterministic per-token DSA Lightning Indexer score:
 //   I(t, s) = sum_{h=0..3} w[h] * ReLU(float(dot_f64(q[h]/sqrt(128), k_s)))
@@ -69,38 +86,49 @@ void BruteForceDsaTopK(const float iq[kDsaIdxHeads * kDsaIdxDim],
 struct DsaPruneConfig {
   uint32_t topk = kDsaDefaultTopK;
   uint32_t page_tokens = kDsaPageTokens;
-  uint32_t hot_window_tokens = 2048;  // Recent RAM-resident tokens seeded first
-  uint32_t seed_pages = 64;           // Extra top centroid-ranked pages for tau seeding
-  bool quantize_centroid_bf16 = true; // Store rounding-safe BF16 centroid mu_B_quant
-  bool use_aabb = true;               // Optional componentwise [k_min, k_max] tightening
-  bool use_penumbra_4bit = false;     // Optional Stage-2 4-bit collapsed-head shadow scan
+  uint32_t hot_window_tokens = 2048;   // Recent RAM-resident tokens seeded first
+  uint32_t seed_pages = 64;            // Extra top centroid-ranked pages for tau seeding
+  bool quantize_centroid_bf16 = true;  // Store rounding-safe BF16 centroid mu_B_quant
+  bool quantize_centroid_fp8 = false;  // Store per-page scaled FP8 E4M3FN centroid mu_B_quant
+  bool use_aabb = true;                // Optional componentwise [k_min, k_max] tightening
+  bool use_penumbra_4bit = false;      // Optional Stage-2 4-bit collapsed-head shadow scan
+  bool quantize_penumbra_fp16 = true;  // Store FP16 lo/step and upward-rounded FP16 eps
 };
 
 // Compact per-64-token KV page metadata for Canopy pruning.
-// Stores BF16-quantized (or FP32) centroid mu_B and rounding-safe exact L2
-// radius r_B = max_{s in B} ||k_s - mu_B_quant||_2 + eps_ulp.
+// Stores quantized (FP8 E4M3FN or BF16) centroid mu_B and rounding-safe exact L2
+// radius r_B = max_{s in B} ||k_s - mu_B_quant||_2 + eps_ulp strictly against
+// the stored quantized centroid (kills Mutant M3).
 struct DsaPageCanopyMeta {
-  uint16_t mu_bf16[kDsaIdxDim];  // 256 B quantized centroid (exact if quantize_centroid_bf16)
-  float mu_f32[kDsaIdxDim];      // Decoded centroid matching mu_B_quant exactly
+  uint16_t mu_bf16[kDsaIdxDim];  // 256 B BF16 centroid
+  uint8_t mu_fp8[kDsaIdxDim];    // 128 B OCP FP8 E4M3FN centroid
+  float mu_fp8_scale = 0.0f;     // Per-page FP8 E4M3FN dequant scale
+  float mu_f32[kDsaIdxDim];      // Exact decoded stored centroid (FP8, BF16, or FP32)
   float k_min[kDsaIdxDim];       // Componentwise page minimum (for optional AABB)
   float k_max[kDsaIdxDim];       // Componentwise page maximum (for optional AABB)
   float radius = 0.0f;           // Exact upward-rounded max ||k_s - mu_B_quant||_2 + eps_ulp
+  uint16_t radius_f16 = 0;       // Upward-rounded FP16 copy of radius
   float max_knorm = 0.0f;        // Upward-rounded max ||k_s||_2 in page (for FP32 slack)
   uint32_t valid_tokens = 0;     // 1..page_tokens
 };
 
 // Optional Stage-2 per-key 4-bit Penumbra shadow key index (64 B packed codes +
-// lo, step, exact residual L2 norm eps, knorm per token).
+// 2 B FP16 lo + 2 B FP16 step + 2 B strictly upward-rounded FP16 eps = 70 B/tok).
 struct DsaPenumbra4BitIndex {
   uint32_t num_tokens = 0;
+  bool quantize_fp16 = true;
   float mu_g[kDsaIdxDim] = {};
-  std::vector<float> lo;
-  std::vector<float> step;
-  std::vector<float> eps;       // Upward-rounded ||k_s - k_hat_s||_2 + eps_ulp
-  std::vector<float> knorm;     // Upward-rounded ||k_s||_2
-  std::vector<uint8_t> packed;  // [num_tokens * (kDsaIdxDim / 2)] 4-bit packed nibbles
+  std::vector<uint16_t> lo_f16;
+  std::vector<uint16_t> step_f16;
+  std::vector<uint16_t> eps_f16;  // Upward-rounded FP16 eps >= ||k_s - k_hat_s||_2
+  std::vector<float> lo;          // Exact decoded lo matching lo_f16 when quantize_fp16
+  std::vector<float> step;        // Exact decoded step matching step_f16 when quantize_fp16
+  std::vector<float> eps;         // Exact decoded upward-rounded eps (>= exact residual norm)
+  std::vector<float> knorm;       // Upward-rounded ||k_s||_2
+  std::vector<uint8_t> packed;    // [num_tokens * (kDsaIdxDim / 2)] 4-bit packed nibbles
 
-  void Build(const float* k_all, uint32_t n_tokens, uint32_t cal_len = 2048);
+  void Build(const float* k_all, uint32_t n_tokens, uint32_t cal_len = 2048,
+             bool use_fp16_meta = true);
   bool Built() const { return num_tokens > 0 && !packed.empty(); }
 };
 
@@ -161,6 +189,12 @@ class DsaExactPruner {
   // Append a single complete or partial page (1..page_tokens keys) incrementally.
   void AppendPage(const float* k_page, uint32_t valid_tokens);
 
+  // Set or update a specific page index (used by SsdKvPager when closing/updating pages).
+  const DsaPageCanopyMeta& SetPage(uint32_t page_index, const float* k_page, uint32_t valid_tokens);
+
+  // Compute sound Canopy page metadata (with r_B strictly against quantized mu_B).
+  DsaPageCanopyMeta BuildPageMeta(const float* k_page, uint32_t valid_tokens) const;
+
   void Clear();
 
   uint32_t NumPages() const { return static_cast<uint32_t>(pages_.size()); }
@@ -183,7 +217,8 @@ class DsaExactPruner {
   DsaTopKResult QueryExactTopK(const float iq[kDsaIdxHeads * kDsaIdxDim],
                                const float iw[kDsaIdxHeads],
                                const float* k_all,
-                               uint32_t num_tokens) const;
+                               uint32_t num_tokens,
+                               uint32_t topk_override = 0) const;
 
   // Verify a pruned result against brute-force exact scoring.
   // Returns number of false negatives (must be 0) and writes max_score_diff.
@@ -196,8 +231,6 @@ class DsaExactPruner {
                                           float* out_max_score_diff);
 
  private:
-  DsaPageCanopyMeta BuildPageMeta(const float* k_page, uint32_t valid_tokens) const;
-
   DsaPruneConfig cfg_;
   uint32_t num_tokens_ = 0;
   std::vector<DsaPageCanopyMeta> pages_;
