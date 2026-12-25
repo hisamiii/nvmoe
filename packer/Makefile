@@ -4,13 +4,16 @@ LDFLAGS := -shared -lm
 
 .PHONY: all clean bench
 
-all: libtans_codec.so bench_tans
+all: libtans_codec.so libshannon_fast_codec.so bench_tans
 
 libtans_codec.so: tans_codec.c tans_codec.h nc16_format.h
 	$(CC) $(CFLAGS) tans_codec.c $(LDFLAGS) -o $@
+
+libshannon_fast_codec.so: shannon_fast_codec.c shannon_fast_codec.h
+	$(CC) $(CFLAGS) shannon_fast_codec.c $(LDFLAGS) -o $@
 
 bench_tans: bench_tans.c tans_codec.c tans_codec.h nc16_format.h
 	$(CC) $(CFLAGS) bench_tans.c tans_codec.c -lm -lpthread -o $@
 
 clean:
-	rm -f libtans_codec.so bench_tans
+	rm -f libtans_codec.so libshannon_fast_codec.so bench_tans
