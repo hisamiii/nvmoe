@@ -1651,6 +1651,12 @@ class Nc16DecodePerfStats(ctypes.Structure):
         ("verify_k_tokens_accepted", ctypes.c_uint64),
         ("verify_k_mid_truncations", ctypes.c_uint64),
         ("verify_k_gdp_rollbacks", ctypes.c_uint64),
+        ("verify_k_dsa_rollbacks", ctypes.c_uint64),
+        ("verify_k_expert_requests", ctypes.c_uint64),
+        ("verify_k_unique_experts", ctypes.c_uint64),
+        ("verify_k_unique_cold_misses", ctypes.c_uint64),
+        ("verify_k_unbatched_cold_misses", ctypes.c_uint64),
+        ("verify_k_hopt_prefetches", ctypes.c_uint64),
         ("spec_prefetch_issued", ctypes.c_uint64),
         ("spec_prefetch_hits_ready", ctypes.c_uint64),
         ("spec_prefetch_hits_inflight", ctypes.c_uint64),
@@ -1764,12 +1770,40 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int32),
     ]
     lib.nc16_decode_verify_k.restype = ctypes.c_int
+    lib.nc16_decode_verify_k_ex.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.nc16_decode_verify_k_ex.restype = ctypes.c_int
     lib.nc16_decode_verify_commit.argtypes = [
         ctypes.c_void_p,
         ctypes.c_uint32,
         ctypes.c_int32,
     ]
     lib.nc16_decode_verify_commit.restype = ctypes.c_int
+    lib.nc16_decode_attach_gdp_spec_ring.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.nc16_decode_attach_gdp_spec_ring.restype = ctypes.c_int
+    lib.nc16_decode_attach_omni_suffix.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.nc16_decode_attach_omni_suffix.restype = ctypes.c_int
+    lib.nc16_decode_enable_dflash_taps.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.nc16_decode_enable_dflash_taps.restype = ctypes.c_int
+    lib.nc16_decode_read_dflash_taps.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint32,
+    ]
+    lib.nc16_decode_read_dflash_taps.restype = ctypes.c_uint32
     lib.nc16_decode_get_perf_stats.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(Nc16DecodePerfStats),
@@ -1980,6 +2014,7 @@ class DecodeStepBridge:
         mode: int = NC16_DECODE_GREEDY_CS,
         cs_margin: float = -1e-4,
         match_len: int = 0,
+        path_probs: Optional[Sequence[float]] = None,
     ) -> Tuple[int, np.ndarray, np.ndarray, bool]:
         toks = np.ascontiguousarray(token_ids, dtype=np.int32)
         k = int(len(toks))
@@ -1987,8 +2022,13 @@ class DecodeStepBridge:
         out_ids = np.empty(k, dtype=np.int32)
         out_lgs = np.empty(k, dtype=np.float32)
         used_full = ctypes.c_int32(0)
+        pp_ptr = None
+        if path_probs is not None:
+            pp = np.ascontiguousarray(path_probs, dtype=np.float32)
+            if len(pp) >= k:
+                pp_ptr = pp.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         rc = int(
-            self._lib.nc16_decode_verify_k(
+            self._lib.nc16_decode_verify_k_ex(
                 self._handle,
                 toks.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                 k,
@@ -1997,6 +2037,7 @@ class DecodeStepBridge:
                 int(mode),
                 ctypes.c_float(cs_margin),
                 int(match_len),
+                pp_ptr,
                 ctypes.byref(out_k),
                 out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                 out_lgs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
@@ -2004,9 +2045,43 @@ class DecodeStepBridge:
             )
         )
         if rc != 0:
-            raise RuntimeError(f"nc16_decode_verify_k failed: {self.last_error()}")
+            raise RuntimeError(f"nc16_decode_verify_k_ex failed: {self.last_error()}")
         ke = int(out_k.value)
         return ke, out_ids[:ke], out_lgs[:ke], bool(used_full.value)
+
+    def attach_gdp_spec_ring(self, gdp_spec_ring_handle: int) -> None:
+        rc = int(
+            self._lib.nc16_decode_attach_gdp_spec_ring(
+                self._handle, ctypes.c_void_p(gdp_spec_ring_handle)
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_attach_gdp_spec_ring failed: {self.last_error()}")
+
+    def attach_omni_suffix(self, omni_suffix_handle: int) -> None:
+        rc = int(
+            self._lib.nc16_decode_attach_omni_suffix(
+                self._handle, ctypes.c_void_p(omni_suffix_handle)
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_attach_omni_suffix failed: {self.last_error()}")
+
+    def enable_dflash_taps(self, enabled: bool) -> None:
+        rc = int(self._lib.nc16_decode_enable_dflash_taps(self._handle, 1 if enabled else 0))
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_enable_dflash_taps failed: {self.last_error()}")
+
+    def read_dflash_taps(self, max_tokens: int = 16, dim: int = 3072) -> np.ndarray:
+        buf = np.empty((int(max_tokens), 5, int(dim)), dtype=np.float32)
+        n = int(
+            self._lib.nc16_decode_read_dflash_taps(
+                self._handle,
+                buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                int(max_tokens),
+            )
+        )
+        return buf[:n]
 
     def verify_commit(self, n_accepted_inputs: int, token_pos_start: int) -> None:
         rc = int(
@@ -2045,6 +2120,15 @@ class DecodeStepBridge:
             "verify_k_tokens_accepted": int(st.verify_k_tokens_accepted),
             "verify_k_mid_truncations": int(st.verify_k_mid_truncations),
             "verify_k_gdp_rollbacks": int(st.verify_k_gdp_rollbacks),
+            "verify_k_dsa_rollbacks": int(st.verify_k_dsa_rollbacks),
+            "verify_k_expert_requests": int(st.verify_k_expert_requests),
+            "verify_k_unique_experts": int(st.verify_k_unique_experts),
+            "verify_k_unique_cold_misses": int(st.verify_k_unique_cold_misses),
+            "verify_k_unbatched_cold_misses": int(st.verify_k_unbatched_cold_misses),
+            "verify_k_cold_amortization": round(
+                st.verify_k_unbatched_cold_misses / max(1, int(st.verify_k_unique_cold_misses)), 4
+            ),
+            "verify_k_hopt_prefetches": int(st.verify_k_hopt_prefetches),
             "spec_prefetch_issued": int(st.spec_prefetch_issued),
             "spec_prefetch_hits_ready": int(st.spec_prefetch_hits_ready),
             "spec_prefetch_hits_inflight": int(st.spec_prefetch_hits_inflight),

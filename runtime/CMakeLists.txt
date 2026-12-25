@@ -91,6 +91,48 @@ target_include_directories(nc16_suffix_radix PUBLIC
 target_compile_options(nc16_suffix_radix PRIVATE -O3 -march=native -Wall -Wextra -Wpedantic)
 target_link_libraries(nc16_suffix_radix PUBLIC PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
 
+# OmniSuffix-2026 zero-weight successor to SuffixDecoding
+add_library(nc16_omni_suffix SHARED
+  omni_suffix.cc
+  suffix_trie.cc
+)
+target_include_directories(nc16_omni_suffix PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+)
+target_compile_options(nc16_omni_suffix PRIVATE -O3 -march=native -Wall -Wextra -Wpedantic)
+target_link_libraries(nc16_omni_suffix PUBLIC Threads::Threads m)
+
+# PEARL async NPU-draft / GPU-verify orchestrator
+add_library(nc16_pearl_dflash SHARED
+  pearl_dflash.cc
+  suffix_trie.cc
+)
+target_include_directories(nc16_pearl_dflash PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+)
+target_compile_options(nc16_pearl_dflash PRIVATE -O3 -march=native -Wall -Wextra -Wpedantic)
+target_link_libraries(nc16_pearl_dflash PUBLIC Threads::Threads m)
+
+# Unified Minmaxed Speculative Drafting Engine (OmniSuffix-2026 + 232 MiB DFlash2 +
+# PEARL async + NVMe-Sequoia micro-tree + SpecFit + GdpSpecRing + DsaKvRollback)
+add_library(nc16_draft_minmax SHARED
+  draft_minmax.cc
+  omni_suffix.cc
+  pearl_dflash.cc
+  suffix_trie.cc
+  radix_prefix.cc
+  gdp_ring.cc
+)
+set_source_files_properties(gdp_ring.cc draft_minmax.cc PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+target_include_directories(nc16_draft_minmax PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+)
+target_compile_options(nc16_draft_minmax PRIVATE -O3 -march=native -Wall -Wextra -Wpedantic)
+target_link_libraries(nc16_draft_minmax PUBLIC PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
+
 # Bit-exact WarmPrefillEngine (FP32 RadixPrefix + DSA KV + Dual-EMA pinner + zero-bubble io_uring, #886)
 add_library(nc16_warm_prefill SHARED
   warm_prefill_engine.cc
@@ -191,7 +233,7 @@ if(NC16_BUILD_LOOM_HAL AND EXISTS "${LOOM_BUILD_DIR}/libamdf/libamdf_static.a")
     nc16_runtime_c
     nc16_loom_hal
     nc16_penumbra_lmhead
-    nc16_suffix_radix
+    nc16_draft_minmax
     Threads::Threads
     m
   )
@@ -318,4 +360,40 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_gdp_ring.cc")
   )
   target_compile_options(test_gdp_ring PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra -Wpedantic)
   target_link_libraries(test_gdp_ring PRIVATE nc16_suffix_radix PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_omni_suffix.cc")
+  add_executable(test_omni_suffix
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_omni_suffix.cc
+  )
+  target_include_directories(test_omni_suffix PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(test_omni_suffix PRIVATE -O3 -march=native -Wall -Wextra -Wpedantic)
+  target_link_libraries(test_omni_suffix PRIVATE nc16_omni_suffix Threads::Threads m)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_pearl_dflash.cc")
+  add_executable(test_pearl_dflash
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_pearl_dflash.cc
+  )
+  target_include_directories(test_pearl_dflash PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(test_pearl_dflash PRIVATE -O3 -march=native -Wall -Wextra -Wpedantic)
+  target_link_libraries(test_pearl_dflash PRIVATE nc16_pearl_dflash Threads::Threads m)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_draft_minmax.cc")
+  add_executable(test_draft_minmax
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_draft_minmax.cc
+  )
+  target_include_directories(test_draft_minmax PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(test_draft_minmax PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra -Wpedantic)
+  target_link_libraries(test_draft_minmax PRIVATE nc16_draft_minmax PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
 endif()

@@ -24,10 +24,12 @@
 #include <utility>
 #include <vector>
 
+#include "draft_minmax.h"
 #include "gdp_ring.h"
 #include "k1_repack.h"
 #include "loom_gpu_hal.h"
 #include "nc16_format.h"
+#include "omni_suffix.h"
 #include "penumbra_lmhead.h"
 #include "rls_cache.h"
 #include "ssd_kv_pager.h"
@@ -456,6 +458,7 @@ struct DecodeContext {
   nc16::OnlineGeometricRls* rls = nullptr;
   nc16::SsdKvPager* kv_pager = nullptr;
   nc16::SuffixTrie* suffix_trie = nullptr;
+  nc16::OmniSuffixEngine* omni_suffix = nullptr;
 
   // Buffers & host pointers
   void* dense_buf = nullptr;
@@ -647,9 +650,17 @@ struct DecodeContext {
   // Verify-K rollback & RLS commit scratch (allocated only when vk_max_k > 0)
   std::vector<uint8_t> gdp_state_backup;
   nc16::GdpSpecRing* gdp_spec_ring = nullptr;  // Optional Level-1 GDP spec ring hook
+  nc16::DsaKvRollbackRing dsa_kv_rollback;     // 8-layer exact DSA hot-KV rollback (256 KiB)
   uint32_t vk_last_k_init = 0;
   uint32_t vk_last_k_executed = 0;
+  int32_t vk_input_tokens[NC16_VERIFY_MAX_K] = {};
   uint32_t vk_cum_cold[NC16_VERIFY_MAX_K] = {};
+  double vk_cum_cold_f64[NC16_VERIFY_MAX_K] = {};
+  float vk_path_probs[NC16_VERIFY_MAX_K] = {};
+  bool vk_has_path_probs = false;
+  bool dflash_taps_enabled = false;
+  uint32_t dflash_taps_count = 0;
+  std::vector<float> dflash_tap_buf;  // [vk_max_k * 5 * dim] when enabled (<= 960 KiB)
   std::vector<PendingDsaKv> vk_pending_dsa_kv;
   std::vector<float> vk_rls_h_lat_cache;     // [n_moe_layers * vk_max_k * expert_latent_dim]
   std::vector<int32_t> vk_rls_top10_cache;   // [n_moe_layers * vk_max_k * topk]
@@ -5083,6 +5094,24 @@ struct DecodeContext {
 
     if (n_total_end <= dsa_topk && n_total_end <= max_hot_kv_tokens &&
         kernels.dsa_kv_append_bf16 != nullptr) {
+      // Snapshot pre-write hot KV slots for 0-ULP 8-layer DSA rollback!
+      if (dsa_hot_kv_host) {
+        const uint64_t layer_floats =
+            static_cast<uint64_t>(max_hot_kv_tokens) * 256ULL;
+        const float* hot_k_l =
+            dsa_hot_kv_host +
+            (static_cast<uint64_t>(dsa_idx) * 2ULL) * layer_floats;
+        const float* hot_v_l =
+            dsa_hot_kv_host +
+            (static_cast<uint64_t>(dsa_idx) * 2ULL + 1ULL) * layer_floats;
+        for (uint32_t t = 0; t < k_cur; ++t) {
+          const uint32_t tp_u = static_cast<uint32_t>(token_pos_start) + t;
+          dsa_kv_rollback.SaveBeforeWrite(
+              static_cast<uint32_t>(dsa_idx), t, tp_u,
+              hot_k_l + static_cast<uint64_t>(tp_u) * 256ULL,
+              hot_v_l + static_cast<uint64_t>(tp_u) * 256ULL);
+        }
+      }
       // Strictly causal GPU append + decode for t = 0..k_cur-1 (0 waits!)
       for (uint32_t t = 0; t < k_cur; ++t) {
         const int32_t tp = token_pos_start + static_cast<int32_t>(t);
@@ -5142,6 +5171,8 @@ struct DecodeContext {
       const uint32_t sp = static_cast<uint32_t>(tp) % max_hot_kv_tokens;
       float* k_dst = hot_k_layer + static_cast<uint64_t>(sp) * 256ULL;
       float* v_dst = hot_v_layer + static_cast<uint64_t>(sp) * 256ULL;
+      dsa_kv_rollback.SaveBeforeWrite(static_cast<uint32_t>(dsa_idx), t, sp,
+                                      k_dst, v_dst);
       for (int i = 0; i < 256; ++i) {
         k_dst[i] = Bf16RoundF32(k_all[t * 256u + i]);
         v_dst[i] = Bf16RoundF32(v_all[t * 256u + i]);
@@ -6447,10 +6478,36 @@ struct DecodeContext {
     std::memcpy(h_lat_all, h_lat_loc,
                 static_cast<size_t>(k_cur) * expert_latent_dim * sizeof(float));
 
-    // 2. Stage-2 Mid-Layer Exact Causal Prefix Truncation (#878) BEFORE cache/io_uring!
-    // Use running per-layer mean across MoE layers (after 4-layer warmup) so normal
-    // single-layer variance across 28 MoE layers does not false-truncate warm drafts.
-    if (suffix_trie != nullptr && k_cur > 1u && match_len > 0u) {
+    // 2. Stage-2 Mid-Layer Exact Causal Prefix Truncation BEFORE cache/io_uring!
+    // Prefer OmniSuffix-2026 Cumulative SpecFit + HybridSpec gate (+40.7% over
+    // #878 blind cap!); fall back to legacy SuffixTrie if only suffix_trie is set.
+    if (omni_suffix != nullptr && vk_has_path_probs && k_cur > 1u) {
+      uint32_t marginal_cold[NC16_VERIFY_MAX_K] = {};
+      uint8_t seen_exp[512] = {};
+      for (uint32_t t = 0; t < k_cur; ++t) {
+        uint32_t dm = 0;
+        for (uint32_t sk = 0; sk < topk; ++sk) {
+          const int32_t eid = top10_k[t][sk];
+          if (seen_exp[eid]) continue;
+          seen_exp[eid] = 1;
+          const int32_t iid =
+              expert_map[static_cast<size_t>(moe_idx) * n_experts +
+                         static_cast<size_t>(eid)];
+          if (!cache->IsResident(iid) || item_to_slot[iid] < 0) {
+            dm++;
+          }
+        }
+        marginal_cold[t] = dm;
+      }
+      const uint32_t k_new = omni_suffix->MidLayerTruncateSpecFit(
+          moe_idx, n_moe_layers, k_cur, vk_path_probs + 1, marginal_cold,
+          vk_cum_cold_f64);
+      if (k_new >= 1u && k_new < k_cur) {
+        k_cur = k_new;
+        *io_k_cur = k_cur;
+        perf.verify_k_mid_truncations++;
+      }
+    } else if (suffix_trie != nullptr && k_cur > 1u && match_len > 0u) {
       uint32_t avg_cold[NC16_VERIFY_MAX_K] = {};
       uint8_t seen_exp[512] = {};
       for (uint32_t t = 0; t < k_cur; ++t) {
@@ -6580,6 +6637,13 @@ struct DecodeContext {
         pinned_slots[n_pinned++] = ss;
         miss_exps[n_miss++] = ue;
       }
+    }
+    // Track exact MoE SSD expert-union amortization (unique vs unbatched misses).
+    perf.verify_k_expert_requests += static_cast<uint64_t>(k_cur) * topk;
+    perf.verify_k_unique_experts += n_unique;
+    perf.verify_k_unique_cold_misses += n_miss;
+    for (uint32_t i = 0; i < n_miss; ++i) {
+      perf.verify_k_unbatched_cold_misses += miss_exps[i].m_cnt;
     }
     perf.cpu_route_us += (NowUs() - t_route0);
 
@@ -8977,6 +9041,19 @@ int nc16_decode_verify_k(void* ctx, const int32_t* token_ids, uint32_t k_tokens,
                          uint32_t* out_k_executed, int32_t* out_argmax_ids,
                          float* out_argmax_logits,
                          int32_t* out_used_full_logits) {
+  return nc16_decode_verify_k_ex(ctx, token_ids, k_tokens, token_pos_start,
+                                 abliterate, mode, cs_margin, match_len,
+                                 nullptr, out_k_executed, out_argmax_ids,
+                                 out_argmax_logits, out_used_full_logits);
+}
+
+int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
+                            uint32_t k_tokens, int32_t token_pos_start,
+                            int32_t abliterate, int32_t mode, float cs_margin,
+                            uint32_t match_len, const float* path_probs,
+                            uint32_t* out_k_executed, int32_t* out_argmax_ids,
+                            float* out_argmax_logits,
+                            int32_t* out_used_full_logits) {
   if (!ctx || !token_ids || k_tokens == 0) {
     SetDecodeError("nc16_decode_verify_k: invalid args");
     return -1;
@@ -8991,8 +9068,18 @@ int nc16_decode_verify_k(void* ctx, const int32_t* token_ids, uint32_t k_tokens,
   c->DrainAllPrefetches();
   c->global_cache_tok++;
   c->vk_pending_dsa_kv.clear();
+  c->dsa_kv_rollback.BeginStep();
   std::memset(c->vk_cum_cold, 0, sizeof(c->vk_cum_cold));
+  std::memset(c->vk_cum_cold_f64, 0, sizeof(c->vk_cum_cold_f64));
   std::fill(c->vk_rls_layer_valid.begin(), c->vk_rls_layer_valid.end(), 0u);
+  for (uint32_t t = 0; t < k_init; ++t) c->vk_input_tokens[t] = token_ids[t];
+  if (path_probs != nullptr) {
+    c->vk_has_path_probs = true;
+    for (uint32_t t = 0; t < k_init; ++t) c->vk_path_probs[t] = path_probs[t];
+  } else {
+    c->vk_has_path_probs = false;
+  }
+  c->dflash_taps_count = 0;
   if (out_used_full_logits) *out_used_full_logits = 0;
 
   // 0. Snapshot FP32 GDP state (30.19 MiB -> 0.15 ms) for exact 0.0-ULP rollback!
@@ -9092,6 +9179,22 @@ int nc16_decode_verify_k(void* ctx, const int32_t* token_ids, uint32_t k_tokens,
   c->vk_last_k_executed = k_cur;
   if (out_k_executed) *out_k_executed = k_cur;
 
+  // Capture final readout tap (target_layer_id = 39) if DFlash2 taps enabled!
+  if (c->dflash_taps_enabled &&
+      c->dflash_tap_buf.size() >=
+          static_cast<size_t>(k_cur) * nc16::kDraftMinmaxDFlashTaps * c->dim) {
+    const float* final_xn = c->VkF32(c->vk.x_norm);
+    for (uint32_t t = 0; t < k_cur; ++t) {
+      std::memcpy(
+          c->dflash_tap_buf.data() +
+              (static_cast<size_t>(t) * nc16::kDraftMinmaxDFlashTaps + 4u) *
+                  c->dim,
+          final_xn + static_cast<size_t>(t) * c->dim,
+          static_cast<size_t>(c->dim) * sizeof(float));
+    }
+    c->dflash_taps_count = k_cur;
+  }
+
   if (mode != NC16_DECODE_NO_LOGITS) {
     if (used_pen) {
       const int32_t* oids = c->VkI32(c->vk.lmh_out_id);
@@ -9181,6 +9284,16 @@ int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
   }
   c->vk_pending_dsa_kv.clear();
 
+  // 1b. Exact 0.0-ULP 8-layer DSA hot-KV rollback (restores rejected ring slots
+  //     in reverse write order so circular wrap-around never corrupts hot KV!).
+  if (c->dsa_hot_kv_host && c->dsa_kv_rollback.SavedCount() > 0) {
+    const uint32_t restored = c->dsa_kv_rollback.CommitOrRollback(
+        n_accepted_inputs, c->dsa_hot_kv_host, c->max_hot_kv_tokens);
+    if (restored > 0) {
+      c->perf.verify_k_dsa_rollbacks++;
+    }
+  }
+
   // 2. Exact 0.0-ULP GDP state rollback (0.0 ms NO-OP when all k_init accepted
   //    with zero mid-layer truncation!). Must compare against vk_last_k_init
   //    because early GDP layers (blocks 0..4) ran at k_init before any
@@ -9215,6 +9328,11 @@ int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
           c->vk_rls_top10_cache.data() +
           (static_cast<size_t>(m) * c->vk_max_k + t) * c->topk;
       c->rls->ObserveLayer(m, hl, t10, c->topk);
+      // Feed live H-OPT M00..M05 routing prior strictly for accepted tokens!
+      if (c->omni_suffix && m < nc16::kHoptPrefetchLayers) {
+        c->omni_suffix->ObserveLayerRouting(c->vk_input_tokens[t], m, t10,
+                                            c->topk);
+      }
     }
     c->rls->EndToken();
   }
@@ -9231,6 +9349,43 @@ int nc16_decode_attach_gdp_spec_ring(void* ctx, void* gdp_spec_ring) {
   static_cast<DecodeContext*>(ctx)->gdp_spec_ring =
       static_cast<nc16::GdpSpecRing*>(gdp_spec_ring);
   return 0;
+}
+
+int nc16_decode_attach_omni_suffix(void* ctx, void* omni_suffix) {
+  if (!ctx) return -1;
+  static_cast<DecodeContext*>(ctx)->omni_suffix =
+      static_cast<nc16::OmniSuffixEngine*>(omni_suffix);
+  return 0;
+}
+
+int nc16_decode_enable_dflash_taps(void* ctx, int enable) {
+  if (!ctx) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  c->dflash_taps_enabled = (enable != 0);
+  c->dflash_taps_count = 0;
+  if (c->dflash_taps_enabled) {
+    const uint32_t cap_k = std::max<uint32_t>(1u, c->vk_max_k);
+    c->dflash_tap_buf.assign(
+        static_cast<size_t>(cap_k) * nc16::kDraftMinmaxDFlashTaps * c->dim,
+        0.0f);
+  } else {
+    c->dflash_tap_buf.clear();
+    c->dflash_tap_buf.shrink_to_fit();
+  }
+  return 0;
+}
+
+uint32_t nc16_decode_read_dflash_taps(void* ctx, float* out_taps,
+                                      uint32_t max_tokens) {
+  if (!ctx || !out_taps || max_tokens == 0) return 0;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  if (!c->dflash_taps_enabled || c->dflash_taps_count == 0) return 0;
+  const uint32_t n = std::min<uint32_t>(c->dflash_taps_count, max_tokens);
+  std::memcpy(
+      out_taps, c->dflash_tap_buf.data(),
+      static_cast<size_t>(n) * nc16::kDraftMinmaxDFlashTaps * c->dim *
+          sizeof(float));
+  return n;
 }
 
 void nc16_decode_get_perf_stats(void* ctx,
