@@ -36,8 +36,11 @@ extern "C" {
 #define NC16_VERSION       3U
 #define NC16_VERSION_V4    4U
 #define NC16_VERSION_V5    5U
+#define NC16_VERSION_V6    6U
 #define NC16_PAGE_ALIGN    4096U
 #define NC16_STREAM_ALIGN  64U
+#define NC16_V6_W2_CHUNK_ALIGN  (512U * 1024U)  /* 512 KiB NVMe-aligned w2 column chunks */
+#define NC16_V6_W1_SPLIT_ALIGN  4096U           /* 4 KiB split w1 extent alignment */
 
 #define NC16_TABLE_LOG     10U
 #define NC16_TABLE_SIZE    (1U << NC16_TABLE_LOG) /* 1024 entries */
@@ -106,7 +109,78 @@ enum nc16_codec {
     NC16_CODEC_BF16_W2_ZSKIP = 2, /* v2/v3: K-major 2-way wave64 zskip BF16: col_off + stream + sm_i32 */
     NC16_CODEC_BF16_TANS_V4  = 3, /* v4: escape-sym table_log=10 + length-sorted wave64: (meta2+grp_base) + stream + sorted sm */
     NC16_CODEC_BF16_SHIFT_K2 = 4, /* v5: neuron-axis shift + joint (delta_e,m6,m5) wave64: (meta2+grp_base+shift) + stream + coalesced 6b sm6 */
+    NC16_CODEC_BF16_SHK2_4W  = 5, /* v6: BF16-SHK2-4W 4-way pipelined tANS11 + precomputed-mask 8 KiB LUT + sm6 (5.1499 GiB dense) */
+    NC16_CODEC_MXFP4_HUF_PAIR_W1   = 6, /* v6: routed MXFP4 w1 paired-magnitude canonical Huffman (zero init state) */
+    NC16_CODEC_MXFP4_HUF_PAIR_W2Z  = 7, /* v6: routed MXFP4 w2 column-contiguous zskip HUF-PAIR (dead ReLU^2 col skip) */
+    NC16_CODEC_MXFP4_HUF_PAIR_W2RM = 8, /* v6: routed MXFP4 w2 row-major ksplit HUF-PAIR (u32-coalesced) */
+    NC16_CODEC_PENUMBRA_LMHEAD     = 9, /* v6: Penumbra progressive bitplane lm_head (Q4 screen + exact BF16 residual) */
 };
+
+/* NC16-v6 slab flags (extend NC16_SLAB_FLAG_* u16 space via v6_ext_flags in desc) */
+#define NC16_SLAB_FLAG_V6_HUF_PAIR_W1   0x0001U  /* w1 payload is HUF_PAIR wave64 u16 stream */
+#define NC16_SLAB_FLAG_V6_HUF_PAIR_W2Z  0x0002U  /* w2 payload is HUF_PAIR column-zskip u16 stream */
+#define NC16_SLAB_FLAG_V6_HUF_PAIR_W2RM 0x0004U  /* w2 payload is HUF_PAIR row-major ksplit u16 stream */
+#define NC16_SLAB_FLAG_V6_SPLIT_W1W2    0x0008U  /* w1 and w2 in separate 4 KiB-aligned extents */
+#define NC16_SLAB_FLAG_V6_W2_CHUNKED    0x0010U  /* w2 stream split into 512 KiB column chunks */
+#define NC16_SLAB_FLAG_V6_SCALES_RAW    0x0020U  /* E8M0 scales stored raw (not entropy-coded) */
+
+/* NC16-v6 global header flags (hdr.flags upper bits) */
+#define NC16_HDR_FLAG_V6_PENUMBRA_INTEGRATED 0x00010000U /* lm_head Penumbra section inside .nc16 */
+#define NC16_HDR_FLAG_V6_ORDER_TABLE         0x00020000U /* CoAct/Zipf expert ordering table present */
+#define NC16_HDR_FLAG_V6_CRC32C              0x00040000U /* header/payload CRC is CRC32C (Castagnoli) */
+#define NC16_HDR_FLAG_V6_SPLIT_W1W2          0x00080000U /* all expert slabs use split w1/w2 extents */
+#define NC16_HDR_FLAG_V6_W2_CHUNKED          0x00100000U /* all expert slabs use 512 KiB w2 column chunks */
+
+/* NC16-v6 table codec tags (nc16_v6_table_hdr.codec) */
+#define NC16_V6_TBL_CODEC_SHK2     1U  /* BF16-SHK2-4W: 4352 B meta + 8192 B u32 LUT */
+#define NC16_V6_TBL_CODEC_HUF_PAIR 2U  /* MXFP4-HUF-PAIR: 384 B meta + 4096 B u16 LUT */
+
+#define NC16_V6_TABLE_MAGIC 0x3656434EU /* "NCV6" */
+
+/* V6 codec table record header (32 B), followed by meta[meta_bytes] + lut[lut_bytes].
+ * SHK2:     meta = freq[64]u16 + cum[64]u16 + sym_slots[2048]u16 = 4352 B, lut = 2048 u32 = 8192 B
+ * HUF_PAIR: meta = len[2][64]u8 + code_rev[2][64]u16 = 384 B,          lut = 2048 u16 = 4096 B */
+typedef struct nc16_v6_table_hdr {
+    uint32_t magic;        /* NC16_V6_TABLE_MAGIC */
+    uint16_t codec;        /* NC16_V6_TBL_CODEC_* */
+    uint16_t table_id;     /* index referenced by tensor_desc.table_id / slab hdr */
+    uint32_t meta_bytes;   /* codec-specific encoder metadata byte size */
+    uint32_t lut_bytes;    /* decode LUT byte size (8192 SHK2 / 4096 HUF_PAIR) */
+    uint32_t crc32c;       /* CRC32C (Castagnoli) of meta||lut */
+    uint32_t reserved[3];  /* pad to 32 B */
+} nc16_v6_table_hdr_t;
+
+/* V6 extension block carved from global header pad (offset 304, 256 B reserved).
+ * Enabled when hdr.version == NC16_VERSION_V6. */
+typedef struct nc16_v6_extension {
+    uint64_t penumbra_offset;     /* integrated Penumbra lm_head section (0 if sidecar) */
+    uint64_t penumbra_bytes;
+    uint64_t order_table_offset;  /* CoAct/Zipf physical expert ordering table */
+    uint64_t order_table_bytes;
+    uint32_t order_table_count;   /* number of u16 expert-order entries */
+    uint32_t v6_flags;            /* NC16_HDR_FLAG_V6_* mirror */
+    uint32_t w2_chunk_bytes;      /* 512 KiB default column-chunk size */
+    uint32_t w1_split_align;      /* 4096 default split w1 extent alignment */
+    uint32_t header_crc32c;       /* CRC32C of 4096 B header (this field zeroed) */
+    uint32_t reserved_v6[51];     /* pad to 256 B total */
+} nc16_v6_extension_t;
+
+/* V6 per-expert split-extent descriptor (stored in expert TOC reserved[] when
+ * NC16_SLAB_FLAG_V6_SPLIT_W1W2 is set). Allows GPU decode to fetch the w1
+ * extent alone (4 KiB-aligned) and NPU prefill to fetch individual 512 KiB
+ * w2 column chunks while skipping dead ReLU^2 columns bit-exactly. */
+typedef struct nc16_v6_expert_extents {
+    uint64_t w1_extent_off;    /* absolute file offset of 4 KiB-aligned w1 extent */
+    uint32_t w1_extent_bytes;  /* padded byte size of w1 extent */
+    uint32_t w1_payload_bytes; /* exact w1 payload bytes before tail pad */
+    uint64_t w2_extent_off;    /* absolute file offset of 4 KiB-aligned w2 extent */
+    uint32_t w2_extent_bytes;  /* padded byte size of w2 extent */
+    uint32_t w2_payload_bytes; /* exact w2 payload bytes before tail pad */
+    uint32_t w2_chunk_count;   /* number of 512 KiB column chunks in w2 extent */
+    uint32_t w2_chunk_bytes;   /* byte size of each w2 column chunk (512 KiB) */
+    uint32_t crc32c_w1;        /* CRC32C of w1 payload */
+    uint32_t crc32c_w2;        /* CRC32C of w2 payload */
+} nc16_v6_expert_extents_t;
 
 /* NC16-v5 BF16 Shift+K2 tensor_desc.flags bits */
 #define NC16_BFK2_SHIFT_MASK  3U  /* bits [1:0]: shift axis */
@@ -319,11 +393,17 @@ static_assert(sizeof(nc16_global_header_t) == 4096, "nc16_global_header_t must b
 static_assert(sizeof(nc16_expert_desc_t) == 64, "nc16_expert_desc_t must be 64 B");
 static_assert(sizeof(nc16_expert_slab_hdr_t) == 640, "nc16_expert_slab_hdr_t must be 640 B");
 static_assert(sizeof(nc16_tensor_desc_t) == 128, "nc16_tensor_desc_t must be 128 B");
+static_assert(sizeof(nc16_v6_table_hdr_t) == 32, "nc16_v6_table_hdr_t must be 32 B");
+static_assert(sizeof(nc16_v6_extension_t) == 256, "nc16_v6_extension_t must be 256 B");
+static_assert(sizeof(nc16_v6_expert_extents_t) == 48, "nc16_v6_expert_extents_t must be 48 B");
 #else
 _Static_assert(sizeof(nc16_global_header_t) == 4096, "nc16_global_header_t must be 4096 B");
 _Static_assert(sizeof(nc16_expert_desc_t) == 64, "nc16_expert_desc_t must be 64 B");
 _Static_assert(sizeof(nc16_expert_slab_hdr_t) == 640, "nc16_expert_slab_hdr_t must be 640 B");
 _Static_assert(sizeof(nc16_tensor_desc_t) == 128, "nc16_tensor_desc_t must be 128 B");
+_Static_assert(sizeof(nc16_v6_table_hdr_t) == 32, "nc16_v6_table_hdr_t must be 32 B");
+_Static_assert(sizeof(nc16_v6_extension_t) == 256, "nc16_v6_extension_t must be 256 B");
+_Static_assert(sizeof(nc16_v6_expert_extents_t) == 48, "nc16_v6_expert_extents_t must be 48 B");
 #endif
 
 static inline uint64_t nc16_align_up(uint64_t x, uint64_t align) {
@@ -334,6 +414,19 @@ static inline uint64_t nc16_tensor_stream2_off(const nc16_tensor_desc_t *td) {
     return nc16_align_up((uint64_t)td->stream1_off + (uint64_t)td->stream1_bytes,
                          NC16_STREAM_ALIGN);
 }
+
+/* V6 extension lives at byte offset 304 inside the 4096 B global header pad.
+ * Valid when hdr->version == NC16_VERSION_V6. */
+#define NC16_V6_EXT_OFFSET 304U
+static inline const nc16_v6_extension_t *nc16_v6_ext(const nc16_global_header_t *hdr) {
+    return (const nc16_v6_extension_t *)((const uint8_t *)hdr + NC16_V6_EXT_OFFSET);
+}
+static inline nc16_v6_extension_t *nc16_v6_ext_mut(nc16_global_header_t *hdr) {
+    return (nc16_v6_extension_t *)((uint8_t *)hdr + NC16_V6_EXT_OFFSET);
+}
+
+/* CRC32C (Castagnoli, poly 0x1EDC6F41, reflected 0x82F63B78) — v6 integrity. */
+uint32_t nc16_crc32c(const void *data, size_t len, uint32_t seed);
 
 #ifdef __cplusplus
 } /* extern "C" */
@@ -353,6 +446,9 @@ using Nc16TansTableHeader = nc16_tans_table_hdr_t;
 using Nc16ExpertDescriptor = nc16_expert_desc_t;
 using Nc16ExpertSlabHeader = nc16_expert_slab_hdr_t;
 using Nc16TensorDescriptor = nc16_tensor_desc_t;
+using Nc16V6TableHeader = nc16_v6_table_hdr_t;
+using Nc16V6Extension = nc16_v6_extension_t;
+using Nc16V6ExpertExtents = nc16_v6_expert_extents_t;
 #endif
 
 #endif /* NC16_FORMAT_H */

@@ -26,6 +26,9 @@ extern "C" {
 #define SFC_SHIFT_ROW   1
 #define SFC_SHIFT_COL   2
 
+/* CRC32C (Castagnoli) for v6 wire integrity — declared in include/nc16_format.h too */
+uint32_t nc16_crc32c(const void *data, size_t len, uint32_t seed);
+
 /* ---- Common frequency normalization (exact KL-minimizing) ---- */
 int sfc_norm_freq_kl(const uint64_t *counts, uint32_t alpha, uint32_t L,
                      uint32_t min_freq, uint16_t *norm_out);

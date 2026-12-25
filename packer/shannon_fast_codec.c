@@ -5,6 +5,34 @@
 #include <string.h>
 
 /* ==========================================================================
+ * CRC32C (Castagnoli, reflected poly 0x82F63B78) — v6 wire integrity
+ * ========================================================================== */
+
+static uint32_t g_crc32c_tab[256];
+static int g_crc32c_init = 0;
+
+static void init_crc32c_tab(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int j = 0; j < 8; j++) {
+            c = (c & 1U) ? (0x82F63B78U ^ (c >> 1)) : (c >> 1);
+        }
+        g_crc32c_tab[i] = c;
+    }
+    g_crc32c_init = 1;
+}
+
+uint32_t nc16_crc32c(const void *data, size_t len, uint32_t seed) {
+    if (!g_crc32c_init) init_crc32c_tab();
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t c = ~seed;
+    for (size_t i = 0; i < len; i++) {
+        c = g_crc32c_tab[(c ^ p[i]) & 0xFFU] ^ (c >> 8);
+    }
+    return ~c;
+}
+
+/* ==========================================================================
  * Internal helpers: 16-bit renorm rANS primitives, bit writers, wave64 packer
  * ========================================================================== */
 

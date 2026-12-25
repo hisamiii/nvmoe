@@ -1,0 +1,109 @@
+/* C++ test binary for NC16 v6 loader: parse + validate a .nc16 v6 file. */
+
+#include <cstdio>
+#include <cstring>
+#include "runtime/nc16_v6_loader.h"
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <file.nc16>\n", argv[0]);
+        return 2;
+    }
+
+    nc16::Nc16V6Loader loader;
+    int rc = loader.open(argv[1]);
+    if (rc != 0) {
+        fprintf(stderr, "open failed: rc=%d\n", rc);
+        return 1;
+    }
+
+    const Nc16GlobalHeader& hdr = loader.header();
+    const Nc16V6Extension& ext = loader.v6_ext();
+
+    printf("version=%u flags=%#010x tables=%u dense=%u experts=%u\n",
+           hdr.version, hdr.flags, hdr.tans_tables_count,
+           hdr.dense_toc_count, hdr.expert_toc_count);
+    printf("file_bytes=%llu dense_data=%llu expert_data=%llu\n",
+           (unsigned long long)hdr.total_file_bytes,
+           (unsigned long long)hdr.dense_data_bytes,
+           (unsigned long long)hdr.expert_data_bytes);
+    printf("v6_ext: w2_chunk=%u w1_align=%u order_count=%u hdr_crc32c=%#010x\n",
+           ext.w2_chunk_bytes, ext.w1_split_align, ext.order_table_count,
+           ext.header_crc32c);
+
+    /* verify header CRC32C */
+    if (!loader.verify_header_crc32c()) {
+        fprintf(stderr, "header CRC32C mismatch!\n");
+        return 1;
+    }
+    printf("header_crc32c: OK\n");
+
+    /* validate all section offsets are 4 KiB-aligned */
+    struct { const char* name; uint64_t off; } sections[] = {
+        {"tables", hdr.tans_tables_offset},
+        {"dense_toc", hdr.dense_toc_offset},
+        {"dense_data", hdr.dense_data_offset},
+        {"expert_toc", hdr.expert_toc_offset},
+        {"expert_data", hdr.expert_data_offset},
+    };
+    for (auto& s : sections) {
+        if (s.off == 0) continue;
+        if (s.off % 4096 != 0) {
+            fprintf(stderr, "section %s offset %llu not 4K-aligned!\n",
+                    s.name, (unsigned long long)s.off);
+            return 1;
+        }
+    }
+    printf("section alignment: OK\n");
+
+    /* validate tables */
+    for (const auto& t : loader.tables()) {
+        if (t.file_offset % 4096 != 0) {
+            fprintf(stderr, "table %u offset not 4K-aligned!\n", t.table_id);
+            return 1;
+        }
+        printf("  table %u codec=%u meta=%u lut=%u off=%llu\n",
+               t.table_id, t.codec, t.meta_bytes, t.lut_bytes,
+               (unsigned long long)t.file_offset);
+    }
+
+    /* validate dense tensors */
+    for (const auto& td : loader.dense_tensors()) {
+        char name[65];
+        memcpy(name, td.name, 64);
+        name[64] = '\0';
+        if (td.file_offset % 64 != 0) {
+            fprintf(stderr, "tensor %s offset not 64B-aligned!\n", name);
+            return 1;
+        }
+        printf("  dense %s codec=%u off=%llu raw=%llu s0=%u s1=%u s2=%u\n",
+               name, td.codec, (unsigned long long)td.file_offset,
+               (unsigned long long)td.raw_bytes,
+               td.stream0_bytes, td.stream1_bytes, td.stream2_bytes);
+    }
+
+    /* validate experts */
+    for (const auto& e : loader.experts()) {
+        if (e.desc.file_offset % 4096 != 0) {
+            fprintf(stderr, "expert L%uE%u offset not 4K-aligned!\n",
+                    e.desc.layer_idx, e.desc.expert_idx);
+            return 1;
+        }
+        bool split = (e.slab_flags & NC16_SLAB_FLAG_V6_SPLIT_W1W2) != 0;
+        printf("  expert L%uE%u na=%u flags=%#06x split=%d w1_off=%llu w1_bytes=%u w2_off=%llu w2_bytes=%u\n",
+               e.desc.layer_idx, e.desc.expert_idx, e.n_alive, e.slab_flags,
+               split ? 1 : 0,
+               (unsigned long long)e.w1_extent_off, e.w1_extent_bytes,
+               (unsigned long long)e.w2_extent_off, e.w2_extent_bytes);
+        if (split) {
+            if (e.w1_extent_off % 4096 != 0 || e.w2_extent_off % 4096 != 0) {
+                fprintf(stderr, "split extents not 4K-aligned!\n");
+                return 1;
+            }
+        }
+    }
+
+    printf("ALL CHECKS PASSED\n");
+    loader.close();
+    return 0;
+}
