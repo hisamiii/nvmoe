@@ -1,0 +1,30 @@
+# Standalone self-contained Makefile for OmniSuffix-2026 (zero edits to runtime/CMakeLists.txt)
+
+CXX ?= clang++
+CXXFLAGS ?= -std=c++20 -O3 -march=native -Wall -Wextra -Wpedantic -fno-omit-frame-pointer
+BUILD_DIR ?= runtime/build
+SO_TARGET := $(BUILD_DIR)/libnc16_omni_suffix.so
+TEST_TARGET := $(BUILD_DIR)/test_omni_suffix
+
+.PHONY: all clean test
+
+all: $(SO_TARGET) $(TEST_TARGET)
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(SO_TARGET): runtime/omni_suffix.h runtime/omni_suffix.cc runtime/suffix_trie.h runtime/suffix_trie.cc | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -fPIC -shared -Iruntime \
+		runtime/omni_suffix.cc runtime/suffix_trie.cc \
+		-o $(SO_TARGET)
+
+$(TEST_TARGET): runtime/omni_suffix.h runtime/omni_suffix.cc runtime/suffix_trie.h runtime/suffix_trie.cc tests/test_omni_suffix.cc | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Iruntime \
+		runtime/omni_suffix.cc runtime/suffix_trie.cc tests/test_omni_suffix.cc \
+		-o $(TEST_TARGET)
+
+test: $(TEST_TARGET)
+	HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" nice -n 10 ./$(TEST_TARGET)
+
+clean:
+	rm -f $(SO_TARGET) $(TEST_TARGET)
