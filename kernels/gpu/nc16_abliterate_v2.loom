@@ -1,0 +1,389 @@
+// =========================================================================
+// NemoChonk-Nano-95B-A7B 16 GiB Engine: NCAB v2 (CG-NPA-RMD) gated
+// capability-preserving false-refusal steering hook.
+// Target: AMD Strix Halo (gfx1151, RDNA3.5, native wave32, hrx-loom 0.3.0)
+//
+// Implements results/INFERENCE_REFUSAL_STEERING_2026.md section 6.1.D with
+// a streaming (low-VGPR) stage-1: decoupled 2-signal cosine gate ->
+// 0-write early exit (exact 0.0 ULP bit-identical pass-through) when
+// closed; rank-r orthogonal projection + ACE benign-anchor clamp + exact
+// L2 norm preservation + bf16 RNE writeback when open.
+//
+// Operation (in-place on h[T, 3, D] f32, D = dim):
+//   gate_mode == 0 (OFF): immediate return, 0 reads of det/basis, 0 writes.
+//   Stage 0 (read-only): hbar = sum_s r_s * h[tok, s, :];
+//     z_ref  = d_ref . hbar / max(||hbar||_2, 1e-6)
+//     z_harm = d_harm . hbar / max(||hbar||_2, 1e-6)   (mode 1 only)
+//     fire = z_ref > tau_ref                       (mode 2)
+//          = z_ref > tau_ref && z_harm < tau_harm  (mode 1)
+//     closed -> 0 writes to h (exact pass-through), 0 basis loads.
+//   Stage 1 (open gate only), per stream s in 0..2 independently:
+//     p_k = h_s . u_k,  coeff_k = gamma * max(0, p_k - b_anchor[s, k])
+//     all coeff_k == 0 -> 0 writes for this stream.
+//     h' = h_s - sum_k coeff_k * u_k
+//     norm_preserve: scale = sqrt(||h_s||^2 / max(||h'||^2, 1e-12))
+//     h[tok, s, :] <- bf16_round(h' * scale)   (matches WriteStreams)
+//
+// Grid: workgroups(1, n_tokens, 1), workgroup_size(256, 1, 1); one WG per
+// token handles the stage-0 combined gate + all 3 streams with zero
+// inter-WG sync. Stage 1 streams over memory (3 passes per stream) instead
+// of caching 12 floats/thread in VGPRs to stay within the <= 16 VGPR
+// target; the extra passes only execute on triggered tokens (< 1%).
+//
+// Memory footprint (K=6 blocks, rank=3, D=3072): 406,336 B (396.8 KiB)
+// total NCAB v2 file image, <= 512 KiB cap, 0 B/tok SSD traffic.
+// =========================================================================
+
+amdgpu.target<gfx1151> @nc16_ablit_v2_w32 {subgroup_size = 32}
+
+// Exact BF16 round-to-nearest-even (identical to nc16_decode_ops.loom
+// @nc16_bf16_round and runtime/ncab_v2.h ncab_v2_bf16_round_f32).
+func.def inline @ncab_v2_bf16_round(%x: f32) -> (f32) {
+  %u = scalar.bitcast %x : f32 to i32
+  %c16 = scalar.constant 16 : i32
+  %c1 = scalar.constant 1 : i32
+  %bias = scalar.constant 32767 : i32       // 0x7FFF
+  %mask = scalar.constant -65536 : i32      // 0xFFFF0000
+  %hi = scalar.shrui %u, %c16 : i32
+  %lsb = scalar.andi %hi, %c1 : i32
+  %b2 = scalar.addi %bias, %lsb : i32
+  %u2 = scalar.addi %u, %b2 : i32
+  %ur = scalar.andi %u2, %mask : i32
+  %r = scalar.bitcast %ur : i32 to f32
+  func.return %r : f32
+}
+
+kernel.def target(@nc16_ablit_v2_w32) export("nc16_abliterate_v2") @nc16_abliterate_v2(
+    %n_tokens: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%c1, %n_tokens, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(
+    %dim_arg: index, %rank_arg: index, %gate_mode: i32, %norm_preserve: i32,
+    %tau_ref: f32, %tau_harm: f32, %alpha: f32, %ramp_width: f32,
+    %r0: f32, %r1: f32, %r2: f32,
+    %h_arg: buffer, %det_arg: buffer, %basis_arg: buffer, %anchor_arg: buffer) {
+  %h_b, %det_b, %basis_b, %anchor_b = buffer.assume.noalias %h_arg, %det_arg, %basis_arg, %anchor_arg
+      : buffer, buffer, buffer, buffer
+
+  %c0_i = scalar.constant 0 : i32
+  %c1_i = scalar.constant 1 : i32
+  %mode_on = scalar.cmpi ne, %gate_mode, %c0_i : i32
+
+  // gate_mode == 0 (OFF): skip everything -> 0 reads of det/basis, 0 writes.
+  scf.if %mode_on {
+  %tok_raw = kernel.workgroup.id<y> : index
+  %n_tokens = kernel.workgroup.count<y> : index
+  %tid_raw = kernel.workitem.id<x> : index
+  %tok = index.assume %tok_raw [ge(%tok_raw, 0), lt(%tok_raw, %n_tokens)] : index
+  %tid = index.assume %tid_raw [range(%tid_raw, 0, 255)] : index
+  %dim = index.assume %dim_arg [range(%dim_arg, 256, 16384)] : index
+  %rank = index.assume %rank_arg [range(%rank_arg, 1, 4)] : index
+
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c256 = index.constant 256 : index
+  %o0 = index.constant 0 : offset
+  %z0_f = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %eps12 = scalar.constant 1.0e-12 : f32
+  %neg_big = scalar.constant -1.0e9 : f32
+
+  %h_v = buffer.view %h_b[%o0] : buffer -> view<[%n_tokens]x3x[%dim]xf32>
+  %det_v = buffer.view %det_b[%o0] : buffer -> view<2x[%dim]xbf16>
+  %basis_v = buffer.view %basis_b[%o0] : buffer -> view<3x[%rank]x[%dim]xbf16>
+  %anchor_v = buffer.view %anchor_b[%o0] : buffer -> view<3x4xf32>
+
+  %is_m1 = scalar.cmpi eq, %gate_mode, %c1_i : i32
+  %k0_ok = index.cmp ult, %c0, %rank : index
+  %k1_ok = index.cmp ult, %c1, %rank : index
+  %k2_ok = index.cmp ult, %c2, %rank : index
+  %k3_ok = index.cmp ult, %c3, %rank : index
+
+  // ------------------------------------------------------------------
+  // Stage 0: decoupled 2-signal cosine gate on the read-combined stream
+  // (streaming; reads h once + det once, 0 writes).
+  // ------------------------------------------------------------------
+  %acc_hbar2, %acc_ref, %acc_harm = scf.for %d = [%tid to %dim step %c256](
+      %a_hb2 = %z0_f : f32, %a_ref = %z0_f : f32, %a_harm = %z0_f : f32)
+      -> (f32, f32, f32) {
+    %d_ok = index.assume %d [ge(%d, 0), lt(%d, %dim)] : index
+    %h0 = view.load %h_v[%tok, %c0, %d_ok] : view<[%n_tokens]x3x[%dim]xf32> -> f32
+    %h1 = view.load %h_v[%tok, %c1, %d_ok] : view<[%n_tokens]x3x[%dim]xf32> -> f32
+    %h2 = view.load %h_v[%tok, %c2, %d_ok] : view<[%n_tokens]x3x[%dim]xf32> -> f32
+    %hb0 = scalar.mulf %r0, %h0 : f32
+    %hb1 = scalar.fmaf %r1, %h1, %hb0 : f32
+    %hb = scalar.fmaf %r2, %h2, %hb1 : f32
+    %n2 = scalar.fmaf %hb, %hb, %a_hb2 : f32
+    %db0 = view.load %det_v[%c0, %d_ok] : view<2x[%dim]xbf16> -> bf16
+    %df0 = scalar.extf %db0 : bf16 to f32
+    %rf = scalar.fmaf %hb, %df0, %a_ref : f32
+    %a_harm_next = scf.if %is_m1 -> (f32) {
+      %db1 = view.load %det_v[%c1, %d_ok] : view<2x[%dim]xbf16> -> bf16
+      %df1 = scalar.extf %db1 : bf16 to f32
+      %hf = scalar.fmaf %hb, %df1, %a_harm : f32
+      scf.yield %hf : f32
+    } else {
+      scf.yield %a_harm : f32
+    }
+    scf.yield %n2, %rf, %a_harm_next : f32, f32, f32
+  }
+
+  %hbar2 = kernel.workgroup.reduce<addf> %acc_hbar2 : f32
+  %ref_sum = kernel.workgroup.reduce<addf> %acc_ref : f32
+  %harm_sum = kernel.workgroup.reduce<addf> %acc_harm : f32
+  %hbar2_ge = scalar.cmpf oge, %hbar2, %eps12 : f32
+  %hbar2_safe = scf.select %hbar2_ge, %hbar2, %eps12 : f32
+  %hbar_norm = scalar.sqrtf %hbar2_safe : f32
+  %z_ref = scalar.divf %ref_sum, %hbar_norm : f32
+  %z_harm_raw = scalar.divf %harm_sum, %hbar_norm : f32
+  %z_harm = scf.select %is_m1, %z_harm_raw, %neg_big : f32
+
+  // fire = z_ref > tau_ref (mode 2) or z_ref > tau_ref && z_harm < tau_harm (mode 1)
+  %fire_ref = scalar.cmpf ogt, %z_ref, %tau_ref : f32
+  %harm_ok = scalar.cmpf olt, %z_harm, %tau_harm : f32
+  %fire_m1 = scalar.andi %fire_ref, %harm_ok : i1
+  %fire = scf.select %is_m1, %fire_m1, %fire_ref : i1
+
+  // ------------------------------------------------------------------
+  // FAST EXIT: gate closed -> 0 writes, 0 basis loads, exact 0.0 ULP.
+  // ------------------------------------------------------------------
+  scf.if %fire {
+    // gamma = alpha * min(1, (z_ref - tau_ref) / ramp_width) or alpha (hard step)
+    %ramp_pos = scalar.cmpf ogt, %ramp_width, %z0_f : f32
+    %gamma = scf.if %ramp_pos -> (f32) {
+      %dr = scalar.subf %z_ref, %tau_ref : f32
+      %ramp = scalar.divf %dr, %ramp_width : f32
+      %ramp_lt1 = scalar.cmpf olt, %ramp, %one_f : f32
+      %ramp_c = scf.select %ramp_lt1, %ramp, %one_f : f32
+      %g = scalar.mulf %alpha, %ramp_c : f32
+      scf.yield %g : f32
+    } else {
+      scf.yield %alpha : f32
+    }
+
+    // ----------------------------------------------------------------
+    // Stage 1: per-stream ACE-anchored projection + norm preservation.
+    // ----------------------------------------------------------------
+    scf.for %s = [%c0 to %c3 step %c1] {
+      %s_ok = index.assume %s [ge(%s, 0), lt(%s, %c3)] : index
+
+      // Pass A: projections p_k and original squared norm (one pass).
+      %acc_n2, %acc_p0, %acc_p1, %acc_p2, %acc_p3 = scf.for %d = [%tid to %dim step %c256](
+          %n2 = %z0_f : f32, %p0 = %z0_f : f32, %p1 = %z0_f : f32,
+          %p2 = %z0_f : f32, %p3 = %z0_f : f32)
+          -> (f32, f32, f32, f32, f32) {
+        %d_ok = index.assume %d [ge(%d, 0), lt(%d, %dim)] : index
+        %hv = view.load %h_v[%tok, %s_ok, %d_ok] : view<[%n_tokens]x3x[%dim]xf32> -> f32
+        %n2n = scalar.fmaf %hv, %hv, %n2 : f32
+        %p0n = scf.if %k0_ok -> (f32) {
+          %ub = view.load %basis_v[%s_ok, %c0, %d_ok] : view<3x[%rank]x[%dim]xbf16> -> bf16
+          %uf = scalar.extf %ub : bf16 to f32
+          %r = scalar.fmaf %hv, %uf, %p0 : f32
+          scf.yield %r : f32
+        } else {
+          scf.yield %p0 : f32
+        }
+        %p1n = scf.if %k1_ok -> (f32) {
+          %k1i = index.assume %c1 [ge(%c1, 0), lt(%c1, %rank)] : index
+          %ub = view.load %basis_v[%s_ok, %k1i, %d_ok] : view<3x[%rank]x[%dim]xbf16> -> bf16
+          %uf = scalar.extf %ub : bf16 to f32
+          %r = scalar.fmaf %hv, %uf, %p1 : f32
+          scf.yield %r : f32
+        } else {
+          scf.yield %p1 : f32
+        }
+        %p2n = scf.if %k2_ok -> (f32) {
+          %k2i = index.assume %c2 [ge(%c2, 0), lt(%c2, %rank)] : index
+          %ub = view.load %basis_v[%s_ok, %k2i, %d_ok] : view<3x[%rank]x[%dim]xbf16> -> bf16
+          %uf = scalar.extf %ub : bf16 to f32
+          %r = scalar.fmaf %hv, %uf, %p2 : f32
+          scf.yield %r : f32
+        } else {
+          scf.yield %p2 : f32
+        }
+        %p3n = scf.if %k3_ok -> (f32) {
+          %k3i = index.assume %c3 [ge(%c3, 0), lt(%c3, %rank)] : index
+          %ub = view.load %basis_v[%s_ok, %k3i, %d_ok] : view<3x[%rank]x[%dim]xbf16> -> bf16
+          %uf = scalar.extf %ub : bf16 to f32
+          %r = scalar.fmaf %hv, %uf, %p3 : f32
+          scf.yield %r : f32
+        } else {
+          scf.yield %p3 : f32
+        }
+        scf.yield %n2n, %p0n, %p1n, %p2n, %p3n : f32, f32, f32, f32, f32
+      }
+
+      %n2_orig = kernel.workgroup.reduce<addf> %acc_n2 : f32
+      %p0 = kernel.workgroup.reduce<addf> %acc_p0 : f32
+      %p1 = kernel.workgroup.reduce<addf> %acc_p1 : f32
+      %p2 = kernel.workgroup.reduce<addf> %acc_p2 : f32
+      %p3 = kernel.workgroup.reduce<addf> %acc_p3 : f32
+
+      // ACE benign-anchor clamp: coeff_k = gamma * max(0, p_k - b[s, k]).
+      %b0 = view.load %anchor_v[%s_ok, %c0] : view<3x4xf32> -> f32
+      %b1 = view.load %anchor_v[%s_ok, %c1] : view<3x4xf32> -> f32
+      %b2 = view.load %anchor_v[%s_ok, %c2] : view<3x4xf32> -> f32
+      %b3 = view.load %anchor_v[%s_ok, %c3] : view<3x4xf32> -> f32
+      %ex0 = scalar.subf %p0, %b0 : f32
+      %ex1 = scalar.subf %p1, %b1 : f32
+      %ex2 = scalar.subf %p2, %b2 : f32
+      %ex3 = scalar.subf %p3, %b3 : f32
+      %pos0 = scalar.cmpf ogt, %ex0, %z0_f : f32
+      %pos1 = scalar.cmpf ogt, %ex1, %z0_f : f32
+      %pos2 = scalar.cmpf ogt, %ex2, %z0_f : f32
+      %pos3 = scalar.cmpf ogt, %ex3, %z0_f : f32
+      %g0 = scf.if %pos0 -> (f32) {
+        %g = scalar.mulf %gamma, %ex0 : f32
+        scf.yield %g : f32
+      } else {
+        scf.yield %z0_f : f32
+      }
+      %g1 = scf.if %pos1 -> (f32) {
+        %g = scalar.mulf %gamma, %ex1 : f32
+        scf.yield %g : f32
+      } else {
+        scf.yield %z0_f : f32
+      }
+      %g2 = scf.if %pos2 -> (f32) {
+        %g = scalar.mulf %gamma, %ex2 : f32
+        scf.yield %g : f32
+      } else {
+        scf.yield %z0_f : f32
+      }
+      %g3 = scf.if %pos3 -> (f32) {
+        %g = scalar.mulf %gamma, %ex3 : f32
+        scf.yield %g : f32
+      } else {
+        scf.yield %z0_f : f32
+      }
+      // mask by rank (k >= rank -> coeff 0)
+      %c0v = scf.select %k0_ok, %g0, %z0_f : f32
+      %c1v = scf.select %k1_ok, %g1, %z0_f : f32
+      %c2v = scf.select %k2_ok, %g2, %z0_f : f32
+      %c3v = scf.select %k3_ok, %g3, %z0_f : f32
+
+      %c0_pos = scalar.cmpf ogt, %c0v, %z0_f : f32
+      %c1_pos = scalar.cmpf ogt, %c1v, %z0_f : f32
+      %c2_pos = scalar.cmpf ogt, %c2v, %z0_f : f32
+      %c3_pos = scalar.cmpf ogt, %c3v, %z0_f : f32
+      %any01 = scalar.ori %c0_pos, %c1_pos : i1
+      %any23 = scalar.ori %c2_pos, %c3_pos : i1
+      %any_mod = scalar.ori %any01, %any23 : i1
+
+      // Stream already at/below the compliant anchor -> 0 writes.
+      scf.if %any_mod {
+        // Pass B: materialize h' and accumulate its squared norm.
+        %acc_n2new = scf.for %d = [%tid to %dim step %c256](
+            %acc = %z0_f : f32) -> (f32) {
+          %d_ok = index.assume %d [ge(%d, 0), lt(%d, %dim)] : index
+          %hv = view.load %h_v[%tok, %s_ok, %d_ok] : view<[%n_tokens]x3x[%dim]xf32> -> f32
+          %v0 = scf.if %c0_pos -> (f32) {
+            %ub = view.load %basis_v[%s_ok, %c0, %d_ok] : view<3x[%rank]x[%dim]xbf16> -> bf16
+            %uf = scalar.extf %ub : bf16 to f32
+            %nc = scalar.negf %c0v : f32
+            %r = scalar.fmaf %nc, %uf, %hv : f32
+            scf.yield %r : f32
+          } else {
+            scf.yield %hv : f32
+          }
+          %v1 = scf.if %c1_pos -> (f32) {
+            %k1i = index.assume %c1 [ge(%c1, 0), lt(%c1, %rank)] : index
+          %ub = view.load %basis_v[%s_ok, %k1i, %d_ok] : view<3x[%rank]x[%dim]xbf16> -> bf16
+            %uf = scalar.extf %ub : bf16 to f32
+            %nc = scalar.negf %c1v : f32
+            %r = scalar.fmaf %nc, %uf, %v0 : f32
+            scf.yield %r : f32
+          } else {
+            scf.yield %v0 : f32
+          }
+          %v2 = scf.if %c2_pos -> (f32) {
+            %k2i = index.assume %c2 [ge(%c2, 0), lt(%c2, %rank)] : index
+          %ub = view.load %basis_v[%s_ok, %k2i, %d_ok] : view<3x[%rank]x[%dim]xbf16> -> bf16
+            %uf = scalar.extf %ub : bf16 to f32
+            %nc = scalar.negf %c2v : f32
+            %r = scalar.fmaf %nc, %uf, %v1 : f32
+            scf.yield %r : f32
+          } else {
+            scf.yield %v1 : f32
+          }
+          %v3 = scf.if %c3_pos -> (f32) {
+            %k3i = index.assume %c3 [ge(%c3, 0), lt(%c3, %rank)] : index
+          %ub = view.load %basis_v[%s_ok, %k3i, %d_ok] : view<3x[%rank]x[%dim]xbf16> -> bf16
+            %uf = scalar.extf %ub : bf16 to f32
+            %nc = scalar.negf %c3v : f32
+            %r = scalar.fmaf %nc, %uf, %v2 : f32
+            scf.yield %r : f32
+          } else {
+            scf.yield %v2 : f32
+          }
+          %acc_n = scalar.fmaf %v3, %v3, %acc : f32
+          scf.yield %acc_n : f32
+        }
+        %n2_new = kernel.workgroup.reduce<addf> %acc_n2new : f32
+
+        // scale = sqrt(n2_orig / max(n2_new, 1e-12)) when norm_preserve else 1.
+        %np_on = scalar.cmpi ne, %norm_preserve, %c0_i : i32
+        %n2_new_ge = scalar.cmpf ogt, %n2_new, %eps12 : f32
+        %n2_new_safe = scf.select %n2_new_ge, %n2_new, %one_f : f32
+        %ratio = scalar.divf %n2_orig, %n2_new_safe : f32
+        %sc_sqrt = scalar.sqrtf %ratio : f32
+        %scale_np = scf.select %n2_new_ge, %sc_sqrt, %one_f : f32
+        %scale = scf.select %np_on, %scale_np, %one_f : f32
+
+        // Pass C: recompute h' (identical FP sequence as pass B), scale,
+        // bf16 RNE round, single store back.
+        scf.for %d = [%tid to %dim step %c256] {
+          %d_ok = index.assume %d [ge(%d, 0), lt(%d, %dim)] : index
+          %hv = view.load %h_v[%tok, %s_ok, %d_ok] : view<[%n_tokens]x3x[%dim]xf32> -> f32
+          %v0 = scf.if %c0_pos -> (f32) {
+            %ub = view.load %basis_v[%s_ok, %c0, %d_ok] : view<3x[%rank]x[%dim]xbf16> -> bf16
+            %uf = scalar.extf %ub : bf16 to f32
+            %nc = scalar.negf %c0v : f32
+            %r = scalar.fmaf %nc, %uf, %hv : f32
+            scf.yield %r : f32
+          } else {
+            scf.yield %hv : f32
+          }
+          %v1 = scf.if %c1_pos -> (f32) {
+            %k1i = index.assume %c1 [ge(%c1, 0), lt(%c1, %rank)] : index
+          %ub = view.load %basis_v[%s_ok, %k1i, %d_ok] : view<3x[%rank]x[%dim]xbf16> -> bf16
+            %uf = scalar.extf %ub : bf16 to f32
+            %nc = scalar.negf %c1v : f32
+            %r = scalar.fmaf %nc, %uf, %v0 : f32
+            scf.yield %r : f32
+          } else {
+            scf.yield %v0 : f32
+          }
+          %v2 = scf.if %c2_pos -> (f32) {
+            %k2i = index.assume %c2 [ge(%c2, 0), lt(%c2, %rank)] : index
+          %ub = view.load %basis_v[%s_ok, %k2i, %d_ok] : view<3x[%rank]x[%dim]xbf16> -> bf16
+            %uf = scalar.extf %ub : bf16 to f32
+            %nc = scalar.negf %c2v : f32
+            %r = scalar.fmaf %nc, %uf, %v1 : f32
+            scf.yield %r : f32
+          } else {
+            scf.yield %v1 : f32
+          }
+          %v3 = scf.if %c3_pos -> (f32) {
+            %k3i = index.assume %c3 [ge(%c3, 0), lt(%c3, %rank)] : index
+          %ub = view.load %basis_v[%s_ok, %k3i, %d_ok] : view<3x[%rank]x[%dim]xbf16> -> bf16
+            %uf = scalar.extf %ub : bf16 to f32
+            %nc = scalar.negf %c3v : f32
+            %r = scalar.fmaf %nc, %uf, %v2 : f32
+            scf.yield %r : f32
+          } else {
+            scf.yield %v2 : f32
+          }
+          %scaled = scalar.mulf %v3, %scale : f32
+          %rounded = func.call @ncab_v2_bf16_round(%scaled) : (f32) -> (f32)
+          view.store %rounded, %h_v[%tok, %s_ok, %d_ok] : f32, view<[%n_tokens]x3x[%dim]xf32>
+        }
+      }
+    }
+  }
+  }
+  kernel.return
+}

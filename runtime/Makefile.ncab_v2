@@ -1,0 +1,24 @@
+# Standalone self-contained Makefile for NCAB v2 (CG-NPA-RMD) C++ unit tests
+# (zero edits to runtime/CMakeLists.txt). Builds tests/test_ncab_v2.cc against
+# the header-only wire format + CPU reference in runtime/ncab_v2.h.
+
+CXX ?= g++
+CXXFLAGS ?= -std=c++20 -O2 -march=native -Wall -Wextra -fno-omit-frame-pointer
+BUILD_DIR ?= runtime/build
+TEST_TARGET := $(BUILD_DIR)/test_ncab_v2
+
+.PHONY: all clean test
+
+all: $(TEST_TARGET)
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(TEST_TARGET): tests/test_ncab_v2.cc runtime/ncab_v2.h runtime/nc16_decode_step.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Iruntime -Iinclude tests/test_ncab_v2.cc -o $(TEST_TARGET) -lm
+
+test: $(TEST_TARGET)
+	HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" nice -n 10 ./$(TEST_TARGET)
+
+clean:
+	rm -f $(TEST_TARGET)

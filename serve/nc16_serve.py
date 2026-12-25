@@ -400,7 +400,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--abliterate",
         type=Path,
         default=None,
-        help="Optional <= 400 KB gated abliteration .npz path (disabled by default)",
+        help=(
+            "Optional <= 512 KiB gated abliteration hook, disabled by default. "
+            "Accepts NCAB v2 .bin (CG-NPA-RMD, magic NCAB\\x00\\x00\\x00\\x02) or "
+            "legacy .npz. Per-request `abliterate: true` maps to steer_mode 1 "
+            "(false-refusal-only, harm-guarded); steering is strictly post-prefill."
+        ),
     )
     ap.add_argument("--device", type=str, default="rdna://0?completion_spin_ns=0")
     ap.add_argument(

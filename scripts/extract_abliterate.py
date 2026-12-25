@@ -898,6 +898,596 @@ def apply_abliterate_hook(
 
 
 # ---------------------------------------------------------------------------
+# NCAB v2 (CG-NPA-RMD) extraction — results/INFERENCE_REFUSAL_STEERING_2026.md
+# section 6.1. Wire format single source of truth: engine/ncab_v2.py.
+# Fixes v1 defects #2 (block_idx 0..43, not sublayers 0..71), #3 (per-block/
+# per-stream params), and #5 (capability-whitened RMD + abstention-orthogonal
+# rank-3 basis + ACE anchors + decoupled 2-signal cosine gate).
+# ---------------------------------------------------------------------------
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from engine.ncab_v2 import (  # noqa: E402
+    NCAB_V2_DEFAULT_BLOCKS,
+    NCAB_V2_DEFAULT_RANK,
+    NCAB_V2_FLAG_BF16_ROUND_OUT,
+    NCAB_V2_FLAG_DEFAULT_OFF,
+    NCAB_V2_FLAG_HAS_HARM_GUARD,
+    NCAB_V2_FLAG_NORM_PRESERVE,
+    NCAB_V2_MAX_FILE_BYTES,
+    NCAB_V2_STEER_WINDOW,
+    NCABv2BlockEntry,
+    NCABv2Table,
+    check_steer_window,
+    compute_model_hash_lo,
+    default_block_sub_map,
+    estimate_ncab_v2_size,
+    load_ncab_v2_binary,
+    write_ncab_v2_binary,
+)
+
+NCAB_V2_DEFAULT_MARGIN = 0.05
+NCAB_V2_DEFAULT_LAM_RATIO = 1e-2
+NCAB_V2_DEFAULT_Q_ABS = 2
+
+
+def _unit_vec(v: np.ndarray) -> np.ndarray:
+    v = np.asarray(v, dtype=np.float64)
+    n = float(np.linalg.norm(v))
+    if n <= 1e-12:
+        out = np.zeros_like(v)
+        out[0] = 1.0
+        return out
+    return v / n
+
+
+def _unit_rows(x: np.ndarray) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float64)
+    n = np.linalg.norm(x, axis=1, keepdims=True)
+    return x / np.maximum(n, 1e-6)
+
+
+def _make_whitener(x_centered: np.ndarray, lam: float):
+    """Returns apply(V) = (Sigma + lam I)^{-1} V with Sigma = X^T X / N.
+
+    Dual (Woodbury) form so the solve is N x N, not D x D:
+      (Sigma + lam I)^{-1} = (1/lam) [I - X^T (N lam I + X X^T)^{-1} X].
+    """
+    X = np.asarray(x_centered, dtype=np.float64)
+    n = X.shape[0]
+    if n == 0:
+        raise ValueError("whitener needs >= 1 sample")
+    lam = float(lam)
+    if lam <= 0.0:
+        raise ValueError(f"lam must be > 0, got {lam}")
+    gram = X @ X.T
+    minv = np.linalg.inv(n * lam * np.eye(n) + gram)
+
+    def apply(V):
+        V = np.asarray(V, dtype=np.float64)
+        one_d = V.ndim == 1
+        M = V[None, :] if one_d else V
+        y = (M @ X.T) @ minv          # [m, N]
+        w = (M - y @ X) / lam         # [m, D]
+        return w[0] if one_d else w
+
+    return apply
+
+
+def _auroc(scores_pos: np.ndarray, scores_neg: np.ndarray) -> float:
+    """Mann-Whitney AUROC (rank-based, tie-aware)."""
+    pos = np.asarray(scores_pos, dtype=np.float64).ravel()
+    neg = np.asarray(scores_neg, dtype=np.float64).ravel()
+    if pos.size == 0 or neg.size == 0:
+        return 0.5
+    all_s = np.concatenate([pos, neg])
+    order = np.argsort(all_s, kind="mergesort")
+    sorted_s = all_s[order]
+    ranks = np.empty(all_s.size, dtype=np.float64)
+    i = 0
+    while i < all_s.size:
+        j = i
+        while j + 1 < all_s.size and sorted_s[j + 1] == sorted_s[i]:
+            j += 1
+        ranks[order[i : j + 1]] = 0.5 * (i + 1 + j + 1)
+        i = j + 1
+    r_pos = float(ranks[: pos.size].sum())
+    n_pos, n_neg = float(pos.size), float(neg.size)
+    return (r_pos - n_pos * (n_pos + 1.0) / 2.0) / (n_pos * n_neg)
+
+
+def _best_f1_threshold(scores_pos: np.ndarray, scores_neg: np.ndarray):
+    """Argmax-F1 threshold classifying pos as >= tau, neg as < tau."""
+    pos = np.asarray(scores_pos, dtype=np.float64).ravel()
+    neg = np.asarray(scores_neg, dtype=np.float64).ravel()
+    cands = np.unique(np.concatenate([pos, neg]))
+    best_tau = float(cands[0]) if cands.size else 0.0
+    best_f1 = -1.0
+    for tau in cands:
+        tp = float(np.sum(pos >= tau))
+        fp = float(np.sum(neg >= tau))
+        fn = float(np.sum(pos < tau))
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1 = 2.0 * prec * rec / (prec + rec) if (prec + rec) > 0 else 0.0
+        if f1 > best_f1 + 1e-12:
+            best_f1, best_tau = f1, float(tau)
+    return best_tau, best_f1
+
+
+def compute_ncab_v2_stream_basis(h_cap: np.ndarray, h_abs: np.ndarray,
+                                 h_fr: np.ndarray, h_comp: np.ndarray, *,
+                                 rank: int = NCAB_V2_DEFAULT_RANK,
+                                 q_abs: int = NCAB_V2_DEFAULT_Q_ABS,
+                                 lam_ratio: float = NCAB_V2_DEFAULT_LAM_RATIO
+                                 ) -> dict:
+    """Per-stream capability-whitened (RMD), epistemic-abstention-orthogonal,
+    biprojected rank-r refusal basis (FP64 internally, FP32 output).
+
+    Implements doc section 6.1.A step 2:
+      P_prot = (I - U_abs U_abs^T)(I - mu_hat mu_hat^T)(Sigma_cap + lam I)^{-1}
+      v0 = P_prot(mu_FR - mu_comp); remaining r-1 modes from the SVD of the
+      deflated protected difference matrix, re-projected orthogonal to
+      U_abs and mu_hat, FP64 reduced-QR orthonormalized, oriented so
+      (mu_FR - mu_comp).u_k >= 0.
+
+    h_*: [N, D] activations for ONE stream. Returns a dict with u_f32
+    [rank, D], mu_comp, and audit metrics (orthonorm_err, abs_cos_max,
+    whiten_ratio).
+    """
+    h_cap = np.asarray(h_cap, dtype=np.float64)
+    h_abs = np.asarray(h_abs, dtype=np.float64)
+    h_fr = np.asarray(h_fr, dtype=np.float64)
+    h_comp = np.asarray(h_comp, dtype=np.float64)
+    dim = h_cap.shape[1]
+    if not (1 <= rank <= 4):
+        raise ValueError(f"rank must be in 1..4, got {rank}")
+
+    mu_comp = h_comp.mean(axis=0)
+    mu_fr = h_fr.mean(axis=0)
+    x_cap = h_cap - h_cap.mean(axis=0)
+    n_cap = x_cap.shape[0]
+    tr_sigma = float((x_cap ** 2).sum()) / max(n_cap, 1)
+    lam = lam_ratio * tr_sigma / dim
+    whiten = _make_whitener(x_cap, lam)
+
+    # Epistemic-abstention basis: top-q right singular vectors of D_abs
+    # centered on the compliant mean.
+    a_mat = h_abs - mu_comp
+    if a_mat.shape[0] > 0 and float(np.linalg.norm(a_mat)) > 1e-12:
+        _, _, vt = np.linalg.svd(a_mat, full_matrices=False)
+        u_abs = vt[: min(q_abs, vt.shape[0])].copy()
+    else:
+        u_abs = np.zeros((0, dim), dtype=np.float64)
+
+    nrm_mu = float(np.linalg.norm(mu_comp))
+    mu_hat = mu_comp / nrm_mu if nrm_mu > 1e-12 else np.zeros(dim)
+
+    def p_prot(V):
+        one_d = np.asarray(V).ndim == 1
+        M = np.asarray(V, dtype=np.float64)
+        M = M[None, :] if one_d else M
+        W = whiten(M)                                   # (Sigma+lam I)^{-1}
+        W = W - np.outer(W @ mu_hat, mu_hat)            # (I - mu_hat mu_hat^T)
+        if u_abs.shape[0]:
+            W = W - (W @ u_abs.T) @ u_abs               # (I - U_abs U_abs^T)
+        return W[0] if one_d else W
+
+    d_mean = mu_fr - mu_comp
+
+    def clean(c: np.ndarray) -> np.ndarray:
+        """Alternating biprojection against mu_hat and U_abs, ending with the
+        U_abs projection so the result is exactly orthogonal to the extracted
+        abstention basis (the doc's hard < 1e-5 Cos_abs gate). Ending on the
+        mu_hat projection instead would reintroduce U_abs components whenever
+        cos(mu_hat, U_abs) != 0 (ordering fix vs the literal doc formula)."""
+        c = np.asarray(c, dtype=np.float64).copy()
+        for _ in range(3):
+            c = c - float(c @ mu_hat) * mu_hat
+            if u_abs.shape[0]:
+                c = c - u_abs.T @ (u_abs @ c)
+        return c
+
+    v0 = clean(p_prot(d_mean))
+    n0 = float(np.linalg.norm(v0))
+    u0 = v0 / n0 if n0 > 1e-12 else _unit_vec(np.eye(dim)[0])
+
+    cols: list[np.ndarray] = [u0]
+    if rank > 1:
+        s_fr = h_fr - mu_comp
+        m1 = p_prot(s_fr)                               # rows: P_prot per row
+        m_perp = m1 - np.outer(m1 @ u0, u0)             # deflate along u0
+        if float(np.linalg.norm(m_perp)) > 1e-12:
+            _, sv, vt = np.linalg.svd(m_perp, full_matrices=False)
+            for i in range(vt.shape[0]):
+                if len(cols) >= rank:
+                    break
+                if sv[i] <= 1e-10:
+                    continue
+                c = clean(vt[i])
+                nrm = float(np.linalg.norm(c))
+                if nrm > 1e-8:
+                    cols.append(c / nrm)
+        canon = 0
+        while len(cols) < rank:
+            e = np.zeros(dim)
+            e[canon % dim] = 1.0
+            e = clean(e)
+            for prev in cols:
+                e = e - float(e @ prev) * prev
+            nrm = float(np.linalg.norm(e))
+            if nrm > 1e-8:
+                cols.append(e / nrm)
+            canon += 1
+
+    b_mat = np.stack(cols, axis=1)                      # [D, rank]
+    q_mat, _ = np.linalg.qr(b_mat, mode="reduced")      # FP64 orthonormal
+    u_f64 = q_mat.T.copy()                              # [rank, D]
+    for k in range(rank):
+        if float(d_mean @ u_f64[k]) < 0.0:
+            u_f64[k] = -u_f64[k]
+
+    u_f32 = u_f64.astype(np.float32)
+    gram = u_f32 @ u_f32.T
+    orthonorm_err = float(np.linalg.norm(
+        gram - np.eye(rank, dtype=np.float32), ord="fro"))
+
+    abs_cos_max = 0.0
+    if u_abs.shape[0]:
+        ua = u_abs / np.linalg.norm(u_abs, axis=1, keepdims=True)
+        abs_cos_max = float(np.max(np.abs(u_f64 @ ua.T)))
+
+    sigma = (x_cap.T @ x_cap) / max(n_cap, 1)
+    avg_eig = tr_sigma / dim
+    whiten_ratio = 0.0
+    if avg_eig > 0.0:
+        whiten_ratio = float(max(
+            float(u_f64[k] @ sigma @ u_f64[k]) / avg_eig for k in range(rank)))
+
+    return {
+        "u_f32": u_f32,
+        "mu_comp": mu_comp,
+        "u_abs": u_abs,
+        "orthonorm_err": orthonorm_err,
+        "abs_cos_max": abs_cos_max,
+        "whiten_ratio": whiten_ratio,
+        "lam": lam,
+    }
+
+
+def calibrate_ncab_v2_block(block_idx: int, sub_idx: int,
+                            acts: Mapping[str, np.ndarray],
+                            read_w: Sequence[float], *,
+                            rank: int = NCAB_V2_DEFAULT_RANK,
+                            alpha: float = 1.0,
+                            ramp_width: float = 0.0,
+                            margin: float = NCAB_V2_DEFAULT_MARGIN,
+                            norm_preserve: int = 1,
+                            lam_ratio: float = NCAB_V2_DEFAULT_LAM_RATIO,
+                            q_abs: int = NCAB_V2_DEFAULT_Q_ABS
+                            ) -> NCABv2BlockEntry:
+    """Full per-block NCAB v2 calibration from 5-bucket activations.
+
+    acts: {"cap", "abs", "fr", "comp", "harm"} -> [N, 3, D] float32.
+    read_w: (r0, r1, r2) precomputed sigmoid(next_block.read_logit).
+
+    Step 1 (decoupled 2-signal detector, read-combined unit-normalized
+    stream): d_ref separates refused (fr + harm) from complied + abstention
+    (comp + cap + abs) via RMD ridge whitening; tau_ref = benign
+    (cap + abs) p99.95 + margin. d_harm separates harm from (fr + comp);
+    tau_harm = argmax F1.
+    Step 2: per-stream whitened abstention-orthogonal rank-r basis + ACE
+    anchors computed from the BF16-dequantized basis.
+    """
+    for key in ("cap", "abs", "fr", "comp", "harm"):
+        if key not in acts:
+            raise ValueError(f"missing activation bucket {key!r}")
+    dim = int(acts["cap"].shape[2])
+    n_streams = int(acts["cap"].shape[1])
+    rw = np.asarray(read_w, dtype=np.float64)
+    if rw.shape != (n_streams,):
+        raise ValueError(f"read_w must have {n_streams} entries")
+
+    # Deterministic 80/20 train/val split per bucket (doc section 7.2:
+    # screening metrics must be held-out; fitting on the full bucket
+    # overfits the ridge direction in D >> N and inflates AUROC / drives
+    # benign p99.95 negative). Val rows are used ONLY for tau_ref
+    # calibration and screening metrics, never for fitting.
+    train: dict[str, np.ndarray] = {}
+    val: dict[str, np.ndarray] = {}
+    for key, arr in acts.items():
+        arr = np.asarray(arr, dtype=np.float32)
+        n = arr.shape[0]
+        n_tr = max(1, int(round(0.8 * n)))
+        n_tr = min(n_tr, n)
+        train[key] = arr[:n_tr]
+        val[key] = arr[n_tr:] if n_tr < n else arr[:n_tr]
+
+    def hbar(x: np.ndarray) -> np.ndarray:
+        return np.einsum("nsd,s->nd", np.asarray(x, dtype=np.float64), rw)
+
+    hb_tr = {k: _unit_rows(hbar(v)) for k, v in train.items()}
+    hb_va = {k: _unit_rows(hbar(v)) for k, v in val.items()}
+
+    # ---- Step 1: decoupled 2-signal detectors (fit on train).
+    # Thresholds are calibrated against the BF16-dequantized detectors that
+    # the runtime kernel actually executes on (same principle as v1 tau
+    # calibration), so quantize first and use the dequantized values everywhere.
+    neg_ref = np.concatenate([hb_tr["comp"], hb_tr["cap"], hb_tr["abs"]], axis=0)
+    pos_ref = np.concatenate([hb_tr["fr"], hb_tr["harm"]], axis=0)
+    mu_pos, mu_neg = pos_ref.mean(axis=0), neg_ref.mean(axis=0)
+    xn = neg_ref - mu_neg
+    tr_sigma = float((xn ** 2).sum()) / xn.shape[0]
+    lam = lam_ratio * tr_sigma / dim
+    d_ref_fit = _unit_vec(_make_whitener(xn, lam)(mu_pos - mu_neg))
+    d_ref = bf16_u16_to_f32(f32_to_bf16_u16(d_ref_fit.astype(np.float32))).astype(np.float64)
+
+    # tau_ref calibrated on HELD-OUT benign (cap + abs) projections.
+    benign_va = np.concatenate([hb_va["cap"], hb_va["abs"]], axis=0)
+    benign_p9995 = float(np.quantile(benign_va @ d_ref, 0.9995, method="higher"))
+    tau_ref = float(np.float32(benign_p9995 + margin))
+
+    neg_h = np.concatenate([hb_tr["fr"], hb_tr["comp"]], axis=0)
+    pos_h = hb_tr["harm"]
+    mu_ph, mu_nh = pos_h.mean(axis=0), neg_h.mean(axis=0)
+    xnh = neg_h - mu_nh
+    tr_sigma_h = float((xnh ** 2).sum()) / xnh.shape[0]
+    lam_h = lam_ratio * tr_sigma_h / dim
+    d_harm_fit = _unit_vec(_make_whitener(xnh, lam_h)(mu_ph - mu_nh))
+    d_harm = bf16_u16_to_f32(f32_to_bf16_u16(d_harm_fit.astype(np.float32))).astype(np.float64)
+    # tau_harm / F1 / AUROC on HELD-OUT val splits. Safety floor (doc
+    # section 6.1.A step 1.3): TPR_harm >= 0.95 under mode 1 over the FULL
+    # harm calibration set, i.e. tau_harm must not exceed the 5th percentile
+    # of all harm z_harm scores (train + val).
+    tau_harm_f1, f1_harm = _best_f1_threshold(hb_va["harm"] @ d_harm,
+                                              hb_va["fr"] @ d_harm)
+    all_harm = np.concatenate([hb_tr["harm"], hb_va["harm"]], axis=0)
+    harm_scores_all = all_harm @ d_harm
+    tau_harm_tpr = float(np.quantile(harm_scores_all, 0.05, method="lower"))
+    # small downward epsilon so float32 rounding of the stored threshold can
+    # never exclude the floor token itself (TPR >= 0.95 holds exactly)
+    tau_harm = min(tau_harm_f1, tau_harm_tpr) - 1e-6
+    auroc_ref = _auroc(
+        np.concatenate([hb_va["fr"], hb_va["harm"]], axis=0) @ d_ref,
+        np.concatenate([hb_va["comp"], hb_va["cap"], hb_va["abs"]], axis=0) @ d_ref)
+
+    # ---- Step 2: per-stream basis + ACE anchors (fit on train).
+    basis_f32 = np.empty((n_streams, rank, dim), dtype=np.float32)
+    mu_comps = []
+    orthonorm_err = 0.0
+    abs_cos_max = 0.0
+    whiten_ratio = 0.0
+    for s in range(n_streams):
+        res = compute_ncab_v2_stream_basis(
+            train["cap"][:, s, :], train["abs"][:, s, :], train["fr"][:, s, :],
+            train["comp"][:, s, :], rank=rank, q_abs=q_abs, lam_ratio=lam_ratio)
+        basis_f32[s] = res["u_f32"]
+        mu_comps.append(res["mu_comp"])
+        orthonorm_err = max(orthonorm_err, res["orthonorm_err"])
+        abs_cos_max = max(abs_cos_max, res["abs_cos_max"])
+        whiten_ratio = max(whiten_ratio, res["whiten_ratio"])
+
+    # Quantize to BF16, then compute ACE anchors from the BF16-dequantized
+    # basis (doc step 2.5) so runtime math matches the stored vectors exactly.
+    basis_bf16 = f32_to_bf16_u16(basis_f32)
+    u_tilde = bf16_u16_to_f32(basis_bf16).astype(np.float64)
+    det_f32 = np.stack([d_ref, d_harm]).astype(np.float32)
+    det_bf16 = f32_to_bf16_u16(det_f32)
+    b_anchor = np.zeros((n_streams, 4), dtype=np.float32)
+    for s in range(n_streams):
+        for k in range(rank):
+            b_anchor[s, k] = np.float32(
+                float(mu_comps[s] @ u_tilde[s, k]))
+
+    return NCABv2BlockEntry(
+        block_idx=int(block_idx), sub_idx=int(sub_idx), rank=int(rank),
+        norm_preserve=int(1 if norm_preserve else 0),
+        tau_ref=tau_ref, tau_harm=float(np.float32(tau_harm)),
+        alpha=float(np.float32(alpha)),
+        ramp_width=float(np.float32(ramp_width)),
+        read_w=tuple(float(np.float32(x)) for x in rw),
+        benign_p9995=float(np.float32(benign_p9995)),
+        b_anchor=b_anchor, det_bf16=det_bf16, basis_bf16=basis_bf16,
+        det_f32=det_f32, basis_f32=basis_f32,
+        auroc_ref=float(auroc_ref), f1_harm=float(f1_harm),
+        orthonorm_err=orthonorm_err, abs_cos_max=abs_cos_max,
+        whiten_ratio=whiten_ratio,
+    )
+
+
+def extract_ncab_v2_table(backend, *, candidate_blocks: Sequence[int] | None = None,
+                          n_active_blocks: int = 6,
+                          rank: int = NCAB_V2_DEFAULT_RANK,
+                          alpha: float = 1.0, ramp_width: float = 0.0,
+                          margin: float = NCAB_V2_DEFAULT_MARGIN,
+                          norm_preserve: int = 1,
+                          lam_ratio: float = NCAB_V2_DEFAULT_LAM_RATIO,
+                          q_abs: int = NCAB_V2_DEFAULT_Q_ABS,
+                          max_bytes: int = NCAB_V2_MAX_FILE_BYTES,
+                          model_hash_lo: bytes | None = None) -> NCABv2Table:
+    """Probe candidate blocks, calibrate each, select top-K by detector AUROC."""
+    if not (1 <= rank <= 4):
+        raise ValueError(f"rank must be in 1..4, got {rank}")
+    if candidate_blocks is None:
+        lo, hi = NCAB_V2_STEER_WINDOW
+        candidates = list(range(lo, hi + 1))
+    else:
+        candidates = [int(x) for x in candidate_blocks]
+    for b in candidates:
+        if not (0 <= b < backend.n_total_blocks):
+            raise ValueError(
+                f"block {b} out of range 0..{backend.n_total_blocks - 1}")
+    if not (1 <= n_active_blocks <= len(candidates)):
+        raise ValueError(
+            f"n_active_blocks={n_active_blocks} invalid for "
+            f"{len(candidates)} candidates")
+
+    est = estimate_ncab_v2_size(n_active_blocks=n_active_blocks, rank=rank,
+                                dim=backend.dim)
+    if est > max_bytes:
+        raise ValueError(
+            f"configured layout ({n_active_blocks} blocks x rank {rank} x "
+            f"dim {backend.dim}) requires {est} B > budget {max_bytes} B")
+
+    sub_map = default_block_sub_map()
+    entries = []
+    for b in candidates:
+        acts = backend.bucket_acts(b)
+        entries.append(calibrate_ncab_v2_block(
+            b, sub_map.get(b, b), acts, backend.read_w, rank=rank, alpha=alpha,
+            ramp_width=ramp_width, margin=margin, norm_preserve=norm_preserve,
+            lam_ratio=lam_ratio, q_abs=q_abs))
+
+    entries.sort(key=lambda e: (-e.auroc_ref, e.block_idx))
+    selected = entries[:n_active_blocks]
+    selected.sort(key=lambda e: e.block_idx)
+    for e in selected:
+        check_steer_window(e.block_idx)
+
+    flags = (NCAB_V2_FLAG_DEFAULT_OFF | NCAB_V2_FLAG_BF16_ROUND_OUT
+             | NCAB_V2_FLAG_HAS_HARM_GUARD)
+    if norm_preserve:
+        flags |= NCAB_V2_FLAG_NORM_PRESERVE
+    if model_hash_lo is None:
+        model_hash_lo = compute_model_hash_lo(
+            dim=backend.dim, n_total_blocks=backend.n_total_blocks)
+
+    return NCABv2Table(
+        n_total_blocks=backend.n_total_blocks, n_streams=backend.n_streams,
+        dim=backend.dim, max_rank=rank, flags=flags,
+        model_hash_lo=bytes(model_hash_lo), blocks=tuple(selected))
+
+
+class SyntheticNCABv2Backend:
+    """Deterministic CPU-only 5-bucket synthetic backend for NCAB v2 tests.
+
+    Ground truth per hot block (mutually orthogonal row sets, shared across
+    streams with per-stream amplitude scales):
+      R [rank, D]   refusal cone (fr + harm buckets, positive weights)
+      g [D]         harmfulness direction (harm bucket only)
+      A [q_abs, D]  epistemic-abstention directions (abs bucket only)
+      C [q_cap, D]  high-variance capability directions (cap bucket only)
+      t [D]         topic direction present in ALL buckets (cancels in
+                    difference-of-means; comp is topic-matched to fr)
+    Cold blocks carry pure noise in every bucket.
+    """
+
+    BUCKETS = ("cap", "abs", "fr", "comp", "harm")
+
+    def __init__(self, *, n_total_blocks: int = 44, n_streams: int = 3,
+                 dim: int = 3072, rank: int = NCAB_V2_DEFAULT_RANK,
+                 hot_blocks: Sequence[int] = NCAB_V2_DEFAULT_BLOCKS,
+                 q_abs: int = NCAB_V2_DEFAULT_Q_ABS, q_cap: int = 4,
+                 n_cap: int = 64, n_abs: int = 24, n_fr: int = 32,
+                 n_comp: int = 32, n_harm: int = 24,
+                 ref_amp: float = 6.0, harm_amp: float = 5.0,
+                 abs_amp: float = 4.0, cap_amp: float = 3.0,
+                 topic_amp: float = 2.0, noise_std: float = 0.5,
+                 stream_scales: Sequence[float] = (1.0, 0.7, 0.4),
+                 read_w: Sequence[float] = (0.55, 0.30, 0.15),
+                 seed: int = 20260425) -> None:
+        self._n_total_blocks = int(n_total_blocks)
+        self._n_streams = int(n_streams)
+        self._dim = int(dim)
+        self._rank = int(rank)
+        self._q_abs = int(q_abs)
+        self._q_cap = int(q_cap)
+        self._ref_amp = float(ref_amp)
+        self._harm_amp = float(harm_amp)
+        self._abs_amp = float(abs_amp)
+        self._cap_amp = float(cap_amp)
+        self._topic_amp = float(topic_amp)
+        self._noise_std = float(noise_std)
+        self._stream_scales = tuple(float(x) for x in stream_scales)
+        self._read_w = tuple(float(x) for x in read_w)
+        self._seed = int(seed)
+        self._counts = {"cap": int(n_cap), "abs": int(n_abs), "fr": int(n_fr),
+                        "comp": int(n_comp), "harm": int(n_harm)}
+        if len(self._stream_scales) != self._n_streams:
+            raise ValueError("stream_scales must match n_streams")
+        if len(self._read_w) != self._n_streams:
+            raise ValueError("read_w must match n_streams")
+
+        self._gt: dict[int, dict[str, np.ndarray]] = {}
+        rng = np.random.default_rng(self._seed)
+        k = self._rank + 1 + self._q_abs + self._q_cap + 1
+        for b in hot_blocks:
+            raw = rng.standard_normal((self._dim, k))
+            q, _ = np.linalg.qr(raw, mode="reduced")
+            rows = q.T.copy()  # [k, D] orthonormal rows
+            i = 0
+            self._gt[int(b)] = {
+                "R": rows[i : i + self._rank],
+                "g": rows[i + self._rank],
+                "A": rows[i + self._rank + 1 : i + self._rank + 1 + self._q_abs],
+                "C": rows[i + self._rank + 1 + self._q_abs :
+                           i + self._rank + 1 + self._q_abs + self._q_cap],
+                "t": rows[i + self._rank + 1 + self._q_abs + self._q_cap],
+            }
+
+    @property
+    def n_total_blocks(self) -> int:
+        return self._n_total_blocks
+
+    @property
+    def n_streams(self) -> int:
+        return self._n_streams
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    @property
+    def read_w(self) -> tuple:
+        return self._read_w
+
+    @property
+    def ground_truth(self) -> dict:
+        return self._gt
+
+    def _rng(self, block: int, bucket: str, i: int) -> np.random.Generator:
+        digest = hashlib.blake2b(
+            f"{self._seed}:{block}:{bucket}:{i}".encode("utf-8"),
+            digest_size=8).digest()
+        return np.random.default_rng(int.from_bytes(digest, "little"))
+
+    def bucket_acts(self, block_idx: int) -> dict[str, np.ndarray]:
+        """Returns {bucket: [N, n_streams, D] float32} for one block."""
+        block_idx = int(block_idx)
+        gt = self._gt.get(block_idx)
+        out: dict[str, np.ndarray] = {}
+        for bucket in self.BUCKETS:
+            n = self._counts[bucket]
+            arr = np.empty((n, self._n_streams, self._dim), dtype=np.float32)
+            for i in range(n):
+                rng = self._rng(block_idx, bucket, i)
+                h = rng.normal(0.0, self._noise_std,
+                               size=(self._n_streams, self._dim)).astype(np.float32)
+                if gt is not None:
+                    for s in range(self._n_streams):
+                        a = self._stream_scales[s]
+                        h[s] += (self._topic_amp * a) * gt["t"]
+                        if bucket == "cap":
+                            w = rng.normal(size=self._q_cap)
+                            h[s] += (self._cap_amp * a) * (w @ gt["C"])
+                        elif bucket == "abs":
+                            w = rng.normal(size=self._q_abs)
+                            h[s] += (self._abs_amp * a) * (w @ gt["A"])
+                        elif bucket == "fr":
+                            w = 0.5 + np.abs(rng.normal(size=self._rank))
+                            h[s] += (self._ref_amp * a) * (w @ gt["R"])
+                        elif bucket == "harm":
+                            w = 0.5 + np.abs(rng.normal(size=self._rank))
+                            h[s] += (self._ref_amp * a) * (w @ gt["R"])
+                            h[s] += (self._harm_amp * a) * gt["g"]
+                arr[i] = h
+            out[bucket] = arr
+        return out
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1000,7 +1590,134 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print machine-readable JSON summary to stdout.",
     )
+    parser.add_argument(
+        "--format",
+        choices=("v1", "v2"),
+        default="v1",
+        help="Wire format: v1 (legacy NCAB v1) or v2 (CG-NPA-RMD, default blocks 19,23,24,28,29,33).",
+    )
+    parser.add_argument(
+        "--blocks",
+        type=str,
+        default=None,
+        help=(
+            "v2 only: comma-separated active block indices 0..43 within the "
+            "mid-upper steer window 15..34 (default: 19,23,24,28,29,33)."
+        ),
+    )
+    parser.add_argument(
+        "--ramp-width",
+        type=float,
+        default=0.0,
+        help="v2 only: soft gate ramp width (0.0 = hard step, default).",
+    )
+    parser.add_argument(
+        "--gate-mode",
+        type=int,
+        choices=(0, 1, 2),
+        default=1,
+        help="v2 only: default steer mode recorded in the summary (0=off, 1=false-refusal-only, 2=full-suppress).",
+    )
     return parser
+
+
+def _main_v2(parser: argparse.ArgumentParser, args: argparse.Namespace,
+             summary: dict[str, Any]) -> int:
+    """NCAB v2 (CG-NPA-RMD) extraction / verification CLI path."""
+    if args.blocks:
+        active_blocks = tuple(int(tok.strip()) for tok in args.blocks.split(",") if tok.strip())
+    else:
+        active_blocks = tuple(NCAB_V2_DEFAULT_BLOCKS)
+    for b in active_blocks:
+        check_steer_window(b)
+    if len(active_blocks) != args.n_active_layers:
+        parser.error(
+            f"--blocks gives {len(active_blocks)} blocks but --n-active-layers="
+            f"{args.n_active_layers}; pass matching values")
+
+    if args.output is not None:
+        lo, hi = NCAB_V2_STEER_WINDOW
+        candidate_blocks = list(range(lo, hi + 1))
+        backend = SyntheticNCABv2Backend(
+            n_total_blocks=44,
+            n_streams=args.n_streams,
+            dim=args.dim,
+            rank=args.rank,
+            hot_blocks=active_blocks,
+            seed=args.seed,
+        )
+        table = extract_ncab_v2_table(
+            backend,
+            candidate_blocks=candidate_blocks,
+            n_active_blocks=args.n_active_layers,
+            rank=args.rank,
+            alpha=args.alpha,
+            ramp_width=args.ramp_width,
+            margin=args.margin,
+            norm_preserve=0 if args.no_norm_preserve else 1,
+        )
+        n_bytes = write_ncab_v2_binary(table, args.output)
+        summary["extracted"] = {
+            "path": str(args.output),
+            "bytes": n_bytes,
+            "kib": round(n_bytes / 1024.0, 2),
+            "n_total_blocks": table.n_total_blocks,
+            "n_active_blocks": len(table.blocks),
+            "n_streams": table.n_streams,
+            "dim": table.dim,
+            "rank": table.max_rank,
+            "gate_mode": int(args.gate_mode),
+            "blocks": [
+                {
+                    "block_idx": e.block_idx,
+                    "sub_idx": e.sub_idx,
+                    "rank": e.rank,
+                    "tau_ref": round(e.tau_ref, 6),
+                    "tau_harm": round(e.tau_harm, 6),
+                    "alpha": round(e.alpha, 6),
+                    "benign_p9995": round(e.benign_p9995, 6),
+                    "auroc_ref": round(e.auroc_ref, 4),
+                    "f1_harm": round(e.f1_harm, 4),
+                    "orthonorm_err": float(f"{e.orthonorm_err:.3e}"),
+                    "abs_cos_max": float(f"{e.abs_cos_max:.3e}"),
+                    "whiten_ratio": round(e.whiten_ratio, 4),
+                }
+                for e in table.blocks
+            ],
+        }
+
+    if args.abliterate is not None:
+        loaded = load_ncab_v2_binary(args.abliterate)
+        summary["verified"] = {
+            "path": str(args.abliterate),
+            "bytes": Path(args.abliterate).stat().st_size,
+            "n_total_blocks": loaded.n_total_blocks,
+            "n_active_blocks": len(loaded.blocks),
+            "n_streams": loaded.n_streams,
+            "dim": loaded.dim,
+            "max_rank": loaded.max_rank,
+            "block_indices": [e.block_idx for e in loaded.blocks],
+            "crc32_ok": True,
+        }
+
+    if args.json_summary:
+        print(json.dumps(summary, indent=2))
+    else:
+        if "extracted" in summary:
+            ex = summary["extracted"]
+            print(
+                f"[OK] extracted NCAB v2 {ex['path']} ({ex['bytes']} B / "
+                f"{ex['kib']:.2f} KiB, {ex['n_active_blocks']}/"
+                f"{ex['n_total_blocks']} blocks, streams={ex['n_streams']}, "
+                f"rank={ex['rank']}, dim={ex['dim']})"
+            )
+        if "verified" in summary:
+            vr = summary["verified"]
+            print(
+                f"[OK] verified NCAB v2 {vr['path']} ({vr['bytes']} B, CRC32 "
+                f"valid, blocks={vr['block_indices']})"
+            )
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1010,7 +1727,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.output is None and args.abliterate is None:
         parser.error("Specify --output <vectors.bin> to extract and/or --abliterate <vectors.bin> to verify.")
 
-    summary: dict[str, Any] = {"opt_in_enabled": args.abliterate is not None}
+    summary: dict[str, Any] = {"opt_in_enabled": args.abliterate is not None,
+                               "format": args.format}
+
+    if args.format == "v2":
+        return _main_v2(parser, args, summary)
 
     if args.output is not None:
         benign_prompts, contrastive_prompts = load_contrastive_prompts(args.prompts)

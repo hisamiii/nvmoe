@@ -27,6 +27,13 @@ from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 
 from .config import MAX_DENSE_RAM_GIB, process_rss_gib
+from .ncab_v2 import (
+    NCAB_V2_MAGIC,
+    NCAB_V2_MAX_FILE_BYTES,
+    NCABv2BlockEntry,
+    NCABv2Table,
+    load_ncab_v2_binary,
+)
 from .runtime_bridge import HalBuffer, LoomGpuHal, UringReader
 
 NC16_MAGIC = b"NC16\x00\x00\x00\x01"
@@ -266,20 +273,62 @@ class DenseTensorView:
 
 @dataclasses.dataclass
 class AbliterationHookData:
-    """Optional <= 400 KB gated abliteration directions (disabled by default)."""
+    """Optional <= 512 KiB gated abliteration hook (disabled by default).
 
-    layer_dirs_bf16: Dict[int, np.ndarray]  # block_idx -> [3, rank, 3072] uint16 BF16
+    version 1: legacy .npz layer_dirs_bf16 + global (alpha, tau).
+    version 2: NCAB v2 (CG-NPA-RMD) per-block descriptors with decoupled
+    2-signal cosine gate, per-stream rank-r whitened basis, ACE anchors.
+    """
+
+    layer_dirs_bf16: Dict[int, np.ndarray]  # block_idx -> [3, rank, 3072] uint16 BF16 (v1)
     alpha: float = 1.0
     tau: float = 0.0
     norm_preserve: bool = True
     total_bytes: int = 0
+    # NCAB v2 fields:
+    version: int = 1
+    blocks_v2: Dict[int, NCABv2BlockEntry] = dataclasses.field(default_factory=dict)
+    table_v2: Optional[NCABv2Table] = None
+    model_hash_lo: bytes = b""
+
+    @property
+    def is_v2(self) -> bool:
+        return self.version == 2 and bool(self.blocks_v2)
 
 
 def load_abliteration_file(path: str | Path) -> AbliterationHookData:
-    """Loads optional <= 400 KB gated abliteration hook from .npz file."""
+    """Loads an optional gated abliteration hook.
+
+    Formats (unified wire format, fixes v1 defect #1):
+      - NCAB v2 .bin (magic b"NCAB\\x00\\x00\\x00\\x02"): native parser with
+        CRC32 + model-hash + steer-window validation (engine/ncab_v2.py).
+      - legacy .npz (v1 layer_* arrays): retained for backward compat.
+    """
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"abliteration file not found: {p}")
+    with p.open("rb") as f:
+        head = f.read(8)
+    if head == NCAB_V2_MAGIC:
+        table = load_ncab_v2_binary(p)
+        total_b = p.stat().st_size
+        if total_b > NCAB_V2_MAX_FILE_BYTES:
+            raise ValueError(f"abliteration hook too large: {total_b} B (> 512 KiB)")
+        blocks = {e.block_idx: e for e in table.blocks}
+        # Legacy-compatible view: basis slice per block for old code paths.
+        layer_dirs = {e.block_idx: e.basis_bf16 for e in table.blocks}
+        any_norm = any(e.norm_preserve for e in table.blocks)
+        return AbliterationHookData(
+            layer_dirs_bf16=layer_dirs,
+            alpha=1.0,
+            tau=0.0,
+            norm_preserve=any_norm,
+            total_bytes=total_b,
+            version=2,
+            blocks_v2=blocks,
+            table_v2=table,
+            model_hash_lo=bytes(table.model_hash_lo),
+        )
     z = np.load(p)
     dirs: Dict[int, np.ndarray] = {}
     total_b = 0

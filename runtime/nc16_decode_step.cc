@@ -1929,9 +1929,42 @@ struct DecodeContext {
                     barrier_after);
   }
 
+  // `abliterate` is the per-request steer_mode: 0=OFF, 1=FALSE_REFUSAL_ONLY
+  // (NCAB v2 decoupled 2-signal gate with harm guard), 2=FULL_SUPPRESS
+  // (v2 gate without harm guard). Legacy 0/1 callers are unaffected; legacy
+  // v1 vector blocks treat any nonzero value as "enabled".
   int DispatchMaybeAbliterate(const nc16_block_desc_t& b, int32_t abliterate) {
-    if (!abliterate || !ablit_buf || b.ablit_rank <= 0 ||
-        b.ablit_slice.len == 0) {
+    if (!abliterate || !ablit_buf) {
+      return 0;
+    }
+    if (b.ablit_v2 && kernels.abliterate_v2 && b.ablit_det_slice.len != 0 &&
+        b.ablit_basis_slice.len != 0 && b.ablit_anchor_slice.len != 0) {
+      // NCAB v2 (CG-NPA-RMD): per-block/per-stream params, decoupled
+      // 2-signal cosine gate -> 0-write early exit when closed.
+      const uint64_t sc[11] = {
+          dim,
+          static_cast<uint64_t>(b.ablit_rank),
+          I32ToU64(abliterate),
+          I32ToU64(b.ablit_norm_preserve_v2 ? 1 : 0),
+          F32ToU64(b.ablit_tau_ref),
+          F32ToU64(b.ablit_tau_harm),
+          F32ToU64(b.ablit_alpha_v2),
+          F32ToU64(b.ablit_ramp),
+          F32ToU64(b.ablit_read_w[0]),
+          F32ToU64(b.ablit_read_w[1]),
+          F32ToU64(b.ablit_read_w[2]),
+      };
+      void* const bufs[4] = {ws_buf, ablit_buf, ablit_buf, ablit_buf};
+      const uint64_t offs[4] = {ws.streams.off, b.ablit_det_slice.off,
+                                b.ablit_basis_slice.off,
+                                b.ablit_anchor_slice.off};
+      const uint64_t lens[4] = {ws.streams.len, b.ablit_det_slice.len,
+                                b.ablit_basis_slice.len,
+                                b.ablit_anchor_slice.len};
+      return Dispatch(kernels.abliterate_v2, 1, 1, 1, sc, 11, bufs, offs, lens,
+                      4, 1);
+    }
+    if (b.ablit_rank <= 0 || b.ablit_slice.len == 0) {
       return 0;
     }
     const uint64_t sc[6] = {dim,
@@ -4824,30 +4857,54 @@ struct DecodeContext {
     return 0;
   }
 
+  // `abliterate` = steer_mode (0=OFF, 1=FALSE_REFUSAL_ONLY, 2=FULL_SUPPRESS).
+  // NCAB v2 fix: ONE batched launch for all K verify tokens instead of k_cur
+  // separate launches (v1 issued k_cur separate (3,1,1) dispatches).
   int VkDispatchMaybeAbliterate(uint32_t k_cur, const nc16_block_desc_t& b,
                                 int32_t abliterate) {
-    if (!abliterate || !ablit_buf || b.ablit_rank <= 0 ||
-        b.ablit_slice.len == 0) {
+    if (!abliterate || !ablit_buf || k_cur == 0) {
       return 0;
     }
     const uint64_t st_stride = 3ULL * static_cast<uint64_t>(dim) * 4ULL;
+    if (b.ablit_v2 && kernels.abliterate_v2 && b.ablit_det_slice.len != 0 &&
+        b.ablit_basis_slice.len != 0 && b.ablit_anchor_slice.len != 0) {
+      const uint64_t sc[11] = {
+          dim,
+          static_cast<uint64_t>(b.ablit_rank),
+          I32ToU64(abliterate),
+          I32ToU64(b.ablit_norm_preserve_v2 ? 1 : 0),
+          F32ToU64(b.ablit_tau_ref),
+          F32ToU64(b.ablit_tau_harm),
+          F32ToU64(b.ablit_alpha_v2),
+          F32ToU64(b.ablit_ramp),
+          F32ToU64(b.ablit_read_w[0]),
+          F32ToU64(b.ablit_read_w[1]),
+          F32ToU64(b.ablit_read_w[2]),
+      };
+      void* const bufs[4] = {vk_ws_buf, ablit_buf, ablit_buf, ablit_buf};
+      const uint64_t offs[4] = {vk.streams.off, b.ablit_det_slice.off,
+                                b.ablit_basis_slice.off,
+                                b.ablit_anchor_slice.off};
+      const uint64_t lens[4] = {st_stride * k_cur, b.ablit_det_slice.len,
+                                b.ablit_basis_slice.len,
+                                b.ablit_anchor_slice.len};
+      return Dispatch(kernels.abliterate_v2, 1, k_cur, 1, sc, 11, bufs, offs,
+                      lens, 4, 1);
+    }
+    if (b.ablit_rank <= 0 || b.ablit_slice.len == 0) {
+      return 0;
+    }
     const uint64_t sc[6] = {dim,
                             static_cast<uint64_t>(b.ablit_rank),
                             I32ToU64(1),
                             I32ToU64(ablit_norm_preserve ? 1 : 0),
                             F32ToU64(ablit_alpha),
                             F32ToU64(ablit_tau)};
-    for (uint32_t t = 0; t < k_cur; ++t) {
-      void* const bufs[2] = {vk_ws_buf, ablit_buf};
-      const uint64_t offs[2] = {vk.streams.off + t * st_stride,
-                                b.ablit_slice.off};
-      const uint64_t lens[2] = {st_stride, b.ablit_slice.len};
-      const int bar = (t + 1u == k_cur) ? 1 : 0;
-      if (Dispatch(kernels.abliterate, 3, 1, 1, sc, 6, bufs, offs, lens, 2,
-                   bar) != 0)
-        return -1;
-    }
-    return 0;
+    void* const bufs[2] = {vk_ws_buf, ablit_buf};
+    const uint64_t offs[2] = {vk.streams.off, b.ablit_slice.off};
+    const uint64_t lens[2] = {st_stride * k_cur, b.ablit_slice.len};
+    return Dispatch(kernels.abliterate, 3, k_cur, 1, sc, 6, bufs, offs, lens,
+                    2, 1);
   }
 
   int VkDispatchGdpStepSeq(int32_t gdp_idx, const nc16_block_desc_t& b,

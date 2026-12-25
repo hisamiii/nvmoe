@@ -17,6 +17,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// NCAB v2 (CG-NPA-RMD) wire format + CPU reference (single source of truth
+// for the v2 binary layout shared with engine/ncab_v2.py and
+// scripts/extract_abliterate.py).
+#include "ncab_v2.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -125,6 +130,21 @@ typedef struct nc16_block_desc {
   nc16_dense_lin_desc_t moe_up_proj;
   nc16_dense_lin_desc_t shared_w1;
   nc16_dense_lin_desc_t shared_w2;
+
+  // NCAB v2 (CG-NPA-RMD) per-block steering params (appended after all v1
+  // fields so every pre-existing offset is unchanged). Valid when
+  // ablit_v2 != 0; wire layout mirrors runtime/ncab_v2.h
+  // (ncab_v2_block_desc_t, 128 B) and engine/ncab_v2.py.
+  nc16_buf_slice_t ablit_det_slice;     // D_det[2, dim] bf16 (d_ref, d_harm)
+  nc16_buf_slice_t ablit_basis_slice;   // U[3, rank, dim] bf16
+  nc16_buf_slice_t ablit_anchor_slice;  // b_anchor[3, 4] f32 (48 B)
+  float ablit_tau_ref;                  // per-block refusal cosine threshold
+  float ablit_tau_harm;                 // per-block harm guard threshold
+  float ablit_alpha_v2;                 // per-block steering scale
+  float ablit_ramp;                     // soft ramp width (0.0 = hard step)
+  float ablit_read_w[3];                // sigmoid(next_block.read_logit)
+  int32_t ablit_norm_preserve_v2;       // exact L2 norm preservation
+  int32_t ablit_v2;                     // 1 when the v2 fields above are valid
 } nc16_block_desc_t;
 
 typedef struct nc16_decode_kernels {
@@ -211,6 +231,9 @@ typedef struct nc16_decode_kernels {
   void* k1_hc_read_norm;
   void* k1_gdp_step_fast;
   void* k1_dsa_decode_coop;
+  // NCAB v2 (CG-NPA-RMD) wave32 steering kernel (nc16_abliterate_v2.hsaco,
+  // optional; NULL when only legacy v1 vectors are loaded).
+  void* abliterate_v2;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {
@@ -486,10 +509,15 @@ int nc16_k1_ensure_zskip_file_from_nc16(const char* nc16_path,
 void nc16_decode_reset_state(void* ctx);
 
 // Executes ONE single block (for single-layer parity tests vs PyTorch ref).
+// `abliterate` is the per-request steer_mode: 0=OFF, 1=FALSE_REFUSAL_ONLY
+// (NCAB v2 harm-guarded gate), 2=FULL_SUPPRESS (v2 gate without harm guard).
+// Legacy 0/1 callers keep their exact meaning; legacy v1 vector files treat
+// any nonzero value as "enabled".
 int nc16_decode_run_block(void* ctx, int32_t block_idx, int32_t token_pos,
                           int32_t abliterate);
 
 // Executes ONE full 72-sublayer token decode step in C++!
+// `abliterate` = steer_mode (0=OFF, 1=FALSE_REFUSAL_ONLY, 2=FULL_SUPPRESS).
 int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
                            int32_t abliterate, int32_t mode, float cs_margin,
                            int32_t* out_token_id,
@@ -500,6 +528,7 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
 // Executes ONE batched K-token (K in 2..vk_max_k) bit-exact 72-sublayer GPU
 // verification step (for --suffix-spec, using #884 verify_k / #893 v5 / #896
 // Penumbra kernels + optional #878 Stage-2 mid-layer causal prefix truncation).
+// `abliterate` = steer_mode (0=OFF, 1=FALSE_REFUSAL_ONLY, 2=FULL_SUPPRESS).
 // Must be followed by nc16_decode_verify_commit(n_accepted_inputs, token_pos_start)!
 int nc16_decode_verify_k(void* ctx, const int32_t* token_ids, uint32_t k_tokens,
                          int32_t token_pos_start, int32_t abliterate,
