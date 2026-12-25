@@ -67,6 +67,21 @@ int nc16_xdna_dispatch_sync(void* ctx, void* kernel_handle,
                             uint32_t n_bufs, int auto_cache_sync,
                             uint64_t* out_exec_ns);
 
+// Asynchronous pipelined dispatch onto the XDNA timeline semaphore (0 host wait
+// bubbles between consecutive kernels!). Returns 0 on success and writes the
+// timeline semaphore signal value to *out_signal_value.
+int nc16_xdna_dispatch_async(void* ctx, void* kernel_handle,
+                             void* const* buf_handles,
+                             const uint64_t* buf_offsets,
+                             const uint64_t* buf_lengths,
+                             const uint32_t* buf_access_flags,
+                             uint32_t n_bufs, int auto_flush_inputs,
+                             uint64_t* out_signal_value);
+
+// Blocks until the XDNA timeline semaphore reaches target_signal_value (or
+// the latest submitted signal when target_signal_value == 0).
+int nc16_xdna_wait_signal(void* ctx, uint64_t target_signal_value);
+
 // Telemetry counters (real hardware dispatches on /dev/accel/accel0).
 void nc16_xdna_stats(void* ctx, uint64_t* out_dispatches,
                      uint64_t* out_total_exec_ns,

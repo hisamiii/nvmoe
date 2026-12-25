@@ -195,6 +195,32 @@ def fit_cold_sort_perm(activations: np.ndarray) -> np.ndarray:
     return validate_perm(np.argsort(rates, kind="stable").astype(np.int32), active.shape[1])
 
 
+def fit_hybrid_reg_perm(
+    activations: np.ndarray,
+    cold_frac: float = 0.25,
+    reg: float = 0.15,
+) -> np.ndarray:
+    """Pareto-optimal hybrid permutation (hyb25_reg / hyb37_reg from npu_dsa_frontier.md):
+    Clusters the coldest `cold_frac` columns (rounded to multiple of 16 for exact 16-col
+    K-strip all-zero skip) at the prefix in ascending firing-rate order, and packs the
+    remaining hot columns with regularized anti_greedy to minimize >2/4 overflow!
+    """
+    active = _as_binary_active(activations)
+    k = active.shape[1]
+    rates = active.mean(axis=0)
+    n_cold = int((k * cold_frac) // 16) * 16
+    order = np.argsort(rates, kind="stable").astype(np.int32)
+    cold_cols = order[:n_cold]
+    hot_cols = order[n_cold:]
+    if hot_cols.size >= 4:
+        local_hot = _anti_greedy_core(active[:, hot_cols], reg=reg)
+        hot_perm = hot_cols[local_hot]
+    else:
+        hot_perm = hot_cols
+    perm = np.concatenate([cold_cols, hot_perm])
+    return validate_perm(perm, k)
+
+
 def _anti_greedy_core(
     active_sub: np.ndarray,
     reg: float = 0.0,
