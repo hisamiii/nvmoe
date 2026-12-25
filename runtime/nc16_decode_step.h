@@ -178,6 +178,20 @@ typedef struct nc16_decode_kernels {
   void* vk_lmh_eval_tau;
   void* vk_lmh_collect_union;
   void* vk_lmh_tans_eval_union;
+  // K=1 megakernels (nc16_k1_dense.hsaco + nc16_k1_moe_mix.hsaco, v5 K=1 fast path)
+  void* k1_bf16_cr;
+  void* k1_bf16_multi;
+  void* k1_bf16_multi_ks;
+  void* k1_bf16_ksplit;
+  void* k1_ksplit_combine;
+  void* k1_bf16_w2_zskip;
+  void* k1_e8m0_batch;
+  void* k1_mxfp4_w1_batch;
+  void* k1_mxfp4_w2_zskip_batch;
+  void* k1_w2_combine_rmsnorm;
+  void* k1_hc_read_norm;
+  void* k1_gdp_step_fast;
+  void* k1_dsa_decode_coop;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {
@@ -240,6 +254,20 @@ typedef struct nc16_ws_layout {
   nc16_buf_slice_t pen_out_logit;
   nc16_buf_slice_t pen_full_ids;
   nc16_buf_slice_t pen_full_cnt;
+  // K=1 megakernel workspace slices (~1.8 MiB total inside ws_buf)
+  nc16_buf_slice_t k1_ks_partial;
+  nc16_buf_slice_t k1_ks_partial2;
+  nc16_buf_slice_t k1_ks_partial3;
+  nc16_buf_slice_t k1_spec_routed_in;
+  nc16_buf_slice_t k1_spec_router_logits;
+  nc16_buf_slice_t k1_gdp_multi_y;
+  nc16_buf_slice_t k1_dsa_multi_y;
+  nc16_buf_slice_t k1_dsa_po;
+  nc16_buf_slice_t k1_dsa_ml;
+  nc16_buf_slice_t k1_dsa_done;
+  nc16_buf_slice_t k1_e8_desc;
+  nc16_buf_slice_t k1_w1_desc;
+  nc16_buf_slice_t k1_w2_desc;
 } nc16_ws_layout_t;
 
 typedef struct nc16_expert_toc_entry {
@@ -341,6 +369,18 @@ typedef struct nc16_decode_init {
   nc16_buf_slice_t final_norm_w;
   nc16_dense_lin_desc_t output_weight;
   uint32_t output_weight_crc32;
+
+  // K=1 megakernel + multi-class slab pool + cross-layer SpecPrefetch options
+  uint64_t dense_buf_bytes;
+  uint64_t slab_pool_bytes;
+  int32_t enable_k1_megakernels;
+  int32_t enable_spec_prefetch;
+  uint32_t spec_prefetch_max_per_layer;
+  float spec_prefetch_min_score;
+  // Optional 3-class slab pool (if slab_class_counts[0] > 0, overrides uniform slab_slot_bytes)
+  uint32_t slab_class_counts[3];
+  uint32_t slab_class_cache_caps[3];
+  uint64_t slab_class_slot_bytes[3];
 } nc16_decode_init_t;
 
 typedef struct nc16_decode_perf_stats {
@@ -365,6 +405,10 @@ typedef struct nc16_decode_perf_stats {
   uint64_t verify_k_tokens_accepted;
   uint64_t verify_k_mid_truncations;
   uint64_t verify_k_gdp_rollbacks;
+  uint64_t spec_prefetch_issued;
+  uint64_t spec_prefetch_hits_ready;
+  uint64_t spec_prefetch_hits_inflight;
+  uint64_t spec_prefetch_wasted;
 } nc16_decode_perf_stats_t;
 
 const char* nc16_decode_last_error(void);
@@ -397,6 +441,27 @@ int nc16_decode_init_lm_head_cs(void* ctx, void* cs_buf_handle,
 int nc16_decode_init_penumbra_lm_head(void* ctx, void* pen_buf_handle,
                                       void* pen_host_ptr, uint64_t pen_bytes,
                                       const char* penumbra_path);
+
+// Estimates K=1 megakernel auxiliary bytes (K-split checkpoints + multi tdesc ~8 MiB)
+// and (when nc16_path != NULL) repacked 3-strip K-major ZSKIP w2 bytes (all 32 w2 tensors).
+int nc16_decode_estimate_k1_bytes(void* ctx, const char* nc16_path,
+                                  uint64_t* out_aux_bytes,
+                                  uint64_t* out_zskip_bytes);
+
+// Initializes K=1 static K-split checkpoints & multi-tensor descriptors in k1_aux_buf,
+// and (when k1_zskip_buf != NULL && nc16_path != NULL) repacks all 32 SHIFT_COL w2 tensors
+// in parallel from nc16_path directly into k1_zskip_buf (saving dense_buf RAM!).
+int nc16_decode_init_k1_fast_path(void* ctx, void* k1_aux_buf,
+                                  void* k1_aux_host, uint64_t k1_aux_bytes,
+                                  void* k1_zskip_buf, void* k1_zskip_host,
+                                  uint64_t k1_zskip_bytes,
+                                  const char* nc16_path);
+
+// Standalone helper: computes exact required HAL bytes for the 32 repacked w2 tensors
+// (and caches them on disk at zskip_cache_path if provided) BEFORE dense_buf allocation!
+int nc16_k1_ensure_zskip_file_from_nc16(const char* nc16_path,
+                                        const char* zskip_cache_path,
+                                        uint64_t* out_total_hal_bytes);
 
 // Resets sequence-level transient state (keeps expert slab cache warm!).
 void nc16_decode_reset_state(void* ctx);

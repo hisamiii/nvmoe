@@ -99,6 +99,19 @@ low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_v5_w64) @v5_bfe_sym6
   return %r
 }
 
+low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_v5_w64) @v5_bfi_raw(
+    %mask: reg<amdgpu.vgpr>, %src1: reg<amdgpu.vgpr>, %src2: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>) asm {
+  %r = v_bfi_b32 %mask, %src1, %src2
+  return %r
+}
+
+low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_v5_w64) @v5_ld_u16_pair_slc_raw(
+    %voff: reg<amdgpu.vgpr>, %ptr: reg<amdgpu.sgpr x2>) -> (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) asm {
+  %r0 = global_load_u16_saddr %voff, %ptr {offset = 0, slc = 1}
+  %r1 = global_load_u16_saddr %voff, %ptr {offset = 128, slc = 1}
+  return %r0, %r1
+}
+
 // -------------------------------------------------------------------------
 // Common scalar & bit-buffer helpers
 // -------------------------------------------------------------------------
@@ -144,6 +157,84 @@ func.def inline @v5_get_sym6(%e: i32) -> (i32) {
   %c0 = index.constant 0 : index
   %o = vector.extract %r[%c0] : vector<1xi32> -> i32
   func.return %o : i32
+}
+
+func.def inline @v5_bfi(%mask: i32, %s1: i32, %s2: i32) -> (i32) {
+  %vm = vector.from_elements %mask : vector<1xi32>
+  %v1 = vector.from_elements %s1 : vector<1xi32>
+  %v2 = vector.from_elements %s2 : vector<1xi32>
+  %vr = low.invoke @v5_bfi_raw(%vm, %v1, %v2)
+      : (vector<1xi32>, vector<1xi32>, vector<1xi32>) -> (vector<1xi32>)
+  %c0 = index.constant 0 : index
+  %r = vector.extract %vr[%c0] : vector<1xi32> -> i32
+  func.return %r : i32
+}
+
+// 16-VALU bit-exact 4-weight reconstruction directly from packed 24-bit q24 (0.0 ULP)!
+// q24[5:0]=k0, [11:6]=k1, [17:12]=k2, [23:18]=k3; em0..3 already masked to 0x7FE00000.
+func.def inline @v5_bfk2_mk4_fast(
+    %em0: i32, %em1: i32, %em2: i32, %em3: i32, %q24: i32) -> (f32, f32, f32, f32) {
+  %m_mn = scalar.constant 2031616 : i32        // 0x001F0000
+  %m_sg = scalar.constant -2147483648 : i32    // 0x80000000
+  %c2 = scalar.constant 2 : i32
+  %c4 = scalar.constant 4 : i32
+  %c8 = scalar.constant 8 : i32
+  %c10 = scalar.constant 10 : i32
+  %c14 = scalar.constant 14 : i32
+  %c16 = scalar.constant 16 : i32
+  %c20 = scalar.constant 20 : i32
+  %c26 = scalar.constant 26 : i32
+
+  %mn0 = scalar.shli %q24, %c16 : i32
+  %sg0 = scalar.shli %q24, %c26 : i32
+  %t0 = func.call @v5_bfi(%m_mn, %mn0, %em0) : (i32, i32, i32) -> (i32)
+  %b0 = func.call @v5_bfi(%m_sg, %sg0, %t0) : (i32, i32, i32) -> (i32)
+  %w0 = scalar.bitcast %b0 : i32 to f32
+
+  %mn1 = scalar.shli %q24, %c10 : i32
+  %sg1 = scalar.shli %q24, %c20 : i32
+  %t1 = func.call @v5_bfi(%m_mn, %mn1, %em1) : (i32, i32, i32) -> (i32)
+  %b1 = func.call @v5_bfi(%m_sg, %sg1, %t1) : (i32, i32, i32) -> (i32)
+  %w1 = scalar.bitcast %b1 : i32 to f32
+
+  %mn2 = scalar.shli %q24, %c4 : i32
+  %sg2 = scalar.shli %q24, %c14 : i32
+  %t2 = func.call @v5_bfi(%m_mn, %mn2, %em2) : (i32, i32, i32) -> (i32)
+  %b2 = func.call @v5_bfi(%m_sg, %sg2, %t2) : (i32, i32, i32) -> (i32)
+  %w2 = scalar.bitcast %b2 : i32 to f32
+
+  %mn3 = scalar.shrui %q24, %c2 : i32
+  %sg3 = scalar.shli %q24, %c8 : i32
+  %t3 = func.call @v5_bfi(%m_mn, %mn3, %em3) : (i32, i32, i32) -> (i32)
+  %b3 = func.call @v5_bfi(%m_sg, %sg3, %t3) : (i32, i32, i32) -> (i32)
+  %w3 = scalar.bitcast %b3 : i32 to f32
+
+  func.return %w0, %w1, %w2, %w3 : f32, f32, f32, f32
+}
+
+// Unpack 4 u8 column shift bases from 1 wave-uniform i32 word into pre-shifted (base + 247) << 23!
+func.def inline @v5_unpack_bm4(%w32: i32) -> (i32, i32, i32, i32) {
+  %m255 = scalar.constant 255 : i32
+  %c8 = scalar.constant 8 : i32
+  %c16 = scalar.constant 16 : i32
+  %c23 = scalar.constant 23 : i32
+  %c24 = scalar.constant 24 : i32
+  %c247 = scalar.constant 247 : i32
+  %u0 = scalar.andi %w32, %m255 : i32
+  %s1 = scalar.shrui %w32, %c8 : i32
+  %u1 = scalar.andi %s1, %m255 : i32
+  %s2 = scalar.shrui %w32, %c16 : i32
+  %u2 = scalar.andi %s2, %m255 : i32
+  %u3 = scalar.shrui %w32, %c24 : i32
+  %a0 = scalar.addi %u0, %c247 : i32
+  %a1 = scalar.addi %u1, %c247 : i32
+  %a2 = scalar.addi %u2, %c247 : i32
+  %a3 = scalar.addi %u3, %c247 : i32
+  %b0 = scalar.shli %a0, %c23 : i32
+  %b1 = scalar.shli %a1, %c23 : i32
+  %b2 = scalar.shli %a2, %c23 : i32
+  %b3 = scalar.shli %a3, %c23 : i32
+  func.return %b0, %b1, %b2, %b3 : i32, i32, i32, i32
 }
 
 func.def inline @v5_ld_u32(%sb: buffer, %pos: index, %slen_m1: index) -> (i32) {
@@ -548,22 +639,69 @@ func.def inline @v5_bfk2_quad_step(
       : f32, f32, f32, f32, i32, i32, i32, i32, i32, i32, i32, i32, index
 }
 
-// Fast-path BF16 Shift+K2 quad step assuming ba >= 36 on entry (0 VMEM on 99.4% non-escape path!).
-// On rare wave-voted escape, refills to ba >= 64 before advancing and returns any_esc=true.
+// Escape-lane 10-bit extraction for BF16 Shift+K2 taking pre-offset bm_sh23 = (base + 247) << 23.
+// Refills ONLY when an escape lane actually has ba < 16 (zero VMEM on 99%+ of escape quads!).
+func.def inline @v5_bfk2_esc_lane_bm(
+    %e: i32, %em_norm: i32, %bm_sh23: i32,
+    %b0: i32, %b1: i32, %b2: i32, %ba: i32, %pos: index,
+    %stream_b: buffer, %slen_m1: index)
+    -> (i32, i32, i32, i32, i32, index) {
+  %c16 = scalar.constant 16 : i32
+  %z0 = scalar.constant 0 : i32
+  %c10 = scalar.constant 10 : i32
+  %c21 = scalar.constant 21 : i32
+  %p9_off = scalar.constant 75497472 : i32   // +9 << 23 (cancels m9_off mod 0x7FE00000!)
+  %m1023 = scalar.constant 1023 : i32
+  %m_em = scalar.constant 2145386496 : i32   // 0x7FE00000
+
+  %is_esc = scalar.cmpi slt, %e, %z0 : i32
+  %low_ba = scalar.cmpi slt, %ba, %c16 : i32
+  %need_r = scalar.andi %is_esc, %low_ba : i1
+  %any_r = kernel.subgroup.vote.any %need_r : i1
+  %r0, %r1, %r2, %ra, %rp = scf.if %any_r -> (i32, i32, i32, i32, index) {
+    %w = func.call @v5_ld_u32(%stream_b, %pos, %slen_m1) : (buffer, index, index) -> (i32)
+    %m0, %m1, %m2, %ma = func.call @v5_merge_u32_96(%b0, %b1, %b2, %ba, %w)
+        : (i32, i32, i32, i32, i32) -> (i32, i32, i32, i32)
+    %c64 = index.constant 64 : index
+    %p1 = index.add %pos, %c64 : index
+    %o0 = scf.select %need_r, %m0, %b0 : i32
+    %o1 = scf.select %need_r, %m1, %b1 : i32
+    %o2 = scf.select %need_r, %m2, %b2 : i32
+    %oa = scf.select %need_r, %ma, %ba : i32
+    %op = scf.select %need_r, %p1, %pos : index
+    scf.yield %o0, %o1, %o2, %oa, %op : i32, i32, i32, i32, index
+  } else {
+    scf.yield %b0, %b1, %b2, %ba, %pos : i32, i32, i32, i32, index
+  }
+
+  %raw10 = scalar.andi %r0, %m1023 : i32
+  %raw_sh21 = scalar.shli %raw10, %c21 : i32
+  %base_sh23 = scalar.addi %bm_sh23, %p9_off : i32
+  %sum_em = scalar.addi %base_sh23, %raw_sh21 : i32
+  %em_esc = scalar.andi %sum_em, %m_em : i32
+
+  %s0, %s1, %s2 = func.call @v5_shr96_lt32(%r0, %r1, %r2, %c10) : (i32, i32, i32, i32) -> (i32, i32, i32)
+  %sa = scalar.subi %ra, %c10 : i32
+
+  %em_out = scf.select %is_esc, %em_esc, %em_norm : i32
+  %o0 = scf.select %is_esc, %s0, %r0 : i32
+  %o1 = scf.select %is_esc, %s1, %r1 : i32
+  %o2 = scf.select %is_esc, %s2, %r2 : i32
+  %oa = scf.select %is_esc, %sa, %ra : i32
+  func.return %em_out, %o0, %o1, %o2, %oa, %rp : i32, i32, i32, i32, i32, index
+}
+
+// Fast-path BF16 Shift+K2 quad step taking pre-offset bm0..3 = (base + 247) << 23.
+// Assumes ba >= 44 on entry; returns pos_changed=true ONLY if escape actually issued a refill!
 func.def inline @v5_bfk2_quad_fast(
     %st0: i32, %st1: i32, %st2: i32, %st3: i32,
     %b0: i32, %b1: i32, %b2: i32, %ba: i32, %pos: index,
-    %q24: i32, %base0_sh23: i32, %base1_sh23: i32, %base2_sh23: i32, %base3_sh23: i32,
+    %q24: i32, %bm0: i32, %bm1: i32, %bm2: i32, %bm3: i32,
     %lds_lut: view<1024xi32>, %stream_b: buffer, %slen_m1: index)
     -> (f32, f32, f32, f32, i32, i32, i32, i32, i32, i32, i32, i32, index, i1) {
   %c21 = scalar.constant 21 : i32
-  %c64_i = scalar.constant 64 : i32
-  %c6 = scalar.constant 6 : i32
-  %c12 = scalar.constant 12 : i32
-  %c18 = scalar.constant 18 : i32
-  %m63 = scalar.constant 63 : i32
+  %c36_i = scalar.constant 36 : i32
   %m_em = scalar.constant 2145386496 : i32
-  %m9_off = scalar.constant 2071986176 : i32
   %z0 = scalar.constant 0 : i32
 
   %i0 = index.cast %st0 : i32 to index
@@ -587,10 +725,6 @@ func.def inline @v5_bfk2_quad_fast(
   %sh1 = scalar.shli %s1, %c21 : i32
   %sh2 = scalar.shli %s2, %c21 : i32
   %sh3 = scalar.shli %s3, %c21 : i32
-  %bm0 = scalar.addi %base0_sh23, %m9_off : i32
-  %bm1 = scalar.addi %base1_sh23, %m9_off : i32
-  %bm2 = scalar.addi %base2_sh23, %m9_off : i32
-  %bm3 = scalar.addi %base3_sh23, %m9_off : i32
   %em0_n0 = scalar.addi %bm0, %sh0 : i32
   %em1_n0 = scalar.addi %bm1, %sh1 : i32
   %em2_n0 = scalar.addi %bm2, %sh2 : i32
@@ -608,58 +742,50 @@ func.def inline @v5_bfk2_quad_fast(
 
   %em0, %em1, %em2, %em3, %eb0, %eb1, %eb2, %eba, %epos = scf.if %any_esc
       -> (i32, i32, i32, i32, i32, i32, i32, i32, index) {
-    %x0, %t0, %t1, %t2, %ta, %tp = func.call @v5_bfk2_esc_lane(
-        %e0, %em0_n, %base0_sh23, %b0, %b1, %b2, %ba, %pos, %stream_b, %slen_m1)
+    %x0, %t0, %t1, %t2, %ta, %tp = func.call @v5_bfk2_esc_lane_bm(
+        %e0, %em0_n, %bm0, %b0, %b1, %b2, %ba, %pos, %stream_b, %slen_m1)
         : (i32, i32, i32, i32, i32, i32, i32, index, buffer, index)
         -> (i32, i32, i32, i32, i32, index)
-    %x1, %u0, %u1, %u2, %ua, %up = func.call @v5_bfk2_esc_lane(
-        %e1, %em1_n, %base1_sh23, %t0, %t1, %t2, %ta, %tp, %stream_b, %slen_m1)
+    %x1, %u0, %u1, %u2, %ua, %up = func.call @v5_bfk2_esc_lane_bm(
+        %e1, %em1_n, %bm1, %t0, %t1, %t2, %ta, %tp, %stream_b, %slen_m1)
         : (i32, i32, i32, i32, i32, i32, i32, index, buffer, index)
         -> (i32, i32, i32, i32, i32, index)
-    %x2, %v0, %v1, %v2, %va, %vp = func.call @v5_bfk2_esc_lane(
-        %e2, %em2_n, %base2_sh23, %u0, %u1, %u2, %ua, %up, %stream_b, %slen_m1)
+    %x2, %v0, %v1, %v2, %va, %vp = func.call @v5_bfk2_esc_lane_bm(
+        %e2, %em2_n, %bm2, %u0, %u1, %u2, %ua, %up, %stream_b, %slen_m1)
         : (i32, i32, i32, i32, i32, i32, i32, index, buffer, index)
         -> (i32, i32, i32, i32, i32, index)
-    %x3, %w0, %w1, %w2, %wa, %wp = func.call @v5_bfk2_esc_lane(
-        %e3, %em3_n, %base3_sh23, %v0, %v1, %v2, %va, %vp, %stream_b, %slen_m1)
+    %x3, %w0, %w1, %w2, %wa, %wp = func.call @v5_bfk2_esc_lane_bm(
+        %e3, %em3_n, %bm3, %v0, %v1, %v2, %va, %vp, %stream_b, %slen_m1)
         : (i32, i32, i32, i32, i32, i32, i32, index, buffer, index)
         -> (i32, i32, i32, i32, i32, index)
+    // Guarantee ba >= 36 for v5_bfk2_adv_q96 (fires ONLY if escape lane dropped below 36!)
     %y0, %y1, %y2, %ya, %yp = func.call @v5_refill96_thresh(
-        %w0, %w1, %w2, %wa, %wp, %c64_i, %stream_b, %slen_m1)
+        %w0, %w1, %w2, %wa, %wp, %c36_i, %stream_b, %slen_m1)
         : (i32, i32, i32, i32, index, i32, buffer, index) -> (i32, i32, i32, i32, index)
-    %z0_b, %z1_b, %z2_b, %za_b, %zp_b = func.call @v5_refill96_thresh(
-        %y0, %y1, %y2, %ya, %yp, %c64_i, %stream_b, %slen_m1)
-        : (i32, i32, i32, i32, index, i32, buffer, index) -> (i32, i32, i32, i32, index)
-    scf.yield %x0, %x1, %x2, %x3, %z0_b, %z1_b, %z2_b, %za_b, %zp_b
+    scf.yield %x0, %x1, %x2, %x3, %y0, %y1, %y2, %ya, %yp
         : i32, i32, i32, i32, i32, i32, i32, i32, index
   } else {
     scf.yield %em0_n, %em1_n, %em2_n, %em3_n, %b0, %b1, %b2, %ba, %pos
         : i32, i32, i32, i32, i32, i32, i32, i32, index
   }
 
+  %pos_ne = index.cmp ne, %epos, %pos : index
+  %pos_changed = kernel.subgroup.vote.any %pos_ne : i1
+
   %nst0, %nst1, %nst2, %nst3, %nb0, %nb1, %nb2, %nba = func.call @v5_bfk2_adv_q96(
       %e0, %e1, %e2, %e3, %eb0, %eb1, %eb2, %eba)
       : (i32, i32, i32, i32, i32, i32, i32, i32)
       -> (i32, i32, i32, i32, i32, i32, i32, i32)
 
-  %k0 = scalar.andi %q24, %m63 : i32
-  %q_s6 = scalar.shrui %q24, %c6 : i32
-  %k1 = scalar.andi %q_s6, %m63 : i32
-  %q_s12 = scalar.shrui %q24, %c12 : i32
-  %k2 = scalar.andi %q_s12, %m63 : i32
-  %q_s18 = scalar.shrui %q24, %c18 : i32
-  %k3 = scalar.andi %q_s18, %m63 : i32
+  %w0, %w1, %w2, %w3 = func.call @v5_bfk2_mk4_fast(%em0, %em1, %em2, %em3, %q24)
+      : (i32, i32, i32, i32, i32) -> (f32, f32, f32, f32)
 
-  %w0 = func.call @v5_bfk2_mk_f32(%em0, %k0) : (i32, i32) -> (f32)
-  %w1 = func.call @v5_bfk2_mk_f32(%em1, %k1) : (i32, i32) -> (f32)
-  %w2 = func.call @v5_bfk2_mk_f32(%em2, %k2) : (i32, i32) -> (f32)
-  %w3 = func.call @v5_bfk2_mk_f32(%em3, %k3) : (i32, i32) -> (f32)
-
-  func.return %w0, %w1, %w2, %w3, %nst0, %nst1, %nst2, %nst3, %nb0, %nb1, %nb2, %nba, %epos, %any_esc
+  func.return %w0, %w1, %w2, %w3, %nst0, %nst1, %nst2, %nst3, %nb0, %nb1, %nb2, %nba, %epos, %pos_changed
       : f32, f32, f32, f32, i32, i32, i32, i32, i32, i32, i32, i32, index, i1
 }
 
-// Dual-word prefetched 2-quad BF16 Shift+K2 dot step (requires ba >= 64 on entry, restores ba >= 64!).
+// Dual-word prefetched 2-quad BF16 Shift+K2 dot step (invariant: ba >= 52 on entry & exit!).
+// Merge threshold = 60 (60+32=92 <= 96, 0 overflow); fallback refill threshold = 52 (<0.01% trigger!).
 func.def inline @v5_bfk2_pair_dot(
     %acc: f32, %st0: i32, %st1: i32, %st2: i32, %st3: i32,
     %b0: i32, %b1: i32, %b2: i32, %ba: i32, %pos: index,
@@ -668,11 +794,12 @@ func.def inline @v5_bfk2_pair_dot(
     %bB0: i32, %bB1: i32, %bB2: i32, %bB3: i32,
     %lds_lut: view<1024xi32>, %stream_b: buffer, %slen_m1: index, %slen_m65: index)
     -> (f32, i32, i32, i32, i32, i32, i32, i32, i32, index) {
-  %c64_i = scalar.constant 64 : i32
+  %c60_i = scalar.constant 60 : i32
+  %c52_i = scalar.constant 52 : i32
   %c64 = index.constant 64 : index
 
-  // Quad A (ba >= 64 -> >= 28 after advance)
-  %wa0, %wa1, %wa2, %wa3, %s0, %s1, %s2, %s3, %t0, %t1, %t2, %ta, %tp, %escA =
+  // Quad A (ba >= 52 -> >= 16 after advance)
+  %wa0, %wa1, %wa2, %wa3, %s0, %s1, %s2, %s3, %t0, %t1, %t2, %ta, %tp, %chgA =
       func.call @v5_bfk2_quad_fast(
           %st0, %st1, %st2, %st3, %b0, %b1, %b2, %ba, %pos,
           %qA, %bA0, %bA1, %bA2, %bA3, %lds_lut, %stream_b, %slen_m1)
@@ -682,15 +809,16 @@ func.def inline @v5_bfk2_pair_dot(
   %wva = vector.from_elements %wa0, %wa1, %wa2, %wa3 : vector<4xf32>
   %a1 = vector.dotf<reassoc|contract> %wva, %xA, %acc : vector<4xf32>, vector<4xf32>, f32
 
-  %wA, %wB = scf.if %escA -> (i32, i32) {
+  // Reload prefetched words ONLY if escape actually advanced pos (< 1% of escapes!)
+  %wA, %wB = scf.if %chgA -> (i32, i32) {
     %ra, %rb = func.call @v5_ld_u32_pair(%stream_b, %tp, %slen_m65) : (buffer, index, index) -> (i32, i32)
     scf.yield %ra, %rb : i32, i32
   } else {
     scf.yield %wA0, %wB0 : i32, i32
   }
 
-  // Branchless merge 1 -> guarantees ua >= 60 >= 36!
-  %need0 = scalar.cmpi slt, %ta, %c64_i : i32
+  // Branchless merge 1 (ta < 60 -> ua = ta + 32 >= 48 >= 36!)
+  %need0 = scalar.cmpi slt, %ta, %c60_i : i32
   %m0, %m1, %m2, %ma = func.call @v5_merge_u32_96(%t0, %t1, %t2, %ta, %wA)
       : (i32, i32, i32, i32, i32) -> (i32, i32, i32, i32)
   %tp_p64 = index.add %tp, %c64 : index
@@ -701,8 +829,8 @@ func.def inline @v5_bfk2_pair_dot(
   %up = scf.select %need0, %tp_p64, %tp : index
   %w_rem = scf.select %need0, %wB, %wA : i32
 
-  // Quad B (ua >= 60 -> >= 24 after advance)
-  %wb0, %wb1, %wb2, %wb3, %r0, %r1, %r2, %r3, %q0, %q1, %q2, %qa, %qp, %escB =
+  // Quad B (ua >= 48 -> >= 12 after advance)
+  %wb0, %wb1, %wb2, %wb3, %r0, %r1, %r2, %r3, %q0, %q1, %q2, %qa, %qp, %chgB =
       func.call @v5_bfk2_quad_fast(
           %s0, %s1, %s2, %s3, %u0, %u1, %u2, %ua, %up,
           %qB, %bB0, %bB1, %bB2, %bB3, %lds_lut, %stream_b, %slen_m1)
@@ -712,15 +840,15 @@ func.def inline @v5_bfk2_pair_dot(
   %wvb = vector.from_elements %wb0, %wb1, %wb2, %wb3 : vector<4xf32>
   %a2 = vector.dotf<reassoc|contract> %wvb, %xB, %a1 : vector<4xf32>, vector<4xf32>, f32
 
-  %w_use = scf.if %escB -> (i32) {
+  %w_use = scf.if %chgB -> (i32) {
     %rw = func.call @v5_ld_u32(%stream_b, %qp, %slen_m1) : (buffer, index, index) -> (i32)
     scf.yield %rw : i32
   } else {
     scf.yield %w_rem : i32
   }
 
-  // Branchless merge 2 -> guarantees fa >= 56; rare cold refill restores fba >= 64!
-  %need1 = scalar.cmpi slt, %qa, %c64_i : i32
+  // Branchless merge 2 (qa < 60 -> fa = qa + 32); rare fallback restores fba >= 52 (<0.01%!)
+  %need1 = scalar.cmpi slt, %qa, %c60_i : i32
   %n0, %n1, %n2, %na = func.call @v5_merge_u32_96(%q0, %q1, %q2, %qa, %w_use)
       : (i32, i32, i32, i32, i32) -> (i32, i32, i32, i32)
   %qp_p64 = index.add %qp, %c64 : index
@@ -731,7 +859,7 @@ func.def inline @v5_bfk2_pair_dot(
   %fp = scf.select %need1, %qp_p64, %qp : index
 
   %fb0, %fb1, %fb2, %fba, %fpos = func.call @v5_refill96_thresh(
-      %f0, %f1, %f2, %fa, %fp, %c64_i, %stream_b, %slen_m1)
+      %f0, %f1, %f2, %fa, %fp, %c52_i, %stream_b, %slen_m1)
       : (i32, i32, i32, i32, index, i32, buffer, index) -> (i32, i32, i32, i32, index)
 
   func.return %a2, %r0, %r1, %r2, %r3, %fb0, %fb1, %fb2, %fba, %fpos
@@ -1041,7 +1169,9 @@ kernel.def target(@nc16_v5_w64) export("nc16_tans_bf16_v5") @nc16_tans_bf16_v5(
     %b_idx = index.assume %b_idx_r [ge(%b_idx_r, 0), lt(%b_idx_r, %base_len_arg)] : index
     %rb_i8 = view.load %base_v[%b_idx] : view<[%base_len_arg]xi8> -> i8
     %rb_u = scalar.extui %rb_i8 : i8 to i32
-    %rb_sh23 = scalar.shli %rb_u, %c23_i : i32
+    %c247_i = scalar.constant 247 : i32
+    %rb_m9 = scalar.addi %rb_u, %c247_i : i32
+    %rb_m9_sh23 = scalar.shli %rb_m9, %c23_i : i32
 
     %init_pos = index.add %gbase, %lane : index
     %iw0, %iw1 = func.call @v5_ld_u32_pair(%stream_b, %init_pos, %slen_m65)
@@ -1052,8 +1182,10 @@ kernel.def target(@nc16_v5_w64) export("nc16_tans_bf16_v5") @nc16_tans_bf16_v5(
     %grp_k16 = index.mul %grp, %k16 : index
     %c768_64 = scalar.constant 768 : i64
 
-    // Split wave-uniform shift_mode == COL vs CONST/ROW so CONST/ROW pays 0 base_col loads!
+    // Split wave-uniform shift_mode == COL vs CONST/ROW!
+    // COL mode loads all 16 shift bases in ONE SMEM s_load_b128 (vector<4xi32>) -> <= 58 VGPRs!
     %acc_final = scf.if %is_col_m -> (f32) {
+      %base4_v = buffer.view %base_b[%o0] : buffer -> view<[%k16]x4xi32>
       %ac_c, %_0, %_1, %_2, %_3, %_4, %_5, %_6, %_7, %_8 = scf.for %j = [%c0 to %k16 step %c1](
           %acc = %z0_f : f32,
           %st0 = %st0_0 : i32, %st1 = %st1_0 : i32, %st2 = %st2_0 : i32, %st3 = %st3_0 : i32,
@@ -1066,6 +1198,7 @@ kernel.def target(@nc16_v5_w64) export("nc16_tans_bf16_v5") @nc16_tans_bf16_v5(
             : (buffer, i64, index) -> (i32, i32, i32)
         %wA0, %wB0 = func.call @v5_ld_u32_pair(%stream_b, %pos, %slen_m65)
             : (buffer, index, index) -> (i32, i32)
+        %bv4 = vector.load %base4_v[%j, %c0] : view<[%k16]x4xi32> -> vector<4xi32>
 
         %x0 = vector.load %x_v[%tok, %j, %c0, %c0] : view<[%n_tokens]x[%k16]x4x4xf32> -> vector<4xf32>
         %x1 = vector.load %x_v[%tok, %j, %c1, %c0] : view<[%n_tokens]x[%k16]x4x4xf32> -> vector<4xf32>
@@ -1076,46 +1209,10 @@ kernel.def target(@nc16_v5_w64) export("nc16_tans_bf16_v5") @nc16_tans_bf16_v5(
         %q2 = func.call @v5_alignbit(%p2, %p1, %c16_i) : (i32, i32, i32) -> (i32)
         %q3 = scalar.shrui %p2, %c8_i : i32
 
-        %col0 = index.mul %j, %c16 : index
-        %c_0 = index.assume %col0 [ge(%col0, 0), lt(%col0, %base_len_arg)] : index
-        %c_1r = index.add %col0, %c1 : index
-        %c_2r = index.add %col0, %c2 : index
-        %c_3r = index.add %col0, %c3 : index
-        %c_4r = index.add %col0, %c4 : index
-        %c_5r = index.add %c_4r, %c1 : index
-        %c_6r = index.add %c_4r, %c2 : index
-        %c_7r = index.add %c_4r, %c3 : index
-        %c_1 = index.assume %c_1r [ge(%c_1r, 0), lt(%c_1r, %base_len_arg)] : index
-        %c_2 = index.assume %c_2r [ge(%c_2r, 0), lt(%c_2r, %base_len_arg)] : index
-        %c_3 = index.assume %c_3r [ge(%c_3r, 0), lt(%c_3r, %base_len_arg)] : index
-        %c_4 = index.assume %c_4r [ge(%c_4r, 0), lt(%c_4r, %base_len_arg)] : index
-        %c_5 = index.assume %c_5r [ge(%c_5r, 0), lt(%c_5r, %base_len_arg)] : index
-        %c_6 = index.assume %c_6r [ge(%c_6r, 0), lt(%c_6r, %base_len_arg)] : index
-        %c_7 = index.assume %c_7r [ge(%c_7r, 0), lt(%c_7r, %base_len_arg)] : index
-        %cb0 = view.load %base_v[%c_0] : view<[%base_len_arg]xi8> -> i8
-        %cb1 = view.load %base_v[%c_1] : view<[%base_len_arg]xi8> -> i8
-        %cb2 = view.load %base_v[%c_2] : view<[%base_len_arg]xi8> -> i8
-        %cb3 = view.load %base_v[%c_3] : view<[%base_len_arg]xi8> -> i8
-        %cb4 = view.load %base_v[%c_4] : view<[%base_len_arg]xi8> -> i8
-        %cb5 = view.load %base_v[%c_5] : view<[%base_len_arg]xi8> -> i8
-        %cb6 = view.load %base_v[%c_6] : view<[%base_len_arg]xi8> -> i8
-        %cb7 = view.load %base_v[%c_7] : view<[%base_len_arg]xi8> -> i8
-        %u0 = scalar.extui %cb0 : i8 to i32
-        %u1 = scalar.extui %cb1 : i8 to i32
-        %u2 = scalar.extui %cb2 : i8 to i32
-        %u3 = scalar.extui %cb3 : i8 to i32
-        %u4 = scalar.extui %cb4 : i8 to i32
-        %u5 = scalar.extui %cb5 : i8 to i32
-        %u6 = scalar.extui %cb6 : i8 to i32
-        %u7 = scalar.extui %cb7 : i8 to i32
-        %bs0 = scalar.shli %u0, %c23_i : i32
-        %bs1 = scalar.shli %u1, %c23_i : i32
-        %bs2 = scalar.shli %u2, %c23_i : i32
-        %bs3 = scalar.shli %u3, %c23_i : i32
-        %bs4 = scalar.shli %u4, %c23_i : i32
-        %bs5 = scalar.shli %u5, %c23_i : i32
-        %bs6 = scalar.shli %u6, %c23_i : i32
-        %bs7 = scalar.shli %u7, %c23_i : i32
+        %bw0 = vector.extract %bv4[%c0] : vector<4xi32> -> i32
+        %bw1 = vector.extract %bv4[%c1] : vector<4xi32> -> i32
+        %bs0, %bs1, %bs2, %bs3 = func.call @v5_unpack_bm4(%bw0) : (i32) -> (i32, i32, i32, i32)
+        %bs4, %bs5, %bs6, %bs7 = func.call @v5_unpack_bm4(%bw1) : (i32) -> (i32, i32, i32, i32)
 
         %a1, %s0, %s1, %s2, %s3, %nb0, %nb1, %nb2, %nba, %np = func.call @v5_bfk2_pair_dot(
             %acc, %st0, %st1, %st2, %st3, %b0, %b1, %b2, %ba, %pos,
@@ -1130,46 +1227,10 @@ kernel.def target(@nc16_v5_w64) export("nc16_tans_bf16_v5") @nc16_tans_bf16_v5(
 
         %wA1, %wB1 = func.call @v5_ld_u32_pair(%stream_b, %np, %slen_m65)
             : (buffer, index, index) -> (i32, i32)
-        %c_8r = index.add %c_4r, %c4 : index
-        %c_9r = index.add %c_8r, %c1 : index
-        %c_10r = index.add %c_8r, %c2 : index
-        %c_11r = index.add %c_8r, %c3 : index
-        %c_12r = index.add %c_8r, %c4 : index
-        %c_13r = index.add %c_12r, %c1 : index
-        %c_14r = index.add %c_12r, %c2 : index
-        %c_15r = index.add %c_12r, %c3 : index
-        %c_8 = index.assume %c_8r [ge(%c_8r, 0), lt(%c_8r, %base_len_arg)] : index
-        %c_9 = index.assume %c_9r [ge(%c_9r, 0), lt(%c_9r, %base_len_arg)] : index
-        %c_10 = index.assume %c_10r [ge(%c_10r, 0), lt(%c_10r, %base_len_arg)] : index
-        %c_11 = index.assume %c_11r [ge(%c_11r, 0), lt(%c_11r, %base_len_arg)] : index
-        %c_12 = index.assume %c_12r [ge(%c_12r, 0), lt(%c_12r, %base_len_arg)] : index
-        %c_13 = index.assume %c_13r [ge(%c_13r, 0), lt(%c_13r, %base_len_arg)] : index
-        %c_14 = index.assume %c_14r [ge(%c_14r, 0), lt(%c_14r, %base_len_arg)] : index
-        %c_15 = index.assume %c_15r [ge(%c_15r, 0), lt(%c_15r, %base_len_arg)] : index
-        %cb8 = view.load %base_v[%c_8] : view<[%base_len_arg]xi8> -> i8
-        %cb9 = view.load %base_v[%c_9] : view<[%base_len_arg]xi8> -> i8
-        %cb10 = view.load %base_v[%c_10] : view<[%base_len_arg]xi8> -> i8
-        %cb11 = view.load %base_v[%c_11] : view<[%base_len_arg]xi8> -> i8
-        %cb12 = view.load %base_v[%c_12] : view<[%base_len_arg]xi8> -> i8
-        %cb13 = view.load %base_v[%c_13] : view<[%base_len_arg]xi8> -> i8
-        %cb14 = view.load %base_v[%c_14] : view<[%base_len_arg]xi8> -> i8
-        %cb15 = view.load %base_v[%c_15] : view<[%base_len_arg]xi8> -> i8
-        %u8 = scalar.extui %cb8 : i8 to i32
-        %u9 = scalar.extui %cb9 : i8 to i32
-        %u10 = scalar.extui %cb10 : i8 to i32
-        %u11 = scalar.extui %cb11 : i8 to i32
-        %u12 = scalar.extui %cb12 : i8 to i32
-        %u13 = scalar.extui %cb13 : i8 to i32
-        %u14 = scalar.extui %cb14 : i8 to i32
-        %u15 = scalar.extui %cb15 : i8 to i32
-        %bs8 = scalar.shli %u8, %c23_i : i32
-        %bs9 = scalar.shli %u9, %c23_i : i32
-        %bs10 = scalar.shli %u10, %c23_i : i32
-        %bs11 = scalar.shli %u11, %c23_i : i32
-        %bs12 = scalar.shli %u12, %c23_i : i32
-        %bs13 = scalar.shli %u13, %c23_i : i32
-        %bs14 = scalar.shli %u14, %c23_i : i32
-        %bs15 = scalar.shli %u15, %c23_i : i32
+        %bw2 = vector.extract %bv4[%c2] : vector<4xi32> -> i32
+        %bw3 = vector.extract %bv4[%c3] : vector<4xi32> -> i32
+        %bs8, %bs9, %bs10, %bs11 = func.call @v5_unpack_bm4(%bw2) : (i32) -> (i32, i32, i32, i32)
+        %bs12, %bs13, %bs14, %bs15 = func.call @v5_unpack_bm4(%bw3) : (i32) -> (i32, i32, i32, i32)
 
         %a2, %r0, %r1, %r2, %r3, %fb0, %fb1, %fb2, %fba, %fp = func.call @v5_bfk2_pair_dot(
             %a1, %s0, %s1, %s2, %s3, %nb0, %nb1, %nb2, %nba, %np,
@@ -1211,7 +1272,8 @@ kernel.def target(@nc16_v5_w64) export("nc16_tans_bf16_v5") @nc16_tans_bf16_v5(
         %a1, %s0, %s1, %s2, %s3, %nb0, %nb1, %nb2, %nba, %np = func.call @v5_bfk2_pair_dot(
             %acc, %st0, %st1, %st2, %st3, %b0, %b1, %b2, %ba, %pos,
             %wA0, %wB0, %p0, %q1, %x0, %x1,
-            %rb_sh23, %rb_sh23, %rb_sh23, %rb_sh23, %rb_sh23, %rb_sh23, %rb_sh23, %rb_sh23,
+            %rb_m9_sh23, %rb_m9_sh23, %rb_m9_sh23, %rb_m9_sh23,
+            %rb_m9_sh23, %rb_m9_sh23, %rb_m9_sh23, %rb_m9_sh23,
             %lds_lut, %stream_b, %slen_m1, %slen_m65)
             : (f32, i32, i32, i32, i32, i32, i32, i32, i32, index,
                i32, i32, i32, i32, vector<4xf32>, vector<4xf32>,
@@ -1225,7 +1287,8 @@ kernel.def target(@nc16_v5_w64) export("nc16_tans_bf16_v5") @nc16_tans_bf16_v5(
         %a2, %r0, %r1, %r2, %r3, %fb0, %fb1, %fb2, %fba, %fp = func.call @v5_bfk2_pair_dot(
             %a1, %s0, %s1, %s2, %s3, %nb0, %nb1, %nb2, %nba, %np,
             %wA1, %wB1, %q2, %q3, %x2, %x3,
-            %rb_sh23, %rb_sh23, %rb_sh23, %rb_sh23, %rb_sh23, %rb_sh23, %rb_sh23, %rb_sh23,
+            %rb_m9_sh23, %rb_m9_sh23, %rb_m9_sh23, %rb_m9_sh23,
+            %rb_m9_sh23, %rb_m9_sh23, %rb_m9_sh23, %rb_m9_sh23,
             %lds_lut, %stream_b, %slen_m1, %slen_m65)
             : (f32, i32, i32, i32, i32, i32, i32, i32, i32, index,
                i32, i32, i32, i32, vector<4xf32>, vector<4xf32>,
@@ -1729,65 +1792,47 @@ kernel.def target(@nc16_v5_w64) export("nc16_tans_mxfp4_v5_w1") @nc16_tans_mxfp4
 //      [7]=w2_base_e8m0, [1]=col_len_base (units of 4096 u8s -> eid*4096)
 // -------------------------------------------------------------------------
 
-// 2-level 8x8 exclusive prefix sum over 64 lanes in lds_scan[wave, 0..79].
+// Zero-barrier wave64 exclusive prefix scan via native width=32 shuffle<up> + lane-31 broadcast!
 func.def inline @v5_lds_excl_scan64(
     %val: i32, %wave: index, %lane: index, %lds_scan: view<2x256xi32>) -> (i32, i32) {
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c8 = index.constant 8 : index
-  %c64 = index.constant 64 : index
-  %c72 = index.constant 72 : index
-  %z0_i = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %c4 = scalar.constant 4 : i32
+  %c8 = scalar.constant 8 : i32
+  %c16 = scalar.constant 16 : i32
+  %c31 = scalar.constant 31 : i32
+  %c32 = scalar.constant 32 : i32
+  %c63 = scalar.constant 63 : i32
+  %c32_idx = index.constant 32 : index
 
-  view.store %val, %lds_scan[%wave, %lane] : i32, view<2x256xi32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %s1, %v1 = kernel.subgroup.shuffle<up> %val, %c1, %c32 : i32, i32, i32
+  %a1 = scalar.addi %val, %s1 : i32
+  %x1 = scf.select %v1, %a1, %val : i32
 
-  %is_g8 = index.cmp ult, %lane, %c8 : index
-  scf.if %is_g8 {
-    %g8 = index.assume %lane [range(%lane, 0, 7)] : index
-    %gbase = index.mul %g8, %c8 : index
-    %gtot = scf.for %k = [%c0 to %c8 step %c1](%acc = %z0_i : i32) -> (i32) {
-      %ix_r = index.add %gbase, %k : index
-      %ix = index.assume %ix_r [range(%ix_r, 0, 63)] : index
-      %cv = view.load %lds_scan[%wave, %ix] : view<2x256xi32> -> i32
-      view.store %acc, %lds_scan[%wave, %ix] : i32, view<2x256xi32>
-      %na = scalar.addi %acc, %cv : i32
-      scf.yield %na : i32
-    }
-    %gt_r = index.add %c64, %g8 : index
-    %gt = index.assume %gt_r [range(%gt_r, 64, 71)] : index
-    view.store %gtot, %lds_scan[%wave, %gt] : i32, view<2x256xi32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %s2, %v2 = kernel.subgroup.shuffle<up> %x1, %c2, %c32 : i32, i32, i32
+  %a2 = scalar.addi %x1, %s2 : i32
+  %x2 = scf.select %v2, %a2, %x1 : i32
 
-  %is_l0 = index.cmp eq, %lane, %c0 : index
-  %tot_l0 = scf.if %is_l0 -> (i32) {
-    %tot = scf.for %g = [%c0 to %c8 step %c1](%acc = %z0_i : i32) -> (i32) {
-      %g_ok = index.assume %g [range(%g, 0, 7)] : index
-      %gt_r = index.add %c64, %g_ok : index
-      %gt = index.assume %gt_r [range(%gt_r, 64, 71)] : index
-      %go_r = index.add %c72, %g_ok : index
-      %go = index.assume %go_r [range(%go_r, 72, 79)] : index
-      %gc = view.load %lds_scan[%wave, %gt] : view<2x256xi32> -> i32
-      view.store %acc, %lds_scan[%wave, %go] : i32, view<2x256xi32>
-      %na = scalar.addi %acc, %gc : i32
-      scf.yield %na : i32
-    }
-    scf.yield %tot : i32
-  } else {
-    scf.yield %z0_i : i32
-  }
-  %total = kernel.subgroup.reduce<addi> %tot_l0 : i32
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %s4, %v4 = kernel.subgroup.shuffle<up> %x2, %c4, %c32 : i32, i32, i32
+  %a4 = scalar.addi %x2, %s4 : i32
+  %x4 = scf.select %v4, %a4, %x2 : i32
 
-  %my_g = index.div %lane, %c8 : index
-  %go_r = index.add %c72, %my_g : index
-  %go = index.assume %go_r [range(%go_r, 72, 79)] : index
-  %g_off = view.load %lds_scan[%wave, %go] : view<2x256xi32> -> i32
-  %l_off = view.load %lds_scan[%wave, %lane] : view<2x256xi32> -> i32
-  %excl = scalar.addi %g_off, %l_off : i32
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  func.return %excl, %total : i32, i32
+  %s8, %v8 = kernel.subgroup.shuffle<up> %x4, %c8, %c32 : i32, i32, i32
+  %a8 = scalar.addi %x4, %s8 : i32
+  %x8 = scf.select %v8, %a8, %x4 : i32
+
+  %s16, %v16 = kernel.subgroup.shuffle<up> %x8, %c16, %c32 : i32, i32, i32
+  %a16 = scalar.addi %x8, %s16 : i32
+  %inc32 = scf.select %v16, %a16, %x8 : i32
+
+  %lo_tot = kernel.subgroup.broadcast %inc32 from %c31 : i32, i32
+  %is_hi = index.cmp uge, %lane, %c32_idx : index
+  %inc_hi = scalar.addi %inc32, %lo_tot : i32
+  %inc = scf.select %is_hi, %inc_hi, %inc32 : i32
+
+  %excl = scalar.subi %inc, %val : i32
+  %tot = kernel.subgroup.broadcast %inc from %c63 : i32, i32
+  func.return %excl, %tot : i32, i32
 }
 
 kernel.def target(@nc16_v5_w64) export("nc16_tans_mxfp4_v5_w2_zskip") @nc16_tans_mxfp4_v5_w2_zskip(

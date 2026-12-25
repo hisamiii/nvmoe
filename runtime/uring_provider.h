@@ -159,7 +159,21 @@ class UringWeightProvider {
                         std::vector<SlabReadCompletion>* out_completions = nullptr);
 
   // Async submission for overlapped demand + prefetch I/O.
-  int SubmitAsync(const std::vector<SlabReadRequest>& requests);
+  // If the ring is full and CQEs must be reaped before submitting, any reaped
+  // completions are appended to out_reaped (if non-null) so callers tracking
+  // speculative prefetches never miss a CQE.
+  int SubmitAsync(const std::vector<SlabReadRequest>& requests,
+                  std::vector<SlabReadCompletion>* out_reaped = nullptr);
+
+  // Non-blocking drain of all already-ready CQEs (0 syscalls).
+  int ReapReadyCompletions(std::vector<SlabReadCompletion>* out_completions = nullptr);
+
+  // Event-driven wait (io_uring_wait_cqe, 0 busy-spin) until every tag in
+  // tags[0..n_tags-1] has completed. Any other CQEs (e.g. speculative
+  // prefetches) that arrive along the way are appended to out_completions
+  // without blocking on remaining in-flight prefetches!
+  int WaitForTags(const uint64_t* tags, uint32_t n_tags,
+                  std::vector<SlabReadCompletion>* out_completions = nullptr);
 
   // Confidence-gated cross-layer async prefetch queue.
   // Filters candidates by p_miss >= theta and hard-caps at max_prefetch_per_layer
