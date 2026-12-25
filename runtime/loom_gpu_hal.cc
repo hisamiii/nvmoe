@@ -3,7 +3,9 @@
 
 #include "loom_gpu_hal.h"
 
+#include <sys/mman.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -39,7 +41,9 @@ void SetStatusError(const char* prefix, iree_status_t status) {
 struct HalBuffer {
   iree_hal_buffer_t* buffer = nullptr;
   iree_hal_buffer_mapping_t mapping = {};
+  void* host_ptr = nullptr;
   bool mapped = false;
+  bool is_host_imported = false;
   uint64_t byte_length = 0;
 };
 
@@ -64,6 +68,7 @@ struct HalExecutable {
 struct HalContext {
   loom_run_hal_runtime_t rt = {};
   bool rt_init = false;
+  iree_hal_pool_t* direct_io_pool = nullptr;
   const iree_hal_executable_target_t* exec_target = nullptr;
   iree_hal_semaphore_t* timeline_sem = nullptr;
   uint64_t next_signal = 0;
@@ -73,6 +78,7 @@ struct HalContext {
   std::unordered_set<HalBuffer*> buffers;
   std::unordered_set<HalExecutable*> executables;
   uint64_t total_allocated_bytes = 0;
+  uint64_t total_imported_bytes = 0;
 };
 
 void EnsureDriversRegistered() {
@@ -145,6 +151,43 @@ void* nc16_hal_open(const char* device_uri) {
     return nullptr;
   }
 
+  // Create a dedicated HOST_POINTER import pool for zero-copy O_DIRECT io_uring
+  // straight into GPU-accessible unified LPDDR5X (0 host bounce memcpy!).
+  {
+    iree_hal_pool_family_access_t fam = {
+        .family = iree_hal_queue_family(ctx->rt.dispatch_queue),
+        .usage = IREE_HAL_BUFFER_USAGE_DISPATCH,
+    };
+    const iree_hal_pool_scope_t import_scope = {
+        .family_count = 1,
+        .families = &fam,
+        .host =
+            {
+                .access = IREE_HAL_MEMORY_ACCESS_READ |
+                          IREE_HAL_MEMORY_ACCESS_WRITE,
+                .modes = IREE_HAL_MAPPING_MODE_SCOPED |
+                         IREE_HAL_MAPPING_MODE_PERSISTENT,
+            },
+    };
+    const iree_hal_pool_import_class_t host_import = {
+        .storage_class = iree_hal_make_external_storage_class(
+            IREE_HAL_EXTERNAL_STORAGE_TYPE_HOST_POINTER),
+    };
+    iree_hal_slab_pool_options_t import_opts;
+    iree_hal_slab_pool_options_initialize(&import_opts);
+    import_opts.owned.mode = IREE_HAL_SLAB_POOL_IMPORT_ONLY;
+    import_opts.imports.class_count = 1;
+    import_opts.imports.classes = &host_import;
+    import_opts.trace_name = IREE_SV("nc16.direct_io");
+    iree_status_t imp_st = iree_hal_slab_pool_create(
+        ctx->rt.device_group, import_scope, &import_opts,
+        iree_allocator_system(), &ctx->direct_io_pool);
+    if (!iree_status_is_ok(imp_st)) {
+      iree_status_ignore(imp_st);
+      ctx->direct_io_pool = nullptr;
+    }
+  }
+
   return ctx.release();
 }
 
@@ -178,6 +221,10 @@ void nc16_hal_close(void* handle) {
   if (c->timeline_sem) {
     iree_hal_semaphore_release(c->timeline_sem);
     c->timeline_sem = nullptr;
+  }
+  if (c->direct_io_pool) {
+    iree_hal_pool_release(c->direct_io_pool);
+    c->direct_io_pool = nullptr;
   }
   if (c->rt_init) {
     loom_run_hal_runtime_deinitialize(&c->rt);
@@ -219,14 +266,101 @@ void* nc16_hal_alloc_buffer(void* ctx, uint64_t byte_length,
     return nullptr;
   }
   hb->mapped = true;
+  hb->host_ptr = hb->mapping.contents.data;
 
   if (out_host_ptr) {
-    *out_host_ptr = hb->mapping.contents.data;
+    *out_host_ptr = hb->host_ptr;
   }
   c->total_allocated_bytes += byte_length;
   HalBuffer* raw = hb.release();
   c->buffers.insert(raw);
   return raw;
+}
+
+void* nc16_hal_alloc_direct_io_buffer(void* ctx, uint64_t byte_length,
+                                      uint64_t min_alignment,
+                                      void** out_host_ptr,
+                                      int* out_is_direct_io_safe) {
+  if (out_is_direct_io_safe) *out_is_direct_io_safe = 0;
+  if (!ctx || byte_length == 0) {
+    SetError("nc16_hal_alloc_direct_io_buffer: invalid args");
+    return nullptr;
+  }
+  auto* c = static_cast<HalContext*>(ctx);
+
+  iree_hal_pool_t* import_pool =
+      c->direct_io_pool ? c->direct_io_pool : c->rt.staging_pool;
+  const iree_hal_external_storage_class_t storage_class =
+      iree_hal_make_external_storage_class(
+          IREE_HAL_EXTERNAL_STORAGE_TYPE_HOST_POINTER);
+  iree_hal_pool_import_requirements_t reqs = {};
+  const bool can_import = iree_hal_pool_query_import_requirements(
+      import_pool, storage_class, &reqs);
+
+  if (can_import) {
+    uint64_t align = min_alignment > 4096u ? min_alignment : 4096u;
+    if (byte_length >= (2ULL << 20) && align < (2ULL << 20)) {
+      align = (2ULL << 20);  // 2 MiB alignment for THP (GPU TLB + O_DIRECT GUP)
+    }
+    if (reqs.base_alignment > align) align = reqs.base_alignment;
+    uint64_t gran = reqs.byte_length_granularity > 4096u
+                        ? reqs.byte_length_granularity
+                        : 4096u;
+    uint64_t alloc_len = (byte_length + gran - 1u) & ~(gran - 1u);
+    if (reqs.min_byte_length > alloc_len) {
+      alloc_len = (reqs.min_byte_length + gran - 1u) & ~(gran - 1u);
+    }
+
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, static_cast<size_t>(align),
+                       static_cast<size_t>(alloc_len)) == 0 &&
+        ptr != nullptr) {
+#if defined(MADV_HUGEPAGE)
+      if (alloc_len >= (2ULL << 20)) {
+        (void)madvise(ptr, static_cast<size_t>(alloc_len), MADV_HUGEPAGE);
+      }
+#endif
+      iree_hal_external_storage_t storage = {};
+      storage.storage_class = storage_class;
+      storage.payload.host_pointer = ptr;
+      storage.byte_length = static_cast<iree_device_size_t>(alloc_len);
+      storage.host_properties = IREE_HAL_HOST_MEMORY_PROPERTY_READ_CACHED |
+                                IREE_HAL_HOST_MEMORY_PROPERTY_WRITE_BACK;
+      storage.maintenance_range = iree_hal_make_buffer_range(
+          0, static_cast<iree_device_size_t>(alloc_len));
+      storage.release = [](void*, iree_hal_external_storage_class_t,
+                           iree_hal_external_storage_payload_t payload) {
+        free(payload.host_pointer);
+      };
+      storage.release_user_data = nullptr;
+
+      auto hb = std::make_unique<HalBuffer>();
+      hb->byte_length = byte_length;
+      hb->host_ptr = ptr;
+      hb->is_host_imported = true;
+
+      iree_status_t st = iree_hal_pool_import_buffer(
+          import_pool, &storage,
+          iree_hal_make_buffer_range(
+              0, static_cast<iree_device_size_t>(byte_length)),
+          &hb->buffer);
+      iree_hal_external_storage_release(&storage);
+      if (iree_status_is_ok(st)) {
+        if (out_host_ptr) *out_host_ptr = ptr;
+        if (out_is_direct_io_safe) *out_is_direct_io_safe = 1;
+        // Host-imported RAM pages are already accounted in Linux VmRSS, so do
+        // not double-count them in total_allocated_bytes (device-only BOs).
+        c->total_imported_bytes += alloc_len;
+        HalBuffer* raw = hb.release();
+        c->buffers.insert(raw);
+        return raw;
+      }
+      SetStatusError("iree_hal_pool_import_buffer(direct_io)", st);
+    }
+  }
+
+  // Fallback to standard HAL staging buffer (requires bounce copy for O_DIRECT).
+  return nc16_hal_alloc_buffer(ctx, byte_length, min_alignment, out_host_ptr);
 }
 
 void nc16_hal_free_buffer(void* ctx, void* buf_handle) {
@@ -236,7 +370,11 @@ void nc16_hal_free_buffer(void* ctx, void* buf_handle) {
   auto it = c->buffers.find(hb);
   if (it != c->buffers.end()) {
     c->buffers.erase(it);
-    if (c->total_allocated_bytes >= hb->byte_length) {
+    if (hb->is_host_imported) {
+      if (c->total_imported_bytes >= hb->byte_length) {
+        c->total_imported_bytes -= hb->byte_length;
+      }
+    } else if (c->total_allocated_bytes >= hb->byte_length) {
       c->total_allocated_bytes -= hb->byte_length;
     }
   }
@@ -256,9 +394,19 @@ uint64_t nc16_hal_buffer_size(void* buf_handle) {
   return static_cast<HalBuffer*>(buf_handle)->byte_length;
 }
 
+void* nc16_hal_buffer_host_ptr(void* buf_handle) {
+  if (!buf_handle) return nullptr;
+  return static_cast<HalBuffer*>(buf_handle)->host_ptr;
+}
+
 uint64_t nc16_hal_total_allocated_bytes(void* ctx) {
   if (!ctx) return 0;
   return static_cast<HalContext*>(ctx)->total_allocated_bytes;
+}
+
+uint64_t nc16_hal_total_imported_bytes(void* ctx) {
+  if (!ctx) return 0;
+  return static_cast<HalContext*>(ctx)->total_imported_bytes;
 }
 
 void* nc16_hal_load_hsaco(void* ctx, const char* hsaco_path) {
@@ -531,24 +679,27 @@ int nc16_hal_batch_dispatch(void* ctx, void* kernel_handle, uint32_t gx,
   return 0;
 }
 
-int nc16_hal_batch_submit_async(void* ctx, uint64_t* out_signal_val) {
-  if (!ctx) return -1;
-  auto* c = static_cast<HalContext*>(ctx);
+static int SubmitActiveBatch(HalContext* c, bool host_visible,
+                             uint64_t* out_signal_val) {
   if (!c->active_cb) {
     SetError("nc16_hal_batch_submit_async: no active batch");
     return -1;
   }
 
-  // Device-write to host-read visibility barrier at end of batch.
   const iree_hal_memory_barrier_t mem_b = {
       .source_scope = IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE,
-      .target_scope = IREE_HAL_ACCESS_SCOPE_HOST_READ |
-                      IREE_HAL_ACCESS_SCOPE_DISPATCH_READ,
+      .target_scope = static_cast<iree_hal_access_scope_t>(
+          host_visible ? (IREE_HAL_ACCESS_SCOPE_HOST_READ |
+                          IREE_HAL_ACCESS_SCOPE_DISPATCH_READ)
+                       : (IREE_HAL_ACCESS_SCOPE_DISPATCH_READ |
+                          IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE)),
   };
   const iree_hal_barrier_t bar = {
       .source_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
-      .target_stage_mask = IREE_HAL_EXECUTION_STAGE_HOST |
-                           IREE_HAL_EXECUTION_STAGE_DISPATCH,
+      .target_stage_mask = static_cast<iree_hal_execution_stage_t>(
+          host_visible ? (IREE_HAL_EXECUTION_STAGE_HOST |
+                          IREE_HAL_EXECUTION_STAGE_DISPATCH)
+                       : IREE_HAL_EXECUTION_STAGE_DISPATCH),
       .memory_barrier_count = 1,
       .memory_barriers = &mem_b,
   };
@@ -592,6 +743,18 @@ int nc16_hal_batch_submit_async(void* ctx, uint64_t* out_signal_val) {
   c->active_cb = nullptr;
   if (out_signal_val) *out_signal_val = sig_val;
   return 0;
+}
+
+int nc16_hal_batch_submit_async(void* ctx, uint64_t* out_signal_val) {
+  if (!ctx) return -1;
+  return SubmitActiveBatch(static_cast<HalContext*>(ctx), /*host_visible=*/true,
+                           out_signal_val);
+}
+
+int nc16_hal_batch_submit_device_only(void* ctx, uint64_t* out_signal_val) {
+  if (!ctx) return -1;
+  return SubmitActiveBatch(static_cast<HalContext*>(ctx),
+                           /*host_visible=*/false, out_signal_val);
 }
 
 int nc16_hal_wait(void* ctx, uint64_t signal_val) {

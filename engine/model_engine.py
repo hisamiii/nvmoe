@@ -70,9 +70,26 @@ from .npu_prefill import (
     XdnaNpuPrefillDriver,
 )
 from .runtime_bridge import (
+    DecodeStepBridge,
     ExpertCacheBridge,
     HalBuffer,
     LoomGpuHal,
+    NC16_BLOCK_LINEAR_ATTN,
+    NC16_BLOCK_MLP,
+    NC16_BLOCK_SHORTCUT_MOE_ATTN,
+    NC16_BLOCK_SHORTCUT_MOE_GDP,
+    NC16_DECODE_FULL_LOGITS,
+    NC16_DECODE_GREEDY_CS,
+    NC16_DECODE_NO_LOGITS,
+    NC16_DECODE_SHORTLIST_CS,
+    Nc16BlockDesc,
+    Nc16BufSlice,
+    Nc16DecodeInit,
+    Nc16DecodeKernels,
+    Nc16DenseLinDesc,
+    Nc16ExpertTocEntry,
+    Nc16GdpStateOffs,
+    Nc16WsLayout,
     PrefixCkptBridge,
     RlsBridge,
     SsdKvBridge,
@@ -261,7 +278,7 @@ class NemoChonkEngine:
         device_uri: str = "rdna://0?completion_spin_ns=0",
         max_rss_gib: float = HARD_RSS_CAP_GIB,
         max_hot_kv_tokens: int = 4096,
-        enable_lm_head_cs: bool = False,
+        enable_lm_head_cs: bool = True,
         cs_index_path: Optional[str | Path] = None,
     ):
         assert backend in ("loom_gpu", "cpu_mock"), f"invalid backend {backend!r}"
@@ -345,38 +362,52 @@ class NemoChonkEngine:
         self._param_f32: Dict[str, Tuple[int, int]] = {}
         self._gdp_state_buf: Optional[HalBuffer] = None
         self._gdp_offs: List[Dict[str, Tuple[int, int]]] = []
+        self._dsa_hot_kv_buf: Optional[HalBuffer] = None
+        self._cs_buf: Optional[HalBuffer] = None
+        self.decode_step: Optional[DecodeStepBridge] = None
         self._ablit_buf: Optional[HalBuffer] = None
         self._ablit_offs: Dict[int, Tuple[int, int, int]] = {}  # block_idx -> (off, bytes, rank)
 
-        # Hot DSA KV window + FP8 indexer keys in RAM (strictly bounded)
-        self._dsa_hot_k = np.zeros(
-            (self.cfg.n_dsa_layers, self.max_hot_kv_tokens, self.cfg.dsa_head_dim), dtype=np.float32
-        )
-        self._dsa_hot_v = np.zeros(
-            (self.cfg.n_dsa_layers, self.max_hot_kv_tokens, self.cfg.dsa_head_dim), dtype=np.float32
-        )
-        self._dsa_idx_k = np.zeros(
-            (self.cfg.n_dsa_layers, self.max_hot_kv_tokens, self.cfg.dsa_idx_dim), dtype=np.float32
-        )
+        # Hot DSA KV window + FP8 indexer keys in RAM (for cpu_mock; loom_gpu uses unified HAL buffer)
+        if self.backend == "cpu_mock":
+            self._dsa_hot_k = np.zeros(
+                (self.cfg.n_dsa_layers, self.max_hot_kv_tokens, self.cfg.dsa_head_dim), dtype=np.float32
+            )
+            self._dsa_hot_v = np.zeros(
+                (self.cfg.n_dsa_layers, self.max_hot_kv_tokens, self.cfg.dsa_head_dim), dtype=np.float32
+            )
+            self._dsa_idx_k = np.zeros(
+                (self.cfg.n_dsa_layers, self.max_hot_kv_tokens, self.cfg.dsa_idx_dim), dtype=np.float32
+            )
+        else:
+            self._dsa_hot_k = np.zeros((0,), dtype=np.float32)
+            self._dsa_hot_v = np.zeros((0,), dtype=np.float32)
+            self._dsa_idx_k = np.zeros((0,), dtype=np.float32)
 
-        # CPU/mock state mirrors
+        # CPU/mock state mirrors (skip 30.2 MiB bloat on loom_gpu which uses HAL GDP buffer)
         self._cpu_streams = np.zeros((self.cfg.n_streams, self.cfg.dim), dtype=np.float32)
-        self._cpu_gdp_S = np.zeros(
-            (self.cfg.n_gdp_layers, self.cfg.gdp_heads, self.cfg.gdp_kdim, self.cfg.gdp_vdim),
-            dtype=np.float32,
-        )
-        self._cpu_gdp_conv_v = np.zeros(
-            (self.cfg.n_gdp_layers, self.cfg.gdp_heads, self.cfg.gdp_hh, self.cfg.gdp_vdim, 3),
-            dtype=np.float32,
-        )
-        self._cpu_gdp_conv_k = np.zeros(
-            (self.cfg.n_gdp_layers, self.cfg.gdp_heads, self.cfg.gdp_hh, self.cfg.gdp_kdim, 3),
-            dtype=np.float32,
-        )
-        self._cpu_gdp_conv_q = np.zeros(
-            (self.cfg.n_gdp_layers, self.cfg.gdp_heads, self.cfg.gdp_kdim, 3),
-            dtype=np.float32,
-        )
+        if self.backend == "cpu_mock":
+            self._cpu_gdp_S = np.zeros(
+                (self.cfg.n_gdp_layers, self.cfg.gdp_heads, self.cfg.gdp_kdim, self.cfg.gdp_vdim),
+                dtype=np.float32,
+            )
+            self._cpu_gdp_conv_v = np.zeros(
+                (self.cfg.n_gdp_layers, self.cfg.gdp_heads, self.cfg.gdp_hh, self.cfg.gdp_vdim, 3),
+                dtype=np.float32,
+            )
+            self._cpu_gdp_conv_k = np.zeros(
+                (self.cfg.n_gdp_layers, self.cfg.gdp_heads, self.cfg.gdp_hh, self.cfg.gdp_kdim, 3),
+                dtype=np.float32,
+            )
+            self._cpu_gdp_conv_q = np.zeros(
+                (self.cfg.n_gdp_layers, self.cfg.gdp_heads, self.cfg.gdp_kdim, 3),
+                dtype=np.float32,
+            )
+        else:
+            self._cpu_gdp_S = np.zeros((0,), dtype=np.float32)
+            self._cpu_gdp_conv_v = np.zeros((0,), dtype=np.float32)
+            self._cpu_gdp_conv_k = np.zeros((0,), dtype=np.float32)
+            self._cpu_gdp_conv_q = np.zeros((0,), dtype=np.float32)
 
         # Expert cache & RLS initialization
         self._init_cache_and_rls(expert_cache_gib)
@@ -390,6 +421,9 @@ class NemoChonkEngine:
         if self._closed:
             return
         self._closed = True
+        if self.decode_step is not None:
+            self.decode_step.close()
+            self.decode_step = None
         if self.rls is not None:
             self.rls.close()
             self.rls = None
@@ -432,8 +466,11 @@ class NemoChonkEngine:
             else 3 * 1024 * 1024
         )
         slot_bytes = align_up(max(max_slab, 3 * 1024 * 1024), NC16_PAGE_ALIGN)
-        # Reserve 1.15 GiB for KV hot window + GDP states + RLS (37 MiB) + workspace + Python/HAL
-        reserved_gib = 1.15
+        # Reserve honestly for KV hot window + HAL GDP states + real RLS (~115 MiB incl.
+        # double-buffered mini-batch + bg solve scratch) + workspace + Python/HAL/ROCr
+        # + optional 397 MiB Q4_G128 Cauchy-Schwarz lm_head index so total RAM <= 16.00 GiB strictly!
+        cs_gib = 0.40 if (self.backend == "loom_gpu" and self.enable_lm_head_cs) else 0.0
+        reserved_gib = 0.90 + cs_gib
         avail_gib = max(MIN_EXPERT_CACHE_GIB, self.max_rss_gib - dense_gib - reserved_gib)
         chosen_gib = min(float(requested_gib), avail_gib)
         n_slots = max(16, int((chosen_gib * (1024.0**3)) // slot_bytes))
@@ -444,17 +481,24 @@ class NemoChonkEngine:
             n_items = len(self.archive.expert_toc)
             cap_bytes, slot_bytes = self._compute_safe_cache_bytes(expert_cache_gib)
             self.slab_slot_bytes = slot_bytes
-            self.cache_capacity_bytes = cap_bytes
-            # Charge each cached item its physical slot_bytes so resident_items <= num_slots strictly
+            # Reserve topk (10) physical spare slots inside slab_pool_buf so
+            # intra-layer eviction can NEVER overwrite an active expert slot!
+            n_phys_slots = cap_bytes // slot_bytes
+            self.cache_capacity_bytes = max(1, n_phys_slots - self.cfg.topk) * slot_bytes
+            # Charge each cached item its physical slot_bytes so resident_items <= num_slots strictly.
+            # item_exp MUST be flat index moe_idx * n_experts + expert_idx (0..14335) for RLS indexing!
             item_sizes = np.full(n_items, float(slot_bytes), dtype=np.float64)
-            item_exp = np.array([int(ed.expert_idx) for ed in self.archive.expert_toc], dtype=np.int32)
+            item_exp = np.array(
+                [int(ed.moe_idx) * self.cfg.n_experts + int(ed.expert_idx) for ed in self.archive.expert_toc],
+                dtype=np.int32,
+            )
             item_layer = np.array([int(ed.moe_idx) for ed in self.archive.expert_toc], dtype=np.int32)
         else:
             n_items = self.cfg.n_moe_layers * self.cfg.n_experts
             self.slab_slot_bytes = 3 * 1024 * 1024
             item_sizes = np.full(n_items, float(self.slab_slot_bytes), dtype=np.float64)
             item_layer = np.repeat(np.arange(self.cfg.n_moe_layers, dtype=np.int32), self.cfg.n_experts)
-            item_exp = np.tile(np.arange(self.cfg.n_experts, dtype=np.int32), self.cfg.n_moe_layers)
+            item_exp = np.arange(n_items, dtype=np.int32)
             self.cache_capacity_bytes = int(min(expert_cache_gib, 10.3) * (1024.0**3))
 
         self.cache = ExpertCacheBridge(
@@ -491,8 +535,10 @@ class NemoChonkEngine:
             ]),
             "mxfp4": ("nc16_tans_mxfp4.hsaco", [
                 "nc16_tans_mxfp4_w1_act",
+                "nc16_tans_mxfp4_w1_act_compact",
                 "nc16_tans_mxfp4_w2_zskip",
                 "nc16_tans_mxfp4_w2_raw_zskip",
+                "nc16_tans_mxfp4_w2_raw_compact",
                 "nc16_tans_mxfp4_w2_combine",
             ]),
             "decode": ("nc16_decode_ops.hsaco", [
@@ -503,6 +549,7 @@ class NemoChonkEngine:
                 "nc16_vec_add_f32",
                 "nc16_gdp_step",
                 "nc16_dsa_decode",
+                "nc16_dsa_kv_append_bf16",
             ]),
             "ablit": ("nc16_abliterate.hsaco", ["nc16_abliterate"]),
             "lmh": ("nc16_lm_head_cs.hsaco", [
@@ -529,9 +576,10 @@ class NemoChonkEngine:
         # into ONE tiny FP32 HAL buffer (~128 KiB total) so GPU kernels read exact FP32 directly.
         self._build_f32_param_table()
 
-        # 4. Allocate unified 4K-aligned expert slab cache pool (capped inside 16 GiB budget!)
+        # 4. Allocate unified 4K-aligned expert slab cache pool via zero-copy host import
+        #    so O_DIRECT io_uring DMAs straight into GPU-visible unified RAM (0 bounce copy!)
         cap_bytes, slot_bytes = self._compute_safe_cache_bytes(expert_cache_gib)
-        self.slab_pool_buf = self.hal.alloc_buffer(cap_bytes, min_alignment=NC16_PAGE_ALIGN)
+        self.slab_pool_buf = self.hal.alloc_direct_io_buffer(cap_bytes, min_alignment=NC16_PAGE_ALIGN)
         self.slab_alloc = _SlabSlotAllocator(self.slab_pool_buf, slot_bytes=slot_bytes)
 
         # 5. Allocate single compact activation workspace buffer (~8 MiB total)
@@ -540,9 +588,20 @@ class NemoChonkEngine:
         # 6. Allocate GDP recurrent + conv state buffer (~27 MiB FP32 live; 15.1 MiB BF16 ckpt)
         self._alloc_gdp_states()
 
+        # 6b. Allocate unified GPU-accessible DSA hot KV ring (8 layers * 2 * max_hot_kv * 256 * 4)
+        dsa_kv_bytes = align_up(
+            self.cfg.n_dsa_layers * 2 * self.max_hot_kv_tokens * self.cfg.dsa_head_dim * 4,
+            NC16_PAGE_ALIGN,
+        )
+        self._dsa_hot_kv_buf = self.hal.alloc_buffer(dsa_kv_bytes, min_alignment=NC16_PAGE_ALIGN)
+        self._dsa_hot_kv_buf.u8()[:] = 0
+
         # 7. Upload optional <= 400 KB abliteration directions (only if --abliterate provided)
         if self.abliteration is not None and self.abliteration.layer_dirs_bf16:
             self._upload_abliteration_dirs()
+
+        # 8. Build C++ 72-sublayer decode step context + optional 397 MiB Cauchy-Schwarz lm_head
+        self._init_cpp_decode_step()
 
         self.assert_total_ram_within_cap(tag="loom_gpu_init")
 
@@ -612,9 +671,12 @@ class NemoChonkEngine:
             ("router_logits", 512 * 4),
             ("h_lat", 768 * 4),
             ("h_act", 10 * 4096 * 4),
+            ("chunk_cnt", 10 * 32 * 4),
+            ("chunk_col", 10 * 4096 * 4),
+            ("chunk_val", 10 * 4096 * 4),
             ("top_w", 10 * 4),
-            ("w1_desc", 10 * 8 * 4),
-            ("w2_desc", 10 * 8 * 4),
+            ("w1_desc", 10 * 64),  # 64B-strided per slot -> 0 false sharing
+            ("w2_desc", 10 * 64),
             ("slot_out", 10 * 32 * 768 * 4),
             ("routed_sum", 768 * 4),
             ("routed_norm", 768 * 4),
@@ -640,7 +702,15 @@ class NemoChonkEngine:
             ("dsa_o", 4096 * 4),
             ("dsa_k_ctx", self.cfg.dsa_topk * 256 * 4),  # 2 MiB gathered K
             ("dsa_v_ctx", self.cfg.dsa_topk * 256 * 4),  # 2 MiB gathered V
-            ("logits", self.cfg.vocab_size * 4),         # 1 MiB exact FP32 logits
+            ("logits", self.cfg.vocab_size * 4),         # 1 MiB exact FP32 logits (also CS ub)
+            ("cs_shard_ids", 256 * 4),
+            ("cs_shard_q", 256 * 4),
+            ("cs_shard_logits", 64 * 4),
+            ("cs_tau", 64),
+            ("cs_surv_cnt", 64),
+            ("cs_overflow", 64),
+            ("cs_surv_ids", 16384 * 4),
+            ("cs_surv_logits", 16384 * 4),
         ]
         cur = 0
         self._ws = {}
@@ -683,6 +753,315 @@ class NemoChonkEngine:
             self._ablit_buf.u8(off, arr.nbytes)[:] = arr.view(np.uint8).ravel()
             self._ablit_offs[bidx] = (off, arr.nbytes, int(arr.shape[1]))
 
+    def _init_cpp_decode_step(self) -> None:
+        """Builds flat C++ 72-sublayer decode context (zero Python/ctypes overhead per layer)
+        and optionally loads/builds the 397 MiB exact Cauchy-Schwarz lm_head index."""
+        assert self.hal is not None and self.archive is not None
+        assert self.dense_buf is not None and self._param_f32_buf is not None
+        assert self.slab_pool_buf is not None and self.slab_alloc is not None
+        assert self._ws_buf is not None and self._gdp_state_buf is not None
+        assert self._dsa_hot_kv_buf is not None
+        assert self.cache is not None and self.rls is not None
+
+        def _lin(name: str) -> Nc16DenseLinDesc:
+            v = self.dense_views[name]
+            return Nc16DenseLinDesc(
+                n_out=int(v.shape[0]),
+                k_in=int(v.shape[1]),
+                codec=int(v.codec),
+                table_id=int(v.table_id),
+                s0_off=int(v.stream0_off),
+                s0_len=int(v.stream0_bytes),
+                s1_off=int(v.stream1_off),
+                s1_len=int(v.stream1_bytes),
+                s2_off=int(v.stream2_off),
+                s2_len=int(v.stream2_bytes),
+            )
+
+        def _raw_sl(name: str) -> Nc16BufSlice:
+            v = self.dense_views[name]
+            return Nc16BufSlice(int(v.stream0_off), int(v.stream0_bytes))
+
+        def _p32_sl(name: str) -> Nc16BufSlice:
+            off, sz = self._param_f32[name]
+            return Nc16BufSlice(int(off), int(sz))
+
+        def _ws_sl(name: str) -> Nc16BufSlice:
+            off, sz = self._ws[name]
+            return Nc16BufSlice(int(off), int(sz))
+
+        ltype_map = {
+            "mlp": NC16_BLOCK_MLP,
+            "linear_attention": NC16_BLOCK_LINEAR_ATTN,
+            "shortcut_moe_gdp": NC16_BLOCK_SHORTCUT_MOE_GDP,
+            "shortcut_moe_attn": NC16_BLOCK_SHORTCUT_MOE_ATTN,
+        }
+
+        blocks_arr = (Nc16BlockDesc * len(self.schedule))()
+        for i, spec in enumerate(self.schedule):
+            bd = blocks_arr[i]
+            bd.block_idx = int(spec.block_idx)
+            bd.sub_idx = int(spec.sub_idx)
+            bd.ltype = int(ltype_map[spec.ltype])
+            bd.gdp_idx = int(spec.gdp_idx)
+            bd.dsa_idx = int(spec.dsa_idx)
+            bd.moe_idx = int(spec.moe_idx)
+            bd.mlp_idx = int(spec.mlp_idx)
+            if spec.block_idx in self._ablit_offs:
+                aoff, asz, arank = self._ablit_offs[spec.block_idx]
+                bd.ablit_rank = int(arank)
+                bd.ablit_slice = Nc16BufSlice(int(aoff), int(asz))
+            p = f"layers.{spec.sub_idx}."
+
+            if spec.ltype == "mlp":
+                bd.ffn_read_logit = _p32_sl(p + "ffn_connection.reader.read_logit")
+                bd.ffn_norm_w = _raw_sl(p + "ffn_norm.weight")
+                bd.ffn_write_logit = _p32_sl(p + "ffn_connection.writer.write_logit")
+                bd.ffn_ret_logit = _p32_sl(p + "ffn_connection.writer.discount.retention_logit")
+                bd.mlp_w1 = _lin(p + "ffn.ffn.w1.weight")
+                bd.mlp_w2 = _lin(p + "ffn.ffn.w2.weight")
+            elif spec.ltype == "linear_attention":
+                bd.attn_read_logit = _p32_sl(p + "attention_connection.reader.read_logit")
+                bd.attn_norm_w = _raw_sl(p + "attention_norm.weight")
+                bd.attn_write_logit = _p32_sl(p + "attention_connection.writer.write_logit")
+                bd.attn_ret_logit = _p32_sl(p + "attention_connection.writer.discount.retention_logit")
+                ap = p + "attention."
+                bd.gdp_wo_gate = _lin(ap + "wo_gate.weight")
+                bd.gdp_wv = _lin(ap + "wv.weight")
+                bd.gdp_wk = _lin(ap + "wk.weight")
+                bd.gdp_wq = _lin(ap + "wq.weight")
+                bd.gdp_w_beta = _lin(ap + "w_beta.weight")
+                bd.gdp_w_decay = _lin(ap + "w_decay.weight")
+                bd.gdp_wo = _lin(ap + "wo.weight")
+                bd.gdp_v_conv1d = _raw_sl(ap + "v_conv1d.weight")
+                bd.gdp_k_conv1d = _raw_sl(ap + "k_conv1d.weight")
+                bd.gdp_q_conv1d = _raw_sl(ap + "q_conv1d.weight")
+                bd.gdp_a_log = _p32_sl(ap + "decay.A_log")
+                bd.gdp_dt_bias = _p32_sl(ap + "decay.dt_bias")
+                bd.gdp_o_norm = _raw_sl(ap + "o_norm.weight")
+            else:
+                # shortcut_moe_gdp or shortcut_moe_attn
+                bd.moe_read_logit = _p32_sl(p + "shortcut_moe_reader.read_logit")
+                bd.moe_pre_norm_w = _raw_sl(p + "shortcut_moe_pre_norm.weight")
+                bd.moe_router_biases = _p32_sl(p + "router_biases")
+                bd.moe_latent_norm_w = _raw_sl(p + "routed_expert_norm.weight")
+                bd.moe_gate = _lin(p + "gate.weight")
+                bd.moe_down_proj = _lin(p + "routed_expert_down_proj.weight")
+                bd.moe_up_proj = _lin(p + "routed_expert_up_proj.weight")
+                bd.attn_read_logit = _p32_sl(p + "attention_connection.reader.read_logit")
+                bd.attn_norm_w = _raw_sl(p + "attention_norm.weight")
+                bd.attn_write_logit = _p32_sl(p + "attention_connection.writer.write_logit")
+                bd.attn_ret_logit = _p32_sl(p + "attention_connection.writer.discount.retention_logit")
+                ap = p + "attention."
+                if spec.ltype == "shortcut_moe_gdp":
+                    bd.gdp_wo_gate = _lin(ap + "wo_gate.weight")
+                    bd.gdp_wv = _lin(ap + "wv.weight")
+                    bd.gdp_wk = _lin(ap + "wk.weight")
+                    bd.gdp_wq = _lin(ap + "wq.weight")
+                    bd.gdp_w_beta = _lin(ap + "w_beta.weight")
+                    bd.gdp_w_decay = _lin(ap + "w_decay.weight")
+                    bd.gdp_wo = _lin(ap + "wo.weight")
+                    bd.gdp_v_conv1d = _raw_sl(ap + "v_conv1d.weight")
+                    bd.gdp_k_conv1d = _raw_sl(ap + "k_conv1d.weight")
+                    bd.gdp_q_conv1d = _raw_sl(ap + "q_conv1d.weight")
+                    bd.gdp_a_log = _p32_sl(ap + "decay.A_log")
+                    bd.gdp_dt_bias = _p32_sl(ap + "decay.dt_bias")
+                    bd.gdp_o_norm = _raw_sl(ap + "o_norm.weight")
+                else:
+                    bd.dsa_wq = _lin(ap + "wq.weight")
+                    bd.dsa_wk = _lin(ap + "wk.weight")
+                    bd.dsa_wv = _lin(ap + "wv.weight")
+                    bd.dsa_wo = _lin(ap + "wo.weight")
+                bd.ffn_read_logit = _p32_sl(p + "ffn_connection.reader.read_logit")
+                bd.ffn_norm_w = _raw_sl(p + "ffn_norm.weight")
+                bd.ffn_write_logit = _p32_sl(p + "ffn_connection.writer.write_logit")
+                bd.ffn_ret_logit = _p32_sl(p + "ffn_connection.writer.discount.retention_logit")
+                bd.shared_w1 = _lin(p + "shared_experts.w1.weight")
+                bd.shared_w2 = _lin(p + "shared_experts.w2.weight")
+
+        toc_arr = (Nc16ExpertTocEntry * len(self.archive.expert_toc))()
+        for i, ed in enumerate(self.archive.expert_toc):
+            toc_arr[i] = Nc16ExpertTocEntry(
+                file_offset=int(ed.file_offset),
+                slab_bytes=int(ed.slab_bytes),
+                moe_idx=int(ed.moe_idx),
+                expert_idx=int(ed.expert_idx),
+            )
+
+        init = Nc16DecodeInit()
+        init.hal = self.hal._handle
+        init.uring = self.archive.uring._handle
+        init.cache = self.cache._handle
+        init.rls = self.rls._handle
+        init.kv_pager = self.kv_pager._handle
+        init.dense_buf = self.dense_buf.handle
+        init.dense_host_ptr = self.dense_buf.host_ptr
+        init.param_f32_buf = self._param_f32_buf.handle
+        init.param_f32_host_ptr = self._param_f32_buf.host_ptr
+        init.slab_pool_buf = self.slab_pool_buf.handle
+        init.slab_pool_host_ptr = self.slab_pool_buf.host_ptr
+        init.ws_buf = self._ws_buf.handle
+        init.ws_host_ptr = self._ws_buf.host_ptr
+        init.gdp_state_buf = self._gdp_state_buf.handle
+        init.dsa_hot_kv_buf = self._dsa_hot_kv_buf.handle
+        init.dsa_hot_kv_host_ptr = self._dsa_hot_kv_buf.host_ptr
+        init.ablit_buf = self._ablit_buf.handle if self._ablit_buf is not None else 0
+
+        init.slab_slot_bytes = int(self.slab_alloc.slot_bytes)
+        init.slab_num_slots = int(self.slab_alloc.num_slots)
+        init.slab_direct_io_safe = 1 if self.slab_pool_buf.is_direct_io_safe else 0
+
+        init.embed_offset = int(self.archive.hdr.embed_offset)
+        init.embed_rows = int(self.archive.hdr.embed_rows)
+        init.embed_cols = int(self.archive.hdr.embed_cols)
+        init.embed_row_stride = int(self.archive.hdr.embed_row_stride)
+
+        init.dim = self.cfg.dim
+        init.vocab_size = self.cfg.vocab_size
+        init.n_moe_layers = self.cfg.n_moe_layers
+        init.n_experts = self.cfg.n_experts
+        init.topk = self.cfg.topk
+        init.expert_latent_dim = self.cfg.expert_latent_dim
+        init.shared_hidden_dim = self.cfg.shared_hidden_dim
+        init.dense_ffn_dim = self.cfg.dense_ffn_dim
+        init.n_dsa_layers = self.cfg.n_dsa_layers
+        init.dsa_topk = self.cfg.dsa_topk
+        init.max_hot_kv_tokens = self.max_hot_kv_tokens
+        init.cs_max_surv = 16384
+        init.cs_n_shards = 256
+        init.rms_eps = self.cfg.rms_eps
+        init.clamp_relu2 = self.cfg.clamp_relu2
+        init.route_scale = self.cfg.route_scale
+
+        init.kvalues_mxfp4 = _p32_sl("__kvalues_mxfp4__")
+        init.slot_id_zero = _p32_sl("__slot_id_zero__")
+        if self.abliteration is not None:
+            init.ablit_alpha = float(self.abliteration.alpha)
+            init.ablit_tau = float(self.abliteration.tau)
+            init.ablit_norm_preserve = 1 if self.abliteration.norm_preserve else 0
+
+        for tid, (_buf, off) in self.lut_views.items():
+            if 0 <= tid < 128:
+                init.lut_offs[tid] = int(off)
+                init.lut_valid[tid] = 1
+
+        for g in range(self.cfg.n_gdp_layers):
+            go = self._gdp_offs[g]
+            init.gdp_offs[g] = Nc16GdpStateOffs(
+                s=Nc16BufSlice(int(go["S"][0]), int(go["S"][1])),
+                cv=Nc16BufSlice(int(go["cv"][0]), int(go["cv"][1])),
+                ck=Nc16BufSlice(int(go["ck"][0]), int(go["ck"][1])),
+                cq=Nc16BufSlice(int(go["cq"][0]), int(go["cq"][1])),
+            )
+
+        k = self.kernels
+        init.kernels = Nc16DecodeKernels(
+            tans_bf16_gemv=k["nc16_tans_bf16_gemv"],
+            tans_bf16_w2_zskip=k["nc16_tans_bf16_w2_zskip"],
+            tans_bf16_w2_zskip_combine=k["nc16_tans_bf16_w2_zskip_combine"],
+            tans_mxfp4_w1_act=k["nc16_tans_mxfp4_w1_act"],
+            tans_mxfp4_w1_act_compact=k["nc16_tans_mxfp4_w1_act_compact"],
+            tans_mxfp4_w2_zskip=k["nc16_tans_mxfp4_w2_zskip"],
+            tans_mxfp4_w2_raw_zskip=k["nc16_tans_mxfp4_w2_raw_zskip"],
+            tans_mxfp4_w2_raw_compact=k["nc16_tans_mxfp4_w2_raw_compact"],
+            tans_mxfp4_w2_combine=k["nc16_tans_mxfp4_w2_combine"],
+            read_streams_rmsnorm=k["nc16_read_streams_rmsnorm"],
+            write_streams=k["nc16_write_streams"],
+            rmsnorm_f32=k["nc16_rmsnorm_f32"],
+            clamped_relu2=k["nc16_clamped_relu2"],
+            vec_add_f32=k["nc16_vec_add_f32"],
+            gdp_step=k["nc16_gdp_step"],
+            dsa_decode=k["nc16_dsa_decode"],
+            dsa_kv_append_bf16=k["nc16_dsa_kv_append_bf16"],
+            abliterate=k["nc16_abliterate"],
+            lmh_cs_screen=k["nc16_lm_head_cs_screen"],
+            lmh_cs_eval_tau=k["nc16_lm_head_cs_eval_tau"],
+            lmh_cs_collect=k["nc16_lm_head_cs_collect"],
+            lmh_cs_tans_eval_ids=k["nc16_lm_head_cs_tans_eval_ids"],
+        )
+
+        init.ws = Nc16WsLayout(
+            streams=_ws_sl("streams"),
+            x_norm=_ws_sl("x_norm"),
+            routed_in=_ws_sl("routed_in"),
+            router_logits=_ws_sl("router_logits"),
+            h_lat=_ws_sl("h_lat"),
+            h_act=_ws_sl("h_act"),
+            chunk_cnt=_ws_sl("chunk_cnt"),
+            chunk_col=_ws_sl("chunk_col"),
+            chunk_val=_ws_sl("chunk_val"),
+            top_w=_ws_sl("top_w"),
+            w1_desc=_ws_sl("w1_desc"),
+            w2_desc=_ws_sl("w2_desc"),
+            slot_out=_ws_sl("slot_out"),
+            routed_sum=_ws_sl("routed_sum"),
+            routed_norm=_ws_sl("routed_norm"),
+            routed_out=_ws_sl("routed_out"),
+            shared_in=_ws_sl("shared_in"),
+            shared_z=_ws_sl("shared_z"),
+            shared_a=_ws_sl("shared_a"),
+            shared_out=_ws_sl("shared_out"),
+            mlp_z=_ws_sl("mlp_z"),
+            mlp_a=_ws_sl("mlp_a"),
+            zskip_partial=_ws_sl("zskip_partial"),
+            upd=_ws_sl("upd"),
+            gdp_gate=_ws_sl("gdp_gate"),
+            gdp_v=_ws_sl("gdp_v"),
+            gdp_k=_ws_sl("gdp_k"),
+            gdp_q=_ws_sl("gdp_q"),
+            gdp_beta=_ws_sl("gdp_beta"),
+            gdp_decay=_ws_sl("gdp_decay"),
+            gdp_y=_ws_sl("gdp_y"),
+            dsa_q=_ws_sl("dsa_q"),
+            dsa_k=_ws_sl("dsa_k"),
+            dsa_v=_ws_sl("dsa_v"),
+            dsa_o=_ws_sl("dsa_o"),
+            dsa_k_ctx=_ws_sl("dsa_k_ctx"),
+            dsa_v_ctx=_ws_sl("dsa_v_ctx"),
+            logits=_ws_sl("logits"),
+            cs_shard_ids=_ws_sl("cs_shard_ids"),
+            cs_shard_q=_ws_sl("cs_shard_q"),
+            cs_shard_logits=_ws_sl("cs_shard_logits"),
+            cs_tau=_ws_sl("cs_tau"),
+            cs_surv_cnt=_ws_sl("cs_surv_cnt"),
+            cs_overflow=_ws_sl("cs_overflow"),
+            cs_surv_ids=_ws_sl("cs_surv_ids"),
+            cs_surv_logits=_ws_sl("cs_surv_logits"),
+        )
+
+        init.blocks = blocks_arr
+        init.n_blocks = len(self.schedule)
+        init.expert_toc = toc_arr
+        init.n_expert_items = len(self.archive.expert_toc)
+        init.final_read_logit = _p32_sl("wide_residual_readout.read_logit")
+        init.final_norm_w = _raw_sl("norm.weight")
+        init.output_weight = _lin("output.weight")
+        init.output_weight_crc32 = int(self.archive.dense_toc["output.weight"].crc32)
+
+        self.decode_step = DecodeStepBridge(init, max_surv=16384)
+
+        if self.enable_lm_head_cs:
+            out_v = self.dense_views["output.weight"]
+            v_dim, k_dim = int(out_v.shape[0]), int(out_v.shape[1])
+            n_blk = k_dim // 128
+            n_grp = (v_dim + 63) // 64
+            nib_b = n_grp * n_blk * 4 * 64 * 16
+            sc_b = n_grp * n_blk * 64 * 2
+            rad_b = v_dim * 4
+            cs_total = align_up(
+                align_up(align_up(nib_b, NC16_PAGE_ALIGN) + sc_b, NC16_PAGE_ALIGN) + rad_b,
+                NC16_PAGE_ALIGN,
+            )
+            self._cs_buf = self.hal.alloc_buffer(cs_total, min_alignment=NC16_PAGE_ALIGN)
+            cache_p = self.cs_index_path
+            if cache_p is None:
+                default_p = Path(str(self.archive.path) + ".lmh_cs")
+                if os.access(default_p.parent, os.W_OK):
+                    cache_p = default_p
+                else:
+                    cache_p = self.state_dir / "lmh_cs.bin"
+            self.decode_step.init_lm_head_cs(self._cs_buf, cache_p)
+
     # -----------------------------------------------------------------------
     # State reset & 15.1 MiB GDP prefix checkpoint save / restore
     # -----------------------------------------------------------------------
@@ -690,14 +1069,17 @@ class NemoChonkEngine:
     def reset_state(self) -> None:
         self.seq_len = 0
         self.token_history.clear()
-        self._dsa_hot_k.fill(0.0)
-        self._dsa_hot_v.fill(0.0)
-        self._dsa_idx_k.fill(0.0)
+        if self._dsa_hot_k.size:
+            self._dsa_hot_k.fill(0.0)
+            self._dsa_hot_v.fill(0.0)
+            self._dsa_idx_k.fill(0.0)
         if self._gdp_state_buf is not None:
             self._gdp_state_buf.u8()[:] = 0
         if self._ws_buf is not None:
             off, sz = self._ws["streams"]
             self._ws_buf.u8(off, sz)[:] = 0
+        if self.decode_step is not None:
+            self.decode_step.reset_state()
         self._cpu_streams.fill(0.0)
         self._cpu_gdp_S.fill(0.0)
         self._cpu_gdp_conv_v.fill(0.0)
@@ -1070,7 +1452,10 @@ class NemoChonkEngine:
         token_pos: int,
         abliterate: bool = False,
     ) -> None:
-        """Executes ONE logical block (1 or 2 sublayers) on gfx1151 via pure Loom HAL."""
+        """Executes ONE logical block (1 or 2 sublayers) on gfx1151 via pure C++ Loom HAL."""
+        if self.decode_step is not None:
+            self.decode_step.run_block(spec.block_idx, token_pos, abliterate=abliterate)
+            return
         assert self.hal is not None and self._ws_buf is not None
         sub = spec.sub_idx
         p = f"layers.{sub}."
@@ -1451,6 +1836,8 @@ class NemoChonkEngine:
 
             streams = self._apply_abliterate_cpu(streams, spec.block_idx, abliterate)
 
+        if self.rls is not None:
+            self.rls.end_token()
         self._cpu_streams = streams
         return streams
 
@@ -1480,44 +1867,103 @@ class NemoChonkEngine:
             logits[2] = -2.0  # EOS
             return logits
 
-        # Production loom_gpu backend: 100% pure Loom HAL + O_DIRECT io_uring
+        # Production loom_gpu backend: single C++ call for all 72 sublayers!
         assert self.archive is not None and self.hal is not None and self._ws_buf is not None
-
-        # 1. Zero-RAM O_DIRECT tok_embeddings row lookup -> broadcast to 3 streams
-        emb = self.archive.read_embedding_row_f32(token_id)
-        st_off, _ = self._ws["streams"]
-        st_view = self._ws_buf.f32(st_off, 3 * self.cfg.dim).reshape(3, self.cfg.dim)
-        st_view[0] = emb
-        st_view[1] = emb
-        st_view[2] = emb
-
-        # 2. All 44 logical blocks (72 sublayers)
-        for spec in self.schedule:
-            self._run_block_loom_gpu(spec, token_pos=token_pos, abliterate=abliterate)
-
+        assert self.decode_step is not None
+        mode = NC16_DECODE_FULL_LOGITS if compute_logits else NC16_DECODE_NO_LOGITS
+        self.decode_step.step_token(
+            token_id=int(token_id),
+            token_pos=int(token_pos),
+            abliterate=abliterate,
+            mode=mode,
+            cs_margin=-1e-4,
+        )
         if not compute_logits:
             return None
-
-        # 3. Wide-residual readout + final norm + exact lm_head (output.weight [262144, 3072])
-        self.hal.batch_begin()
-        self.hal.batch_dispatch(
-            self.kernels["nc16_read_streams_rmsnorm"],
-            (1, 1, 1),
-            [self.cfg.dim, f32_to_u64(self.cfg.rms_eps)],
-            [
-                self._ws_bind("streams"),
-                self._p32_bind("wide_residual_readout.read_logit"),
-                self._raw_dense_bind("norm.weight"),
-                self._ws_bind("x_norm"),
-            ],
-            barrier_after=True,
-        )
-        self._dispatch_dense_linear("output.weight", "x_norm", "logits", barrier_after=True)
-        self.hal.batch_submit_and_wait()
-
         lg_off, _ = self._ws["logits"]
         v_rows = self.dense_views["output.weight"].shape[0]
         return self._ws_buf.f32(lg_off, v_rows).copy()
+
+    def _sample_from_shortlist(
+        self,
+        surv_ids: np.ndarray,
+        surv_logits: np.ndarray,
+        params: SamplingParams,
+        rng: np.random.Generator,
+    ) -> int:
+        if len(surv_ids) == 0:
+            raise RuntimeError("empty survivor shortlist")
+        if params.temperature <= 0.0:
+            return int(surv_ids[int(np.argmax(surv_logits))])
+        scaled = surv_logits.astype(np.float64) / float(params.temperature)
+        scaled -= np.max(scaled)
+        probs = np.exp(scaled)
+        probs /= np.sum(probs)
+        if params.min_p > 0.0:
+            thresh = float(params.min_p) * float(np.max(probs))
+            probs = np.where(probs >= thresh, probs, 0.0)
+        if params.top_k > 0 and params.top_k < len(probs):
+            top_idx = np.argpartition(-probs, params.top_k)[: params.top_k]
+            mask = np.zeros_like(probs, dtype=bool)
+            mask[top_idx] = True
+            probs = np.where(mask, probs, 0.0)
+        if 0.0 < params.top_p < 1.0:
+            order = np.argsort(-probs)
+            csum = np.cumsum(probs[order])
+            keep = csum <= params.top_p
+            keep[0] = True
+            probs_new = np.zeros_like(probs)
+            probs_new[order[keep]] = probs[order[keep]]
+            probs = probs_new
+        s = float(np.sum(probs))
+        if s <= 0.0 or not math.isfinite(s):
+            return int(surv_ids[int(np.argmax(surv_logits))])
+        probs /= s
+        return int(surv_ids[int(rng.choice(len(probs), p=probs))])
+
+    def step_and_sample(
+        self,
+        token_id: int,
+        token_pos: int,
+        params: SamplingParams,
+        rng: np.random.Generator,
+        abliterate: bool = False,
+    ) -> int:
+        """Executes ONE full 72-sublayer token step and returns the next token ID.
+        Uses exact 2.08 ms Cauchy-Schwarz lm_head (nc16_lm_head_cs.loom) in C++."""
+        if self.backend != "loom_gpu" or self.decode_step is None:
+            logits = self.forward_token(token_id, token_pos, abliterate=abliterate, compute_logits=True)
+            assert logits is not None
+            return self.sample_next_token(logits, params, rng)
+
+        if params.temperature <= 0.0:
+            tok_id, _used_full, _, _ = self.decode_step.step_token(
+                token_id=int(token_id),
+                token_pos=int(token_pos),
+                abliterate=abliterate,
+                mode=NC16_DECODE_GREEDY_CS,
+                cs_margin=-1e-4,
+            )
+            return int(tok_id)
+
+        if params.min_p > 0.0:
+            margin = float(params.temperature) * math.log(float(params.min_p)) - 1e-3
+            _tok, used_full, s_ids, s_lgs = self.decode_step.step_token(
+                token_id=int(token_id),
+                token_pos=int(token_pos),
+                abliterate=abliterate,
+                mode=NC16_DECODE_SHORTLIST_CS,
+                cs_margin=margin,
+            )
+            if not used_full and s_ids is not None and s_lgs is not None and len(s_ids) > 0:
+                return self._sample_from_shortlist(s_ids, s_lgs, params, rng)
+            lg_off, _ = self._ws["logits"]
+            v_rows = self.dense_views["output.weight"].shape[0]
+            return self.sample_next_token(self._ws_buf.f32(lg_off, v_rows), params, rng)
+
+        logits = self.forward_token(token_id, token_pos, abliterate=abliterate, compute_logits=True)
+        assert logits is not None
+        return self.sample_next_token(logits, params, rng)
 
     def sample_next_token(
         self, logits: np.ndarray, params: SamplingParams, rng: np.random.Generator
@@ -1608,9 +2054,7 @@ class NemoChonkEngine:
         t_dec0 = time.monotonic()
 
         for _step in range(int(params.max_tokens)):
-            logits = self.forward_token(cur_tok, cur_pos, abliterate=ablit, compute_logits=True)
-            assert logits is not None
-            next_tok = self.sample_next_token(logits, params, rng)
+            next_tok = self.step_and_sample(cur_tok, cur_pos, params, rng, abliterate=ablit)
             self.token_history.append(cur_tok)
             cur_pos += 1
             self.seq_len = cur_pos
@@ -1672,6 +2116,9 @@ class NemoChonkEngine:
             "gdp_checkpoint_stats": ckpt_st,
             "kv_pager": kv_st,
             "io_uring": uring_st,
+            "cpp_decode": self.decode_step.perf_stats() if self.decode_step is not None else {},
+            "slab_direct_io_safe": bool(self.slab_pool_buf.is_direct_io_safe) if self.slab_pool_buf else False,
+            "lm_head_cs_enabled": bool(self.enable_lm_head_cs and self._cs_buf is not None),
             "abliteration_loaded": self.abliteration is not None,
             "abliteration_bytes": self.abliteration.total_bytes if self.abliteration else 0,
             "npu_prefill_mode": self.npu_driver.mode,

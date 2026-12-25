@@ -329,19 +329,35 @@ int UringWeightProvider::WaitCompletions(
   uint32_t reaped = 0;
   int first_err = 0;
   while (reaped < target) {
-    SlabReadCompletion comp;
-    int rc = ReapOneCqe(/*blocking=*/true, &comp);
-    if (rc < 0) return rc;
-    if (comp.res < 0 && first_err == 0) first_err = comp.res;
-    if (out_completions) out_completions->push_back(comp);
-    reaped++;
-    // Opportunistically drain already-ready CQEs without spinning.
+    const uint32_t need = target - reaped;
+    // Reap any already-ready CQEs without a syscall first.
     while (in_flight_ > 0 && reaped < target) {
+      SlabReadCompletion comp;
       if (ReapOneCqe(/*blocking=*/false, &comp) < 0) break;
       if (comp.res < 0 && first_err == 0) first_err = comp.res;
       if (out_completions) out_completions->push_back(comp);
       reaped++;
     }
+    if (reaped >= target) break;
+
+    // Single event-driven syscall waiting for all remaining CQEs (zero busy-spin).
+    const uint32_t wait_nr = target - reaped;
+    io_uring_cqe* cqe = nullptr;
+    int rc = 0;
+    do {
+      stats_.wait_cqe_calls++;
+      rc = io_uring_wait_cqe_nr(ring_.get(), &cqe, wait_nr);
+    } while (rc == -EINTR);
+    if (rc < 0) return rc;
+
+    while (in_flight_ > 0 && reaped < target) {
+      SlabReadCompletion comp;
+      if (ReapOneCqe(/*blocking=*/false, &comp) < 0) break;
+      if (comp.res < 0 && first_err == 0) first_err = comp.res;
+      if (out_completions) out_completions->push_back(comp);
+      reaped++;
+    }
+    (void)need;
   }
   return first_err;
 }
@@ -358,6 +374,17 @@ int UringWeightProvider::ReadBatchBlocking(
   if (requests.empty()) return 0;
 
   const uint32_t qd = config_.queue_depth;
+  // Fast path: entire batch fits in queue_depth -> 1 submit + 1 wait_cqe_nr!
+  if (requests.size() <= qd && in_flight_ == 0) {
+    for (const auto& r : requests) {
+      int rc = SubmitOneSqe(r);
+      if (rc < 0) return rc;
+    }
+    int s = io_uring_submit(ring_.get());
+    if (s < 0) return s;
+    return WaitCompletions(in_flight_, out_completions);
+  }
+
   size_t next_idx = 0;
   int first_err = 0;
 
@@ -375,18 +402,9 @@ int UringWeightProvider::ReadBatchBlocking(
     }
 
     if (in_flight_ > 0) {
-      // Event-driven wait for at least 1 CQE, then reap any other ready CQEs.
-      SlabReadCompletion comp;
-      int rc = ReapOneCqe(/*blocking=*/true, &comp);
-      if (rc < 0) return rc;
-      if (comp.res < 0 && first_err == 0) first_err = comp.res;
-      if (out_completions) out_completions->push_back(comp);
-
-      while (in_flight_ > 0) {
-        if (ReapOneCqe(/*blocking=*/false, &comp) < 0) break;
-        if (comp.res < 0 && first_err == 0) first_err = comp.res;
-        if (out_completions) out_completions->push_back(comp);
-      }
+      const uint32_t want = (next_idx >= requests.size()) ? in_flight_ : 1U;
+      int rc = WaitCompletions(want, out_completions);
+      if (rc < 0 && first_err == 0) first_err = rc;
     }
   }
   return first_err;
@@ -640,7 +658,7 @@ void* nc16_uring_open(const char* path, int use_o_direct, uint32_t queue_depth) 
   nc16::UringProviderConfig cfg;
   cfg.use_o_direct = (use_o_direct != 0);
   cfg.queue_depth = (queue_depth > 0) ? queue_depth : 32;
-  cfg.ring_slots = 8;
+  cfg.ring_slots = 0;  // Zero-copy direct_io_pool needs no 32 MiB ring_pool_ bloat!
   cfg.ring_slot_bytes = 4 * 1024 * 1024;
   if (prov->Open(path, cfg) != 0) {
     delete prov;

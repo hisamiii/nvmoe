@@ -110,6 +110,26 @@ if(NC16_BUILD_LOOM_HAL AND EXISTS "${LOOM_BUILD_DIR}/libamdf/libamdf_static.a")
     rt
     m
   )
+
+  # Full C++ 72-sublayer decode token step (zero-copy io_uring + GPU overlap + lm_head_cs)
+  add_library(nc16_decode SHARED
+    nc16_decode_step.cc
+  )
+  target_include_directories(nc16_decode PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(nc16_decode PRIVATE -O3 -march=native -Wall -Wextra -Wno-missing-field-initializers)
+  set_target_properties(nc16_decode PROPERTIES
+    BUILD_RPATH "$ORIGIN"
+    INSTALL_RPATH "$ORIGIN"
+  )
+  target_link_libraries(nc16_decode PRIVATE
+    nc16_runtime_c
+    nc16_loom_hal
+    Threads::Threads
+    m
+  )
 endif()
 
 # C++ unit + O_DIRECT throughput + RSS test binary

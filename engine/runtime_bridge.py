@@ -14,9 +14,11 @@ from .config import REPO_ROOT
 
 RUNTIME_C_SO = REPO_ROOT / "runtime" / "build" / "libnc16_runtime_c.so"
 LOOM_HAL_SO = REPO_ROOT / "runtime" / "build" / "libnc16_loom_hal.so"
+DECODE_SO = REPO_ROOT / "runtime" / "build" / "libnc16_decode.so"
 
 _RUNTIME_LIB: Optional[ctypes.CDLL] = None
 _HAL_LIB: Optional[ctypes.CDLL] = None
+_DECODE_LIB: Optional[ctypes.CDLL] = None
 
 
 def f32_to_u64(v: float) -> int:
@@ -146,6 +148,11 @@ def load_runtime_lib(so_path: Path = RUNTIME_C_SO) -> ctypes.CDLL:
         ctypes.c_uint32,
     ]
     lib.nc16_rls_observe_layer.restype = None
+    lib.nc16_rls_end_token.argtypes = [ctypes.c_void_p]
+    lib.nc16_rls_end_token.restype = None
+
+    lib.nc16_rls_solve_count.argtypes = [ctypes.c_void_p]
+    lib.nc16_rls_solve_count.restype = ctypes.c_uint64
     lib.nc16_rls_wait_bg.argtypes = [ctypes.c_void_p]
     lib.nc16_rls_wait_bg.restype = None
 
@@ -262,12 +269,24 @@ def load_hal_lib(so_path: Path = LOOM_HAL_SO) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_void_p),
     ]
     lib.nc16_hal_alloc_buffer.restype = ctypes.c_void_p
+    lib.nc16_hal_alloc_direct_io_buffer.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.nc16_hal_alloc_direct_io_buffer.restype = ctypes.c_void_p
     lib.nc16_hal_free_buffer.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.nc16_hal_free_buffer.restype = None
     lib.nc16_hal_buffer_size.argtypes = [ctypes.c_void_p]
     lib.nc16_hal_buffer_size.restype = ctypes.c_uint64
+    lib.nc16_hal_buffer_host_ptr.argtypes = [ctypes.c_void_p]
+    lib.nc16_hal_buffer_host_ptr.restype = ctypes.c_void_p
     lib.nc16_hal_total_allocated_bytes.argtypes = [ctypes.c_void_p]
     lib.nc16_hal_total_allocated_bytes.restype = ctypes.c_uint64
+    lib.nc16_hal_total_imported_bytes.argtypes = [ctypes.c_void_p]
+    lib.nc16_hal_total_imported_bytes.restype = ctypes.c_uint64
 
     lib.nc16_hal_load_hsaco.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.nc16_hal_load_hsaco.restype = ctypes.c_void_p
@@ -549,6 +568,15 @@ class RlsBridge:
             len(ae),
         )
 
+    def end_token(self) -> None:
+        if self._handle:
+            self._lib.nc16_rls_end_token(self._handle)
+
+    def solve_count(self) -> int:
+        if not self._handle:
+            return 0
+        return int(self._lib.nc16_rls_solve_count(self._handle))
+
 
 class SsdKvBridge:
     """Wrapper around C++ SsdKvPager (SSD-paged FP8 DSA KV ring)."""
@@ -756,11 +784,19 @@ class PrefixCkptBridge:
 class HalBuffer:
     """Persistently host-mapped unified GPU/CPU HAL buffer."""
 
-    def __init__(self, hal: "LoomGpuHal", handle: int, host_ptr: int, nbytes: int):
+    def __init__(
+        self,
+        hal: "LoomGpuHal",
+        handle: int,
+        host_ptr: int,
+        nbytes: int,
+        is_direct_io_safe: bool = False,
+    ):
         self._hal = hal
         self.handle = handle
         self.host_ptr = host_ptr
         self.nbytes = nbytes
+        self.is_direct_io_safe = bool(is_direct_io_safe)
         self._arr_u8 = np.ctypeslib.as_array(
             ctypes.cast(host_ptr, ctypes.POINTER(ctypes.c_uint8)), shape=(nbytes,)
         )
@@ -820,13 +856,37 @@ class LoomGpuHal:
         )
         if not h:
             raise MemoryError(f"nc16_hal_alloc_buffer({byte_length}) failed: {self.last_error()}")
-        return HalBuffer(self, int(h), int(host_ptr.value), int(byte_length))
+        return HalBuffer(self, int(h), int(host_ptr.value), int(byte_length), is_direct_io_safe=False)
+
+    def alloc_direct_io_buffer(self, byte_length: int, min_alignment: int = 4096) -> HalBuffer:
+        host_ptr = ctypes.c_void_p(0)
+        is_direct = ctypes.c_int(0)
+        h = self._lib.nc16_hal_alloc_direct_io_buffer(
+            self._handle,
+            int(byte_length),
+            int(min_alignment),
+            ctypes.byref(host_ptr),
+            ctypes.byref(is_direct),
+        )
+        if not h:
+            raise MemoryError(
+                f"nc16_hal_alloc_direct_io_buffer({byte_length}) failed: {self.last_error()}"
+            )
+        return HalBuffer(
+            self, int(h), int(host_ptr.value), int(byte_length), is_direct_io_safe=bool(is_direct.value)
+        )
 
     @property
     def total_allocated_bytes(self) -> int:
         if not self._handle:
             return 0
         return int(self._lib.nc16_hal_total_allocated_bytes(self._handle))
+
+    @property
+    def total_imported_bytes(self) -> int:
+        if not self._handle:
+            return 0
+        return int(self._lib.nc16_hal_total_imported_bytes(self._handle))
 
     def load_hsaco(self, name: str, path: str | Path) -> int:
         h = self._lib.nc16_hal_load_hsaco(self._handle, str(path).encode("utf-8"))
@@ -900,3 +960,443 @@ class LoomGpuHal:
     def batch_submit_and_wait(self) -> None:
         if self._lib.nc16_hal_batch_submit_and_wait(self._handle) != 0:
             raise RuntimeError(f"nc16_hal_batch_submit_and_wait failed: {self.last_error()}")
+
+
+# ---------------------------------------------------------------------------
+# Full C++ 72-sublayer decode token step (libnc16_decode.so)
+# ---------------------------------------------------------------------------
+
+NC16_BLOCK_MLP = 0
+NC16_BLOCK_LINEAR_ATTN = 1
+NC16_BLOCK_SHORTCUT_MOE_GDP = 2
+NC16_BLOCK_SHORTCUT_MOE_ATTN = 3
+
+NC16_DECODE_NO_LOGITS = 0
+NC16_DECODE_GREEDY_CS = 1
+NC16_DECODE_SHORTLIST_CS = 2
+NC16_DECODE_FULL_LOGITS = 3
+
+
+class Nc16BufSlice(ctypes.Structure):
+    _fields_ = [("off", ctypes.c_uint64), ("len", ctypes.c_uint64)]
+
+
+class Nc16DenseLinDesc(ctypes.Structure):
+    _fields_ = [
+        ("n_out", ctypes.c_uint32),
+        ("k_in", ctypes.c_uint32),
+        ("codec", ctypes.c_uint32),
+        ("table_id", ctypes.c_uint32),
+        ("s0_off", ctypes.c_uint64),
+        ("s0_len", ctypes.c_uint64),
+        ("s1_off", ctypes.c_uint64),
+        ("s1_len", ctypes.c_uint64),
+        ("s2_off", ctypes.c_uint64),
+        ("s2_len", ctypes.c_uint64),
+    ]
+
+
+class Nc16GdpStateOffs(ctypes.Structure):
+    _fields_ = [
+        ("s", Nc16BufSlice),
+        ("cv", Nc16BufSlice),
+        ("ck", Nc16BufSlice),
+        ("cq", Nc16BufSlice),
+    ]
+
+
+class Nc16BlockDesc(ctypes.Structure):
+    _fields_ = [
+        ("block_idx", ctypes.c_int32),
+        ("sub_idx", ctypes.c_int32),
+        ("ltype", ctypes.c_int32),
+        ("gdp_idx", ctypes.c_int32),
+        ("dsa_idx", ctypes.c_int32),
+        ("moe_idx", ctypes.c_int32),
+        ("mlp_idx", ctypes.c_int32),
+        ("ablit_rank", ctypes.c_int32),
+        ("ablit_slice", Nc16BufSlice),
+        ("ffn_read_logit", Nc16BufSlice),
+        ("ffn_norm_w", Nc16BufSlice),
+        ("ffn_write_logit", Nc16BufSlice),
+        ("ffn_ret_logit", Nc16BufSlice),
+        ("mlp_w1", Nc16DenseLinDesc),
+        ("mlp_w2", Nc16DenseLinDesc),
+        ("attn_read_logit", Nc16BufSlice),
+        ("attn_norm_w", Nc16BufSlice),
+        ("attn_write_logit", Nc16BufSlice),
+        ("attn_ret_logit", Nc16BufSlice),
+        ("gdp_wo_gate", Nc16DenseLinDesc),
+        ("gdp_wv", Nc16DenseLinDesc),
+        ("gdp_wk", Nc16DenseLinDesc),
+        ("gdp_wq", Nc16DenseLinDesc),
+        ("gdp_w_beta", Nc16DenseLinDesc),
+        ("gdp_w_decay", Nc16DenseLinDesc),
+        ("gdp_wo", Nc16DenseLinDesc),
+        ("gdp_v_conv1d", Nc16BufSlice),
+        ("gdp_k_conv1d", Nc16BufSlice),
+        ("gdp_q_conv1d", Nc16BufSlice),
+        ("gdp_a_log", Nc16BufSlice),
+        ("gdp_dt_bias", Nc16BufSlice),
+        ("gdp_o_norm", Nc16BufSlice),
+        ("dsa_wq", Nc16DenseLinDesc),
+        ("dsa_wk", Nc16DenseLinDesc),
+        ("dsa_wv", Nc16DenseLinDesc),
+        ("dsa_wo", Nc16DenseLinDesc),
+        ("moe_read_logit", Nc16BufSlice),
+        ("moe_pre_norm_w", Nc16BufSlice),
+        ("moe_router_biases", Nc16BufSlice),
+        ("moe_latent_norm_w", Nc16BufSlice),
+        ("moe_gate", Nc16DenseLinDesc),
+        ("moe_down_proj", Nc16DenseLinDesc),
+        ("moe_up_proj", Nc16DenseLinDesc),
+        ("shared_w1", Nc16DenseLinDesc),
+        ("shared_w2", Nc16DenseLinDesc),
+    ]
+
+
+class Nc16DecodeKernels(ctypes.Structure):
+    _fields_ = [
+        ("tans_bf16_gemv", ctypes.c_void_p),
+        ("tans_bf16_w2_zskip", ctypes.c_void_p),
+        ("tans_bf16_w2_zskip_combine", ctypes.c_void_p),
+        ("tans_mxfp4_w1_act", ctypes.c_void_p),
+        ("tans_mxfp4_w1_act_compact", ctypes.c_void_p),
+        ("tans_mxfp4_w2_zskip", ctypes.c_void_p),
+        ("tans_mxfp4_w2_raw_zskip", ctypes.c_void_p),
+        ("tans_mxfp4_w2_raw_compact", ctypes.c_void_p),
+        ("tans_mxfp4_w2_combine", ctypes.c_void_p),
+        ("read_streams_rmsnorm", ctypes.c_void_p),
+        ("write_streams", ctypes.c_void_p),
+        ("rmsnorm_f32", ctypes.c_void_p),
+        ("clamped_relu2", ctypes.c_void_p),
+        ("vec_add_f32", ctypes.c_void_p),
+        ("gdp_step", ctypes.c_void_p),
+        ("dsa_decode", ctypes.c_void_p),
+        ("dsa_kv_append_bf16", ctypes.c_void_p),
+        ("abliterate", ctypes.c_void_p),
+        ("lmh_cs_screen", ctypes.c_void_p),
+        ("lmh_cs_eval_tau", ctypes.c_void_p),
+        ("lmh_cs_collect", ctypes.c_void_p),
+        ("lmh_cs_tans_eval_ids", ctypes.c_void_p),
+    ]
+
+
+class Nc16WsLayout(ctypes.Structure):
+    _fields_ = [
+        ("streams", Nc16BufSlice),
+        ("x_norm", Nc16BufSlice),
+        ("routed_in", Nc16BufSlice),
+        ("router_logits", Nc16BufSlice),
+        ("h_lat", Nc16BufSlice),
+        ("h_act", Nc16BufSlice),
+        ("chunk_cnt", Nc16BufSlice),
+        ("chunk_col", Nc16BufSlice),
+        ("chunk_val", Nc16BufSlice),
+        ("top_w", Nc16BufSlice),
+        ("w1_desc", Nc16BufSlice),
+        ("w2_desc", Nc16BufSlice),
+        ("slot_out", Nc16BufSlice),
+        ("routed_sum", Nc16BufSlice),
+        ("routed_norm", Nc16BufSlice),
+        ("routed_out", Nc16BufSlice),
+        ("shared_in", Nc16BufSlice),
+        ("shared_z", Nc16BufSlice),
+        ("shared_a", Nc16BufSlice),
+        ("shared_out", Nc16BufSlice),
+        ("mlp_z", Nc16BufSlice),
+        ("mlp_a", Nc16BufSlice),
+        ("zskip_partial", Nc16BufSlice),
+        ("upd", Nc16BufSlice),
+        ("gdp_gate", Nc16BufSlice),
+        ("gdp_v", Nc16BufSlice),
+        ("gdp_k", Nc16BufSlice),
+        ("gdp_q", Nc16BufSlice),
+        ("gdp_beta", Nc16BufSlice),
+        ("gdp_decay", Nc16BufSlice),
+        ("gdp_y", Nc16BufSlice),
+        ("dsa_q", Nc16BufSlice),
+        ("dsa_k", Nc16BufSlice),
+        ("dsa_v", Nc16BufSlice),
+        ("dsa_o", Nc16BufSlice),
+        ("dsa_k_ctx", Nc16BufSlice),
+        ("dsa_v_ctx", Nc16BufSlice),
+        ("logits", Nc16BufSlice),
+        ("cs_shard_ids", Nc16BufSlice),
+        ("cs_shard_q", Nc16BufSlice),
+        ("cs_shard_logits", Nc16BufSlice),
+        ("cs_tau", Nc16BufSlice),
+        ("cs_surv_cnt", Nc16BufSlice),
+        ("cs_overflow", Nc16BufSlice),
+        ("cs_surv_ids", Nc16BufSlice),
+        ("cs_surv_logits", Nc16BufSlice),
+    ]
+
+
+class Nc16ExpertTocEntry(ctypes.Structure):
+    _fields_ = [
+        ("file_offset", ctypes.c_uint64),
+        ("slab_bytes", ctypes.c_uint32),
+        ("moe_idx", ctypes.c_uint16),
+        ("expert_idx", ctypes.c_uint16),
+    ]
+
+
+class Nc16DecodeInit(ctypes.Structure):
+    _fields_ = [
+        ("hal", ctypes.c_void_p),
+        ("uring", ctypes.c_void_p),
+        ("cache", ctypes.c_void_p),
+        ("rls", ctypes.c_void_p),
+        ("kv_pager", ctypes.c_void_p),
+        ("dense_buf", ctypes.c_void_p),
+        ("dense_host_ptr", ctypes.c_void_p),
+        ("param_f32_buf", ctypes.c_void_p),
+        ("param_f32_host_ptr", ctypes.c_void_p),
+        ("slab_pool_buf", ctypes.c_void_p),
+        ("slab_pool_host_ptr", ctypes.c_void_p),
+        ("ws_buf", ctypes.c_void_p),
+        ("ws_host_ptr", ctypes.c_void_p),
+        ("gdp_state_buf", ctypes.c_void_p),
+        ("dsa_hot_kv_buf", ctypes.c_void_p),
+        ("dsa_hot_kv_host_ptr", ctypes.c_void_p),
+        ("ablit_buf", ctypes.c_void_p),
+        ("slab_slot_bytes", ctypes.c_uint64),
+        ("slab_num_slots", ctypes.c_uint32),
+        ("slab_direct_io_safe", ctypes.c_int32),
+        ("embed_offset", ctypes.c_uint64),
+        ("embed_rows", ctypes.c_uint32),
+        ("embed_cols", ctypes.c_uint32),
+        ("embed_row_stride", ctypes.c_uint32),
+        ("dim", ctypes.c_uint32),
+        ("vocab_size", ctypes.c_uint32),
+        ("n_moe_layers", ctypes.c_uint32),
+        ("n_experts", ctypes.c_uint32),
+        ("topk", ctypes.c_uint32),
+        ("expert_latent_dim", ctypes.c_uint32),
+        ("shared_hidden_dim", ctypes.c_uint32),
+        ("dense_ffn_dim", ctypes.c_uint32),
+        ("n_dsa_layers", ctypes.c_uint32),
+        ("dsa_topk", ctypes.c_uint32),
+        ("max_hot_kv_tokens", ctypes.c_uint32),
+        ("cs_max_surv", ctypes.c_uint32),
+        ("cs_n_shards", ctypes.c_uint32),
+        ("rms_eps", ctypes.c_float),
+        ("clamp_relu2", ctypes.c_float),
+        ("route_scale", ctypes.c_float),
+        ("kvalues_mxfp4", Nc16BufSlice),
+        ("slot_id_zero", Nc16BufSlice),
+        ("ablit_alpha", ctypes.c_float),
+        ("ablit_tau", ctypes.c_float),
+        ("ablit_norm_preserve", ctypes.c_int32),
+        ("lut_offs", ctypes.c_uint64 * 128),
+        ("lut_valid", ctypes.c_uint8 * 128),
+        ("gdp_offs", Nc16GdpStateOffs * 32),
+        ("kernels", Nc16DecodeKernels),
+        ("ws", Nc16WsLayout),
+        ("blocks", ctypes.POINTER(Nc16BlockDesc)),
+        ("n_blocks", ctypes.c_uint32),
+        ("expert_toc", ctypes.POINTER(Nc16ExpertTocEntry)),
+        ("n_expert_items", ctypes.c_uint32),
+        ("final_read_logit", Nc16BufSlice),
+        ("final_norm_w", Nc16BufSlice),
+        ("output_weight", Nc16DenseLinDesc),
+        ("output_weight_crc32", ctypes.c_uint32),
+    ]
+
+
+class Nc16DecodePerfStats(ctypes.Structure):
+    _fields_ = [
+        ("tokens_stepped", ctypes.c_uint64),
+        ("total_us", ctypes.c_uint64),
+        ("embed_us", ctypes.c_uint64),
+        ("cpu_route_us", ctypes.c_uint64),
+        ("uring_wait_us", ctypes.c_uint64),
+        ("gpu_wait_us", ctypes.c_uint64),
+        ("lmh_us", ctypes.c_uint64),
+        ("gpu_submits", ctypes.c_uint64),
+        ("gpu_waits", ctypes.c_uint64),
+        ("zero_copy_slab_reads", ctypes.c_uint64),
+        ("bounce_slab_reads", ctypes.c_uint64),
+        ("cs_lmh_hits", ctypes.c_uint64),
+        ("cs_lmh_fallbacks", ctypes.c_uint64),
+        ("cs_total_survivors", ctypes.c_uint64),
+    ]
+
+
+def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
+    global _DECODE_LIB
+    if _DECODE_LIB is not None and so_path == DECODE_SO:
+        return _DECODE_LIB
+    # Ensure dependent shared libs are already loaded with RTLD_GLOBAL-safe order
+    load_runtime_lib()
+    load_hal_lib()
+    lib = ctypes.CDLL(str(so_path))
+
+    lib.nc16_decode_last_error.argtypes = []
+    lib.nc16_decode_last_error.restype = ctypes.c_char_p
+    lib.nc16_decode_ctx_create.argtypes = [ctypes.POINTER(Nc16DecodeInit)]
+    lib.nc16_decode_ctx_create.restype = ctypes.c_void_p
+    lib.nc16_decode_ctx_destroy.argtypes = [ctypes.c_void_p]
+    lib.nc16_decode_ctx_destroy.restype = None
+    lib.nc16_decode_init_lm_head_cs.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+    ]
+    lib.nc16_decode_init_lm_head_cs.restype = ctypes.c_int
+    lib.nc16_decode_reset_state.argtypes = [ctypes.c_void_p]
+    lib.nc16_decode_reset_state.restype = None
+    lib.nc16_decode_run_block.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.nc16_decode_run_block.restype = ctypes.c_int
+    lib.nc16_decode_step_token.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_int32,
+    ]
+    lib.nc16_decode_step_token.restype = ctypes.c_int
+    lib.nc16_decode_get_perf_stats.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(Nc16DecodePerfStats),
+    ]
+    lib.nc16_decode_get_perf_stats.restype = None
+    lib.nc16_decode_reset_perf_stats.argtypes = [ctypes.c_void_p]
+    lib.nc16_decode_reset_perf_stats.restype = None
+
+    if so_path == DECODE_SO:
+        _DECODE_LIB = lib
+    return lib
+
+
+class DecodeStepBridge:
+    """Single-call C++ 72-sublayer decode token step (zero Python per-layer overhead)."""
+
+    def __init__(self, init: Nc16DecodeInit, max_surv: int = 16384):
+        self._lib = load_decode_lib()
+        self._handle = self._lib.nc16_decode_ctx_create(ctypes.byref(init))
+        if not self._handle:
+            err = self._lib.nc16_decode_last_error().decode("utf-8", errors="replace")
+            raise RuntimeError(f"nc16_decode_ctx_create failed: {err}")
+        self._max_surv = int(max_surv)
+        self._surv_ids_buf = np.empty(self._max_surv, dtype=np.int32)
+        self._surv_logits_buf = np.empty(self._max_surv, dtype=np.float32)
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.nc16_decode_ctx_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def last_error(self) -> str:
+        return self._lib.nc16_decode_last_error().decode("utf-8", errors="replace")
+
+    def init_lm_head_cs(self, cs_buf: HalBuffer, cache_path: Optional[Path] = None) -> None:
+        cp = str(cache_path).encode("utf-8") if cache_path is not None else b""
+        rc = int(
+            self._lib.nc16_decode_init_lm_head_cs(
+                self._handle,
+                ctypes.c_void_p(cs_buf.handle),
+                ctypes.c_void_p(cs_buf.host_ptr),
+                int(cs_buf.nbytes),
+                cp,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_init_lm_head_cs failed: {self.last_error()}")
+
+    def reset_state(self) -> None:
+        if self._handle:
+            self._lib.nc16_decode_reset_state(self._handle)
+
+    def run_block(self, block_idx: int, token_pos: int, abliterate: bool = False) -> None:
+        rc = int(
+            self._lib.nc16_decode_run_block(
+                self._handle, int(block_idx), int(token_pos), 1 if abliterate else 0
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_run_block({block_idx}) failed: {self.last_error()}")
+
+    def step_token(
+        self,
+        token_id: int,
+        token_pos: int,
+        abliterate: bool = False,
+        mode: int = NC16_DECODE_GREEDY_CS,
+        cs_margin: float = -1e-4,
+    ) -> Tuple[int, bool, Optional[np.ndarray], Optional[np.ndarray]]:
+        out_tok = ctypes.c_int32(-1)
+        used_full = ctypes.c_int32(0)
+        surv_cnt = ctypes.c_int32(0)
+        want_shortlist = mode == NC16_DECODE_SHORTLIST_CS
+        rc = int(
+            self._lib.nc16_decode_step_token(
+                self._handle,
+                int(token_id),
+                int(token_pos),
+                1 if abliterate else 0,
+                int(mode),
+                ctypes.c_float(cs_margin),
+                ctypes.byref(out_tok),
+                ctypes.byref(used_full),
+                ctypes.byref(surv_cnt),
+                self._surv_ids_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+                if want_shortlist
+                else None,
+                self._surv_logits_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                if want_shortlist
+                else None,
+                self._max_surv if want_shortlist else 0,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_step_token failed: {self.last_error()}")
+        if want_shortlist and not bool(used_full.value):
+            n = int(surv_cnt.value)
+            return int(out_tok.value), False, self._surv_ids_buf[:n], self._surv_logits_buf[:n]
+        return int(out_tok.value), bool(used_full.value), None, None
+
+    def perf_stats(self) -> dict:
+        st = Nc16DecodePerfStats()
+        self._lib.nc16_decode_get_perf_stats(self._handle, ctypes.byref(st))
+        toks = max(1, int(st.tokens_stepped))
+        return {
+            "tokens_stepped": int(st.tokens_stepped),
+            "avg_total_ms": round(st.total_us / 1000.0 / toks, 3),
+            "avg_embed_ms": round(st.embed_us / 1000.0 / toks, 3),
+            "avg_cpu_route_ms": round(st.cpu_route_us / 1000.0 / toks, 3),
+            "avg_uring_wait_ms": round(st.uring_wait_us / 1000.0 / toks, 3),
+            "avg_gpu_wait_ms": round(st.gpu_wait_us / 1000.0 / toks, 3),
+            "avg_lmh_ms": round(st.lmh_us / 1000.0 / toks, 3),
+            "gpu_submits": int(st.gpu_submits),
+            "gpu_waits": int(st.gpu_waits),
+            "zero_copy_slab_reads": int(st.zero_copy_slab_reads),
+            "bounce_slab_reads": int(st.bounce_slab_reads),
+            "cs_lmh_hits": int(st.cs_lmh_hits),
+            "cs_lmh_fallbacks": int(st.cs_lmh_fallbacks),
+            "cs_avg_survivors": round(
+                st.cs_total_survivors / max(1, int(st.cs_lmh_hits)), 1
+            ),
+        }
+
+    def reset_perf_stats(self) -> None:
+        if self._handle:
+            self._lib.nc16_decode_reset_perf_stats(self._handle)

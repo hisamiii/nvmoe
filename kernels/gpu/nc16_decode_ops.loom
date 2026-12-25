@@ -770,3 +770,39 @@ kernel.def target(@nc16_dec_w64) export("nc16_dsa_decode") @nc16_dsa_decode() {
   view.store %b3, %ov[%qh, %d3] : f32, view<16x256xf32>
   kernel.return
 }
+
+// ---------------------------------------------------------------------------
+// 8. Single-Token DSA Hot-KV Append (BF16 round k[256], v[256] -> hot ring)
+//    Eliminates per-layer CPU wait + KV copy on all 8 DSA layers when
+//    token_pos < dsa_topk (2048).
+//    Grid: workgroups(1, 1, 1), workgroup_size(256, 1, 1)
+// ---------------------------------------------------------------------------
+kernel.def target(@nc16_dec_w64) export("nc16_dsa_kv_append_bf16") @nc16_dsa_kv_append_bf16() {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(
+    %slot_pos_arg: index, %max_slots_arg: index,
+    %k_in_arg: buffer, %v_in_arg: buffer, %hot_k_arg: buffer, %hot_v_arg: buffer) {
+  %ki_b, %vi_b, %hk_b, %hv_b = buffer.assume.noalias
+      %k_in_arg, %v_in_arg, %hot_k_arg, %hot_v_arg
+      : buffer, buffer, buffer, buffer
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 255)] : index
+  %max_slots = index.assume %max_slots_arg [range(%max_slots_arg, 1, 65536)] : index
+  %slot_pos = index.assume %slot_pos_arg [ge(%slot_pos_arg, 0), lt(%slot_pos_arg, %max_slots)] : index
+  %o0 = index.constant 0 : offset
+
+  %kiv = buffer.view %ki_b[%o0] : buffer -> view<256xf32>
+  %viv = buffer.view %vi_b[%o0] : buffer -> view<256xf32>
+  %hkv = buffer.view %hk_b[%o0] : buffer -> view<[%max_slots]x256xf32>
+  %hvv = buffer.view %hv_b[%o0] : buffer -> view<[%max_slots]x256xf32>
+
+  %kr = view.load %kiv[%tid] : view<256xf32> -> f32
+  %vr = view.load %viv[%tid] : view<256xf32> -> f32
+  %kb = func.call @nc16_bf16_round(%kr) : (f32) -> (f32)
+  %vb = func.call @nc16_bf16_round(%vr) : (f32) -> (f32)
+  view.store %kb, %hkv[%slot_pos, %tid] : f32, view<[%max_slots]x256xf32>
+  view.store %vb, %hvv[%slot_pos, %tid] : f32, view<[%max_slots]x256xf32>
+  kernel.return
+}

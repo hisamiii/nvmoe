@@ -261,7 +261,7 @@ def load_abliteration_file(path: str | Path) -> AbliterationHookData:
 class Nc16Archive:
     """Opened .nc16 v2/v3 archive backed by C++ O_DIRECT io_uring."""
 
-    def __init__(self, path: str | Path, use_o_direct: bool = True, queue_depth: int = 64):
+    def __init__(self, path: str | Path, use_o_direct: bool = True, queue_depth: int = 16):
         self.path = Path(path)
         if not self.path.is_file():
             raise FileNotFoundError(f".nc16 archive not found: {self.path}")
