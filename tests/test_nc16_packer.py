@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Verification suite for unified .nc16 v2 (table_log=10) packer + C tANS codec.
+"""Verification suite for unified .nc16 v3 (table_log=10) packer + C tANS codec.
 
 Verifies:
   1. 0-byte diff between C packer/tans_codec.c and Python kernels/gpu/tans_ref.py
      on LUTs (BF16 & MXFP4), row-major BF16, K-major zskip BF16 w2, row-major
-     MXFP4 + 1-bit E8M0, and K-major zskip MXFP4 w2.
+     MXFP4 + 1-bit E8M0, K-major zskip MXFP4 w2 (v2 legacy), and raw K-major
+     column-contiguous MXFP4 w2 (v3 W2_RAW_KM).
   2. Unused F32 *.qscale_weight (~147 MiB) dropped from dense classification.
   3. Real NemoChonk-Nano multi-layer .nc16 pack + bit-exact round-trip decode
      (0 bit mismatches across dense BF16, dense zskip w2, raw F32, routed MXFP4
@@ -147,7 +148,38 @@ def test_c_vs_tans_ref_zero_byte_diff() -> None:
     )
     assert rc == 0 and np.array_equal(rec_w2n, nibs2.reshape(768, nbw2 * 32)) and np.array_equal(rec_w2s, sc2)
 
-    print("[PASS] C tans_codec.c vs Python tans_ref.py: 0 byte diff across all LUTs & 4 GPU wire formats!")
+    # 5. Raw K-major column-contiguous MXFP4 w2 (v3 W2_RAW_KM), with dead columns
+    nbw2b = 128
+    n_cols_b = nbw2b * 32
+    na_b = 3517  # non-multiple of 32 on purpose
+    alive_idx_b = np.sort(rng.choice(n_cols_b, size=na_b, replace=False))
+    alive_mask_b = np.zeros(n_cols_b, dtype=bool)
+    alive_mask_b[alive_idx_b] = True
+    bm_b = np.packbits(alive_mask_b.astype(np.uint8), bitorder="little").view(np.uint64)
+    nibs_b = rng.integers(0, 16, size=(768, na_b), dtype=np.uint8)
+    nibs_b[nibs_b == 8] = 0
+    sc_b = rng.choice([120, 121, 117, 126, 0, 1], size=(768, nbw2b), p=[0.4, 0.3, 0.1, 0.1, 0.05, 0.05]).astype(np.uint8)
+
+    c_bsc, c_brk, c_braw = pnc.pack_mxfp4_w2_raw_km_c(lib, nibs_b, sc_b, alive_bitmap=bm_b, n_alive=na_b)
+    p_bsc, p_brk, p_braw = ref.pack_mxfp4_w2_raw_km(nibs_b, sc_b, alive_bitmap=bm_b)
+    assert c_bsc.tobytes() == p_bsc.tobytes(), "raw w2 scales byte diff!"
+    assert c_brk.tobytes() == p_brk.tobytes(), "raw w2 col_rank byte diff!"
+    assert c_braw.tobytes() == p_braw.tobytes(), "raw w2 raw bytes diff!"
+    assert c_braw.size == na_b * 384
+
+    rec_bn = np.empty((768, n_cols_b), dtype=np.uint8)
+    rec_bs = np.empty((768, nbw2b), dtype=np.uint8)
+    rc = lib.nc16_decode_mxfp4_w2_raw_km(
+        nbw2b, bm_b.ctypes.data, c_bsc.ctypes.data, c_brk.ctypes.data,
+        c_braw.ctypes.data, c_braw.size, rec_bn.ctypes.data, rec_bs.ctypes.data
+    )
+    assert rc == 0
+    exp_bn = np.zeros((768, n_cols_b), dtype=np.uint8)
+    exp_bn[:, alive_idx_b] = nibs_b
+    assert np.array_equal(rec_bn, exp_bn), "raw w2 decode nibble mismatch!"
+    assert np.array_equal(rec_bs, sc_b), "raw w2 decode scale mismatch!"
+
+    print("[PASS] C tans_codec.c vs Python tans_ref.py: 0 byte diff across all LUTs & 5 GPU wire formats (incl. v3 raw w2)!")
 
 
 def test_qscale_dropped_from_dense() -> None:
@@ -201,7 +233,7 @@ def verify_archive(nc16_path: str, model_dir: str) -> dict:
     with open(nc16_path, "rb") as f:
         hdr = pnc.Nc16GlobalHeader.from_buffer_copy(f.read(4096))
         assert bytes(hdr.magic) == pnc.NC16_MAGIC
-        assert hdr.version == pnc.NC16_VERSION == 2
+        assert hdr.version == pnc.NC16_VERSION == 3
         assert hdr.table_log == 10
         assert hdr.page_align == 4096
         saved_crc = hdr.header_crc32
@@ -278,8 +310,12 @@ def verify_archive(nc16_path: str, model_dir: str) -> dict:
             w1m = np.frombuffer(payload, dtype=np.int32, count=sh.w1_meta_len // 4, offset=sh.w1_meta_off)
             w1s = np.frombuffer(payload, dtype=np.uint32, count=sh.w1_stream_len // 4, offset=sh.w1_stream_off)
             w2sc = np.frombuffer(payload, dtype=np.int8, count=sh.w2_scales_len, offset=sh.w2_scales_off)
-            w2co = np.frombuffer(payload, dtype=np.int32, count=sh.w2_col_off_len // 4, offset=sh.w2_col_off_off)
-            w2st = np.frombuffer(payload, dtype=np.uint32, count=sh.w2_stream_len // 4, offset=sh.w2_stream_off)
+            assert sh.flags & pnc.NC16_SLAB_FLAG_W2_RAW_KM, "v3 slabs must use raw K-major w2"
+            assert sh.tbl_w2_nib == pnc.NC16_TBL_NONE
+            w2rk = np.frombuffer(payload, dtype=np.uint16, count=sh.w2_col_off_len // 2, offset=sh.w2_col_off_off)
+            w2raw = np.frombuffer(payload, dtype=np.uint8, count=sh.w2_stream_len, offset=sh.w2_stream_off)
+            assert sh.w2_col_off_len == 4096 * 2, sh.w2_col_off_len
+            assert sh.w2_stream_len == na * 384, (sh.w2_stream_len, na)
 
             dec_w1n = np.empty((na, 768), dtype=np.uint8)
             dec_w1s = np.empty((na, 24), dtype=np.uint8)
@@ -292,10 +328,9 @@ def verify_archive(nc16_path: str, model_dir: str) -> dict:
             bm_words = np.array([sh.alive_bitmap[i] for i in range(64)], dtype=np.uint64)
             dec_w2n = np.empty((768, 4096), dtype=np.uint8)
             dec_w2s = np.empty((768, 128), dtype=np.uint8)
-            rc = lib.tans_decode_mxfp4_w2_zskip(
-                ctypes.byref(tables[sh.tbl_w2_nib]), 128, bm_words.ctypes.data,
-                w2sc.ctypes.data, w2co.ctypes.data, w2st.ctypes.data, w2st.size,
-                dec_w2n.ctypes.data, dec_w2s.ctypes.data
+            rc = lib.nc16_decode_mxfp4_w2_raw_km(
+                128, bm_words.ctypes.data, w2sc.ctypes.data, w2rk.ctypes.data,
+                w2raw.ctypes.data, w2raw.size, dec_w2n.ctypes.data, dec_w2s.ctypes.data
             )
             assert rc == 0
 
@@ -382,7 +417,7 @@ def test_real_weight_pack_and_verify() -> None:
         ratio_d = stats["dense_raw_bytes"] / stats["dense_packed_bytes"]
         ratio_e = stats["expert_raw_bytes"] / stats["expert_slab_bytes"]
         print(
-            f"[PASS] real-weight .nc16 v2 round-trip: dense={stats['dense_packed_bytes']/1e6:.2f} MB "
+            f"[PASS] real-weight .nc16 v3 round-trip: dense={stats['dense_packed_bytes']/1e6:.2f} MB "
             f"({ratio_d:.3f}x, {ver['dense_zskip_checked']} zskip), "
             f"8 experts={stats['expert_slab_bytes']/1e6:.2f} MB ({ratio_e:.3f}x), "
             f"dead={ver['dead_cols_total']}/{ver['total_cols']}, err=0.0"
@@ -393,7 +428,7 @@ def main() -> int:
     test_c_vs_tans_ref_zero_byte_diff()
     test_qscale_dropped_from_dense()
     test_real_weight_pack_and_verify()
-    print("ALL PACKER V2 TESTS PASSED")
+    print("ALL PACKER V3 TESTS PASSED")
     return 0
 
 

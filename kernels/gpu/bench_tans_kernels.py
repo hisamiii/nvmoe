@@ -494,6 +494,110 @@ check.benchmark<@bf16_w2_zskip_case> @bench_bf16_w2_zskip
     return mx_src + "\n" + mx_harness, bf_src + "\n" + bf_harness
 
 
+def _build_raw_zskip_bench_loom() -> str:
+    """Raw K-major MXFP4 w2_zskip bench (v3 W2_RAW_KM): 10x768x4096, 84% zeros.
+
+    Same sparsity pattern as the tANS zskip bench (5/32 nonzero cols per block)
+    so latencies are directly comparable against the 27.3 us tANS baseline.
+    """
+    src = (KERNELS_DIR / "nc16_tans_mxfp4.loom").read_text()
+    n_slots = 10
+    total_blocks = n_slots * 128
+    total_cols = n_slots * 4096
+    total_raw = total_cols * 384  # raw nibble bytes (all cols alive in bench)
+
+    harness = f"""
+kernel.def target(@nc16_mxfp4_w64) @init_raw_zskip_mx(%n_cols: index) {{
+  %c1 = index.constant 1 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %np = index.add %n_cols, %c255 : index
+  %wg = index.div %np, %c256 : index
+  kernel.launch.config workgroups(%wg, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+}} launch(%n_cols_arg: index, %h_arg: buffer, %ids_arg: buffer, %desc_arg: buffer, %rank_arg: buffer) {{
+  %wg_x = kernel.workgroup.id<x> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 255)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c10 = index.constant 10 : index
+  %c256 = index.constant 256 : index
+  %o0 = index.constant 0 : offset
+  %col = index.madd %wg_x, %c256, %tid : index
+  %ok = index.cmp ult, %col, %n_cols_arg : index
+  scf.if %ok {{
+    %col_ok = index.assume %col [ge(%col, 0), lt(%col, %n_cols_arg)] : index
+    %hv = buffer.view %h_arg[%o0] : buffer -> view<[%n_cols_arg]xf32>
+    %rv = buffer.view %rank_arg[%o0] : buffer -> view<[%n_cols_arg]xi16>
+    %c32_i = scalar.constant 32 : i32
+    %c5_i = scalar.constant 5 : i32
+    %c4096_i = scalar.constant 4096 : i32
+    %col_i = index.cast %col_ok : index to i32
+    %in_blk = scalar.remsi %col_i, %c32_i : i32
+    %is_nz = scalar.cmpi slt, %in_blk, %c5_i : i32
+    %f0 = scalar.constant 0.0 : f32
+    %f1 = scalar.constant 0.25 : f32
+    %hv_val = scf.select %is_nz, %f1, %f0 : f32
+    view.store %hv_val, %hv[%col_ok] : f32, view<[%n_cols_arg]xf32>
+    %local = scalar.remsi %col_i, %c4096_i : i32
+    %local16 = scalar.trunci %local : i32 to i16
+    view.store %local16, %rv[%col_ok] : i16, view<[%n_cols_arg]xi16>
+  }}
+  %is_e = index.cmp ult, %col, %c10 : index
+  scf.if %is_e {{
+    %e = index.assume %col [range(%col, 0, 9)] : index
+    %iv = buffer.view %ids_arg[%o0] : buffer -> view<10xi32>
+    %dv = buffer.view %desc_arg[%o0] : buffer -> view<10x8xi32>
+    %e32 = index.cast %e : index to i32
+    view.store %e32, %iv[%e] : i32, view<10xi32>
+    %c4096_i = scalar.constant 4096 : i32
+    %c128_i = scalar.constant 128 : i32
+    %craw = scalar.constant {4096 * 384} : i32
+    %z = scalar.constant 0 : i32
+    %cb = scalar.muli %e32, %c4096_i : i32
+    %rb = scalar.muli %e32, %craw : i32
+    %sb = scalar.muli %e32, %c128_i : i32
+    view.store %c4096_i, %dv[%e, %c0] : i32, view<10x8xi32>
+    view.store %cb, %dv[%e, %c4] : i32, view<10x8xi32>
+    view.store %rb, %dv[%e, %c5] : i32, view<10x8xi32>
+    view.store %sb, %dv[%e, %c6] : i32, view<10x8xi32>
+  }}
+  kernel.return
+}}
+
+check.case public @mxfp4_w2_raw_zskip_case {{
+  %ns = check.literal value({n_slots}) : index
+  %nt = check.literal value(1) : index
+  %tb = check.literal value({total_blocks}) : index
+  %tc = check.literal value({total_cols}) : index
+  %rl = check.literal value({total_raw}) : index
+  %ns32 = check.literal value({n_slots * 32}) : index
+  %h = check.generate.fill value(0.0) : tensor<{total_cols}xf32>
+  %ids = check.generate.fill value(0) : tensor<{n_slots}xi32>
+  %tw = check.generate.fill value(0.1) : tensor<{n_slots}xf32>
+  %desc = check.generate.fill value(0) : tensor<{n_slots}x8xi32>
+  %kval = check.generate.fill value(3) : tensor<16xi32>
+  %sc = check.generate.fill value(120) : tensor<{total_blocks * 768}xi8>
+  %rank = check.generate.fill value(0) : tensor<{total_cols}xi16>
+  %raw = check.generate.fill value(0) : tensor<{total_raw}xi8>
+  %sout = check.generate.fill value(0.0) : tensor<{n_slots * 32 * 768}xf32>
+  %lout = check.generate.fill value(0.0) : tensor<768xf32>
+  kernel.launch @init_raw_zskip_mx[%tc](%tc, %h, %ids, %desc, %rank)
+      : [index](index, tensor<{total_cols}xf32>, tensor<{n_slots}xi32>, tensor<{n_slots}x8xi32>, tensor<{total_cols}xi16>)
+  kernel.launch @nc16_tans_mxfp4_w2_raw_zskip[%ns, %nt](%ns, %tb, %tc, %rl, %h, %ids, %tw, %desc, %kval, %sc, %rank, %raw, %sout)
+      : [index, index](index, index, index, index, tensor<{total_cols}xf32>, tensor<{n_slots}xi32>, tensor<{n_slots}xf32>, tensor<{n_slots}x8xi32>, tensor<16xi32>, tensor<{total_blocks * 768}xi8>, tensor<{total_cols}xi16>, tensor<{total_raw}xi8>, tensor<{n_slots * 32 * 768}xf32>)
+  kernel.launch @nc16_tans_mxfp4_w2_combine[%nt](%ns32, %sout, %lout)
+      : [index](index, tensor<{n_slots * 32 * 768}xf32>, tensor<768xf32>)
+  check.return
+}}
+check.benchmark<@mxfp4_w2_raw_zskip_case> @bench_mxfp4_w2_raw_zskip
+"""
+    return src + "\n" + harness
+
+
 def _build_abliterate_bench_loom() -> str:
     src = (KERNELS_DIR / "nc16_abliterate.loom").read_text()
     harness = """
@@ -594,6 +698,15 @@ def main() -> int:
     print(
         f"nc16_tans_mxfp4_w2_zskip(10x768x4096 84%z): p50={mx_zs_p50:7.1f} us (min={mx_zs_min:6.1f} us) | "
         f"eff_p50={raw_mx_bytes / 1e3 / mx_zs_p50:6.1f} GB/s (peak={raw_mx_bytes / 1e3 / mx_zs_min:6.1f} GB/s)"
+    )
+    # 4b. v3 RAW K-major w2_zskip (same sparsity pattern -> directly comparable)
+    raw_zs_loom = _build_raw_zskip_bench_loom()
+    raw_zs_p50, raw_zs_min = _run_bench(raw_zs_loom, "@bench_mxfp4_w2_raw_zskip")
+    raw_zs_phys_bytes = 10 * 4096 * (5 / 32) * (384 + 24)  # nonzero cols x (nibbles + amortized scales)
+    print(
+        f"nc16_tans_mxfp4_w2_raw_zskip(10x768x4096 84%z): p50={raw_zs_p50:7.1f} us (min={raw_zs_min:6.1f} us) | "
+        f"eff_p50={raw_mx_bytes / 1e3 / raw_zs_p50:6.1f} GB/s (peak={raw_mx_bytes / 1e3 / raw_zs_min:6.1f} GB/s) | "
+        f"phys_p50={raw_zs_phys_bytes / 1e3 / raw_zs_p50:6.1f} GB/s"
     )
     bf_zs_p50, bf_zs_min = _run_bench(bf_zs_loom, "@bench_bf16_w2_zskip")
     print(

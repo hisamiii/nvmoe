@@ -23,6 +23,9 @@ KVALUES_MXFP4 = np.array(
     dtype=np.float32,
 )
 
+# same table as i32 for the raw-w2 kernel's 16-entry kval LUT buffer
+KVALUES_MXFP4_I32 = KVALUES_MXFP4.astype(np.int32)
+
 
 def normalize_frequencies(
     counts: np.ndarray, table_size: int = TABLE_SIZE, min_freq: int = 4
@@ -434,6 +437,44 @@ def _pack_kmajor_col_wave64_u32(col_syms_12x64: np.ndarray, table: TansTable) ->
     for l, w in enumerate(lane_words):
         tile[: len(w), l] = w
     return tile.reshape(-1)
+
+
+def pack_mxfp4_w2_raw_km(
+    nibbles: np.ndarray,
+    scales_e8m0: np.ndarray,
+    alive_bitmap: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Raw K-major column-contiguous MXFP4 w2 (v3 NC16_SLAB_FLAG_W2_RAW_KM).
+
+    Bit-identical to packer/tans_codec.c:nc16_pack_mxfp4_w2_raw_km.
+      nibbles:     [768, n_cols] original order, or [768, n_alive] compacted
+                   alive order when alive_bitmap is given (canonicalized nibbles).
+      scales_e8m0: [768, n_blocks] E8M0 scales (original block layout).
+      alive_bitmap: [64] u64, bit j = 1 iff original column j is alive.
+    Returns:
+      scales_km: [n_blocks, 12, 64] int8 (K-major raw E8M0 scales)
+      col_rank:  [n_cols] uint16 alive-rank per original column (0 for dead)
+      raw:       [n_alive * 384] uint8; alive column c at raw[c*384:(c+1)*384],
+                 byte j holds nibbles of rows 2j (lo) and 2j+1 (hi).
+    """
+    n, n_blocks = scales_e8m0.shape
+    assert n == 768
+    n_cols = n_blocks * 32
+    scales_km = scales_e8m0.T.reshape(n_blocks, 12, 64).astype(np.uint8).view(np.int8).copy()
+    if alive_bitmap is None:
+        alive_mask = np.ones(n_cols, dtype=bool)
+    else:
+        bm = np.asarray(alive_bitmap, dtype=np.uint64)
+        alive_mask = np.unpackbits(bm.view(np.uint8), bitorder="little")[:n_cols].astype(bool)
+    alive_idx = np.nonzero(alive_mask)[0]
+    n_alive = len(alive_idx)
+    col_rank = np.zeros(n_cols, dtype=np.uint16)
+    col_rank[alive_idx] = np.arange(n_alive, dtype=np.uint16)
+    raw = np.empty(n_alive * 384, dtype=np.uint8)
+    for r in range(n_alive):
+        col = nibbles[:, r] if alive_bitmap is not None else nibbles[:, alive_idx[r]]
+        raw[r * 384 : (r + 1) * 384] = col[0::2] | (col[1::2] << 4)
+    return scales_km, col_rank, raw
 
 
 def pack_tans_mxfp4_w2_zskip(

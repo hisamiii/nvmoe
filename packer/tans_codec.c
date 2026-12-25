@@ -1013,6 +1013,95 @@ int tans_decode_mxfp4_w2_zskip(const tans_table_t *tbl,
 }
 
 /* -------------------------------------------------------------------------- */
+/* 4b. RAW K-Major Column-Contiguous MXFP4 w2 Pack & Decode (v3 W2_RAW_KM)     */
+/* -------------------------------------------------------------------------- */
+
+int nc16_pack_mxfp4_w2_raw_km(const uint8_t *nibbles_in, const uint8_t *scales_e8m0,
+                              size_t n_blocks,
+                              const uint64_t *alive_bitmap, uint16_t n_alive,
+                              int8_t *scales_km_out,
+                              uint16_t *col_rank_out,
+                              uint8_t *raw_out, size_t raw_cap_bytes,
+                              size_t *raw_bytes_out) {
+    if (!nibbles_in || !scales_e8m0 || !scales_km_out || !col_rank_out ||
+        !raw_out || !raw_bytes_out)
+        return -1;
+    if (n_blocks == 0) return -2;
+
+    const size_t n_cols = n_blocks * 32U;
+    const size_t src_stride = alive_bitmap ? (size_t)n_alive : n_cols;
+
+    /* Transpose scales [768, n_blocks] -> [n_blocks, 12, 64] i8 (same as tANS path) */
+    for (size_t b = 0; b < n_blocks; b++) {
+        for (size_t r = 0; r < 12U; r++) {
+            for (size_t l = 0; l < 64U; l++) {
+                size_t row = r * 64U + l;
+                scales_km_out[(b * 12U + r) * 64U + l] = (int8_t)scales_e8m0[row * n_blocks + b];
+            }
+        }
+    }
+
+    size_t rank = 0;
+    for (size_t k = 0; k < n_cols; k++) {
+        if (alive_bitmap) {
+            if (((alive_bitmap[k >> 6] >> (k & 63U)) & 1ULL) == 0ULL) {
+                col_rank_out[k] = 0;
+                continue;
+            }
+        }
+        if ((rank + 1U) * 384U > raw_cap_bytes) return -3;
+        col_rank_out[k] = (uint16_t)rank;
+        const uint8_t *col = nibbles_in + rank; /* compacted column == alive rank */
+        uint8_t *dst = raw_out + rank * 384U;
+        for (size_t j = 0; j < 384U; j++) {
+            dst[j] = (uint8_t)(col[(2U * j) * src_stride] |
+                               (uint8_t)(col[(2U * j + 1U) * src_stride] << 4));
+        }
+        rank++;
+    }
+    *raw_bytes_out = rank * 384U;
+    return 0;
+}
+
+int nc16_decode_mxfp4_w2_raw_km(size_t n_blocks,
+                                const uint64_t *alive_bitmap,
+                                const int8_t *scales_km,
+                                const uint16_t *col_rank,
+                                const uint8_t *raw, size_t raw_bytes,
+                                uint8_t *nibbles_out, uint8_t *scales_out) {
+    if (!scales_km || !col_rank || !raw || !nibbles_out || !scales_out) return -1;
+    if (n_blocks == 0) return -2;
+
+    const size_t n_cols = n_blocks * 32U;
+
+    /* Untranspose scales [n_blocks, 12, 64] -> [768, n_blocks] */
+    for (size_t b = 0; b < n_blocks; b++) {
+        for (size_t r = 0; r < 12U; r++) {
+            for (size_t l = 0; l < 64U; l++) {
+                size_t row = r * 64U + l;
+                scales_out[row * n_blocks + b] = (uint8_t)scales_km[(b * 12U + r) * 64U + l];
+            }
+        }
+    }
+
+    memset(nibbles_out, 0, 768U * n_cols);
+
+    for (size_t k = 0; k < n_cols; k++) {
+        if (alive_bitmap && (((alive_bitmap[k >> 6] >> (k & 63U)) & 1ULL) == 0ULL)) {
+            continue;
+        }
+        size_t rk = (size_t)col_rank[k];
+        if ((rk + 1U) * 384U > raw_bytes) return -3;
+        const uint8_t *src = raw + rk * 384U;
+        for (size_t row = 0; row < 768U; row++) {
+            uint8_t byte = src[row >> 1];
+            nibbles_out[row * n_cols + k] = (row & 1U) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0FU);
+        }
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Helpers: E8M0 base selection, MXFP4 unpack/pack, dead-neuron strip         */
 /* -------------------------------------------------------------------------- */
 
