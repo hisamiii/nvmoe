@@ -173,16 +173,27 @@ if(NC16_BUILD_LOOM_HAL AND EXISTS "${LOOM_BUILD_DIR}/libamdf/libamdf_static.a")
     m
   )
 
-  # Full C++ 72-sublayer decode token step (zero-copy io_uring + GPU overlap + lm_head_cs)
+  # Full C++ 72-sublayer decode token step (zero-copy io_uring + GPU overlap + lm_head_cs + SHK2_4W)
   add_library(nc16_decode SHARED
     nc16_decode_step.cc
     k1_repack.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/../packer/tans_codec.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../packer/shannon_fast_codec.c
+  )
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/../packer/tans_codec.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../packer/shannon_fast_codec.c
+    PROPERTIES LANGUAGE C
   )
   target_include_directories(nc16_decode PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../packer
   )
-  target_compile_options(nc16_decode PRIVATE -O3 -march=native -Wall -Wextra -Wno-missing-field-initializers)
+  target_compile_options(nc16_decode PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=native -Wall -Wextra -Wno-missing-field-initializers>
+    $<$<COMPILE_LANGUAGE:C>:-O3 -march=native -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L>
+  )
   set_target_properties(nc16_decode PROPERTIES
     BUILD_RPATH "$ORIGIN"
     INSTALL_RPATH "$ORIGIN"

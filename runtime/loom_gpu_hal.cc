@@ -530,7 +530,7 @@ int nc16_hal_kernel_info(void* kernel_handle, uint32_t* out_const_bytes,
   return 0;
 }
 
-int nc16_hal_batch_begin(void* ctx) {
+static int BatchBeginWithMode(void* ctx, iree_hal_command_buffer_mode_t mode) {
   if (!ctx) return -1;
   auto* c = static_cast<HalContext*>(ctx);
   if (c->active_cb) {
@@ -540,8 +540,7 @@ int nc16_hal_batch_begin(void* ctx) {
 
   iree_hal_command_buffer_t* cb = nullptr;
   iree_status_t st = iree_hal_command_buffer_create(
-      iree_hal_queue_family(c->rt.dispatch_queue),
-      IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT,
+      iree_hal_queue_family(c->rt.dispatch_queue), mode,
       IREE_HAL_COMMAND_CATEGORY_DISPATCH, /*binding_capacity=*/0, &cb);
   if (!iree_status_is_ok(st)) {
     SetStatusError("iree_hal_command_buffer_create", st);
@@ -578,6 +577,14 @@ int nc16_hal_batch_begin(void* ctx) {
 
   c->active_cb = cb;
   return 0;
+}
+
+int nc16_hal_batch_begin(void* ctx) {
+  return BatchBeginWithMode(ctx, IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT);
+}
+
+int nc16_hal_batch_begin_reusable(void* ctx) {
+  return BatchBeginWithMode(ctx, static_cast<iree_hal_command_buffer_mode_t>(0));
 }
 
 int nc16_hal_batch_barrier(void* ctx) {
@@ -786,6 +793,82 @@ int nc16_hal_batch_submit_and_wait(void* ctx) {
   int rc = nc16_hal_batch_submit_async(ctx, &sig);
   if (rc != 0) return rc;
   return nc16_hal_wait(ctx, sig);
+}
+
+void* nc16_hal_batch_finalize_reusable(void* ctx) {
+  if (!ctx) return nullptr;
+  auto* c = static_cast<HalContext*>(ctx);
+  if (!c->active_cb) {
+    SetError("nc16_hal_batch_finalize_reusable: no active batch");
+    return nullptr;
+  }
+  const iree_hal_memory_barrier_t mem_b = {
+      .source_scope = IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE,
+      .target_scope = IREE_HAL_ACCESS_SCOPE_HOST_READ |
+                      IREE_HAL_ACCESS_SCOPE_DISPATCH_READ,
+  };
+  const iree_hal_barrier_t bar = {
+      .source_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
+      .target_stage_mask = IREE_HAL_EXECUTION_STAGE_HOST |
+                           IREE_HAL_EXECUTION_STAGE_DISPATCH,
+      .memory_barrier_count = 1,
+      .memory_barriers = &mem_b,
+  };
+  iree_status_t st = iree_hal_command_buffer_barrier(c->active_cb, &bar);
+  if (iree_status_is_ok(st)) {
+    st = iree_hal_command_buffer_end(c->active_cb);
+  }
+  if (!iree_status_is_ok(st)) {
+    SetStatusError("iree_hal_command_buffer_end(reusable)", st);
+    iree_hal_command_buffer_release(c->active_cb);
+    c->active_cb = nullptr;
+    return nullptr;
+  }
+  void* handle = static_cast<void*>(c->active_cb);
+  c->active_cb = nullptr;
+  return handle;
+}
+
+int nc16_hal_reusable_submit_async(void* ctx, void* cb_handle,
+                                   uint64_t* out_signal_val) {
+  if (!ctx || !cb_handle) return -1;
+  auto* c = static_cast<HalContext*>(ctx);
+  auto* cb = static_cast<iree_hal_command_buffer_t*>(cb_handle);
+
+  uint64_t wait_val = c->next_signal;
+  uint64_t sig_val = ++c->next_signal;
+  iree_hal_semaphore_list_t wait_list = iree_hal_semaphore_list_empty();
+  if (wait_val > c->completed_signal) {
+    wait_list.count = 1;
+    wait_list.semaphores = &c->timeline_sem;
+    wait_list.payload_values = &wait_val;
+  }
+  iree_hal_semaphore_list_t sig_list = {
+      .count = 1,
+      .semaphores = &c->timeline_sem,
+      .payload_values = &sig_val,
+  };
+  iree_status_t st = iree_hal_queue_execute(
+      c->rt.dispatch_queue, wait_list, sig_list, cb,
+      iree_hal_buffer_binding_table_empty(), IREE_HAL_QUEUE_EXECUTE_FLAG_NONE);
+  if (!iree_status_is_ok(st)) {
+    SetStatusError("iree_hal_queue_execute(reusable)", st);
+    return -1;
+  }
+  if (out_signal_val) *out_signal_val = sig_val;
+  return 0;
+}
+
+void nc16_hal_reusable_release(void* ctx, void* cb_handle) {
+  if (!cb_handle) return;
+  if (ctx) {
+    auto* c = static_cast<HalContext*>(ctx);
+    if (c->next_signal > c->completed_signal) {
+      (void)nc16_hal_wait(ctx, c->next_signal);
+    }
+  }
+  iree_hal_command_buffer_release(
+      static_cast<iree_hal_command_buffer_t*>(cb_handle));
 }
 
 }  // extern "C"

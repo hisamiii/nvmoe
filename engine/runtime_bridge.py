@@ -1421,6 +1421,7 @@ class Nc16DecodeKernels(ctypes.Structure):
         ("tans_mxfp4_v5_w2_combine", ctypes.c_void_p),
         ("tans_mxfp4_v5_w2_combine_rmsnorm", ctypes.c_void_p),
         ("pen_screen", ctypes.c_void_p),
+        ("pen_screen_w", ctypes.c_void_p),
         ("pen_eval_tau", ctypes.c_void_p),
         ("pen_collect", ctypes.c_void_p),
         ("pen_eval_ids", ctypes.c_void_p),
@@ -1461,7 +1462,12 @@ class Nc16DecodeKernels(ctypes.Structure):
         ("k1_w2_combine_rmsnorm", ctypes.c_void_p),
         ("k1_hc_read_norm", ctypes.c_void_p),
         ("k1_gdp_step_fast", ctypes.c_void_p),
+        ("k1_gdp_step_fast_gated", ctypes.c_void_p),
+        ("k1_gpu_route_top10", ctypes.c_void_p),
         ("k1_dsa_decode_coop", ctypes.c_void_p),
+        ("dsa_kv_append_bf16_dyn", ctypes.c_void_p),
+        ("k1_dsa_decode_coop_dyn", ctypes.c_void_p),
+        ("sfc_bf16_shk2_gemv", ctypes.c_void_p),
     ]
 
 
@@ -1707,6 +1713,20 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint64),
     ]
     lib.nc16_k1_ensure_zskip_file_from_nc16.restype = ctypes.c_int
+    lib.nc16_k1_ensure_shk2_file_from_nc16.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.nc16_k1_ensure_shk2_file_from_nc16.restype = ctypes.c_int
+    lib.nc16_decode_init_k1_shk2.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+    ]
+    lib.nc16_decode_init_k1_shk2.restype = ctypes.c_int
     lib.nc16_decode_estimate_k1_bytes.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -1832,6 +1852,27 @@ def k1_ensure_zskip_file_from_nc16(
     return int(out_bytes.value)
 
 
+def k1_ensure_shk2_file_from_nc16(
+    nc16_path: str | Path,
+    shk2_cache_path: str | Path,
+) -> int:
+    """Ensures a SHK2_4W sidecar (.k1shk2) exists for 32 stacked GDP in_proj +
+    4 dense_w1 + 28 shared_w1 tensors, returning exact required HAL bytes."""
+    lib = load_decode_lib()
+    out_bytes = ctypes.c_uint64(0)
+    rc = int(
+        lib.nc16_k1_ensure_shk2_file_from_nc16(
+            str(nc16_path).encode("utf-8"),
+            str(shk2_cache_path).encode("utf-8"),
+            ctypes.byref(out_bytes),
+        )
+    )
+    if rc != 0:
+        err = lib.nc16_decode_last_error().decode("utf-8", errors="replace")
+        raise RuntimeError(f"nc16_k1_ensure_shk2_file_from_nc16 failed: {err}")
+    return int(out_bytes.value)
+
+
 class DecodeStepBridge:
     """Single-call C++ 72-sublayer decode token step (zero Python per-layer overhead)."""
 
@@ -1919,6 +1960,23 @@ class DecodeStepBridge:
         )
         if rc != 0:
             raise RuntimeError(f"nc16_decode_init_k1_fast_path failed: {self.last_error()}")
+
+    def init_k1_shk2(
+        self,
+        k1_shk2_buf: HalBuffer,
+        shk2_cache_path: str | Path,
+    ) -> None:
+        rc = int(
+            self._lib.nc16_decode_init_k1_shk2(
+                self._handle,
+                ctypes.c_void_p(k1_shk2_buf.handle),
+                ctypes.c_void_p(k1_shk2_buf.host_ptr),
+                int(k1_shk2_buf.nbytes),
+                str(shk2_cache_path).encode("utf-8"),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_init_k1_shk2 failed: {self.last_error()}")
 
     def reset_state(self) -> None:
         if self._handle:

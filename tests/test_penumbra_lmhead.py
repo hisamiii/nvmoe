@@ -197,6 +197,7 @@ def test_loom_compile_penumbra_kernel() -> dict[str, dict]:
     loom_src = KERNELS_DIR / "nc16_penumbra_lmhead.loom"
     expected_exports = {
         "nc16_penumbra_screen",
+        "nc16_penumbra_screen_w",
         "nc16_penumbra_eval_tau",
         "nc16_penumbra_collect",
         "nc16_penumbra_eval_ids",
@@ -236,7 +237,7 @@ def test_loom_compile_penumbra_kernel() -> dict[str, dict]:
                 hazards = int(re.search(r"hazard_gaps=(\d+)", line).group(1))
                 sg = int(re.search(r"subgroup_size=(\d+)", line).group(1))
                 occ = int(re.search(r"occupancy_percent=(\d+)", line).group(1))
-                assert sg == 64, f"{fn}: expected wave64, got {sg}"
+                assert sg == 32, f"{fn}: expected wave32, got {sg}"
                 assert spills == 0, f"{fn}: expected 0 spills, got {spills}"
                 assert hazards == 0, f"{fn}: expected 0 hazards, got {hazards}"
                 assert vgpr <= 192, f"{fn}: VGPR {vgpr} > 192"
