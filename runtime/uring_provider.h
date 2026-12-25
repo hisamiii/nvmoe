@@ -72,14 +72,44 @@ struct PrefetchCandidate {
 };
 
 struct UringProviderConfig {
-  uint32_t queue_depth = 64;             // 32..64
+  uint32_t queue_depth = 64;             // 32..128
   bool use_o_direct = true;              // O_DIRECT on NVMe
+  bool use_defer_taskrun = true;         // IORING_SETUP_DEFER_TASKRUN (+2.8% BW, -8.9% p95)
+  bool use_sqpoll = false;               // Opt-in SQPOLL (off by default: slower on SN5000S)
+  bool register_fixed_file = true;       // io_uring_register_files (IOSQE_FIXED_FILE, 0 memlock)
   bool register_fixed_buffers = true;    // io_uring_register_buffers when pool set
   uint32_t ring_slots = 64;              // 4K-aligned slab ring buffer slots
   uint64_t ring_slot_bytes = 3 * 1024 * 1024;  // 3 MiB per slot (covers 2.88 MiB max slab)
   float prefetch_confidence_theta = 0.25f;     // Minimum p_miss to issue prefetch
   uint32_t max_prefetch_per_layer = 4;         // Hard cap <= 4 speculative reads/layer
   std::string scope = "nc16.experts";
+};
+
+enum class IoPriority : uint8_t {
+  kDemand = 0,      // Critical-path layer L demand misses (never starved)
+  kPrefetchL1 = 1,  // High-confidence L+1 lookahead prefetch
+  kPrefetchL2 = 2,  // Medium-priority L+2 lookahead prefetch
+  kPrefetchL3 = 3,  // Low-priority L+3 / prologue / boundary prefetch
+};
+
+struct StagedIoRequest {
+  SlabReadRequest req;
+  IoPriority priority = IoPriority::kPrefetchL1;
+  int32_t moe_layer = 0;
+  float score = 0.0f;
+};
+
+struct UringPriorityStats {
+  uint64_t demand_submitted = 0;
+  uint64_t prefetch_submitted = 0;
+  uint64_t backfill_promotions = 0;
+  uint64_t cancelled_zero_io = 0;
+};
+
+struct SparseW2Extent {
+  uint64_t file_offset = 0;  // 4K-aligned file offset
+  uint32_t slab_rel_off = 0; // 4K-aligned offset within slab buffer
+  uint32_t length = 0;       // 4K-aligned byte length
 };
 
 struct UringProviderStats {
@@ -216,6 +246,47 @@ class UringWeightProvider {
   const UringProviderConfig& Config() const { return config_; }
   const UringProviderStats& Stats() const { return stats_; }
   uint32_t InFlight() const { return in_flight_; }
+  bool FixedFileRegistered() const { return fixed_file_registered_; }
+  bool FixedBuffersRegistered() const { return fixed_buffers_registered_; }
+  bool UsingDeferTaskrun() const { return using_defer_taskrun_; }
+
+  // Build coalesced 4K-aligned NVMe extents covering every active column of a
+  // v5 ZSKIP-1L w2_stream (grp64_off[64] u32 + col_u8[4096] u8 in w2_col_off).
+  static uint32_t BuildSparseW2Extents(uint64_t slab_file_offset,
+                                       const nc16_expert_slab_hdr_t& sh,
+                                       const uint32_t* grp64_off,
+                                       const uint8_t* col_u8,
+                                       const uint8_t* col_active,
+                                       uint32_t merge_gap_bytes,
+                                       std::vector<SparseW2Extent>* out_extents);
+
+  // Computes exact 4K-aligned read span for the contiguous w1+w2_meta prefix
+  // [0 .. align4K(w2_col_off_off + w2_col_off_len)] and the contiguous w2 tail.
+  static void ComputeSlabSplitSpans(const nc16_expert_slab_hdr_t& sh,
+                                    uint32_t slab_bytes,
+                                    uint32_t* out_w1_len,
+                                    uint32_t* out_w2_rel_off,
+                                    uint32_t* out_w2_len);
+
+  // V6-aligned zero-copy O_DIRECT request builders (interoperates directly with
+  // feat/v6-packer V6ExpertInfo split 4K-aligned w1_extent / w2_extent offsets).
+  static SlabReadRequest PrepareW1Read(uint64_t w1_extent_off,
+                                       uint32_t w1_extent_bytes, void* dst,
+                                       uint64_t user_tag,
+                                       bool is_prefetch = false);
+  static SlabReadRequest PrepareW2Read(uint64_t w2_extent_off,
+                                       uint32_t w2_extent_bytes, void* dst,
+                                       uint64_t user_tag,
+                                       bool is_prefetch = false);
+  static uint32_t PrepareSparseW2Reads(uint64_t slab_file_offset,
+                                       const nc16_expert_slab_hdr_t& sh,
+                                       const uint32_t* grp64_off,
+                                       const uint8_t* col_u8,
+                                       const uint8_t* col_active,
+                                       uint32_t merge_gap_bytes,
+                                       void* slab_dst_base,
+                                       uint64_t base_tag,
+                                       std::vector<SlabReadRequest>* out_reqs);
 
  private:
   int InitRing();
@@ -227,6 +298,8 @@ class UringWeightProvider {
   int fd_ = -1;
   std::unique_ptr<io_uring> ring_;
   bool ring_initialized_ = false;
+  bool using_defer_taskrun_ = false;
+  bool fixed_file_registered_ = false;
   bool fixed_buffers_registered_ = false;
   uint32_t in_flight_ = 0;
   uint32_t next_ring_slot_ = 0;
@@ -236,6 +309,64 @@ class UringWeightProvider {
   std::vector<std::pair<uintptr_t, uint64_t>> registered_chunks_;
   std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> key_toc_;
   UringProviderStats stats_;
+};
+
+// Userspace priority NVMe staging queue capping kernel in-flight SQEs at
+// `hw_qd_target` (default 4, the WD PC SN5000S bandwidth sweet spot) so:
+//   1. Layer L demand misses NEVER sit behind L+2/L+3 speculative prefetches.
+//   2. Under-utilized demand bursts (m=1..3) immediately backfill to QD=4 with
+//      highest-confidence L+1 prefetches instead of starving at QD=1.
+//   3. Stale/superseded speculative prefetches still staged in userspace are
+//      cancelled with 0 NVMe bytes wasted!
+class UringPriorityQueue {
+ public:
+  explicit UringPriorityQueue(UringWeightProvider* provider,
+                              uint32_t hw_qd_target = 4u);
+
+  void SetHwQdTarget(uint32_t qd);
+  uint32_t HwQdTarget() const { return hw_qd_target_; }
+  uint32_t StagedCount() const { return static_cast<uint32_t>(staged_.size()); }
+  const UringPriorityStats& Stats() const { return pstats_; }
+
+  // Submits ALL critical-path demand misses immediately (even if > hw_qd_target),
+  // then backfills any remaining slots up to hw_qd_target with highest-priority
+  // staged prefetches. Returns 0 or -errno.
+  int SubmitDemand(const std::vector<SlabReadRequest>& demand_reqs,
+                   std::vector<SlabReadCompletion>* out_reaped = nullptr,
+                   std::vector<uint64_t>* out_promoted_tags = nullptr);
+
+  // Stages a speculative prefetch in userspace; does NOT submit until Pump()
+  // (or immediately if pump_now is true and hw in-flight < hw_qd_target).
+  void StagePrefetch(const StagedIoRequest& item);
+
+  // Promotes highest-priority staged prefetches into kernel SQEs up to
+  // hw_qd_target. Appends any promoted user_tags to out_promoted_tags.
+  int Pump(std::vector<SlabReadCompletion>* out_reaped = nullptr,
+           std::vector<uint64_t>* out_promoted_tags = nullptr);
+
+  // Zero-I/O cancellation of all staged prefetches with moe_layer <= max_layer.
+  // Invokes on_cancel(item) for each cancelled item so caller can free its slot.
+  uint32_t CancelStale(int32_t max_layer_done,
+                       const std::function<void(const StagedIoRequest&)>& on_cancel);
+
+  // Zero-I/O cancellation of a specific staged item by user_tag (returns true if found).
+  bool CancelByTag(uint64_t user_tag,
+                   const std::function<void(const StagedIoRequest&)>& on_cancel);
+
+  // Waits for all demand tags, pumping staged prefetches as CQEs arrive.
+  int WaitForDemandTags(const uint64_t* tags, uint32_t n_tags,
+                        std::vector<SlabReadCompletion>* out_completions = nullptr,
+                        std::vector<uint64_t>* out_promoted_tags = nullptr);
+
+  // Cancels all remaining staged items and drains in-flight kernel CQEs.
+  int ClearAndDrain(const std::function<void(const StagedIoRequest&)>& on_cancel,
+                    std::vector<SlabReadCompletion>* out_completions = nullptr);
+
+ private:
+  UringWeightProvider* prov_ = nullptr;
+  uint32_t hw_qd_target_ = 4u;
+  std::vector<StagedIoRequest> staged_;
+  UringPriorityStats pstats_;
 };
 
 #ifdef NC16_WITH_LOOM_HEADERS

@@ -260,6 +260,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_uring_rls.cc")
   target_link_libraries(test_uring_rls PRIVATE nc16_runtime)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_decode_ssd_overlap.cc")
+  add_executable(bench_decode_ssd_overlap
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_decode_ssd_overlap.cc
+  )
+  target_compile_options(bench_decode_ssd_overlap PRIVATE -O3 -march=native -Wall -Wextra)
+  target_link_libraries(bench_decode_ssd_overlap PRIVATE nc16_runtime)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_penumbra_lmhead.cc")
   add_executable(test_penumbra_lmhead
     ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_penumbra_lmhead.cc
