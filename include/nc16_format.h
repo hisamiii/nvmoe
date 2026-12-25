@@ -34,6 +34,7 @@ extern "C" {
 /* Magic: "NC16\0\0\0\1" (little-endian uint64_t) */
 #define NC16_MAGIC_BYTES   "NC16\0\0\0\1"
 #define NC16_VERSION       3U
+#define NC16_VERSION_V4    4U
 #define NC16_PAGE_ALIGN    4096U
 #define NC16_STREAM_ALIGN  64U
 
@@ -45,7 +46,14 @@ extern "C" {
 #define NC16_N_WAYS        4U
 #define NC16_LUT_BYTES     (NC16_TABLE_SIZE * 4U) /* exact 4096 B LDS LUT */
 #define NC16_MAX_ALPHA     256U
-#define NC16_MAX_TABLES    128U
+#define NC16_MAX_TABLES    192U
+
+/* NC16-v4 dual-bucket / E8M0 scale table_log=9 constants (2 x 512 x u32 = exact 4096 B LDS) */
+#define NC16_V4_TABLE_LOG   9U
+#define NC16_V4_TABLE_SIZE  (1U << NC16_V4_TABLE_LOG) /* 512 entries per bucket */
+#define NC16_V4_TABLE_MASK  (NC16_V4_TABLE_SIZE - 1U) /* 511 */
+#define NC16_V4_SPREAD_STEP ((NC16_V4_TABLE_SIZE >> 1) + (NC16_V4_TABLE_SIZE >> 3) + 3U) /* 323 */
+#define NC16_V4_MIN_FREQ    2U
 
 /* Model geometry constants (NemoChonk-Nano-95B-A7B-MXFP4) */
 #define NC16_N_LAYERS           72U
@@ -59,8 +67,11 @@ extern "C" {
 #define NC16_ALIVE_BITMAP_WORDS (NC16_EXPERT_HIDDEN_DIM / 64U)            /* 64 x u64 = 512 B */
 
 /* tANS table flags (every table stores an exact 4096 B 1024 x u32 GPU LDS LUT) */
-#define NC16_TANS_FLAG_MXFP4_NIB 1U /* bits[31:24]=kval_i8, [21:14]=mask, [13:10]=nb, [9:0]=base */
-#define NC16_TANS_FLAG_BF16_EXP  2U /* bits[30:23]=exp_u8,  [21:14]=mask, [13:10]=nb, [9:0]=base */
+#define NC16_TANS_FLAG_MXFP4_NIB     1U  /* v2/v3: table_log=10, bits[31:24]=kval_i8 */
+#define NC16_TANS_FLAG_BF16_EXP      2U  /* v2/v3: table_log=10, bits[30:23]=exp_u8 */
+#define NC16_TANS_FLAG_BF16_EXP_ESC  4U  /* v4: table_log=10 BF16 exp + escape (bit[31]=1 on esc; reserved[0]=esc_sym) */
+#define NC16_TANS_FLAG_MXFP4_DUAL9   8U  /* v4: table_log=9 dual-bucket (2x512x u32=4096 B; norm_freq[0..15]=bkt0, [16..31]=bkt1) */
+#define NC16_TANS_FLAG_E8M0_SC9     16U  /* v4: table_log=9 E8M0 scale table (lut[0..511]: [31:24]=e8m0, [22:14]=mask, [13:10]=nb, [8:0]=base) */
 
 /* Tensor dtypes */
 enum nc16_dtype {
@@ -72,8 +83,9 @@ enum nc16_dtype {
 /* Tensor codecs */
 enum nc16_codec {
     NC16_CODEC_RAW           = 0, /* raw contiguous bytes (1D norms, biases, small tensors) */
-    NC16_CODEC_BF16_TANS_W64 = 1, /* row-major 4-way wave64 tANS BF16: meta + stream + sm */
-    NC16_CODEC_BF16_W2_ZSKIP = 2, /* K-major 2-way wave64 zskip BF16: col_off + stream + sm_i32 */
+    NC16_CODEC_BF16_TANS_W64 = 1, /* v2/v3: row-major 4-way wave64 tANS BF16: meta + stream + sm */
+    NC16_CODEC_BF16_W2_ZSKIP = 2, /* v2/v3: K-major 2-way wave64 zskip BF16: col_off + stream + sm_i32 */
+    NC16_CODEC_BF16_TANS_V4  = 3, /* v4: escape-sym table_log=10 + length-sorted wave64: (meta2+grp_base) + stream + sorted sm */
 };
 
 /* Header flags */
@@ -81,14 +93,14 @@ enum nc16_codec {
 #define NC16_HDR_FLAG_EMBED_PAD8K   2U /* tok_embeddings rows padded to 8192 B */
 
 /* Expert slab flags */
-#define NC16_SLAB_FLAG_W1_SCATTER   1U /* w1_meta p01 encodes orig_col in bits [15:10] & [31:26] */
-#define NC16_SLAB_FLAG_W2_ZSKIP     2U /* w2 is K-major ReLU^2 zero-skip tANS (v2 legacy) */
-#define NC16_SLAB_FLAG_W2_RAW_KM    4U /* w2 is RAW K-major column-contiguous MXFP4 (v3):
-                                         *   w2_col_off region = [4096] u16 alive-rank per
-                                         *   original column (0 for dead), w2_stream region =
-                                         *   n_alive * 384 B raw nibbles, alive-column order,
-                                         *   768 nibbles per column packed 2/byte row-major.
-                                         *   w2_scales stays [128, 12, 64] i8 K-major E8M0. */
+#define NC16_SLAB_FLAG_W1_SCATTER     1U   /* w1_meta encodes orig_col scatter */
+#define NC16_SLAB_FLAG_W2_ZSKIP       2U   /* w2 is K-major ReLU^2 zero-skip tANS (v2 legacy) */
+#define NC16_SLAB_FLAG_W2_RAW_KM      4U   /* w2 is RAW K-major column-contiguous MXFP4 (v3) */
+#define NC16_SLAB_FLAG_W1_V4_SORTED   8U   /* v4: w1 dual-bucket table_log=9, length-sorted wave64, 8B row_meta2 + 4B grp_base */
+#define NC16_SLAB_FLAG_W1_SCALES_TANS 16U  /* v4: w1 E8M0 scales stored as wave64 tANS stream */
+#define NC16_SLAB_FLAG_W2_V4_ZSKIP_1L 32U  /* v4: w2 ZSKIP-1L (1-lane 2-way dual-bucket table_log=9 per alive col) */
+#define NC16_SLAB_FLAG_W2_V4_ROWMAJOR 64U  /* v4: w2 ROWMAJOR (768 x n_alive 4-way wave64 length-sorted dual-bucket) */
+#define NC16_SLAB_FLAG_W2_SCALES_TANS 128U /* v4: w2 E8M0 scales stored as wave64 tANS stream */
 
 #define NC16_SLAB_MAGIC 0x3253434EU    /* "NCS2" */
 
@@ -223,7 +235,16 @@ typedef struct nc16_expert_slab_hdr {
     uint32_t w2_stream_len;        /* v2: stream words*4 / v3 RAW_KM: n_alive*384 raw bytes */
     uint32_t neg0_canon_count;
     uint32_t payload_bytes;
-    uint32_t reserved[15];         /* pad header fields to 128 B */
+    /* NC16-v4 metadata fields (zero in v2/v3 slabs; preserves exact 640 B header size) */
+    uint16_t w2_base_e8m0;         /* v4: base E8M0 for w2 dual-bucket */
+    uint16_t tbl_w1_scale;         /* v4: E8M0 scale table ID for w1 (0xFFFF if inline/v3) */
+    uint16_t tbl_w2_scale;         /* v4: E8M0 scale table ID for w2 (0xFFFF if raw/v3) */
+    uint16_t pad_v4;
+    uint32_t w1_scales_off;        /* v4: 64B-aligned offset of wave64 tANS w1_scales */
+    uint32_t w1_scales_len;        /* v4: byte length of wave64 tANS w1_scales */
+    uint32_t w1_grp_base_off;      /* v4: 64B-aligned offset of w1 grp_base[n_grp] u32 */
+    uint32_t w2_grp_base_off;      /* v4: 64B-aligned offset of w2 grp_base[12] u32 (ROWMAJOR) */
+    uint32_t reserved[9];          /* pad header fields to 128 B */
     uint64_t alive_bitmap[NC16_ALIVE_BITMAP_WORDS]; /* 512 B: bit j = 1 iff col j alive */
 } nc16_expert_slab_hdr_t;
 

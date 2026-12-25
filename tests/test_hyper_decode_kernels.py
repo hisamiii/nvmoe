@@ -240,7 +240,7 @@ def test_bf16_fused_variants() -> None:
         ],
         [(1, n, np.float32)],
     )
-    e4 = float(np.max(np.abs(y_ks_r2 - np.maximum(0.0, y_ref) ** 2)))
+    e4 = float(np.max(np.abs(y_ks_r2 - ref.clamped_relu2_ref(y_ref))))
     assert e4 <= 5e-5, f"gemv_ksplit+relu2 err={e4}"
     print(f"[PASS] test_bf16_fused_variants (w128={e1:.2e}, relu2={e2:.2e}, hc_write={e3:.2e}, ksplit4={e4:.2e})")
 
