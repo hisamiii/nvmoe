@@ -26,8 +26,13 @@ import numpy as np
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 NPU_DIR = REPO_ROOT / "kernels" / "npu"
-PATCH_PATH = REPO_ROOT / "patches" / "loom-0.3" / "0001-aie2p-sparse-bfp16.patch"
-LOOM_ROOT = pathlib.Path("/home/q/Development/Scratch/loom-0.3")
+LOOM_MAIN = pathlib.Path("/home/q/Development/Scratch/loom-main")
+LOOM_ROOT = LOOM_MAIN if (LOOM_MAIN / "build/loom/src/loom/tools/loom-test/loom-test").is_file() else pathlib.Path("/home/q/Development/Scratch/loom-0.3")
+PATCH_PATH = (
+    LOOM_MAIN / "0001-aie2p-sparse-bfp16-main.patch"
+    if LOOM_ROOT == LOOM_MAIN and (LOOM_MAIN / "0001-aie2p-sparse-bfp16-main.patch").is_file()
+    else REPO_ROOT / "patches" / "loom-0.3" / "0001-aie2p-sparse-bfp16.patch"
+)
 LOOM_TEST = LOOM_ROOT / "build/loom/src/loom/tools/loom-test/loom-test"
 LOOM_BENCH = LOOM_ROOT / "build/loom/src/loom/tools/loom-benchmark/loom-benchmark"
 DEVICE = "xdna://0?columns=8"
@@ -70,7 +75,7 @@ def test_loom_patch() -> None:
         ["git", "-C", str(LOOM_ROOT / "hrx-system"), "apply", "--check", "--reverse", str(PATCH_PATH)],
         check=True,
     )
-    print(f"[PASS] loom-0.3 patch verified cleanly applied ({PATCH_PATH.stat().st_size} B)")
+    print(f"[PASS] {LOOM_ROOT.name} patch verified cleanly applied ({PATCH_PATH.stat().st_size} B)")
 
 
 def test_dense_vs_sparse_32core(tmp: pathlib.Path) -> None:

@@ -48,7 +48,8 @@ import torch.nn.functional as F
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 NPU_DIR = REPO_ROOT / "kernels" / "npu"
-LOOM_ROOT = pathlib.Path("/home/q/Development/Scratch/loom-0.3")
+LOOM_MAIN = pathlib.Path("/home/q/Development/Scratch/loom-main")
+LOOM_ROOT = LOOM_MAIN if (LOOM_MAIN / "build/loom/src/loom/tools/loom-compile/loom-compile").is_file() else pathlib.Path("/home/q/Development/Scratch/loom-0.3")
 LOOM_COMPILE = LOOM_ROOT / "build/loom/src/loom/tools/loom-compile/loom-compile"
 LOOM_TEST = LOOM_ROOT / "build/loom/src/loom/tools/loom-test/loom-test"
 LOOM_BENCH = LOOM_ROOT / "build/loom/src/loom/tools/loom-benchmark/loom-benchmark"
@@ -254,20 +255,16 @@ def test_gdp_live(tmp: pathlib.Path) -> dict:
         conv_w_v, conv_w_k, conv_w_q, A_log, dt_bias, o_norm,
     )
 
-    raw_bytes = gg.pack_gdp_stage1_inputs(
+    raw_bytes = gg.pack_gdp_fused_inputs(
         v_raw.reshape(L, H, 192), k_raw.reshape(L, H, 384), q_raw, gate, beta_in, decay_in,
-        conv_w_v.reshape(H, 192, 4), conv_w_k.reshape(H, 384, 4), conv_w_q, A_log, dt_bias,
+        conv_w_v.reshape(H, 192, 4), conv_w_k.reshape(H, 384, 4), conv_w_q, A_log, dt_bias, o_norm,
     )
-    norm_bytes = gg.pack_gdp_stage2_norm(o_norm)
-    raw_npy, norm_npy = tmp / "gdp_raw.npy", tmp / "gdp_norm.npy"
+    raw_npy = tmp / "gdp_raw.npy"
     np.save(raw_npy, raw_bytes.view(np.int32))
-    np.save(norm_npy, norm_bytes.view(np.int32))
 
     raw_i32 = len(raw_bytes) // 4
-    prep_i32 = (L // gg.GDP_CHUNK) * H * gg.S1_OUT_PKT_BYTES // 4
-    norm_i32 = len(norm_bytes) // 4
-    out_pkts_per_head = (L // gg.GDP_CHUNK) + 32
-    ys_i32 = H * out_pkts_per_head * gg.S2_OUT_PKT_BYTES // 4
+    out_pkts_per_head = (L // (gg.GDP_CHUNK * gg.OUT_CHUNKS_PER_PKT)) + gg.S_OUT_PKTS
+    ys_i32 = H * out_pkts_per_head * gg.OUT_PKT_BYTES // 4
 
     base_512 = (NPU_DIR / "nc16_npu_gdp_prefill.loom").read_text()
     loom_512 = tmp / "gdp_512.loom"
@@ -276,83 +273,61 @@ def test_gdp_live(tmp: pathlib.Path) -> dict:
         + f"""
 check.case public @p_e2e {{
   %raw = check.file.read.npy path("{raw_npy}") : tensor<{raw_i32}xi32>
-  %prep = check.generate.fill value(0) : tensor<{prep_i32}xi32>
-  %norm = check.file.read.npy path("{norm_npy}") : tensor<{norm_i32}xi32>
   %ys = check.generate.fill value(0) : tensor<{ys_i32}xi32>
-  kernel.launch @nc16_gdp_conv_prep_24core(%raw, %prep) : (tensor<{raw_i32}xi32>, tensor<{prep_i32}xi32>)
-  kernel.launch @nc16_gdp_wy_recurrence_24core(%prep, %norm, %ys) : (tensor<{prep_i32}xi32>, tensor<{norm_i32}xi32>, tensor<{ys_i32}xi32>)
+  kernel.launch @nc16_gdp_fused_24core(%raw, %ys) : (tensor<{raw_i32}xi32>, tensor<{ys_i32}xi32>)
   check.file.write.npy value(%ys) path("gdp_ys.npy") mode(always) : tensor<{ys_i32}xi32>
   check.return
 }}
-check.case public @b_s1_c {{
+check.case public @b_fused_c {{
   %raw = check.generate.fill value(0) : tensor<{raw_i32}xi32>
-  %prep = check.generate.fill value(0) : tensor<{prep_i32}xi32>
-  kernel.launch @nc16_gdp_conv_prep_24core(%raw, %prep) : (tensor<{raw_i32}xi32>, tensor<{prep_i32}xi32>)
-  check.return
-}}
-check.benchmark<@b_s1_c> @b_s1
-check.case public @b_s2_c {{
-  %prep = check.generate.fill value(0) : tensor<{prep_i32}xi32>
-  %norm = check.generate.fill value(0) : tensor<{norm_i32}xi32>
   %ys = check.generate.fill value(0) : tensor<{ys_i32}xi32>
-  kernel.launch @nc16_gdp_wy_recurrence_24core(%prep, %norm, %ys) : (tensor<{prep_i32}xi32>, tensor<{norm_i32}xi32>, tensor<{ys_i32}xi32>)
+  kernel.launch @nc16_gdp_fused_24core(%raw, %ys) : (tensor<{raw_i32}xi32>, tensor<{ys_i32}xi32>)
   check.return
 }}
-check.benchmark<@b_s2_c> @b_s2
+check.benchmark<@b_fused_c> @b_fused
 """
     )
 
     _run_test(loom_512, tmp, "@p_e2e")
-    y_npu, s_npu = gg.unpack_gdp_stage2_outputs(np.load(tmp / "gdp_ys.npy").view(np.uint8), L)
+    y_npu, s_npu = gg.unpack_gdp_fused_outputs(np.load(tmp / "gdp_ys.npy").view(np.uint8), L)
     yc, ym, yr = _cos_err(y_npu, y_ref)
     sc, sm, sr = _cos_err(s_npu, s_ref)
-    assert yc >= 0.999, f"GDP y_out cosine too low: {yc:.6f}"
-    assert sc >= 0.999, f"GDP S_final cosine too low: {sc:.6f}"
+    assert yc >= 0.9995, f"GDP y_out cosine too low: {yc:.6f}"
+    assert sc >= 0.9995, f"GDP S_final cosine too low: {sc:.6f}"
 
-    s1_512, s1_512_min = _run_bench(loom_512, "@b_s1", tmp / "gdp_s1_512.json")
-    s2_512, s2_512_min = _run_bench(loom_512, "@b_s2", tmp / "gdp_s2_512.json")
+    f_512, f_512_min = _run_bench(loom_512, "@b_fused", tmp / "gdp_f_512.json")
     ppt_512 = _check_gpu_clean("gdp_512")
 
     # Also benchmark L=2048 live
     L2 = 2048
-    raw2_i32 = 8 * (gg.S1_HDR_PKTS + L2) * gg.S1_IN_PKT_BYTES // 4
-    prep2_i32 = (L2 // gg.GDP_CHUNK) * H * gg.S1_OUT_PKT_BYTES // 4
-    ys2_i32 = H * ((L2 // gg.GDP_CHUNK) + 32) * gg.S2_OUT_PKT_BYTES // 4
+    raw2_i32 = 8 * gg.HEADS_PER_COL * (gg.HDR_PKTS_PER_HEAD + L2 // gg.IN_TOKS_PER_PKT) * gg.IN_PKT_BYTES // 4
+    ys2_i32 = H * ((L2 // (gg.GDP_CHUNK * gg.OUT_CHUNKS_PER_PKT)) + gg.S_OUT_PKTS) * gg.OUT_PKT_BYTES // 4
     loom_2048 = tmp / "gdp_2048.loom"
     loom_2048.write_text(
         gg.generate_gdp_prefill_module(seq_len=L2)
         + f"""
-check.case public @b_s1_c {{
+check.case public @b_fused_c {{
   %raw = check.generate.fill value(0) : tensor<{raw2_i32}xi32>
-  %prep = check.generate.fill value(0) : tensor<{prep2_i32}xi32>
-  kernel.launch @nc16_gdp_conv_prep_24core(%raw, %prep) : (tensor<{raw2_i32}xi32>, tensor<{prep2_i32}xi32>)
-  check.return
-}}
-check.benchmark<@b_s1_c> @b_s1
-check.case public @b_s2_c {{
-  %prep = check.generate.fill value(0) : tensor<{prep2_i32}xi32>
-  %norm = check.generate.fill value(0) : tensor<{norm_i32}xi32>
   %ys = check.generate.fill value(0) : tensor<{ys2_i32}xi32>
-  kernel.launch @nc16_gdp_wy_recurrence_24core(%prep, %norm, %ys) : (tensor<{prep2_i32}xi32>, tensor<{norm_i32}xi32>, tensor<{ys2_i32}xi32>)
+  kernel.launch @nc16_gdp_fused_24core(%raw, %ys) : (tensor<{raw2_i32}xi32>, tensor<{ys2_i32}xi32>)
   check.return
 }}
-check.benchmark<@b_s2_c> @b_s2
+check.benchmark<@b_fused_c> @b_fused
 """
     )
-    s1_2048, _ = _run_bench(loom_2048, "@b_s1", tmp / "gdp_s1_2048.json")
-    s2_2048, _ = _run_bench(loom_2048, "@b_s2", tmp / "gdp_s2_2048.json")
+    f_2048, f_2048_min = _run_bench(loom_2048, "@b_fused", tmp / "gdp_f_2048.json")
     ppt_2048 = _check_gpu_clean("gdp_2048")
 
-    tot_512_per_tok = (s1_512 + s2_512) / L
-    tot_2048_per_tok = (s1_2048 + s2_2048) / L2
+    tot_512_per_tok = f_512 / L
+    tot_2048_per_tok = f_2048 / L2
     print(f"[PASS] GDP L= 512 parity: y cos={yc:.6f} (max={ym:.3e}, rmse={yr:.3e}) | S_final cos={sc:.6f} (max={sm:.3e}, rmse={sr:.3e})", flush=True)
-    print(f"[PASS] GDP L= 512 bench : S1={s1_512/L:.3f} + S2={s2_512/L:.3f} = {tot_512_per_tok:.3f} us/tok/L (32L={32*tot_512_per_tok:.1f} us/tok, ppt={ppt_512:.1f}W)", flush=True)
-    print(f"[PASS] GDP L=2048 bench : S1={s1_2048/L2:.3f} + S2={s2_2048/L2:.3f} = {tot_2048_per_tok:.3f} us/tok/L (32L={32*tot_2048_per_tok:.1f} us/tok, ppt={ppt_2048:.1f}W)", flush=True)
+    print(f"[PASS] GDP L= 512 bench : fused={tot_512_per_tok:.3f} (min {f_512_min/L:.3f}) us/tok/L (32L={32*tot_512_per_tok:.1f} / min {32*f_512_min/L:.1f} us/tok, ppt={ppt_512:.1f}W)", flush=True)
+    print(f"[PASS] GDP L=2048 bench : fused={tot_2048_per_tok:.3f} (min {f_2048_min/L2:.3f}) us/tok/L (32L={32*tot_2048_per_tok:.1f} / min {32*f_2048_min/L2:.1f} us/tok, ppt={ppt_2048:.1f}W)", flush=True)
 
     return {
         "y_cos": yc, "y_max": ym, "s_cos": sc, "s_max": sm,
-        "L512_s1_us_tok": s1_512 / L, "L512_s2_us_tok": s2_512 / L, "L512_us_tok": tot_512_per_tok,
-        "L2048_s1_us_tok": s1_2048 / L2, "L2048_s2_us_tok": s2_2048 / L2, "L2048_us_tok": tot_2048_per_tok,
+        "L512_us_tok": tot_512_per_tok, "L512_min_us_tok": f_512_min / L,
+        "L2048_us_tok": tot_2048_per_tok, "L2048_min_us_tok": f_2048_min / L2,
     }
 
 
@@ -367,7 +342,7 @@ def test_dsa_live(tmp: pathlib.Path) -> dict:
     configs = [
         ("L512",   512,  True,  None, 512,  512),
         ("L2048",  2048, True,  None, 2048, 2048),
-        ("L16384", 2048, False, 256,  256,  16384),
+        ("L16384", 2048, False, 512,  512,  16384),
     ]
     for tag, attn_l, causal, attn_nq, idx_nq, idx_lkv in configs:
         nq = attn_nq if attn_nq else attn_l
@@ -380,7 +355,7 @@ def test_dsa_live(tmp: pathlib.Path) -> dict:
         o_ref = F.scaled_dot_product_attention(qt, kt, vt, is_causal=causal, scale=gd.DSA_SCALE).squeeze(0).transpose(0, 1).numpy()
 
         q_bytes = gd.pack_dsa_q(Q)
-        kv_bytes = gd.pack_dsa_kv_stream(K, V, n_q_batches=nq // 32, causal=causal)
+        kv_bytes = gd.pack_dsa_kv_stream(K, V, n_q_batches=nq // gd.DSA_Q_BATCH, causal=causal)
         q_npy, kv_npy = tmp / f"dsa_q_{tag}.npy", tmp / f"dsa_kv_{tag}.npy"
         np.save(q_npy, q_bytes.view(np.int32))
         np.save(kv_npy, kv_bytes.view(np.int32))
@@ -393,11 +368,11 @@ def test_dsa_live(tmp: pathlib.Path) -> dict:
         idx_ref = (F.relu(dots) * torch.from_numpy(IW).unsqueeze(-1)).sum(dim=1).numpy()
 
         iq_bytes = gd.pack_idx_q(IQ, IW)
-        ik_bytes = gd.pack_idx_k(IK, n_q_batches=idx_nq // 256)
+        ik_bytes = gd.pack_idx_k(IK, n_q_batches=idx_nq // gd.IDX_Q_BATCH)
         iq_npy, ik_npy = tmp / f"dsa_iq_{tag}.npy", tmp / f"dsa_ik_{tag}.npy"
         np.save(iq_npy, iq_bytes.view(np.int32))
         np.save(ik_npy, ik_bytes.view(np.int32))
-        iqi, iki, isi = len(iq_bytes) // 4, len(ik_bytes) // 4, idx_nq * idx_lkv
+        iqi, iki, isi = len(iq_bytes) // 4, len(ik_bytes) // 4, idx_nq * idx_lkv * 2 // 4
 
         src = (NPU_DIR / "nc16_npu_dsa_prefill.loom").read_text() if tag == "L512" else gd.generate_dsa_prefill_module(
             attn_seq_len=attn_l, attn_causal=causal, attn_n_q=attn_nq, idx_n_q=idx_nq, idx_l_kv=idx_lkv
@@ -479,20 +454,28 @@ def test_aux_live(tmp: pathlib.Path) -> dict:
         streams = torch.from_numpy(rng.standard_normal((L, 3, 3072)).astype(np.float32) * 0.5).to(torch.bfloat16)
         update = torch.from_numpy(rng.standard_normal((L, 3072)).astype(np.float32) * 0.5).to(torch.bfloat16)
         norm_w = torch.from_numpy(rng.uniform(0.5, 1.5, size=(3072,)).astype(np.float32)).to(torch.bfloat16)
+        norm_w_b = torch.from_numpy(rng.uniform(0.5, 1.5, size=(3072,)).astype(np.float32)).to(torch.bfloat16)
         read_logit = torch.from_numpy(rng.standard_normal((3,)).astype(np.float32))
+        read_logit_b = torch.from_numpy(rng.standard_normal((3,)).astype(np.float32))
         write_logit = torch.from_numpy(rng.standard_normal((3,)).astype(np.float32))
         ret_logit = torch.from_numpy(rng.standard_normal((3,)).astype(np.float32))
         logits = torch.from_numpy(rng.standard_normal((L, 512)).astype(np.float32) * 2.0)
         bias = torch.from_numpy(rng.standard_normal((512,)).astype(np.float32) * 0.1)
 
-        rw = torch.sigmoid(read_logit.float())
-        mix = (streams.float() * rw.view(1, 3, 1)).sum(dim=1).to(torch.bfloat16)
-        mf = mix.float()
-        hcr_ref = (mf * torch.rsqrt(mf.square().mean(-1, keepdim=True) + 1e-5) * norm_w.float()).to(torch.bfloat16).float().numpy()
+        def _hcr_ref(st_t, rl_t, nw_t):
+            rw = torch.sigmoid(rl_t.float())
+            mix = (st_t.float() * rw.view(1, 3, 1)).sum(dim=1).to(torch.bfloat16)
+            mf = mix.float()
+            return (mf * torch.rsqrt(mf.square().mean(-1, keepdim=True) + 1e-5) * nw_t.float()).to(torch.bfloat16).float().numpy()
+
+        hcr_ref = _hcr_ref(streams, read_logit, norm_w)
 
         ww = 2.0 * torch.sigmoid(write_logit.float())
         ret = 1.0 - 0.1 * torch.sigmoid(-ret_logit.float())
-        hcw_ref = (streams.float() * ret.view(1, 3, 1) + update.float().unsqueeze(1) * ww.view(1, 3, 1)).to(torch.bfloat16).float().numpy()
+        hcw_ref_t = (streams.float() * ret.view(1, 3, 1) + update.float().unsqueeze(1) * ww.view(1, 3, 1)).to(torch.bfloat16)
+        hcw_ref = hcw_ref_t.float().numpy()
+        hcwr_x_ref = _hcr_ref(hcw_ref_t, read_logit, norm_w)
+        hcw2r_xb_ref = _hcr_ref(hcw_ref_t, read_logit_b, norm_w_b)
 
         scores = torch.sigmoid(logits.float())
         keys = scores + bias.float().unsqueeze(0)
@@ -512,15 +495,29 @@ def test_aux_live(tmp: pathlib.Path) -> dict:
         hcr_p = ga.pack_hc_read_params(read_logit.numpy(), norm_w.float().numpy())
         hcw_in = ga.pack_hc_write_inputs(streams.float().numpy(), update.float().numpy())
         hcw_p = ga.pack_hc_write_params(write_logit.numpy(), ret_logit.numpy())
+        hcf_in = ga.pack_hc_fused_inputs(streams.float().numpy(), update.float().numpy())
+        hcwr_p = ga.pack_hcwr_params(write_logit.numpy(), ret_logit.numpy(), read_logit.numpy(), norm_w.float().numpy())
+        hcw2r_p = ga.pack_hcw2r_params(
+            write_logit.numpy(), ret_logit.numpy(),
+            read_logit.numpy(), norm_w.float().numpy(),
+            read_logit_b.numpy(), norm_w_b.float().numpy(),
+        )
         rt_in = ga.pack_router_logits(logits.numpy())
         rt_p = ga.pack_router_bias(bias.numpy())
-        for name, arr in [("hcr_in", hcr_in), ("hcr_p", hcr_p), ("hcw_in", hcw_in), ("hcw_p", hcw_p), ("rt_in", rt_in), ("rt_p", rt_p)]:
+        for name, arr in [
+            ("hcr_in", hcr_in), ("hcr_p", hcr_p), ("hcw_in", hcw_in), ("hcw_p", hcw_p),
+            ("hcf_in", hcf_in), ("hcwr_p", hcwr_p), ("hcw2r_p", hcw2r_p),
+            ("rt_in", rt_in), ("rt_p", rt_p),
+        ]:
             np.save(tmp / f"aux_{name}_{L}.npy", arr.view(np.int32))
 
         src = (NPU_DIR / "nc16_npu_aux_prefill.loom").read_text() if L == 512 else ga.generate_aux_prefill_module(seq_len=L)
         lp = tmp / f"aux_{L}.loom"
         hcr_ii, hcr_pi, hcr_oi = len(hcr_in) // 4, len(hcr_p) // 4, L * ga.HIDDEN_BF16_BYTES // 4
         hcw_ii, hcw_pi, hcw_oi = len(hcw_in) // 4, len(hcw_p) // 4, L * ga.STREAM3_BYTES // 4
+        hcf_ii = len(hcf_in) // 4
+        hcwr_pi, hcwr_oi = len(hcwr_p) // 4, L * 4 * ga.HIDDEN_BF16_BYTES // 4
+        hcw2r_pi, hcw2r_oi = len(hcw2r_p) // 4, L * 5 * ga.HIDDEN_BF16_BYTES // 4
         rt_ii, rt_pi, rt_oi = len(rt_in) // 4, len(rt_p) // 4, L * ga.ROUTER_OUT_BYTES // 4
 
         lp.write_text(
@@ -558,6 +555,38 @@ check.case public @b_hcw_c {{
   check.return
 }}
 check.benchmark<@b_hcw_c> @b_hcw
+check.case public @p_hcwr {{
+  %a = check.file.read.npy path("{tmp/f'aux_hcf_in_{L}.npy'}") : tensor<{hcf_ii}xi32>
+  %b = check.file.read.npy path("{tmp/f'aux_hcwr_p_{L}.npy'}") : tensor<{hcwr_pi}xi32>
+  %o = check.generate.fill value(0) : tensor<{hcwr_oi}xi32>
+  kernel.launch @nc16_aux_hc_write_read_rmsnorm_32core(%a, %b, %o) : (tensor<{hcf_ii}xi32>, tensor<{hcwr_pi}xi32>, tensor<{hcwr_oi}xi32>)
+  check.file.write.npy value(%o) path("aux_hcwr_o_{L}.npy") mode(always) : tensor<{hcwr_oi}xi32>
+  check.return
+}}
+check.case public @b_hcwr_c {{
+  %a = check.generate.fill value(0) : tensor<{hcf_ii}xi32>
+  %b = check.generate.fill value(0) : tensor<{hcwr_pi}xi32>
+  %o = check.generate.fill value(0) : tensor<{hcwr_oi}xi32>
+  kernel.launch @nc16_aux_hc_write_read_rmsnorm_32core(%a, %b, %o) : (tensor<{hcf_ii}xi32>, tensor<{hcwr_pi}xi32>, tensor<{hcwr_oi}xi32>)
+  check.return
+}}
+check.benchmark<@b_hcwr_c> @b_hcwr
+check.case public @p_hcw2r {{
+  %a = check.file.read.npy path("{tmp/f'aux_hcf_in_{L}.npy'}") : tensor<{hcf_ii}xi32>
+  %b = check.file.read.npy path("{tmp/f'aux_hcw2r_p_{L}.npy'}") : tensor<{hcw2r_pi}xi32>
+  %o = check.generate.fill value(0) : tensor<{hcw2r_oi}xi32>
+  kernel.launch @nc16_aux_hc_write_dual_read_rmsnorm_32core(%a, %b, %o) : (tensor<{hcf_ii}xi32>, tensor<{hcw2r_pi}xi32>, tensor<{hcw2r_oi}xi32>)
+  check.file.write.npy value(%o) path("aux_hcw2r_o_{L}.npy") mode(always) : tensor<{hcw2r_oi}xi32>
+  check.return
+}}
+check.case public @b_hcw2r_c {{
+  %a = check.generate.fill value(0) : tensor<{hcf_ii}xi32>
+  %b = check.generate.fill value(0) : tensor<{hcw2r_pi}xi32>
+  %o = check.generate.fill value(0) : tensor<{hcw2r_oi}xi32>
+  kernel.launch @nc16_aux_hc_write_dual_read_rmsnorm_32core(%a, %b, %o) : (tensor<{hcf_ii}xi32>, tensor<{hcw2r_pi}xi32>, tensor<{hcw2r_oi}xi32>)
+  check.return
+}}
+check.benchmark<@b_hcw2r_c> @b_hcw2r
 check.case public @p_rt {{
   %a = check.file.read.npy path("{tmp/f'aux_rt_in_{L}.npy'}") : tensor<{rt_ii}xi32>
   %b = check.file.read.npy path("{tmp/f'aux_rt_p_{L}.npy'}") : tensor<{rt_pi}xi32>
@@ -579,32 +608,50 @@ check.benchmark<@b_rt_c> @b_rt
 
         _run_test(lp, tmp, "@p_hcr")
         c1, m1, _ = _cos_err(ga.unpack_hc_read_out(np.load(tmp / f"aux_hcr_o_{L}.npy").view(np.uint8), L), hcr_ref)
-        t1, _ = _run_bench(lp, "@b_hcr", tmp / f"aux_bhcr_{L}.json")
+        t1, t1_min = _run_bench(lp, "@b_hcr", tmp / f"aux_bhcr_{L}.json")
         assert c1 >= 0.9995, f"Aux L={L} hc_read_rmsnorm cos too low: {c1}"
 
         _run_test(lp, tmp, "@p_hcw")
         c2, m2, _ = _cos_err(ga.unpack_hc_write_out(np.load(tmp / f"aux_hcw_o_{L}.npy").view(np.uint8), L), hcw_ref)
-        t2, _ = _run_bench(lp, "@b_hcw", tmp / f"aux_bhcw_{L}.json")
+        t2, t2_min = _run_bench(lp, "@b_hcw", tmp / f"aux_bhcw_{L}.json")
         assert c2 >= 0.9995, f"Aux L={L} hc_write cos too low: {c2}"
+
+        _run_test(lp, tmp, "@p_hcwr")
+        s_wr, x_wr = ga.unpack_hcwr_out(np.load(tmp / f"aux_hcwr_o_{L}.npy").view(np.uint8), L)
+        c4s, _, _ = _cos_err(s_wr, hcw_ref)
+        c4x, _, _ = _cos_err(x_wr, hcwr_x_ref)
+        t4, t4_min = _run_bench(lp, "@b_hcwr", tmp / f"aux_bhcwr_{L}.json")
+        assert c4s >= 0.9995 and c4x >= 0.9995, f"Aux L={L} hcwr cos too low: s={c4s}, x={c4x}"
+
+        _run_test(lp, tmp, "@p_hcw2r")
+        s_w2, xa_w2, xb_w2 = ga.unpack_hcw2r_out(np.load(tmp / f"aux_hcw2r_o_{L}.npy").view(np.uint8), L)
+        c5s, _, _ = _cos_err(s_w2, hcw_ref)
+        c5a, _, _ = _cos_err(xa_w2, hcwr_x_ref)
+        c5b, _, _ = _cos_err(xb_w2, hcw2r_xb_ref)
+        t5, t5_min = _run_bench(lp, "@b_hcw2r", tmp / f"aux_bhcw2r_{L}.json")
+        assert c5s >= 0.9995 and c5a >= 0.9995 and c5b >= 0.9995, f"Aux L={L} hcw2r cos too low: {c5s},{c5a},{c5b}"
 
         _run_test(lp, tmp, "@p_rt")
         idx_npu, w_npu = ga.unpack_router_out(np.load(tmp / f"aux_rt_o_{L}.npy").view(np.uint8), L)
         exact_10 = sum(int(np.array_equal(idx_npu[t], top_idx_ref[t])) for t in range(L)) / L
         overlap = float(np.mean([len(set(idx_npu[t].tolist()) & set(top_idx_ref[t].tolist())) / 10.0 for t in range(L)]))
         wc, wm, _ = _cos_err(w_npu, top_w_ref)
-        t3, _ = _run_bench(lp, "@b_rt", tmp / f"aux_brt_{L}.json")
+        t3, t3_min = _run_bench(lp, "@b_rt", tmp / f"aux_brt_{L}.json")
         assert overlap >= 0.995 and wc >= 0.9995, f"Aux L={L} router parity low: overlap={overlap:.4f}, w_cos={wc:.6f}"
         ppt = _check_gpu_clean(f"aux_{L}")
 
         res[f"L{L}"] = {
-            "hcr_cos": c1, "hcr_max": m1, "hcr_us_tok": t1 / L,
-            "hcw_cos": c2, "hcw_max": m2, "hcw_us_tok": t2 / L,
-            "rt_exact10": exact_10, "rt_overlap": overlap, "rt_w_cos": wc, "rt_w_max": wm, "rt_us_tok": t3 / L,
+            "hcr_cos": c1, "hcr_us_tok": t1 / L, "hcr_min": t1_min / L,
+            "hcw_cos": c2, "hcw_us_tok": t2 / L, "hcw_min": t2_min / L,
+            "hcwr_cos": min(c4s, c4x), "hcwr_us_tok": t4 / L, "hcwr_min": t4_min / L,
+            "hcw2r_cos": min(c5s, c5a, c5b), "hcw2r_us_tok": t5 / L, "hcw2r_min": t5_min / L,
+            "rt_exact10": exact_10, "rt_overlap": overlap, "rt_w_cos": wc, "rt_us_tok": t3 / L, "rt_min": t3_min / L,
         }
+        tot_72 = (t1 + t2 + 43 * t4 + 28 * t5 + 28 * t3) / L
         print(
-            f"[PASS] AUX L={L:4d}: HC_READ+NORM cos={c1:.6f} ({t1/L:.3f} us/tok) | "
-            f"HC_WRITE cos={c2:.6f} ({t2/L:.3f} us/tok) | "
-            f"ROUTER exact={100*exact_10:.1f}% ovl={100*overlap:.2f}% w_cos={wc:.6f} ({t3/L:.3f} us/tok) ppt={ppt:.1f}W",
+            f"[PASS] AUX L={L:4d}: HCR={c1:.6f} ({t1/L:.3f}) | HCW={c2:.6f} ({t2/L:.3f}) | "
+            f"HCWR={min(c4s,c4x):.6f} ({t4/L:.3f}) | HCW2R={min(c5s,c5a,c5b):.6f} ({t5/L:.3f}) | "
+            f"RT ex={100*exact_10:.1f}% ovl={100*overlap:.2f}% w={wc:.6f} ({t3/L:.3f}) => 72L={tot_72:.1f} us/tok ppt={ppt:.1f}W",
             flush=True,
         )
     return res
@@ -617,9 +664,9 @@ check.benchmark<@b_rt_c> @b_rt
 def print_full_72_sublayer_projection(gdp: dict, dsa: dict, aux: dict) -> None:
     # Exact NemoChonk-Nano-95B-A7B params.json pattern:
     #   72 sublayers = 32 GDP ('M') + 8 DSA ('*') + 28 MoE ('E') + 4 Dense MLP ('-')
-    # Measured 32-core AIE2P GEMM rates from test_npu_sparse.py on this hardware:
-    DENSE_TF = 51.7
-    SPARSE_TF = 94.9
+    # Measured 32-core AIE2P GEMM rates on loom-main (ca2bea57) from test_npu_sparse.py on this hardware:
+    DENSE_TF = 54.47
+    SPARSE_TF = 100.69
 
     # Exact linear/MoE GEMM FLOPs per token (GFLOPs/tok):
     #   32 GDP: in_proj (18528x3072) + wo (3072x1536) = 32 * 2 * 3072 * 20064 = 3.9448 GF dense
@@ -653,8 +700,14 @@ def print_full_72_sublayer_projection(gdp: dict, dsa: dict, aux: dict) -> None:
         gdp_32 = 32 * gdp_us_L
         gdp_36 = 36 * gdp_us_L
         dsa_8 = 8 * (dsa_attn_L + (dsa_idx_L if use_idx else 0.0))
-        # 100 hc_read_rmsnorm (72 sublayers + 28 shortcut MoE) + 72 hc_write + 28 router_top10
-        aux_tot = 100 * aux_d["hcr_us_tok"] + 72 * aux_d["hcw_us_tok"] + 28 * aux_d["rt_us_tok"]
+        # Fused 72-sublayer transitions: 1 HCR (sublayer 0) + 43 HCWR + 28 HCW2R (MoE dual read) + 1 HCW (final) + 28 Router
+        aux_tot = (
+            aux_d["hcr_us_tok"]
+            + aux_d["hcw_us_tok"]
+            + 43 * aux_d["hcwr_us_tok"]
+            + 28 * aux_d["hcw2r_us_tok"]
+            + 28 * aux_d["rt_us_tok"]
+        )
         tot_32 = gemm_us + gdp_32 + dsa_8 + aux_tot
         tot_36 = gemm_us + gdp_36 + dsa_8 + aux_tot
         print(
