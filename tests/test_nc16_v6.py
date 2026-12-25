@@ -745,6 +745,441 @@ def test_bench() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 8. synthetic DWZ-48 roundtrip (dense/shared BF16 w2 codec)
+# ---------------------------------------------------------------------------
+
+def test_synthetic_dwz48() -> None:
+    print("\n=== 8. synthetic NC16-DWZ-48 roundtrip ===", flush=True)
+    tans = v6.load_tans()
+    dwz = v6.load_dwz()
+    random.seed(20261226)
+
+    # all 65,536 u16 patterns as [1024, 64] (N % 1024 == 0 required)
+    n, k = 1024, 64
+    all_vals = list(range(65536))
+    random.shuffle(all_vals)
+    w_buf = struct.pack(f"<{n * k}H", *all_vals)
+    tbl, base_col = v6.build_dwz48_table(tans, dwz, w_buf, n, k)
+    pk = v6.pack_dense_dwz48(dwz, tbl, w_buf, n, k, base_col)
+    rec = v6.decode_dense_dwz48(dwz, tbl, pk)
+    wire = len(pk["col_off_bytes"]) + len(pk["col_ml_bytes"]) + len(pk["base_col_bytes"]) \
+        + len(pk["stream_bytes"]) + len(pk["sm6_bytes"])
+    check("dwz48 all65536 roundtrip", rec == w_buf,
+          f"wire={wire}B raw={len(w_buf)}B b/wt={wire * 8 / (n * k):.3f}")
+
+    # random + edge-case patterns, two geometries
+    for (n2, k2) in [(1024, 256), (2048, 512), (3072, 128)]:
+        vals = [random.randint(0, 0xFFFF) for _ in range(n2 * k2)]
+        for i, ev in enumerate([0x0000, 0x8000, 0x7F80, 0xFF80, 0x7FFF, 0xFFFF,
+                                0x0001, 0x807F, 0x3F80, 0xBF80]):
+            vals[i] = ev
+        w2_buf = struct.pack(f"<{n2 * k2}H", *vals)
+        tbl2, base2 = v6.build_dwz48_table(tans, dwz, w2_buf, n2, k2)
+        pk2 = v6.pack_dense_dwz48(dwz, tbl2, w2_buf, n2, k2, base2)
+        rec2 = v6.decode_dense_dwz48(dwz, tbl2, pk2)
+        check(f"dwz48 random roundtrip {n2}x{k2}", rec2 == w2_buf)
+
+    # table serialization roundtrip: persist -> rebuild -> decode
+    payload = v6.serialize_bfk2_v5_table(v6.load_sfc(), tbl, 7)[32:]
+    tbl3 = v6.rebuild_bfk2_v5_table(tans, payload)
+    rec3 = v6.decode_dense_dwz48(dwz, tbl3, pk)
+    check("dwz48 table serialize/rebuild roundtrip", rec3 == w_buf)
+
+
+# ---------------------------------------------------------------------------
+# 9. synthetic v5 wave64 E8M0 scale tANS roundtrip (w1 order-1 / w2 order-0)
+# ---------------------------------------------------------------------------
+
+def _build_scale_tables_from_counts(sfc, tans, ctx0, ctx1, sc2_all):
+    """Union-masked v5 table build (mirrors the packer phase 1)."""
+    union = [1 if (ctx0[i] + ctx1[i]) > 0 else 0 for i in range(256)]
+    c0 = (ctypes.c_uint64 * 256)(*[max(ctx0[i], 1) * union[i] for i in range(256)])
+    c1 = (ctypes.c_uint64 * 256)(*[max(ctx1[i], 1) * union[i] for i in range(256)])
+    t0 = v6.TansV5Table()
+    assert tans.tans_v5_build_table(ctypes.byref(t0), c0, 256, 1, 0) == 0
+    t1 = v6.TansV5Table()
+    assert tans.tans_v5_build_table(ctypes.byref(t1), c1, 256, 1, 0) == 0
+    t2 = v6.TansV5Table()
+    assert tans.tans_v5_build_table(ctypes.byref(t2), sc2_all, 256, 1, 0) == 0
+    return t0, t1, t2
+
+
+def _build_scale_tables_from_experts(sfc, tans, idx, ml, experts):
+    """Mirror of the packer phase-1 scale table construction for one layer:
+    HUF table from samples, then exact pack-time pad-buffer counts."""
+    huf_counts = (ctypes.c_uint64 * (2 * 64))()
+    for e in experts[:16]:
+        w1 = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
+        w1s = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale")
+        w2 = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight")
+        w2s = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight_scale")
+        st = v6.strip_expert(tans, w1, w1s, w2)
+        na = st["n_alive"]
+        w2s_arr = (ctypes.c_uint8 * len(w2s)).from_buffer_copy(w2s)
+        b0 = v6.best_base_e8m0(tans, st["w1s_out"], na * 24)
+        b1 = v6.best_base_e8m0(tans, w2s_arr, len(w2s))
+        sfc.sfc_mx4_huf_pair_count(st["w1_nib"], st["w1s_out"], na, 24, b0, 0, None, 0, huf_counts)
+        sfc.sfc_mx4_huf_pair_count(st["w2_nib"], w2s_arr, 768, 128, b1, 1,
+                                   st["alive_idx"], na, huf_counts)
+    htbl = v6.SfcMx4HufPairTbl()
+    assert sfc.sfc_mx4_huf_pair_build(ctypes.byref(htbl), huf_counts) == 0
+
+    sc1_ctx0 = (ctypes.c_uint64 * 256)()
+    sc1_ctx1 = (ctypes.c_uint64 * 256)()
+    sc2_all = (ctypes.c_uint64 * 256)()
+    for e in experts:
+        w1 = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
+        w1s = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale")
+        w2 = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight")
+        w2s = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight_scale")
+        pad, n_grp, sc_base, _na = v6.gather_w1_scale_pad(sfc, tans, htbl, w1, w1s, w2)
+        pad_arr = (ctypes.c_uint8 * len(pad)).from_buffer_copy(pad)
+        sfc.sfc_count_w1_scales_ctx(pad_arr, n_grp * 64, 24, sc_base, sc1_ctx0, sc1_ctx1)
+        w2s_arr = (ctypes.c_uint8 * len(w2s)).from_buffer_copy(w2s)
+        sfc.sfc_hist_u8(w2s_arr, len(w2s), sc2_all)
+    t0, t1, t2 = _build_scale_tables_from_counts(sfc, tans, sc1_ctx0, sc1_ctx1, sc2_all)
+    return t0, t1, t2, htbl
+
+
+def _synth_scale_tables(sfc, tans, w1s_sorted, na, base, w2s_list):
+    """Build scale tables from the EXACT pack-time buffers (pad buffer for w1,
+    raw bytes for w2) — the same invariant the packer relies on."""
+    pad, n_grp = v6.build_w1_scale_pad(w1s_sorted, na, base)
+    ctx0 = (ctypes.c_uint64 * 256)()
+    ctx1 = (ctypes.c_uint64 * 256)()
+    pad_arr = (ctypes.c_uint8 * len(pad)).from_buffer_copy(pad)
+    sfc.sfc_count_w1_scales_ctx(pad_arr, n_grp * 64, 24, base, ctx0, ctx1)
+    sc2_all = (ctypes.c_uint64 * 256)()
+    for w2s in w2s_list:
+        arr = (ctypes.c_uint8 * len(w2s)).from_buffer_copy(w2s)
+        sfc.sfc_hist_u8(arr, len(w2s), sc2_all)
+    return _build_scale_tables_from_counts(sfc, tans, ctx0, ctx1, sc2_all)
+
+
+def test_synthetic_scales_tans() -> None:
+    print("\n=== 9. synthetic E8M0 scale tANS roundtrip ===", flush=True)
+    sfc = v6.load_sfc()
+    tans = v6.load_tans()
+    random.seed(77)
+
+    # realistic clustered w1 scales: one dominant value + noise, na not mult of 64
+    na = 3917
+    dom = 118
+    w1s = bytes(random.choice([dom, dom, dom, dom, dom - 1, dom + 1, dom - 2, 90, 150])
+                for _ in range(na * 24))
+    arr = (ctypes.c_uint8 * len(w1s)).from_buffer_copy(w1s)
+    base = v6.best_base_e8m0(tans, arr, len(w1s))
+    w2s_synth = bytes(random.choice([dom, dom, dom, dom - 1, dom + 1, 60, 200])
+                      for _ in range(768 * 128))
+    t0, t1, t2 = _synth_scale_tables(sfc, tans, w1s, na, base, [w2s_synth])
+
+    payload = v6.pack_w1_scales_tans(tans, t0, t1, w1s, na, base)
+    rec = v6.decode_w1_scales_tans(tans, t0, t1, payload, na, base)
+    check("w1 scales tans roundtrip", rec == w1s,
+          f"wire={len(payload)}B raw={len(w1s)}B ratio={len(payload)/len(w1s):.4f}")
+
+    # serialize -> rebuild -> decode path
+    rec_payload = v6.serialize_e8m0_sc8_table(sfc, t0, 3)[32:]
+    t0r = v6.rebuild_e8m0_sc8_table(tans, rec_payload)
+    rec2 = v6.decode_w1_scales_tans(tans, t0r, t1, payload, na, base)
+    check("w1 scales tans table serialize/rebuild", rec2 == w1s)
+
+    # w2 order-0 scales
+    payload2 = v6.pack_w2_scales_tans(tans, t2, w2s_synth)
+    rec3 = v6.decode_w2_scales_tans(tans, t2, payload2, len(w2s_synth))
+    check("w2 scales tans roundtrip", rec3 == w2s_synth,
+          f"wire={len(payload2)}B raw={len(w2s_synth)}B ratio={len(payload2)/len(w2s_synth):.4f}")
+
+    # degenerate: all-identical scales (pad base may be absent from raw data)
+    w1s_flat = bytes([dom]) * (1025 * 24)
+    arr3 = (ctypes.c_uint8 * len(w1s_flat)).from_buffer_copy(w1s_flat)
+    base3 = v6.best_base_e8m0(tans, arr3, len(w1s_flat))
+    t0b, t1b, _t2b = _synth_scale_tables(sfc, tans, w1s_flat, 1025, base3, [w2s_synth])
+    payload3 = v6.pack_w1_scales_tans(tans, t0b, t1b, w1s_flat, 1025, base3)
+    rec4 = v6.decode_w1_scales_tans(tans, t0b, t1b, payload3, 1025, base3)
+    check("w1 scales tans degenerate flat", rec4 == w1s_flat,
+          f"wire={len(payload3)}B raw={len(w1s_flat)}B base={base3}")
+
+    # degenerate: bimodal with a gap (base can land in the gap)
+    w1s_gap = bytes(random.choice([100, 100, 100, 102, 102]) for _ in range(2048 * 24))
+    arr4 = (ctypes.c_uint8 * len(w1s_gap)).from_buffer_copy(w1s_gap)
+    base4 = v6.best_base_e8m0(tans, arr4, len(w1s_gap))
+    t0c, t1c, _t2c = _synth_scale_tables(sfc, tans, w1s_gap, 2048, base4, [w2s_synth])
+    payload4 = v6.pack_w1_scales_tans(tans, t0c, t1c, w1s_gap, 2048, base4)
+    rec5 = v6.decode_w1_scales_tans(tans, t0c, t1c, payload4, 2048, base4)
+    check("w1 scales tans bimodal gap", rec5 == w1s_gap,
+          f"wire={len(payload4)}B raw={len(w1s_gap)}B base={base4}")
+
+
+# ---------------------------------------------------------------------------
+# 10. real DWZ-48 + real scale compression roundtrips
+# ---------------------------------------------------------------------------
+
+def test_real_dwz48() -> None:
+    print("\n=== 10. real dense/shared w2 DWZ-48 roundtrip ===", flush=True)
+    tans = v6.load_tans()
+    dwz = v6.load_dwz()
+    idx = v6.SafetensorsIndex(v6.DEFAULT_MODEL_DIR)
+    total_wire = 0
+    total_raw = 0
+    for name in ["layers.1.ffn.ffn.w2.weight", "layers.12.shared_experts.w2.weight",
+                 "layers.66.shared_experts.w2.weight"]:
+        _p, _ao, dt, shape, _o0, _o1 = idx.tensors[name]
+        n, k = shape[0], shape[1]
+        raw = idx.read_bytes(name)
+        t0 = time.monotonic()
+        tbl, base_col = v6.build_dwz48_table(tans, dwz, raw, n, k)
+        pk = v6.pack_dense_dwz48(dwz, tbl, raw, n, k, base_col)
+        t1 = time.monotonic()
+        rec = v6.decode_dense_dwz48(dwz, tbl, pk)
+        wire = len(pk["col_off_bytes"]) + len(pk["col_ml_bytes"]) + len(pk["base_col_bytes"]) \
+            + len(pk["stream_bytes"]) + len(pk["sm6_bytes"])
+        total_wire += wire
+        total_raw += len(raw)
+        check(f"real dwz48 {name}", rec == raw,
+              f"{n}x{k} wire={wire / MIB:.2f}MiB raw={len(raw) / MIB:.2f}MiB "
+              f"b/wt={wire * 8 / (n * k):.4f} enc={len(raw) / MIB / max(t1 - t0, 1e-9):.0f}MB/s")
+    check("real dwz48 aggregate b/wt <= 12.1", total_wire * 8 / total_raw <= 12.1,
+          f"agg={total_wire * 8 / total_raw:.4f} b/wt "
+          f"({total_wire / MIB:.1f}MiB / {total_raw / MIB:.1f}MiB)")
+    idx.close()
+
+
+def test_real_scales_tans() -> None:
+    print("\n=== 11. real expert E8M0 scale compression roundtrip ===", flush=True)
+    sfc = v6.load_sfc()
+    tans = v6.load_tans()
+    idx = v6.SafetensorsIndex(v6.DEFAULT_MODEL_DIR)
+    for ml, experts in [(5, [0, 1, 2, 128, 255, 511]), (21, [0, 64, 128, 256, 384, 511])]:
+        t0, t1, t2, layer_htbl = _build_scale_tables_from_experts(sfc, tans, idx, ml, experts)
+        for e in experts[:3]:
+            w1 = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
+            w1s = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale")
+            w2 = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight")
+            w2s = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight_scale")
+            # pack with the SAME layer huf table used for count gathering
+            # (sort order must match, exactly like the real packer)
+            pk = v6.pack_expert_huf_pair(sfc, tans, layer_htbl, w1, w1s, w2, w2s,
+                                         sc_tbls=(t0, t1, t2), compress_scales=True)
+            na = pk["n_alive"]
+            # decode scales back
+            w1s_rec = v6.decode_w1_scales_tans(tans, t0, t1, pk["w1_scales_tans_bytes"],
+                                               na, pk["base_e8m0"])
+            w2s_rec = v6.decode_w2_scales_tans(tans, t2, pk["w2_scales_tans_bytes"],
+                                               len(w2s))
+            raw_scales = len(pk["w1_scales_sorted_bytes"]) + len(w2s)
+            packed_scales = len(pk["w1_scales_tans_bytes"]) + len(pk["w2_scales_tans_bytes"])
+            check(f"real scales L{ml}E{e} w1 bitexact", w1s_rec == pk["w1_scales_sorted_bytes"],
+                  f"{len(pk['w1_scales_tans_bytes'])}B vs {len(pk['w1_scales_sorted_bytes'])}B raw")
+            check(f"real scales L{ml}E{e} w2 bitexact", w2s_rec == w2s,
+                  f"{len(pk['w2_scales_tans_bytes'])}B vs {len(w2s)}B raw")
+            check(f"real scales L{ml}E{e} ratio < 0.25",
+                  packed_scales < 0.25 * raw_scales,
+                  f"{packed_scales / 1024:.1f}KiB vs {raw_scales / 1024:.1f}KiB raw "
+                  f"({packed_scales / raw_scales:.4f})")
+    idx.close()
+
+
+# ---------------------------------------------------------------------------
+# 12. file-level roundtrip with all post-#954 upgrades (from-file decode)
+# ---------------------------------------------------------------------------
+
+def test_file_roundtrip_v6plus() -> None:
+    print("\n=== 12. file roundtrip: dwz48 + compressed scales + 4k page table ===", flush=True)
+    sfc = v6.load_sfc()
+    tans = v6.load_tans()
+    dwz = v6.load_dwz()
+    idx = v6.SafetensorsIndex(v6.DEFAULT_MODEL_DIR)
+    dwz_name = "layers.1.ffn.ffn.w2.weight"
+
+    with tempfile.TemporaryDirectory() as td:
+        out_path = os.path.join(td, "v6plus.nc16")
+        stats = v6.pack_nc16_v6(
+            model_dir=v6.DEFAULT_MODEL_DIR,
+            out_path=out_path,
+            layers_subset=[5],
+            experts_subset=[0, 1],
+            dense_names=[dwz_name, "layers.5.attention.wk.weight"],
+            include_embed=False,
+            include_vision=False,
+            order_table="identity",
+        )
+        check("v6plus pack", stats["n_expert_slabs"] == 2 and stats["dwz48_tensors"] == 1,
+              f"file={stats['total_file_bytes']}B scales_ratio={stats['scales_ratio']}")
+        check("v6plus exact prealloc matches", stats["prealloc_exact_bytes"] == stats["total_file_bytes"],
+              f"prealloc={stats['prealloc_exact_bytes']} total={stats['total_file_bytes']}")
+
+        f = open(out_path, "rb")
+        hdr = v6.Nc16GlobalHeader.from_buffer_copy(f.read(4096))
+        check("v6plus hdr flags", (hdr.flags & v6.NC16_HDR_FLAG_V6_SCALES_TANS) != 0
+              and (hdr.flags & v6.NC16_HDR_FLAG_V6_W2_PAGED4K) != 0
+              and (hdr.flags & v6.NC16_HDR_FLAG_V6_ORDER_TABLE) != 0,
+              f"flags={hdr.flags:#010x}")
+
+        # table directory
+        tables = {}
+        off = hdr.tans_tables_offset
+        for _ in range(hdr.tans_tables_count):
+            f.seek(off)
+            th = v6.Nc16V6TableHdr.from_buffer_copy(f.read(ctypes.sizeof(v6.Nc16V6TableHdr)))
+            f.seek(off + ctypes.sizeof(v6.Nc16V6TableHdr))
+            tables[th.table_id] = (th.codec, f.read(th.meta_bytes + th.lut_bytes))
+            off = v6.align_up(off + ctypes.sizeof(v6.Nc16V6TableHdr)
+                              + th.meta_bytes + th.lut_bytes, 4096)
+        check("v6plus table codecs present",
+              sorted(set(c for c, _ in tables.values())) == [1, 2, 3, 4],
+              f"codecs={sorted(set(c for c, _ in tables.values()))}")
+
+        # dense TOC: DWZ-48 tensor decoded purely from file bytes
+        f.seek(hdr.dense_toc_offset)
+        dense_toc = [v6.Nc16TensorDesc.from_buffer_copy(
+            f.read(ctypes.sizeof(v6.Nc16TensorDesc))) for _ in range(hdr.dense_toc_count)]
+        for td in dense_toc:
+            name = bytes(td.name).split(b"\x00")[0].decode()
+            if td.codec != v6.NC16_CODEC_BF16_DWZ48:
+                continue
+            n, k = td.shape[0], td.shape[1]
+            orig = idx.read_bytes(name)
+            f.seek(td.file_offset)
+            payload = f.read(td.stream0_bytes + td.stream1_bytes + td.stream2_bytes + 8192)
+            off2 = 0
+            col_off = (ctypes.c_uint32 * k).from_buffer_copy(payload[off2:off2 + 4 * k]); off2 += 4 * k
+            off2 = v6.align_up(off2, 64)
+            col_ml = (ctypes.c_uint16 * k).from_buffer_copy(payload[off2:off2 + 2 * k]); off2 += 2 * k
+            off2 = v6.align_up(off2, 64)
+            base_col = (ctypes.c_uint8 * k).from_buffer_copy(payload[off2:off2 + k]); off2 += k
+            off2 = v6.align_up(off2, 64)
+            stream = (ctypes.c_uint32 * (td.stream1_bytes // 4)).from_buffer_copy(
+                payload[off2:off2 + td.stream1_bytes]); off2 += td.stream1_bytes
+            off2 = v6.align_up(off2, 64)
+            sm6 = (ctypes.c_uint32 * (td.stream2_bytes // 4)).from_buffer_copy(
+                payload[off2:off2 + td.stream2_bytes])
+            codec, tbl_payload = tables[td.table_id]
+            tbl = v6.rebuild_bfk2_v5_table(tans, tbl_payload)
+            rec = (ctypes.c_uint16 * (n * k))()
+            rc = dwz.dwz_decode(ctypes.byref(tbl), n, k, base_col, col_off, col_ml,
+                                stream, td.stream1_bytes // 4, sm6, rec)
+            wire = td.stream0_bytes + td.stream1_bytes + td.stream2_bytes
+            check("v6plus file dwz48 decode rc", rc == 0 and codec == v6.NC16_V6_TBL_CODEC_BFK2_V5)
+            check("v6plus file dwz48 bit-exact", bytes(rec) == orig,
+                  f"{name} wire={wire}B raw={len(orig)}B b/wt={wire * 8 / (n * k):.4f}")
+
+        # experts: scales + page table + nibbles decoded purely from file bytes
+        f.seek(hdr.expert_toc_offset)
+        expert_toc = [v6.Nc16ExpertDesc.from_buffer_copy(
+            f.read(ctypes.sizeof(v6.Nc16ExpertDesc))) for _ in range(hdr.expert_toc_count)]
+        for ed in expert_toc:
+            ml, e = ed.layer_idx, ed.expert_idx
+            f.seek(ed.file_offset)
+            sh = v6.Nc16ExpertSlabHdr.from_buffer_copy(f.read(ctypes.sizeof(v6.Nc16ExpertSlabHdr)))
+            na = sh.n_alive
+            w2_off = ed.file_offset + v6.align_up(sh.payload_bytes, 4096)
+
+            t0 = v6.rebuild_e8m0_sc8_table(tans, tables[sh.tbl_w1_scale][1])
+            t1 = v6.rebuild_e8m0_sc8_table(tans, tables[sh.tbl_w1_scale_ctx1][1])
+            t2 = v6.rebuild_e8m0_sc8_table(tans, tables[sh.tbl_w2_scale][1])
+            huf_codec, huf_payload = tables[sh.tbl_w1_nib]
+            ht = v6.SfcMx4HufPairTbl()
+            meta = huf_payload[:v6.HUF_META_BYTES]
+            ctypes.memmove(ctypes.addressof(ht) + v6.SfcMx4HufPairTbl.len.offset, meta[:128], 128)
+            ctypes.memmove(ctypes.addressof(ht) + v6.SfcMx4HufPairTbl.code_rev.offset, meta[128:384], 256)
+            ctypes.memmove(ctypes.addressof(ht) + v6.SfcMx4HufPairTbl.lut.offset,
+                           huf_payload[v6.HUF_META_BYTES:], 4096)
+
+            f.seek(ed.file_offset + sh.w1_scales_off)
+            w1sc_payload = f.read(sh.w1_scales_len)
+            w1s_rec = v6.decode_w1_scales_tans(tans, t0, t1, w1sc_payload, na, sh.w1_base_e8m0)
+
+            f.seek(w2_off)
+            w2h = v6.Nc16V6W2Hdr.from_buffer_copy(f.read(ctypes.sizeof(v6.Nc16V6W2Hdr)))
+            f.seek(w2_off + w2h.scales_off)
+            w2sc_payload = f.read(w2h.scales_len)
+            f.seek(w2_off + w2h.col_dir_off)
+            col_dir = f.read(w2h.col_dir_len)
+            f.seek(w2_off + w2h.pg_col_off)
+            pg = f.read(w2h.pg_col_len)
+            f.seek(w2_off + w2h.stream_off)
+            w2_stream = f.read(w2h.stream_len)
+            f.seek(ed.file_offset + sh.w1_stream_off)
+            w1_stream = f.read(sh.w1_stream_len)
+            f.seek(ed.file_offset + sh.w1_grp_base_off)
+            w1_gb = f.read(((na + 63) // 64) * 4)
+
+            # reference re-pack (in-memory) for comparison
+            w1_raw = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
+            w1s_raw = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale")
+            w2_raw = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight")
+            w2s_raw = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight_scale")
+            pk = v6.pack_expert_huf_pair(sfc, tans, ht, w1_raw, w1s_raw, w2_raw, w2s_raw,
+                                         sc_tbls=(t0, t1, t2), compress_scales=True)
+
+            check(f"v6plus L{ml}E{e} w2v6 magic+align",
+                  w2h.magic == v6.NC16_V6_W2_MAGIC and w2h.stream_off % 4096 == 0
+                  and w2h.scales_codec == 1 and w2h.col_dir_len == 4352)
+            check(f"v6plus L{ml}E{e} w1 scales bit-exact",
+                  w1s_rec == pk["w1_scales_sorted_bytes"],
+                  f"{len(w1sc_payload)}B vs {len(pk['w1_scales_sorted_bytes'])}B raw")
+            check(f"v6plus L{ml}E{e} w2 scales bit-exact",
+                  v6.decode_w2_scales_tans(tans, t2, w2sc_payload, len(w2s_raw)) == w2s_raw,
+                  f"{len(w2sc_payload)}B vs {len(w2s_raw)}B raw")
+
+            # page table vs independent python recomputation
+            grp64_off = (ctypes.c_uint32 * 64).from_buffer_copy(col_dir[:256])
+            col_u16len = (ctypes.c_uint8 * 4096).from_buffer_copy(col_dir[256:256 + 4096])
+            n_pages = w2h.n_4k_pages
+            pg_ref = [0xFFFF] * n_pages
+            for g in range(64):
+                pos = grp64_off[g]
+                for kk in range(64):
+                    c = g * 64 + kk
+                    ulen = col_u16len[c]
+                    if ulen == 0:
+                        continue
+                    pa, pb = pos >> 11, (pos + ulen - 1) >> 11
+                    for p in range(pa, min(pb, n_pages - 1) + 1):
+                        if pg_ref[p] == 0xFFFF:
+                            pg_ref[p] = c
+                    pos += ulen
+            pg_got = list(struct.unpack(f"<{n_pages}H", pg))
+            check(f"v6plus L{ml}E{e} page table consistent", pg_got == pg_ref,
+                  f"pages={sum(1 for x in pg_got if x != 0xFFFF)}/{n_pages} "
+                  f"cols/page~{na / max(1, n_pages):.1f}")
+
+            # nibble decode with file-read streams + decompressed scales
+            w1s_arr = (ctypes.c_uint8 * len(w1s_rec)).from_buffer_copy(w1s_rec)
+            w1_rec = (ctypes.c_uint8 * (na * 768))()
+            rc = sfc.sfc_mx4_huf_pair_decode_w1(
+                ctypes.byref(ht), na, 24, sh.w1_base_e8m0, w1s_arr,
+                (ctypes.c_uint32 * ((na + 63) // 64)).from_buffer_copy(w1_gb),
+                (ctypes.c_uint16 * (len(w1_stream) // 2)).from_buffer_copy(w1_stream),
+                len(w1_stream) // 2, w1_rec)
+            w1n_bytes = bytes(pk["_w1_nib"])
+            sord = pk["_w1_sort_order"]
+            expected = b"".join(w1n_bytes[int(sord[i]) * 768:(int(sord[i]) + 1) * 768]
+                                for i in range(na))
+            check(f"v6plus L{ml}E{e} w1 nibbles bit-exact", rc == 0 and bytes(w1_rec) == expected)
+
+            w2s_rec = v6.decode_w2_scales_tans(tans, t2, w2sc_payload, len(w2s_raw))
+            w2_rec = (ctypes.c_uint8 * (768 * na))()
+            rc = sfc.sfc_mx4_huf_pair_decode_w2_zskip(
+                ctypes.byref(ht), (ctypes.c_uint8 * len(w2s_rec)).from_buffer_copy(w2s_rec),
+                pk["_alive_idx"], na, w2h.base_e8m0, grp64_off, col_u16len,
+                (ctypes.c_uint16 * (len(w2_stream) // 2)).from_buffer_copy(w2_stream),
+                len(w2_stream) // 2, w2_rec)
+            check(f"v6plus L{ml}E{e} w2 nibbles bit-exact",
+                  rc == 0 and bytes(w2_rec) == bytes(pk["_w2_nib"][:768 * na]))
+
+        # order table: identity mapping present
+        ext = v6.Nc16V6Extension.from_buffer_copy(
+            open(out_path, "rb").read(4096)[v6.NC16_V6_EXT_OFFSET:])
+        check("v6plus order table identity", ext.order_table_count == 1 * 2
+              and ext.order_table_bytes == 1 * 2 * 2,
+              f"count={ext.order_table_count} bytes={ext.order_table_bytes}")
+        f.close()
+    idx.close()
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
@@ -760,12 +1195,17 @@ def main() -> int:
     if args.mode in ("all", "synthetic"):
         test_synthetic_bf16()
         test_synthetic_mxfp4()
+        test_synthetic_dwz48()
+        test_synthetic_scales_tans()
     if args.mode in ("all", "real"):
         test_real_dense()
         test_real_experts()
+        test_real_dwz48()
+        test_real_scales_tans()
     if args.mode in ("all", "file"):
         test_file_structure()
         test_file_roundtrip()
+        test_file_roundtrip_v6plus()
     if args.mode in ("all", "bench"):
         test_bench()
 

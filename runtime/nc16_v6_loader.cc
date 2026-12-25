@@ -115,6 +115,9 @@ int Nc16V6Loader::parse_tables() {
         Nc16V6TableHeader th;
         if (read_at(off, &th, sizeof(th)) != 0) return -1;
         if (th.magic != NC16_V6_TABLE_MAGIC) return -2;
+        if (th.codec < NC16_V6_TBL_CODEC_SHK2 || th.codec > NC16_V6_TBL_CODEC_BFK2_V5) {
+            return -3;
+        }
 
         V6TableInfo info;
         info.table_id = th.table_id;
@@ -182,6 +185,22 @@ int Nc16V6Loader::parse_expert_toc() {
         info.w1_scales_len = 0;
         info.w1_grp_base_off = 0;
         info.w1_orig_col_off = 0;
+        info.tbl_w1_scale = 0;
+        info.tbl_w1_scale_ctx1 = 0;
+        info.tbl_w2_scale = 0;
+        info.has_w2v6 = false;
+        info.w2_n_4k_pages = 0;
+        info.w2_scales_off = 0;
+        info.w2_scales_len = 0;
+        info.w2_col_dir_off = 0;
+        info.w2_col_dir_len = 0;
+        info.w2_pg_col_off = 0;
+        info.w2_pg_col_len = 0;
+        info.w2_stream_off = 0;
+        info.w2_stream_len = 0;
+        info.w2_stream_u16 = 0;
+        info.w2_perm_mode = 0;
+        info.w2_scales_codec = 0;
 
         /* parse slab header from the w1 extent to get split offsets */
         if (parse_expert_slab_header(info) != 0) return -2;
@@ -206,6 +225,9 @@ int Nc16V6Loader::parse_expert_slab_header(V6ExpertInfo& info) const {
     info.w1_scales_len = sh.w1_scales_len;
     info.w1_grp_base_off = sh.w1_grp_base_off;
     info.w1_orig_col_off = sh.w1_orig_col_off;
+    info.tbl_w1_scale = sh.tbl_w1_scale;
+    info.tbl_w1_scale_ctx1 = sh.tbl_w1_scale_ctx1;
+    info.tbl_w2_scale = sh.tbl_w2_scale;
 
     /* when split, w2 extent follows the w1 extent at a 4 KiB boundary */
     if (sh.flags & NC16_SLAB_FLAG_V6_SPLIT_W1W2) {
@@ -220,6 +242,27 @@ int Nc16V6Loader::parse_expert_slab_header(V6ExpertInfo& info) const {
         info.w1_extent_bytes = info.desc.slab_bytes;
         info.w2_extent_off = info.desc.file_offset;
         info.w2_extent_bytes = info.desc.slab_bytes;
+    }
+
+    /* "W2V6" w2 extent header (4 KiB page table + framed scales/stream) */
+    if (sh.flags & NC16_SLAB_FLAG_V6_W2_PAGED4K) {
+        Nc16V6W2Header w2h;
+        if (read_at(info.w2_extent_off, &w2h, sizeof(w2h)) != 0) return -3;
+        if (w2h.magic != NC16_V6_W2_MAGIC) return -4;
+        if (w2h.stream_off % NC16_PAGE_ALIGN != 0) return -5;
+        info.has_w2v6 = true;
+        info.w2_n_4k_pages = w2h.n_4k_pages;
+        info.w2_scales_off = w2h.scales_off;
+        info.w2_scales_len = w2h.scales_len;
+        info.w2_col_dir_off = w2h.col_dir_off;
+        info.w2_col_dir_len = w2h.col_dir_len;
+        info.w2_pg_col_off = w2h.pg_col_off;
+        info.w2_pg_col_len = w2h.pg_col_len;
+        info.w2_stream_off = w2h.stream_off;
+        info.w2_stream_len = w2h.stream_len;
+        info.w2_stream_u16 = w2h.stream_u16;
+        info.w2_perm_mode = w2h.perm_mode;
+        info.w2_scales_codec = w2h.scales_codec;
     }
     return 0;
 }

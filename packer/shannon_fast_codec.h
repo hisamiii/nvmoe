@@ -455,4 +455,14 @@ int  sfc_mx4_bpl_rans2_decode_w2_zskip(const sfc_mx4_bpl_rans2_tbl_t *tbl,
 }
 #endif
 
+/* ==========================================================================
+ * v6 pack helpers (used by packer/pack_v6.py via ctypes)
+ * ========================================================================== */
+void sfc_hist_u8(const uint8_t *data, size_t n, uint64_t counts_out[256]); /* accumulates */
+void sfc_count_w1_scales_ctx(const uint8_t *scales, size_t n_rows, size_t n_blk,
+                             uint8_t base_e8m0,
+                             uint64_t ctx0_out[256], uint64_t ctx1_out[256]); /* accumulates */
+void sfc_w2_page_table(const uint32_t grp64_off[64], const uint8_t col_u16len[4096],
+                       uint32_t stream_u16, uint16_t *pg_out, uint32_t n_pages);
+
 #endif /* SHANNON_FAST_CODEC_H */

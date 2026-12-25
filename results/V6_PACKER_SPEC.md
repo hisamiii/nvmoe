@@ -252,3 +252,128 @@ python3 packer/pack_v6.py --output /tmp/test.nc16 \
 - **GPU decode / NPU prefill** from v6 files not tested (0% GPU/NPU constraint). The C++ loader provides O_DIRECT-ready offsets but no kernel consumes them yet.
 - **Multi-threaded expert packing** not implemented (single-threaded streaming, one expert at a time).
 - **`w2_mode=rm`** (row-major ksplit) tested at codec level but not at file level in this pass.
+
+---
+
+# Addendum A (feat/v6-pack-real): post-#954 format upgrades
+
+Integrated from `9dc5e0c` (research/prefill-ssd-disasm) and `1bfdee4`
+(perf/dense-w2-zskip). All upgrades are 100% bit-exact (memcmp == 0).
+
+## A.1 Compressed E8M0 scales (was: 192 KiB raw per expert)
+
+`9dc5e0c` specifies no bitstream; it delegates to the v5 wave64 E8M0 tANS
+encoders, which exist in this tree (`tans_v5_pack_scales_w64`). Integration:
+
+- w1 scales: order-1 2-context wave64 tANS, `n_blk_reset=24`,
+  base = per-expert `w1_base_e8m0`. Input is the exact pack-time pad buffer:
+  alive rows in HUF sort order, base-filled to `n_grp*64` rows, coalesced
+  `[n_grp,64,24] -> transpose -> [n_grp*24,64]`. Payload = `init[64]u8 ||
+  u16 stream`, stored at slab `w1_scales_off/len`; tables in
+  `tbl_w1_scale` (ctx0) + `tbl_w1_scale_ctx1` (ctx1).
+- w2 scales: order-0 wave64 tANS (`n_blk_reset=0`, base=255) over the raw
+  98304 B `[1536,64]` buffer. Payload at W2V6 `scales_off/len`; table in
+  `tbl_w2_scale`.
+- Slab flag `NC16_SLAB_FLAG_V6_SCALES_TANS (0x0040)` replaces
+  `NC16_SLAB_FLAG_V6_SCALES_RAW`; hdr flag `NC16_HDR_FLAG_V6_SCALES_TANS`.
+- Scale tables are per-MoE-layer, built from counts gathered over the EXACT
+  pack-time buffers of every selected expert (via `gather_w1_scale_pad`,
+  which runs the layer HUF w1 pack to get the true sort order). This makes
+  every (symbol, context) pair the packer emits counted, a hard guarantee
+  against zero-frequency encode failures (pad base can be a value absent
+  from raw data, e.g. bimodal scale distributions with a gap).
+- Table record codec tag `NC16_V6_TBL_CODEC_E8M0_SC8 (3)`:
+  meta = `norm_freq[256]i16 || sym_at[256]u8` (768 B), lut = 256 u32
+  (1024 B). Full encode-side table is deterministically rebuildable from
+  `norm_freq` via `tans_v5_build_table_from_norm` (verified byte-identical
+  lut/sym_at in tests).
+- Measured on real experts: 179-192 KiB raw -> 21-35 KiB per expert
+  (10.9%-19.3%), bit-exact.
+
+## A.2 4 KiB w2 page table ("4K C=11" chunk table)
+
+`9dc5e0c`'s proposed `nc16_v6_w2_hdr_t` is internally inconsistent (fields
+sum to 56 B, not 64 B; its "fits in 16 KiB" claim does not hold) and no real
+cluC_allH co-activation trace exists in that commit. Clean implementation:
+
+- Every w2 extent starts with a self-consistent 64 B `nc16_v6_w2_hdr_t`
+  (magic "W2V6", static_assert'd): scales off/len, col_dir off/len
+  (grp64_off[64]u32 + col_u16len[4096]u8 = 4352 B), pg_col off/len,
+  4 KiB-aligned stream off/len, stream_u16, perm_mode, scales_codec,
+  base_e8m0, crc32c over col_dir||pg_first_col.
+- `pg_first_col[n_4k_pages]u16`: orig-col index of the first alive column
+  (stream order) with >= 1 u16 word in 4 KiB page p; 0xFFFF when the page
+  holds no column words. Columns intersecting page p are
+  `pg_first_col[p]..pg_first_col[p+1]`. Built by `sfc_w2_page_table`;
+  verified against an independent python recomputation in tests.
+- Slab flag `NC16_SLAB_FLAG_V6_W2_PAGED4K (0x0080)`, hdr flag
+  `NC16_HDR_FLAG_V6_W2_PAGED4K`; `v6_ext.w2_chunk_bytes = 4096`.
+- perm_mode = 0 (natural column order). Measured ~11.3 columns per 4 KiB
+  page on real experts, matching the doc's C=11 target without any
+  permutation. `perm_mode=1` (cluC_allH) is reserved; NOT applied because
+  no real co-activation trace exists in `9dc5e0c`.
+
+## A.3 Expert ordering table (Zipf + CoAct-TSP fallback)
+
+No real Zipf frequency trace or CoAct-TSP co-activation matrix exists in
+`9dc5e0c` (verified by full audit of the commit's md/cc/json). Clean
+documented fallback: `--order-table identity` writes
+`order_table[moe_layer][physical_slot] -> logical expert_idx` (u16) in
+physical slot order, i.e. the natural identity mapping (same physical order
+the packer writes slabs in). The table is present on disk
+(`NC16_HDR_FLAG_V6_ORDER_TABLE`, `v6_ext.order_table_*`) so a runtime can
+consume a real measured ordering later without a format change.
+
+## A.4 Single-extent XFS allocation
+
+Two-pass exact preallocation: pass 1 (`sizing_only=True`, NullWriter) runs
+the identical deterministic pack and records the exact `total_file_bytes`;
+pass 2 creates the file with `posix_fallocate(fd, 0, exact)` BEFORE any byte
+is written, then writes and `ftruncate`s to the exact size. Verified:
+`prealloc_exact_bytes == total_file_bytes` in every pack. Extent count is
+measured post-pack with `filefrag` (see report).
+
+## A.5 NC16-DWZ-48 for dense/shared BF16 w2 (from `1bfdee4`)
+
+- Codec id `NC16_CODEC_BF16_DWZ48 (10)` in `nc16_tensor_desc.codec`; all
+  other dense BF16 tensors keep SHK2_4W (codec 5). Unambiguous per-tensor
+  dispatch, no flag overloading.
+- Eligibility: dense/shared `*.w2.weight` BF16 2-D with `N % 1024 == 0`
+  (CPU codec requires N%64==0 and (N/64)%16==0). On this model: 4 ffn w2
+  [3072,12288] + 29 shared_experts w2 [3072,4096] = 33 tensors (the commit
+  said 32; the real index has 33). Vision-encoder w2 tensors stay RAW in
+  the vision section.
+- Payload: stream0 = `col_off[K]u32 | col_ml[K]u16 | base_col[K]u8`
+  (7 B/col directory), stream1 = lane-fastest u32 column tiles + 64-word
+  zero sentinel, stream2 = sm6 `[K*(N/64/16)*192]u32`. Table record codec
+  tag `NC16_V6_TBL_CODEC_BFK2_V5 (4)`: meta = `norm_freq[64]i16 ||
+  sym_at[1024]u8` (1152 B), lut = 1024 u32 (4096 B); per-tensor table built
+  with `dwz_compute_base_col` + `tans_bf16_v5_count_syms(SHIFT_COL)` +
+  `tans_bf16_v5_build_table(min_freq=2)`, exactly as validated bit-exact on
+  all real w2 tensors in `1bfdee4`.
+- Measured: 11.90 b/wt on real [3072,12288] ffn w2 (commit: 11.87),
+  bit-exact memcmp == 0 from-file decode.
+
+## A.6 Bugs fixed in `ec282b8` during integration
+
+1. Table records were appended without 4 KiB padding between per-layer HUF
+   records while the loader aligns every record to 4 KiB: any multi-layer
+   pack produced a table section the loader misparsed. Fixed with
+   `append_table_record` (pad after every record).
+2. (introduced then fixed during this integration) scale histogram helpers
+   must accumulate across experts, not memset per call.
+
+## A.7 Verification ledger addendum
+
+`tests/test_nc16_v6.py` now 113 checks, all passing:
+- synthetic DWZ-48: all 65,536 BF16 patterns + random/edge geometries +
+  table serialize/rebuild roundtrip
+- synthetic scale tANS: clustered, degenerate flat (pad base absent from
+  raw data), bimodal-with-gap (base inside the gap) — all bit-exact
+- real DWZ-48: 3 real w2 tensors bit-exact, aggregate <= 12.1 b/wt
+- real scale compression: 6 experts x 2 layers bit-exact, ratio < 0.25
+- file roundtrip v6plus: from-file DWZ-48 decode, from-file scale
+  decompression, page table vs independent recomputation, w1/w2 nibble
+  decode with decompressed scales, exact prealloc size match
+- C++ loader test (`-Wall -Wextra -Werror`, C++20, 0 warnings) validates
+  W2V6 magic/alignment/page-table-length/stream-bounds and scale table ids

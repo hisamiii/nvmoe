@@ -3326,3 +3326,59 @@ int sfc_mx4_bpl_rans2_decode_w2_zskip(const sfc_mx4_bpl_rans2_tbl_t *tbl,
     }
     return 0;
 }
+
+/* ==========================================================================
+ * v6 pack helpers (additive; used by packer/pack_v6.py via ctypes)
+ * ========================================================================== */
+
+/* Flat u8 histogram, ACCUMULATED into counts_out[256] (caller zeroes). */
+void sfc_hist_u8(const uint8_t *data, size_t n, uint64_t counts_out[256]) {
+    for (size_t i = 0; i < n; i++) counts_out[data[i]]++;
+}
+
+/* v5 order-1 2-ctx E8M0 w1 scale histograms for one expert's raw scales
+ * [n_rows, n_blk] row-major, ACCUMULATED into ctx0_out/ctx1_out (caller
+ * zeroes). ctx0 counts scales whose in-row predecessor (block j-1; block 0
+ * always ctx0) is <= base_e8m0; ctx1 counts the rest. Mirrors the context
+ * rule of tans_v5_pack_scales_w64 with n_blk_reset=n_blk. */
+void sfc_count_w1_scales_ctx(const uint8_t *scales, size_t n_rows, size_t n_blk,
+                             uint8_t base_e8m0,
+                             uint64_t ctx0_out[256], uint64_t ctx1_out[256]) {
+    for (size_t r = 0; r < n_rows; r++) {
+        const uint8_t *row = scales + r * n_blk;
+        for (size_t j = 0; j < n_blk; j++) {
+            int use_ctx1 = (j > 0U && row[j - 1U] > base_e8m0) ? 1 : 0;
+            if (use_ctx1) ctx1_out[row[j]]++;
+            else          ctx0_out[row[j]]++;
+        }
+    }
+}
+
+/* Build the 4 KiB page -> first-column table for a HUF_PAIR w2 zskip stream.
+ * Stream layout: 64 groups x 64 orig cols; group g starts at u16 word
+ * grp64_off[g]; within a group, alive columns (col_u16len[c] > 0) are
+ * contiguous in ascending orig-col order. pg_out[p] = orig-col index of the
+ * first alive column (in stream order) with at least one u16 word in 4 KiB
+ * page p (page p = u16 words [p*2048, (p+1)*2048)), or 0xFFFF when page p
+ * contains no column words (sentinel / tail padding only).
+ * n_pages = ceil(stream_u16*2/4096). Columns intersecting page p are exactly
+ * pg_out[p] .. pg_out[p+1] (exclusive) in stream order. */
+void sfc_w2_page_table(const uint32_t grp64_off[64], const uint8_t col_u16len[4096],
+                       uint32_t stream_u16, uint16_t *pg_out, uint32_t n_pages) {
+    for (uint32_t p = 0; p < n_pages; p++) pg_out[p] = 0xFFFFU;
+    for (uint32_t g = 0; g < 64U; g++) {
+        uint32_t pos = grp64_off[g];
+        for (uint32_t k = 0; k < 64U; k++) {
+            uint32_t c = g * 64U + k;
+            uint32_t ulen = col_u16len[c];
+            if (ulen == 0U) continue;
+            uint32_t first_page = pos >> 11;               /* pos / 2048 */
+            uint32_t last_page = (pos + ulen - 1U) >> 11;
+            for (uint32_t p = first_page; p <= last_page && p < n_pages; p++) {
+                if (pg_out[p] == 0xFFFFU) pg_out[p] = (uint16_t)c;
+            }
+            pos += ulen;
+        }
+    }
+    (void)stream_u16;
+}

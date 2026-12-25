@@ -101,6 +101,40 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        if (e.slab_flags & NC16_SLAB_FLAG_V6_W2_PAGED4K) {
+            if (!e.has_w2v6) {
+                fprintf(stderr, "expert L%uE%u: W2_PAGED4K flag but no W2V6 header!\n",
+                        e.desc.layer_idx, e.desc.expert_idx);
+                return 1;
+            }
+            if (e.w2_stream_off % 4096 != 0) {
+                fprintf(stderr, "expert L%uE%u: w2 stream not 4K-aligned!\n",
+                        e.desc.layer_idx, e.desc.expert_idx);
+                return 1;
+            }
+            if (e.w2_pg_col_len != (uint32_t)e.w2_n_4k_pages * 2u) {
+                fprintf(stderr, "expert L%uE%u: page table length mismatch!\n",
+                        e.desc.layer_idx, e.desc.expert_idx);
+                return 1;
+            }
+            if (e.w2_stream_off + e.w2_stream_len > e.w2_extent_bytes) {
+                fprintf(stderr, "expert L%uE%u: w2 stream overruns extent!\n",
+                        e.desc.layer_idx, e.desc.expert_idx);
+                return 1;
+            }
+            printf("    w2v6: pages=%u scales=%uB(%s) col_dir=%uB pg=%uB stream=off+%u/%uB perm=%u\n",
+                   e.w2_n_4k_pages, e.w2_scales_len,
+                   e.w2_scales_codec == 1 ? "tans" : "raw",
+                   e.w2_col_dir_len, e.w2_pg_col_len,
+                   e.w2_stream_off, e.w2_stream_len, e.w2_perm_mode);
+        }
+        if (e.slab_flags & NC16_SLAB_FLAG_V6_SCALES_TANS) {
+            if (e.tbl_w1_scale == 0xFFFFu || e.tbl_w2_scale == 0xFFFFu) {
+                fprintf(stderr, "expert L%uE%u: SCALES_TANS but no scale tables!\n",
+                        e.desc.layer_idx, e.desc.expert_idx);
+                return 1;
+            }
+        }
     }
 
     printf("ALL CHECKS PASSED\n");

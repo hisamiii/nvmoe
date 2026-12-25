@@ -54,6 +54,24 @@ struct V6ExpertInfo {
     uint32_t w1_scales_len;
     uint32_t w1_grp_base_off;
     uint32_t w1_orig_col_off;
+    uint16_t tbl_w1_scale;
+    uint16_t tbl_w1_scale_ctx1;
+    uint16_t tbl_w2_scale;
+    /* "W2V6" w2 extent header (valid when NC16_SLAB_FLAG_V6_W2_PAGED4K);
+     * all offsets relative to w2_extent_off */
+    bool     has_w2v6;
+    uint16_t w2_n_4k_pages;
+    uint32_t w2_scales_off;
+    uint32_t w2_scales_len;
+    uint32_t w2_col_dir_off;
+    uint32_t w2_col_dir_len;
+    uint32_t w2_pg_col_off;
+    uint32_t w2_pg_col_len;
+    uint32_t w2_stream_off;
+    uint32_t w2_stream_len;
+    uint32_t w2_stream_u16;
+    uint8_t  w2_perm_mode;
+    uint8_t  w2_scales_codec;
 };
 
 class Nc16V6Loader {

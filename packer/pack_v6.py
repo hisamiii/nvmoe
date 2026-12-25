@@ -48,6 +48,7 @@ NC16_CODEC_MXFP4_HUF_PAIR_W1 = 6
 NC16_CODEC_MXFP4_HUF_PAIR_W2Z = 7
 NC16_CODEC_MXFP4_HUF_PAIR_W2RM = 8
 NC16_CODEC_PENUMBRA_LMHEAD = 9
+NC16_CODEC_BF16_DWZ48 = 10
 
 NC16_DTYPE_BF16 = 1
 NC16_DTYPE_F32 = 2
@@ -57,6 +58,10 @@ NC16_SLAB_MAGIC = 0x3253434E  # "NCS2"
 NC16_V6_TABLE_MAGIC = 0x3656434E  # "NCV6"
 NC16_V6_TBL_CODEC_SHK2 = 1
 NC16_V6_TBL_CODEC_HUF_PAIR = 2
+NC16_V6_TBL_CODEC_E8M0_SC8 = 3
+NC16_V6_TBL_CODEC_BFK2_V5 = 4
+
+NC16_V6_W2_MAGIC = 0x36563257  # "W2V6"
 
 NC16_SLAB_FLAG_V6_HUF_PAIR_W1 = 0x0001
 NC16_SLAB_FLAG_V6_HUF_PAIR_W2Z = 0x0002
@@ -64,6 +69,8 @@ NC16_SLAB_FLAG_V6_HUF_PAIR_W2RM = 0x0004
 NC16_SLAB_FLAG_V6_SPLIT_W1W2 = 0x0008
 NC16_SLAB_FLAG_V6_W2_CHUNKED = 0x0010
 NC16_SLAB_FLAG_V6_SCALES_RAW = 0x0020
+NC16_SLAB_FLAG_V6_SCALES_TANS = 0x0040
+NC16_SLAB_FLAG_V6_W2_PAGED4K = 0x0080
 
 NC16_HDR_FLAG_PARTIAL_PACK = 1
 NC16_HDR_FLAG_EMBED_PAD8K = 2
@@ -72,6 +79,8 @@ NC16_HDR_FLAG_V6_ORDER_TABLE = 0x00020000
 NC16_HDR_FLAG_V6_CRC32C = 0x00040000
 NC16_HDR_FLAG_V6_SPLIT_W1W2 = 0x00080000
 NC16_HDR_FLAG_V6_W2_CHUNKED = 0x00100000
+NC16_HDR_FLAG_V6_W2_PAGED4K = 0x00200000
+NC16_HDR_FLAG_V6_SCALES_TANS = 0x00400000
 
 NC16_BFK2_SHIFT_CONST = 0
 NC16_BFK2_SHIFT_ROW = 1
@@ -92,6 +101,12 @@ SHK2_META_BYTES = 64 * 2 + 64 * 2 + 2048 * 2  # 4352
 SHK2_LUT_BYTES = 2048 * 4  # 8192
 HUF_META_BYTES = 2 * 64 + 2 * 64 * 2  # 384
 HUF_LUT_BYTES = 2048 * 2  # 4096
+E8M0_SC8_META_BYTES = 256 * 2 + 256  # 768: norm_freq[256]i16 || sym_at[256]u8
+E8M0_SC8_LUT_BYTES = 256 * 4  # 1024
+BFK2_V5_META_BYTES = 64 * 2 + 1024  # 1152: norm_freq[64]i16 || sym_at[1024]u8
+BFK2_V5_LUT_BYTES = 1024 * 4  # 4096
+W2_COL_DIR_BYTES = 64 * 4 + 4096  # 4352: grp64_off[64]u32 || col_u16len[4096]u8
+DWZ_SENTINEL_WORDS = 64
 
 DEFAULT_MODEL_DIR = (
     "/home/q/Downloads/NemoChonk-Nano-95B-A7B-MXFP4/"
@@ -425,6 +440,79 @@ class SfcMx4HufPairTbl(ctypes.Structure):
     ]
 
 
+class Nc16V6W2Hdr(ctypes.Structure):
+    _fields_ = [
+        ("magic", ctypes.c_uint32),
+        ("n_alive", ctypes.c_uint16),
+        ("n_4k_pages", ctypes.c_uint16),
+        ("scales_off", ctypes.c_uint32),
+        ("scales_len", ctypes.c_uint32),
+        ("col_dir_off", ctypes.c_uint32),
+        ("col_dir_len", ctypes.c_uint32),
+        ("pg_col_off", ctypes.c_uint32),
+        ("pg_col_len", ctypes.c_uint32),
+        ("stream_off", ctypes.c_uint32),
+        ("stream_len", ctypes.c_uint32),
+        ("stream_u16", ctypes.c_uint32),
+        ("perm_mode", ctypes.c_uint8),
+        ("scales_codec", ctypes.c_uint8),
+        ("base_e8m0", ctypes.c_uint16),
+        ("crc32c", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+    ]
+
+
+class TansEncSym(ctypes.Structure):
+    _fields_ = [
+        ("cum", ctypes.c_uint16),
+        ("freq", ctypes.c_uint16),
+        ("nb_base", ctypes.c_uint8),
+        ("pad", ctypes.c_uint8 * 3),
+    ]
+
+
+class TansV5Table(ctypes.Structure):
+    """Mirror of tans_v5_table_t (table_log=8, E8M0 scale tables)."""
+    _fields_ = [
+        ("alpha_size", ctypes.c_uint16),
+        ("is_mxfp4", ctypes.c_uint16),
+        ("norm_freq", ctypes.c_int16 * 256),
+        ("lut", ctypes.c_uint32 * 256),
+        ("sym_at", ctypes.c_uint8 * 256),
+        ("esym", TansEncSym * 256),
+        ("enc_state", ctypes.c_uint16 * 256),
+    ]
+
+
+class Bfk2V5Table(ctypes.Structure):
+    """Mirror of tans_bf16_v5_table_t (table_log=10, BF16 Shift+K2 / DWZ-48)."""
+    _fields_ = [
+        ("alpha_size", ctypes.c_uint16),
+        ("pad0", ctypes.c_uint16),
+        ("norm_freq", ctypes.c_int16 * 64),
+        ("lut", ctypes.c_uint32 * 1024),
+        ("sym_at", ctypes.c_uint8 * 1024),
+        ("esym", TansEncSym * 64),
+        ("enc_state", ctypes.c_uint16 * 1024),
+    ]
+
+
+class DwzInfo(ctypes.Structure):
+    _fields_ = [
+        ("n_rows", ctypes.c_uint32),
+        ("k_in", ctypes.c_uint32),
+        ("chain_steps", ctypes.c_uint32),
+        ("n_tiles", ctypes.c_uint32),
+        ("stream_words", ctypes.c_uint64),
+        ("sm6_words", ctypes.c_uint64),
+        ("dir_bytes", ctypes.c_uint64),
+        ("payload_bytes", ctypes.c_uint64),
+        ("total_bytes", ctypes.c_uint64),
+        ("sum_lane_words", ctypes.c_uint64),
+        ("tile_words", ctypes.c_uint64),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # library loading
 # ---------------------------------------------------------------------------
@@ -476,6 +564,14 @@ def load_sfc() -> ctypes.CDLL:
     lib.sfc_mx4_huf_pair_decode_w2_rm.argtypes = [vp, vp, vp, u16, u8, u32, vp, vp, vp, sz, vp]
     lib.sfc_mx4_huf_pair_decode_w2_rm.restype = i32
 
+    # v6 pack helpers (histograms + w2 4k page table)
+    lib.sfc_hist_u8.argtypes = [vp, sz, vp]
+    lib.sfc_hist_u8.restype = None
+    lib.sfc_count_w1_scales_ctx.argtypes = [vp, sz, sz, u8, vp, vp]
+    lib.sfc_count_w1_scales_ctx.restype = None
+    lib.sfc_w2_page_table.argtypes = [vp, vp, u32, vp, u32]
+    lib.sfc_w2_page_table.restype = None
+
     _LIBS["sfc"] = lib
     return lib
 
@@ -489,13 +585,60 @@ def load_tans() -> ctypes.CDLL:
     sz = ctypes.c_size_t
     u16 = ctypes.c_uint16
     u32 = ctypes.c_uint32
+    u8 = ctypes.c_uint8
+    i32 = ctypes.c_int
+    psz = ctypes.POINTER(sz)
 
     lib.nc16_best_base_e8m0.argtypes = [vp, sz]
     lib.nc16_best_base_e8m0.restype = ctypes.c_uint8
     lib.nc16_strip_and_canon_expert.argtypes = [vp, vp, vp, vp, vp, vp, vp, vp, vp]
     lib.nc16_strip_and_canon_expert.restype = u32
 
+    # v5 wave64 E8M0 scale tANS (order-1 2-ctx w1 / order-0 w2)
+    lib.tans_v5_build_table.argtypes = [vp, vp, u32, u32, u32]
+    lib.tans_v5_build_table.restype = i32
+    lib.tans_v5_build_table_from_norm.argtypes = [vp, vp, u32, u32]
+    lib.tans_v5_build_table_from_norm.restype = i32
+    lib.tans_v5_scales_w64_bound.argtypes = [sz]
+    lib.tans_v5_scales_w64_bound.restype = sz
+    lib.tans_v5_pack_scales_w64.argtypes = [vp, vp, vp, sz, sz, u8, vp, vp, sz, psz]
+    lib.tans_v5_pack_scales_w64.restype = i32
+    lib.tans_v5_decode_scales_w64.argtypes = [vp, vp, sz, sz, u8, vp, vp, sz, vp]
+    lib.tans_v5_decode_scales_w64.restype = i32
+
+    # v5 BF16 Shift+K2 table (DWZ-48 dense w2)
+    lib.tans_bf16_v5_count_syms.argtypes = [vp, sz, sz, i32, vp, vp]
+    lib.tans_bf16_v5_count_syms.restype = None
+    lib.tans_bf16_v5_build_table.argtypes = [vp, vp, u32]
+    lib.tans_bf16_v5_build_table.restype = i32
+    lib.tans_bf16_v5_build_from_norm.argtypes = [vp, vp]
+    lib.tans_bf16_v5_build_from_norm.restype = i32
+
     _LIBS["tans"] = lib
+    return lib
+
+
+def load_dwz() -> ctypes.CDLL:
+    """NC16-DWZ-48 column-wise zero-skip codec (dense/shared BF16 w2)."""
+    if "dwz" in _LIBS:
+        return _LIBS["dwz"]
+    so = REPO / "packer" / "libdense_w2_zskip.so"
+    lib = ctypes.CDLL(str(so))
+    vp = ctypes.c_void_p
+    sz = ctypes.c_size_t
+    u32 = ctypes.c_uint32
+    psz = ctypes.POINTER(sz)
+
+    lib.dwz_stream_bound.argtypes = [u32, u32]
+    lib.dwz_stream_bound.restype = sz
+    lib.dwz_compute_base_col.argtypes = [vp, u32, u32, vp]
+    lib.dwz_compute_base_col.restype = None
+    lib.dwz_encode.argtypes = [vp, vp, u32, u32, vp, vp, vp, vp, sz, psz, vp, vp]
+    lib.dwz_encode.restype = ctypes.c_int
+    lib.dwz_decode.argtypes = [vp, u32, u32, vp, vp, vp, vp, sz, vp, vp]
+    lib.dwz_decode.restype = ctypes.c_int
+
+    _LIBS["dwz"] = lib
     return lib
 
 
@@ -578,6 +721,103 @@ def serialize_huf_pair_table(lib: ctypes.CDLL, tbl: SfcMx4HufPairTbl, table_id: 
     hdr.lut_bytes = HUF_LUT_BYTES
     hdr.crc32c = crc32c(lib, payload)
     return bytes(hdr) + payload
+
+
+def serialize_e8m0_sc8_table(lib: ctypes.CDLL, tbl: TansV5Table, table_id: int) -> bytes:
+    """Serialize a v5 E8M0 scale table (tans_v5_table_t) as an E8M0_SC8 record."""
+    meta = bytes(tbl.norm_freq) + bytes(tbl.sym_at)
+    lut = bytes(tbl.lut)
+    payload = meta + lut
+    hdr = Nc16V6TableHdr()
+    hdr.magic = NC16_V6_TABLE_MAGIC
+    hdr.codec = NC16_V6_TBL_CODEC_E8M0_SC8
+    hdr.table_id = table_id
+    hdr.meta_bytes = E8M0_SC8_META_BYTES
+    hdr.lut_bytes = E8M0_SC8_LUT_BYTES
+    hdr.crc32c = crc32c(lib, payload)
+    return bytes(hdr) + payload
+
+
+def serialize_bfk2_v5_table(lib: ctypes.CDLL, tbl: Bfk2V5Table, table_id: int) -> bytes:
+    """Serialize a v5 BF16 Shift+K2 table (tans_bf16_v5_table_t) for DWZ-48."""
+    meta = bytes(tbl.norm_freq) + bytes(tbl.sym_at)
+    lut = bytes(tbl.lut)
+    payload = meta + lut
+    hdr = Nc16V6TableHdr()
+    hdr.magic = NC16_V6_TABLE_MAGIC
+    hdr.codec = NC16_V6_TBL_CODEC_BFK2_V5
+    hdr.table_id = table_id
+    hdr.meta_bytes = BFK2_V5_META_BYTES
+    hdr.lut_bytes = BFK2_V5_LUT_BYTES
+    hdr.crc32c = crc32c(lib, payload)
+    return bytes(hdr) + payload
+
+
+def append_table_record(tables_blob: bytearray, record: bytes) -> None:
+    """Append one table record, 4 KiB-padded (loader aligns every record)."""
+    tables_blob += record
+    while len(tables_blob) % NC16_PAGE_ALIGN:
+        tables_blob += b"\x00"
+
+
+def deserialize_e8m0_sc8_table(payload: bytes) -> TansV5Table:
+    """Rebuild a decode-ready TansV5Table from an E8M0_SC8 record payload."""
+    tbl = TansV5Table()
+    meta = payload[:E8M0_SC8_META_BYTES]
+    lut = payload[E8M0_SC8_META_BYTES:E8M0_SC8_META_BYTES + E8M0_SC8_LUT_BYTES]
+    for i in range(256):
+        tbl.norm_freq[i] = struct.unpack("<h", meta[i * 2:i * 2 + 2])[0]
+    ctypes.memmove(ctypes.addressof(tbl) + TansV5Table.sym_at.offset,
+                   meta[512:512 + 256], 256)
+    for i in range(256):
+        tbl.lut[i] = struct.unpack("<I", lut[i * 4:i * 4 + 4])[0]
+    tbl.alpha_size = 256
+    tbl.is_mxfp4 = 0
+    return tbl
+
+
+def deserialize_bfk2_v5_table(payload: bytes) -> Bfk2V5Table:
+    """Rebuild a decode-ready Bfk2V5Table from a BFK2_V5 record payload."""
+    tbl = Bfk2V5Table()
+    meta = payload[:BFK2_V5_META_BYTES]
+    lut = payload[BFK2_V5_META_BYTES:BFK2_V5_META_BYTES + BFK2_V5_LUT_BYTES]
+    for i in range(64):
+        tbl.norm_freq[i] = struct.unpack("<h", meta[i * 2:i * 2 + 2])[0]
+    ctypes.memmove(ctypes.addressof(tbl) + Bfk2V5Table.sym_at.offset,
+                   meta[128:128 + 1024], 1024)
+    for i in range(1024):
+        tbl.lut[i] = struct.unpack("<I", lut[i * 4:i * 4 + 4])[0]
+    tbl.alpha_size = 61
+    return tbl
+
+
+def rebuild_e8m0_sc8_table(tans: ctypes.CDLL, payload: bytes) -> TansV5Table:
+    """Rebuild the FULL tans_v5_table_t (encode + decode side) from a persisted
+    E8M0_SC8 record via the deterministic build_from_norm, and verify the
+    rebuilt decode fields (lut, sym_at) match the persisted ones byte-for-byte."""
+    tbl = TansV5Table()
+    norm_arr = (ctypes.c_int16 * 256).from_buffer_copy(payload[:512])
+    rc = tans.tans_v5_build_table_from_norm(ctypes.byref(tbl), norm_arr, 256, 0)
+    if rc != 0:
+        raise RuntimeError(f"tans_v5_build_table_from_norm failed: rc={rc}")
+    dec = deserialize_e8m0_sc8_table(payload)
+    if bytes(tbl.lut) != bytes(dec.lut) or bytes(tbl.sym_at) != bytes(dec.sym_at):
+        raise RuntimeError("e8m0_sc8 rebuild mismatch: persisted lut/sym_at != build_from_norm")
+    return tbl
+
+
+def rebuild_bfk2_v5_table(tans: ctypes.CDLL, payload: bytes) -> Bfk2V5Table:
+    """Rebuild the FULL tans_bf16_v5_table_t from a persisted BFK2_V5 record
+    and verify the rebuilt decode fields match the persisted ones."""
+    tbl = Bfk2V5Table()
+    norm_arr = (ctypes.c_int16 * 64).from_buffer_copy(payload[:128])
+    rc = tans.tans_bf16_v5_build_from_norm(ctypes.byref(tbl), norm_arr)
+    if rc != 0:
+        raise RuntimeError(f"tans_bf16_v5_build_from_norm failed: rc={rc}")
+    dec = deserialize_bfk2_v5_table(payload)
+    if bytes(tbl.lut) != bytes(dec.lut) or bytes(tbl.sym_at) != bytes(dec.sym_at):
+        raise RuntimeError("bfk2_v5 rebuild mismatch: persisted lut/sym_at != build_from_norm")
+    return tbl
 
 
 # ---------------------------------------------------------------------------
@@ -667,6 +907,8 @@ def pack_expert_huf_pair(
     w2s_raw: bytes,
     w2_mode: str = "zskip",
     ksplit: int = 4,
+    sc_tbls: Optional[Tuple[TansV5Table, TansV5Table, TansV5Table]] = None,
+    compress_scales: bool = False,
 ) -> Dict:
     """Pack one routed expert with HUF_PAIR. Returns dict of payload bytes + arrays."""
     st = strip_expert(tans_lib, w1_raw, w1s_raw, w2_raw)
@@ -703,12 +945,13 @@ def pack_expert_huf_pair(
     w1_nw = nw.value
 
     # scales in sorted row order for decode: gather w1s_out[sort_order[i]]
-    w1s_sorted = (ctypes.c_uint8 * (na * NC16_W1_SCALES_PER_ROW))()
-    for i in range(na):
-        src_r = w1_sort_order[i]
-        for j in range(NC16_W1_SCALES_PER_ROW):
-            w1s_sorted[i * NC16_W1_SCALES_PER_ROW + j] = \
-                w1s_out[src_r * NC16_W1_SCALES_PER_ROW + j]
+    w1s_out_bytes = bytes(w1s_out)
+    w1s_sorted_bytes = b"".join(
+        w1s_out_bytes[int(w1_sort_order[i]) * NC16_W1_SCALES_PER_ROW:
+                      (int(w1_sort_order[i]) + 1) * NC16_W1_SCALES_PER_ROW]
+        for i in range(na)
+    )
+    w1s_sorted = (ctypes.c_uint8 * (na * NC16_W1_SCALES_PER_ROW)).from_buffer_copy(w1s_sorted_bytes)
 
     # --- w2 HUF_PAIR pack ---
     if w2_mode == "zskip":
@@ -747,6 +990,17 @@ def pack_expert_huf_pair(
         w2_codec = NC16_CODEC_MXFP4_HUF_PAIR_W2RM
         w2_meta = {"orig_row": orig_row, "grp_base": grp_base, "ksplit": ksplit}
 
+    # --- optional v5 wave64 tANS E8M0 scale compression ---
+    w1_scales_tans_bytes = b""
+    w2_scales_tans_bytes = b""
+    if compress_scales:
+        if sc_tbls is None:
+            raise ValueError("compress_scales requires sc_tbls (ctx0, ctx1, w2)")
+        ctx0_tbl, ctx1_tbl, w2sc_tbl = sc_tbls
+        w1_scales_tans_bytes = pack_w1_scales_tans(
+            tans_lib, ctx0_tbl, ctx1_tbl, w1s_sorted_bytes, na, base_e8m0)
+        w2_scales_tans_bytes = pack_w2_scales_tans(tans_lib, w2sc_tbl, w2s_raw)
+
     return {
         "n_alive": na,
         "alive_idx": alive_idx,
@@ -757,7 +1011,10 @@ def pack_expert_huf_pair(
         "w1_orig_col_bytes": bytes(w1_orig_col),
         "w1_grp_base_bytes": bytes(w1_grp_base),
         "w1_stream_bytes": bytes(ctypes.string_at(w1_stream, w1_nw * 2)),
-        "w1_scales_sorted_bytes": bytes(w1s_sorted),
+        "w1_scales_sorted_bytes": w1s_sorted_bytes,
+        "w1_scales_tans_bytes": w1_scales_tans_bytes,
+        "w2_scales_tans_bytes": w2_scales_tans_bytes,
+        "compress_scales": compress_scales,
         "w2_stream_bytes": bytes(ctypes.string_at(w2_stream, w2_nw * 2)),
         "w2_scales_bytes": w2s_raw,
         "w2_meta_bytes": w2_meta_bytes,
@@ -816,16 +1073,296 @@ def decode_expert_huf_pair(
 
 
 # ---------------------------------------------------------------------------
+# v5 wave64 E8M0 scale tANS compression (order-1 2-ctx w1 / order-0 w2)
+# ---------------------------------------------------------------------------
+
+def build_w1_scale_pad(w1s_sorted: bytes, n_alive: int, base_e8m0: int) -> Tuple[bytes, int]:
+    """The exact pack-time w1 scale buffer: sorted rows base-padded to
+    n_grp*64 rows, row-major [n_grp*64, 24]. Shared by the phase-1 count
+    gatherer and pack_w1_scales_tans so counted == encoded, byte for byte."""
+    n_grp = (n_alive + 63) // 64
+    pad = bytearray(bytes([base_e8m0]) * (n_grp * 64 * NC16_W1_SCALES_PER_ROW))
+    pad[0:n_alive * NC16_W1_SCALES_PER_ROW] = w1s_sorted
+    return bytes(pad), n_grp
+
+
+def gather_w1_scale_pad(
+    sfc: ctypes.CDLL,
+    tans_lib: ctypes.CDLL,
+    huf_tbl: SfcMx4HufPairTbl,
+    w1_raw: bytes,
+    w1s_raw: bytes,
+    w2_raw: bytes,
+) -> Tuple[bytes, int, int, int]:
+    """Phase-1 helper: build the EXACT pack-time w1 scale pad buffer for one
+    expert (sorted rows, base-filled pad to n_grp*64) so scale-table counts
+    cover every (symbol, context) pair the packer will emit — including pad
+    symbols whose value may be absent from the raw data (hard guarantee
+    against zero-frequency encode failures). Returns (pad_bytes, n_grp,
+    base_e8m0, n_alive)."""
+    st = strip_expert(tans_lib, w1_raw, w1s_raw, w2_raw)
+    na = st["n_alive"]
+    w1_nib = st["w1_nib"]
+    w1s_out = st["w1s_out"]
+    alive_idx = st["alive_idx"]
+    base_e8m0 = best_base_e8m0(tans_lib, w1s_out, na * NC16_W1_SCALES_PER_ROW)
+    n_grp = (na + 63) // 64
+
+    cap_w1 = sfc.sfc_mx4_huf_pair_stream_bound(na, NC16_EXPERT_IN_DIM)
+    w1_stream = (ctypes.c_uint16 * cap_w1)()
+    w1_orig_col = (ctypes.c_uint16 * na)()
+    w1_grp_base = (ctypes.c_uint32 * n_grp)()
+    w1_sort_order = (ctypes.c_uint32 * na)()
+    nw = ctypes.c_size_t(0)
+    rc = sfc.sfc_mx4_huf_pair_pack_w1(
+        ctypes.byref(huf_tbl), w1_nib, w1s_out,
+        na, NC16_W1_SCALES_PER_ROW, base_e8m0,
+        alive_idx,
+        w1_orig_col, w1_grp_base,
+        w1_stream, cap_w1, ctypes.byref(nw), w1_sort_order,
+    )
+    if rc != 0:
+        raise RuntimeError(f"gather_w1_scale_pad: huf pack_w1 failed: rc={rc}")
+
+    w1s_out_bytes = bytes(w1s_out)
+    w1s_sorted_bytes = b"".join(
+        w1s_out_bytes[int(w1_sort_order[i]) * NC16_W1_SCALES_PER_ROW:
+                      (int(w1_sort_order[i]) + 1) * NC16_W1_SCALES_PER_ROW]
+        for i in range(na)
+    )
+    pad, n_grp = build_w1_scale_pad(w1s_sorted_bytes, na, base_e8m0)
+    return pad, n_grp, base_e8m0, na
+
+
+def pack_w1_scales_tans(
+    tans: ctypes.CDLL,
+    ctx0_tbl: TansV5Table,
+    ctx1_tbl: TansV5Table,
+    w1s_sorted: bytes,
+    n_alive: int,
+    base_e8m0: int,
+) -> bytes:
+    """Compress w1 E8M0 scales [n_alive, 24] (sorted row order) with the v5
+    order-1 2-ctx wave64 tANS. Returns init_states[64]u8 || u16 stream.
+
+    Layout mirrors v5: rows are base-padded to n_grp*64, then coalesced
+    [n_grp, 64, 24] -> transpose -> [n_grp*24, 64] so wave64 lane l owns row
+    g*64+l's 24 scale blocks; n_blk_reset=24, context = previous block > base.
+    """
+    n_grp = (n_alive + 63) // 64
+    n_per_lane = n_grp * NC16_W1_SCALES_PER_ROW
+    pad, _n_grp = build_w1_scale_pad(w1s_sorted, n_alive, base_e8m0)
+    # coalesce: out[(g*24 + b)*64 + l] = pad[(g*64 + l)*24 + b]
+    coal = bytearray(n_per_lane * 64)
+    for g in range(n_grp):
+        base_off = g * 64 * NC16_W1_SCALES_PER_ROW
+        dst_off = g * NC16_W1_SCALES_PER_ROW * 64
+        grp = pad[base_off:base_off + 64 * NC16_W1_SCALES_PER_ROW]
+        for b in range(NC16_W1_SCALES_PER_ROW):
+            coal[dst_off + b * 64:dst_off + (b + 1) * 64] = grp[b::NC16_W1_SCALES_PER_ROW]
+    coal_arr = (ctypes.c_uint8 * len(coal)).from_buffer_copy(bytes(coal))
+    init_st = (ctypes.c_uint8 * 64)()
+    cap = int(tans.tans_v5_scales_w64_bound(n_per_lane))
+    stream = (ctypes.c_uint16 * cap)()
+    out_u16 = ctypes.c_size_t(0)
+    rc = tans.tans_v5_pack_scales_w64(
+        ctypes.byref(ctx0_tbl), ctypes.byref(ctx1_tbl),
+        coal_arr, n_per_lane, NC16_W1_SCALES_PER_ROW, base_e8m0,
+        init_st, stream, cap, ctypes.byref(out_u16),
+    )
+    if rc != 0:
+        raise RuntimeError(f"tans_v5_pack_scales_w64 (w1) failed: rc={rc}")
+    return bytes(init_st) + bytes(ctypes.string_at(stream, out_u16.value * 2))
+
+
+def decode_w1_scales_tans(
+    tans: ctypes.CDLL,
+    ctx0_tbl: TansV5Table,
+    ctx1_tbl: TansV5Table,
+    payload: bytes,
+    n_alive: int,
+    base_e8m0: int,
+) -> bytes:
+    """Inverse of pack_w1_scales_tans: returns w1 scales [n_alive, 24] sorted."""
+    n_grp = (n_alive + 63) // 64
+    n_per_lane = n_grp * NC16_W1_SCALES_PER_ROW
+    init_st = (ctypes.c_uint8 * 64).from_buffer_copy(payload[:64])
+    stream_bytes = payload[64:]
+    stream = (ctypes.c_uint16 * (len(stream_bytes) // 2)).from_buffer_copy(stream_bytes)
+    coal = (ctypes.c_uint8 * (n_per_lane * 64))()
+    rc = tans.tans_v5_decode_scales_w64(
+        ctypes.byref(ctx0_tbl), ctypes.byref(ctx1_tbl),
+        n_per_lane, NC16_W1_SCALES_PER_ROW, base_e8m0,
+        init_st, stream, len(stream_bytes) // 2, coal,
+    )
+    if rc != 0:
+        raise RuntimeError(f"tans_v5_decode_scales_w64 (w1) failed: rc={rc}")
+    coal_b = bytes(coal)
+    # un-coalesce: pad[(g*64 + l)*24 + b] = coal[(g*24 + b)*64 + l]
+    pad = bytearray(n_grp * 64 * NC16_W1_SCALES_PER_ROW)
+    for g in range(n_grp):
+        src_off = g * NC16_W1_SCALES_PER_ROW * 64
+        dst_off = g * 64 * NC16_W1_SCALES_PER_ROW
+        grp = coal_b[src_off:src_off + NC16_W1_SCALES_PER_ROW * 64]
+        for l in range(64):
+            pad[dst_off + l * NC16_W1_SCALES_PER_ROW:
+                dst_off + (l + 1) * NC16_W1_SCALES_PER_ROW] = grp[l::64]
+    return bytes(pad[:n_alive * NC16_W1_SCALES_PER_ROW])
+
+
+def pack_w2_scales_tans(
+    tans: ctypes.CDLL,
+    tbl: TansV5Table,
+    w2s_raw: bytes,
+) -> bytes:
+    """Compress raw w2 E8M0 scales (98304 B = [1536, 64]) with the v5 order-0
+    wave64 tANS (n_blk_reset=0, base=255). Returns init[64]u8 || u16 stream."""
+    n_per_lane = len(w2s_raw) // 64
+    sc_arr = (ctypes.c_uint8 * len(w2s_raw)).from_buffer_copy(w2s_raw)
+    init_st = (ctypes.c_uint8 * 64)()
+    cap = int(tans.tans_v5_scales_w64_bound(n_per_lane))
+    stream = (ctypes.c_uint16 * cap)()
+    out_u16 = ctypes.c_size_t(0)
+    rc = tans.tans_v5_pack_scales_w64(
+        ctypes.byref(tbl), ctypes.byref(tbl),
+        sc_arr, n_per_lane, 0, 255,
+        init_st, stream, cap, ctypes.byref(out_u16),
+    )
+    if rc != 0:
+        raise RuntimeError(f"tans_v5_pack_scales_w64 (w2) failed: rc={rc}")
+    return bytes(init_st) + bytes(ctypes.string_at(stream, out_u16.value * 2))
+
+
+def decode_w2_scales_tans(
+    tans: ctypes.CDLL,
+    tbl: TansV5Table,
+    payload: bytes,
+    n_bytes: int,
+) -> bytes:
+    """Inverse of pack_w2_scales_tans: returns the exact raw w2 scale bytes."""
+    n_per_lane = n_bytes // 64
+    init_st = (ctypes.c_uint8 * 64).from_buffer_copy(payload[:64])
+    stream_bytes = payload[64:]
+    stream = (ctypes.c_uint16 * (len(stream_bytes) // 2)).from_buffer_copy(stream_bytes)
+    out = (ctypes.c_uint8 * n_bytes)()
+    rc = tans.tans_v5_decode_scales_w64(
+        ctypes.byref(tbl), ctypes.byref(tbl),
+        n_per_lane, 0, 255,
+        init_st, stream, len(stream_bytes) // 2, out,
+    )
+    if rc != 0:
+        raise RuntimeError(f"tans_v5_decode_scales_w64 (w2) failed: rc={rc}")
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# NC16-DWZ-48 dense/shared BF16 w2 packing (column-wise zero-skip)
+# ---------------------------------------------------------------------------
+
+def is_dwz48_eligible(name: str, dt_str: str, shape: Sequence[int]) -> bool:
+    """DWZ-48 applies to dense/shared BF16 w2 matrices with N % 1024 == 0
+    (CPU codec requires N % 64 == 0 and (N/64) % 16 == 0)."""
+    if dt_str != "BF16" or len(shape) != 2:
+        return False
+    if not name.endswith(".w2.weight"):
+        return False
+    n = int(shape[0])
+    return n >= 1024 and (n % 1024) == 0
+
+
+def build_dwz48_table(
+    tans: ctypes.CDLL,
+    dwz: ctypes.CDLL,
+    w_buf: bytes,
+    n: int,
+    k: int,
+) -> Tuple[Bfk2V5Table, bytes]:
+    """Per-tensor DWZ-48 table: base_col via dwz_compute_base_col, then the v5
+    BFK2 table over the SHIFT_COL symbol histogram (min_freq=2, as validated
+    bit-exact on all real w2 tensors in 1bfdee4)."""
+    w_arr = (ctypes.c_uint16 * (n * k)).from_buffer_copy(w_buf)
+    base_col = (ctypes.c_uint8 * k)()
+    dwz.dwz_compute_base_col(w_arr, n, k, base_col)
+    counts = (ctypes.c_uint64 * 64)()
+    tans.tans_bf16_v5_count_syms(w_arr, n, k, NC16_BFK2_SHIFT_COL, base_col, counts)
+    tbl = Bfk2V5Table()
+    rc = tans.tans_bf16_v5_build_table(ctypes.byref(tbl), counts, 2)
+    if rc != 0:
+        raise RuntimeError(f"tans_bf16_v5_build_table (dwz) failed: rc={rc}")
+    return tbl, bytes(base_col)
+
+
+def pack_dense_dwz48(
+    dwz: ctypes.CDLL,
+    tbl: Bfk2V5Table,
+    w_buf: bytes,
+    n: int,
+    k: int,
+    base_col: bytes,
+) -> Dict:
+    """Encode one [n, k] BF16 tensor with DWZ-48. Returns payload byte dicts."""
+    w_arr = (ctypes.c_uint16 * (n * k)).from_buffer_copy(w_buf)
+    base_arr = (ctypes.c_uint8 * k).from_buffer_copy(base_col)
+    col_off = (ctypes.c_uint32 * k)()
+    col_ml = (ctypes.c_uint16 * k)()
+    cap = int(dwz.dwz_stream_bound(n, k))
+    stream = (ctypes.c_uint32 * cap)()
+    n_tiles = (n // 64) // 16
+    sm6 = (ctypes.c_uint32 * (k * n_tiles * 192))()
+    words = ctypes.c_size_t(0)
+    info = DwzInfo()
+    rc = dwz.dwz_encode(
+        ctypes.byref(tbl), w_arr, n, k, base_arr,
+        col_off, col_ml, stream, cap, ctypes.byref(words), sm6, ctypes.byref(info),
+    )
+    if rc != 0:
+        raise RuntimeError(f"dwz_encode failed: rc={rc}")
+    nw = words.value
+    return {
+        "col_off_bytes": bytes(col_off),
+        "col_ml_bytes": bytes(col_ml),
+        "base_col_bytes": base_col,
+        "stream_bytes": bytes(ctypes.string_at(stream, nw * 4)),
+        "sm6_bytes": bytes(sm6),
+        "stream_words": nw,
+        "n": n, "k": k, "n_tiles": n_tiles,
+        "info_total_bytes": info.total_bytes,
+        # keep ctypes arrays for decode verification
+        "_col_off": col_off, "_col_ml": col_ml, "_base": base_arr,
+        "_stream": stream, "_sm6": sm6,
+    }
+
+
+def decode_dense_dwz48(
+    dwz: ctypes.CDLL,
+    tbl: Bfk2V5Table,
+    packed: Dict,
+) -> bytes:
+    """Decode DWZ-48 packed arrays back to BF16 bytes (test verification)."""
+    n, k = packed["n"], packed["k"]
+    rec = (ctypes.c_uint16 * (n * k))()
+    rc = dwz.dwz_decode(
+        ctypes.byref(tbl), n, k, packed["_base"], packed["_col_off"],
+        packed["_col_ml"], packed["_stream"], packed["stream_words"],
+        packed["_sm6"], rec,
+    )
+    if rc != 0:
+        raise RuntimeError(f"dwz_decode failed: rc={rc}")
+    return bytes(rec)
+
+
+# ---------------------------------------------------------------------------
 # v6 file writer with posix_fallocate
 # ---------------------------------------------------------------------------
 
 class V6Writer:
     """Streaming v6 .nc16 writer with posix_fallocate contiguous extent."""
 
-    def __init__(self, path: str, estimated_bytes: int = 0):
+    def __init__(self, path: str, estimated_bytes: int = 0, exact_bytes: int = 0):
         self.path = path
         self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         self.pos = 0
+        self.exact_bytes = exact_bytes
         if estimated_bytes > 0:
             try:
                 os.posix_fallocate(self.fd, 0, estimated_bytes)
@@ -848,7 +1385,33 @@ class V6Writer:
             self.write(b"\x00" * (off - self.pos))
 
     def close(self) -> None:
+        if self.exact_bytes and self.pos != self.exact_bytes:
+            # keep the preallocated extent, trim/extend size to the exact total
+            os.ftruncate(self.fd, self.exact_bytes)
         os.close(self.fd)
+
+
+class NullWriter:
+    """Sizing-pass writer: identical offset arithmetic, no file I/O."""
+
+    def __init__(self) -> None:
+        self.pos = 0
+
+    def tell(self) -> int:
+        return self.pos
+
+    def seek(self, off: int) -> None:
+        self.pos = off
+
+    def write(self, data: bytes) -> None:
+        self.pos += len(data)
+
+    def pad_to(self, off: int) -> None:
+        if off > self.pos:
+            self.pos = off
+
+    def close(self) -> None:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -870,13 +1433,46 @@ def pack_nc16_v6(
     split_w1w2: bool = True,
     w2_chunked: bool = False,
     order_table: Optional[str] = None,
+    compress_scales: bool = True,
+    w2_paged4k: bool = True,
+    dwz48_w2: bool = True,
+    exact_prealloc: bool = True,
+    sizing_only: bool = False,
 ) -> dict:
-    """Pack a .nc16 v6 file. Supports partial packing for testing."""
+    """Pack a .nc16 v6 file. Supports partial packing for testing.
+
+    Post-#954 upgrades (all bit-exact):
+      - compress_scales: E8M0 scales stored as v5 wave64 tANS (w1 order-1
+        2-ctx, w2 order-0) instead of raw (~192 KiB -> ~29 KiB per expert)
+      - w2_paged4k: w2 extent carries a "W2V6" header + 4 KiB page ->
+        first-column table for sparse O_DIRECT prefill reads
+      - dwz48_w2: dense/shared BF16 w2 matrices use NC16-DWZ-48 column-wise
+        zero-skip instead of SHK2_4W (clean per-tensor codec id)
+      - exact_prealloc: two-pass pack; pass 1 sizes the file exactly, then
+        posix_fallocate(exact) runs before any byte is written (single-extent
+        XFS allocation), pass 2 writes
+    """
     t_start = time.monotonic()
     sfc = load_sfc()
     tans_lib = load_tans()
+    dwz_lib = load_dwz() if dwz48_w2 else None
     _warm = (ctypes.c_uint8 * 1)()
     sfc.nc16_crc32c(_warm, 1, 0)
+
+    exact_bytes = 0
+    if exact_prealloc and not sizing_only:
+        size_stats = pack_nc16_v6(
+            model_dir=model_dir, out_path=out_path,
+            layers_subset=layers_subset, experts_subset=experts_subset,
+            dense_names=dense_names, tensor_max_rows=tensor_max_rows,
+            include_embed=include_embed, embed_max_rows=embed_max_rows,
+            include_vision=include_vision, w2_mode=w2_mode, ksplit=ksplit,
+            split_w1w2=split_w1w2, w2_chunked=w2_chunked,
+            order_table=order_table, compress_scales=compress_scales,
+            w2_paged4k=w2_paged4k, dwz48_w2=dwz48_w2,
+            exact_prealloc=False, sizing_only=True,
+        )
+        exact_bytes = int(size_stats["total_file_bytes"])
 
     idx = SafetensorsIndex(model_dir)
     all_dense, all_vision, embed_name = idx.classify()
@@ -948,12 +1544,13 @@ def pack_nc16_v6(
         raise RuntimeError(f"sfc_bf16_shk2_build failed: rc={rc}")
     shk2_tid = table_id_counter
     table_id_counter += 1
-    tables_blob += serialize_shk2_table(sfc, shk2_tbl, shk2_tid)
-    while len(tables_blob) % NC16_PAGE_ALIGN:
-        tables_blob += b"\x00"
+    append_table_record(tables_blob, serialize_shk2_table(sfc, shk2_tbl, shk2_tid))
 
-    # Per-layer HUF_PAIR tables
+    # Per-layer HUF_PAIR tables + v5 E8M0 scale tables (order-1 2-ctx w1,
+    # order-0 w2) gathered over ALL selected experts of the layer (complete
+    # histograms, mirroring the v5 packer)
     layer_huf: Dict[int, Tuple[int, SfcMx4HufPairTbl]] = {}
+    layer_sc: Dict[int, Tuple[int, TansV5Table, int, TansV5Table, int, TansV5Table]] = {}
     for ml in selected_moe_layers:
         nib_sample = list(selected_experts)
         if len(nib_sample) > 16:
@@ -988,10 +1585,70 @@ def pack_nc16_v6(
         tid = table_id_counter
         table_id_counter += 1
         layer_huf[ml] = (tid, huf_tbl)
-        tables_blob += serialize_huf_pair_table(sfc, huf_tbl, tid)
+        append_table_record(tables_blob, serialize_huf_pair_table(sfc, huf_tbl, tid))
 
-    while len(tables_blob) % NC16_PAGE_ALIGN:
-        tables_blob += b"\x00"
+        # --- E8M0 scale table histograms over all selected experts, gathered
+        # on the EXACT pack-time buffers (sorted+base-padded w1 pad buffer via
+        # the layer HUF table; raw w2 scales) so every (symbol, context) pair
+        # the packer emits is counted (hard encodability guarantee) ---
+        sc1_ctx0 = (ctypes.c_uint64 * 256)()
+        sc1_ctx1 = (ctypes.c_uint64 * 256)()
+        sc2_all = (ctypes.c_uint64 * 256)()
+        for e in selected_experts:
+            w1 = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
+            w1s = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale")
+            w2 = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight")
+            w2s = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight_scale")
+            pad, n_grp, sc_base, _na = gather_w1_scale_pad(
+                sfc, tans_lib, huf_tbl, w1, w1s, w2)
+            pad_arr = (ctypes.c_uint8 * len(pad)).from_buffer_copy(pad)
+            sfc.sfc_count_w1_scales_ctx(
+                pad_arr, n_grp * 64, NC16_W1_SCALES_PER_ROW,
+                sc_base, sc1_ctx0, sc1_ctx1,
+            )
+            w2s_arr = (ctypes.c_uint8 * len(w2s)).from_buffer_copy(w2s)
+            sfc.sfc_hist_u8(w2s_arr, len(w2s), sc2_all)
+        # union-masked ctx tables (v5 recipe): a symbol present in either
+        # context gets min_freq in both, absent symbols get 0
+        union = [1 if (sc1_ctx0[i] + sc1_ctx1[i]) > 0 else 0 for i in range(256)]
+        c0 = (ctypes.c_uint64 * 256)(*[max(sc1_ctx0[i], 1) * union[i] for i in range(256)])
+        c1 = (ctypes.c_uint64 * 256)(*[max(sc1_ctx1[i], 1) * union[i] for i in range(256)])
+        sc1_t0 = TansV5Table()
+        rc = tans_lib.tans_v5_build_table(ctypes.byref(sc1_t0), c0, 256, 1, 0)
+        if rc != 0:
+            raise RuntimeError(f"tans_v5_build_table (w1sc ctx0) failed layer {ml}: rc={rc}")
+        sc1_t1 = TansV5Table()
+        rc = tans_lib.tans_v5_build_table(ctypes.byref(sc1_t1), c1, 256, 1, 0)
+        if rc != 0:
+            raise RuntimeError(f"tans_v5_build_table (w1sc ctx1) failed layer {ml}: rc={rc}")
+        sc2_t = TansV5Table()
+        rc = tans_lib.tans_v5_build_table(ctypes.byref(sc2_t), sc2_all, 256, 1, 0)
+        if rc != 0:
+            raise RuntimeError(f"tans_v5_build_table (w2sc) failed layer {ml}: rc={rc}")
+        t_sc0 = table_id_counter; table_id_counter += 1
+        t_sc1 = table_id_counter; table_id_counter += 1
+        t_sc2 = table_id_counter; table_id_counter += 1
+        layer_sc[ml] = (t_sc0, sc1_t0, t_sc1, sc1_t1, t_sc2, sc2_t)
+        append_table_record(tables_blob, serialize_e8m0_sc8_table(sfc, sc1_t0, t_sc0))
+        append_table_record(tables_blob, serialize_e8m0_sc8_table(sfc, sc1_t1, t_sc1))
+        append_table_record(tables_blob, serialize_e8m0_sc8_table(sfc, sc2_t, t_sc2))
+
+    # Per-tensor DWZ-48 BFK2 tables for dense/shared BF16 w2 matrices
+    dwz_tables: Dict[str, Tuple[int, Bfk2V5Table, bytes]] = {}
+    if dwz48_w2:
+        for name in selected_dense:
+            _p, _ao, dt_str, shape, _o0, _o1 = idx.tensors[name]
+            if name in tensor_max_rows:
+                continue  # sliced tensors keep SHK2 (DWZ needs full N)
+            if not is_dwz48_eligible(name, dt_str, shape):
+                continue
+            raw, sh = _read_tensor(name)
+            n, k = sh[0], sh[1]
+            tbl, base_col = build_dwz48_table(tans_lib, dwz_lib, raw, n, k)
+            tid = table_id_counter
+            table_id_counter += 1
+            dwz_tables[name] = (tid, tbl, base_col)
+            append_table_record(tables_blob, serialize_bfk2_v5_table(sfc, tbl, tid))
 
     # ------------------------------------------------------------------
     # phase 2: write file
@@ -1008,7 +1665,12 @@ def pack_nc16_v6(
     if include_embed:
         est_bytes += int(1.6 * GIB)
 
-    w = V6Writer(out_path, int(est_bytes))
+    if sizing_only:
+        w = NullWriter()
+    elif exact_bytes:
+        w = V6Writer(out_path, exact_bytes, exact_bytes=exact_bytes)
+    else:
+        w = V6Writer(out_path, int(est_bytes))
     w.write(b"\x00" * 4096)  # header placeholder
 
     # tables section
@@ -1028,6 +1690,8 @@ def pack_nc16_v6(
     dense_descs: List[Nc16TensorDesc] = []
     dense_raw_sum = 0
     dense_packed_sum = 0
+    dwz_packed_sum = 0
+    dwz_count = 0
 
     for name in selected_dense:
         raw, shape = _read_tensor(name)
@@ -1050,7 +1714,38 @@ def pack_nc16_v6(
         td.crc32 = crc32c(sfc, raw)
 
         dt_str = idx.tensors[name][2]
-        if dt_str == "BF16" and _is_bf16_shk2_eligible(name):
+        if name in dwz_tables:
+            # NC16-DWZ-48 column-wise zero-skip (dense/shared BF16 w2)
+            tid, dwz_tbl, base_col = dwz_tables[name]
+            n, k = shape[0], shape[1]
+            td.dtype = NC16_DTYPE_BF16
+            td.codec = NC16_CODEC_BF16_DWZ48
+            td.table_id = tid
+            td.flags = NC16_BFK2_SHIFT_COL
+            pk = pack_dense_dwz48(dwz_lib, dwz_tbl, raw, n, k, base_col)
+            # stream0 = col_off[K]u32 | col_ml[K]u16 | base_col[K]u8 (64B-aligned)
+            b0 = bytearray()
+            for part in (pk["col_off_bytes"], pk["col_ml_bytes"], pk["base_col_bytes"]):
+                b0 += part
+                while len(b0) % NC16_STREAM_ALIGN:
+                    b0 += b"\x00"
+            b1 = pk["stream_bytes"]
+            b2 = pk["sm6_bytes"]
+            s1_off = align_up(len(b0), NC16_STREAM_ALIGN)
+            s2_off = align_up(s1_off + len(b1), NC16_STREAM_ALIGN)
+            w.write(bytes(b0))
+            w.pad_to(off + s1_off)
+            w.write(b1)
+            w.pad_to(off + s2_off)
+            w.write(b2)
+            td.stream0_bytes = len(b0)
+            td.stream1_bytes = len(b1)
+            td.stream1_off = s1_off
+            td.stream2_bytes = len(b2)
+            dense_packed_sum += s2_off + len(b2)
+            dwz_packed_sum += s2_off + len(b2)
+            dwz_count += 1
+        elif dt_str == "BF16" and _is_bf16_shk2_eligible(name):
             td.dtype = NC16_DTYPE_BF16
             td.codec = NC16_CODEC_BF16_SHK2_4W
             td.table_id = shk2_tid
@@ -1107,8 +1802,13 @@ def pack_nc16_v6(
     expert_raw_sum = 0
     expert_packed_sum = 0
 
+    scales_raw_sum = 0
+    scales_packed_sum = 0
+    pg_pages_total = 0
+
     for ml in selected_moe_layers:
         tid, huf_tbl = layer_huf[ml]
+        t_sc0, sc0_tbl, t_sc1, sc1_tbl, t_sc2, sc2_tbl = layer_sc[ml]
         midx = moe_map[ml]
         for e in selected_experts:
             w1_raw = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
@@ -1120,11 +1820,18 @@ def pack_nc16_v6(
             pk = pack_expert_huf_pair(
                 sfc, tans_lib, huf_tbl, w1_raw, w1s_raw, w2_raw, w2s_raw,
                 w2_mode=w2_mode, ksplit=ksplit,
+                sc_tbls=(sc0_tbl, sc1_tbl, sc2_tbl),
+                compress_scales=compress_scales,
             )
             na = pk["n_alive"]
             slab_hdr_sz = ctypes.sizeof(Nc16ExpertSlabHdr)
+            use_w2v6 = w2_paged4k or compress_scales
 
             # --- build w1 extent ---
+            w1_scales_payload = (pk["w1_scales_tans_bytes"] if compress_scales
+                                 else pk["w1_scales_sorted_bytes"])
+            scales_raw_sum += len(pk["w1_scales_sorted_bytes"])
+            scales_packed_sum += len(w1_scales_payload)
             w1_payload = bytearray()
             w1_payload += b"\x00" * slab_hdr_sz
             off_w1_orig = len(w1_payload)
@@ -1140,7 +1847,7 @@ def pack_nc16_v6(
             while len(w1_payload) % NC16_STREAM_ALIGN:
                 w1_payload += b"\x00"
             off_w1_scales = len(w1_payload)
-            w1_payload += pk["w1_scales_sorted_bytes"]
+            w1_payload += w1_scales_payload
             w1_payload_bytes = len(w1_payload)
             w1_extent_bytes = align_up(w1_payload_bytes, NC16_PAGE_ALIGN)
             while len(w1_payload) < w1_extent_bytes:
@@ -1157,7 +1864,11 @@ def pack_nc16_v6(
             sh.tbl_w2_nib = tid
             sh.w1_base_e8m0 = pk["base_e8m0"]
             sh.w2_base_e8m0 = pk["w2_base_e8m0"]
-            v6_flags = NC16_SLAB_FLAG_V6_HUF_PAIR_W1 | NC16_SLAB_FLAG_V6_SCALES_RAW
+            v6_flags = NC16_SLAB_FLAG_V6_HUF_PAIR_W1
+            if compress_scales:
+                v6_flags |= NC16_SLAB_FLAG_V6_SCALES_TANS
+            else:
+                v6_flags |= NC16_SLAB_FLAG_V6_SCALES_RAW
             if split_w1w2:
                 v6_flags |= NC16_SLAB_FLAG_V6_SPLIT_W1W2
             if pk["w2_mode"] == "zskip":
@@ -1166,6 +1877,8 @@ def pack_nc16_v6(
                 v6_flags |= NC16_SLAB_FLAG_V6_HUF_PAIR_W2RM
             if w2_chunked:
                 v6_flags |= NC16_SLAB_FLAG_V6_W2_CHUNKED
+            if use_w2v6:
+                v6_flags |= NC16_SLAB_FLAG_V6_W2_PAGED4K
             sh.flags = v6_flags & 0xFFFF
             sh.w1_meta_off = off_w1_orig
             sh.w1_meta_len = len(pk["w1_orig_col_bytes"])
@@ -1173,8 +1886,11 @@ def pack_nc16_v6(
             sh.w1_stream_len = len(pk["w1_stream_bytes"])
             sh.w1_grp_base_off = off_w1_gb
             sh.w1_scales_off = off_w1_scales
-            sh.w1_scales_len = len(pk["w1_scales_sorted_bytes"])
+            sh.w1_scales_len = len(w1_scales_payload)
             sh.w1_orig_col_off = off_w1_orig
+            sh.tbl_w1_scale = t_sc0 if compress_scales else NC16_TBL_NONE
+            sh.tbl_w1_scale_ctx1 = t_sc1 if compress_scales else 0
+            sh.tbl_w2_scale = t_sc2 if compress_scales else NC16_TBL_NONE
             sh.neg0_canon_count = pk["neg0"]
             sh.payload_bytes = w1_payload_bytes
             for wi in range(NC16_ALIVE_BITMAP_WORDS):
@@ -1182,14 +1898,62 @@ def pack_nc16_v6(
             w1_payload[0:slab_hdr_sz] = bytes(sh)
 
             # --- build w2 extent ---
-            w2_payload = bytearray()
-            w2_payload += pk["w2_meta_bytes"]
-            while len(w2_payload) % NC16_STREAM_ALIGN:
-                w2_payload += b"\x00"
-            w2_payload += pk["w2_scales_bytes"]
-            while len(w2_payload) % NC16_STREAM_ALIGN:
-                w2_payload += b"\x00"
-            w2_payload += pk["w2_stream_bytes"]
+            w2_scales_payload = (pk["w2_scales_tans_bytes"] if compress_scales
+                                 else pk["w2_scales_bytes"])
+            scales_raw_sum += len(pk["w2_scales_bytes"])
+            scales_packed_sum += len(w2_scales_payload)
+            if use_w2v6:
+                # "W2V6" header + scales + col_dir + 4k page table + stream
+                w2_stream_bytes = pk["w2_stream_bytes"]
+                stream_u16 = len(w2_stream_bytes) // 2
+                n_pages = (stream_u16 * 2 + NC16_PAGE_ALIGN - 1) // NC16_PAGE_ALIGN
+                pg_bytes = b""
+                if w2_paged4k and pk["w2_mode"] == "zskip":
+                    pg_arr = (ctypes.c_uint16 * n_pages)()
+                    sfc.sfc_w2_page_table(
+                        pk["_w2_meta"]["grp64_off"], pk["_w2_meta"]["col_u16len"],
+                        stream_u16, pg_arr, n_pages,
+                    )
+                    pg_bytes = bytes(pg_arr)
+                    pg_pages_total += n_pages
+                w2h = Nc16V6W2Hdr()
+                w2h.magic = NC16_V6_W2_MAGIC
+                w2h.n_alive = na
+                w2h.n_4k_pages = n_pages
+                w2h.scales_off = ctypes.sizeof(Nc16V6W2Hdr)
+                w2h.scales_len = len(w2_scales_payload)
+                col_dir_off = align_up(w2h.scales_off + w2h.scales_len, NC16_STREAM_ALIGN)
+                w2h.col_dir_off = col_dir_off
+                w2h.col_dir_len = len(pk["w2_meta_bytes"])
+                pg_off = align_up(col_dir_off + w2h.col_dir_len, NC16_STREAM_ALIGN)
+                w2h.pg_col_off = pg_off if pg_bytes else 0
+                w2h.pg_col_len = len(pg_bytes)
+                stream_off = align_up(pg_off + len(pg_bytes), NC16_PAGE_ALIGN)
+                w2h.stream_off = stream_off
+                w2h.stream_len = len(w2_stream_bytes)
+                w2h.stream_u16 = stream_u16
+                w2h.perm_mode = 0  # natural column order (cluC_allH fallback)
+                w2h.scales_codec = 1 if compress_scales else 0
+                w2h.base_e8m0 = pk["w2_base_e8m0"]
+                w2h.crc32c = crc32c(sfc, pk["w2_meta_bytes"] + pg_bytes)
+                w2_payload = bytearray()
+                w2_payload += bytes(w2h)
+                w2_payload += w2_scales_payload
+                w2_payload += b"\x00" * (col_dir_off - len(w2_payload))
+                w2_payload += pk["w2_meta_bytes"]
+                w2_payload += b"\x00" * (pg_off - len(w2_payload))
+                w2_payload += pg_bytes
+                w2_payload += b"\x00" * (stream_off - len(w2_payload))
+                w2_payload += w2_stream_bytes
+            else:
+                w2_payload = bytearray()
+                w2_payload += pk["w2_meta_bytes"]
+                while len(w2_payload) % NC16_STREAM_ALIGN:
+                    w2_payload += b"\x00"
+                w2_payload += w2_scales_payload
+                while len(w2_payload) % NC16_STREAM_ALIGN:
+                    w2_payload += b"\x00"
+                w2_payload += pk["w2_stream_bytes"]
             w2_payload_bytes = len(w2_payload)
             w2_extent_bytes = align_up(w2_payload_bytes, NC16_PAGE_ALIGN)
             while len(w2_payload) < w2_extent_bytes:
@@ -1288,16 +2052,21 @@ def pack_nc16_v6(
         vision_data_bytes = align_up(w.tell() - vision_data_off, NC16_PAGE_ALIGN)
         w.pad_to(vision_data_off + vision_data_bytes)
 
-    # optional order table
+    # optional order table: order_table[moe_layer][physical_slot] -> logical
+    # expert_idx (u16), written physically in slot order p = 0..N-1 per layer.
+    # Clean fallback (documented in results/V6_PACKER_SPEC.md): no real
+    # Zipf/CoAct-TSP activation trace exists in 9dc5e0c, so the identity
+    # (natural) mapping is written; the table is present so a runtime can
+    # consume a real measured ordering later without a format change.
     order_table_off = 0
     order_table_bytes = 0
     order_entries: List[int] = []
-    if order_table == "zipf":
+    if order_table == "identity":
         order_table_off = align_up(w.tell(), NC16_PAGE_ALIGN)
         w.pad_to(order_table_off)
         for mi, ml in enumerate(selected_moe_layers):
-            for e in selected_experts:
-                order_entries.append((mi << 9) | e)
+            for p, e in enumerate(selected_experts):
+                order_entries.append(e)
         order_blob = struct.pack(f"<{len(order_entries)}H", *order_entries)
         w.write(order_blob)
         order_table_bytes = len(order_blob)
@@ -1349,6 +2118,10 @@ def pack_nc16_v6(
         hdr.flags |= NC16_HDR_FLAG_V6_SPLIT_W1W2
     if w2_chunked:
         hdr.flags |= NC16_HDR_FLAG_V6_W2_CHUNKED
+    if w2_paged4k or compress_scales:
+        hdr.flags |= NC16_HDR_FLAG_V6_W2_PAGED4K
+    if compress_scales:
+        hdr.flags |= NC16_HDR_FLAG_V6_SCALES_TANS
     if order_table:
         hdr.flags |= NC16_HDR_FLAG_V6_ORDER_TABLE
     hdr.dense_toc_offset = dense_toc_off
@@ -1380,7 +2153,8 @@ def pack_nc16_v6(
     ext.order_table_bytes = order_table_bytes
     ext.order_table_count = len(order_entries)
     ext.v6_flags = hdr.flags & 0xFFFF0000
-    ext.w2_chunk_bytes = NC16_V6_W2_CHUNK_ALIGN if w2_chunked else 0
+    ext.w2_chunk_bytes = (NC16_PAGE_ALIGN if (w2_paged4k or compress_scales)
+                          else (NC16_V6_W2_CHUNK_ALIGN if w2_chunked else 0))
     ext.w1_split_align = NC16_V6_W1_SPLIT_ALIGN if split_w1w2 else 0
     ext.header_crc32c = 0
     hdr_bytes = bytearray(bytes(hdr))
@@ -1409,6 +2183,17 @@ def pack_nc16_v6(
         "n_expert_slabs": len(expert_descs),
         "n_tables": table_id_counter,
         "throughput_mbps": round((dense_raw_sum + expert_raw_sum) / MIB / max(elapsed, 1e-9), 1),
+        "compress_scales": compress_scales,
+        "w2_paged4k": w2_paged4k,
+        "dwz48_w2": dwz48_w2,
+        "sizing_only": sizing_only,
+        "prealloc_exact_bytes": exact_bytes,
+        "dwz48_tensors": dwz_count,
+        "dwz48_packed_bytes": dwz_packed_sum,
+        "scales_raw_bytes": scales_raw_sum,
+        "scales_packed_bytes": scales_packed_sum,
+        "scales_ratio": round(scales_packed_sum / max(1, scales_raw_sum), 4),
+        "w2_page_table_pages": pg_pages_total,
     })
     return stats
 
@@ -1432,7 +2217,11 @@ def main() -> int:
     ap.add_argument("--ksplit", type=int, default=4)
     ap.add_argument("--no-split-w1w2", action="store_true")
     ap.add_argument("--w2-chunked", action="store_true")
-    ap.add_argument("--order-table", choices=["zipf"], default=None)
+    ap.add_argument("--order-table", choices=["identity"], default=None)
+    ap.add_argument("--no-compress-scales", action="store_true")
+    ap.add_argument("--no-w2-paged4k", action="store_true")
+    ap.add_argument("--no-dwz48", action="store_true")
+    ap.add_argument("--no-exact-prealloc", action="store_true")
     ap.add_argument("--nice", type=int, default=10)
     args = ap.parse_args()
 
@@ -1471,6 +2260,10 @@ def main() -> int:
         split_w1w2=not args.no_split_w1w2,
         w2_chunked=args.w2_chunked,
         order_table=args.order_table,
+        compress_scales=not args.no_compress_scales,
+        w2_paged4k=not args.no_w2_paged4k,
+        dwz48_w2=not args.no_dwz48,
+        exact_prealloc=not args.no_exact_prealloc,
     )
     print(json.dumps(stats, indent=2))
     return 0
