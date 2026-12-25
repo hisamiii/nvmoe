@@ -171,11 +171,30 @@ def _e4m3_lut() -> np.ndarray:
             if e == 0:
                 lut[b] = s * (m * (2.0**-9))
             elif e == 15 and m == 7:
-                lut[b] = 0.0
+                # OCP FP8 E4M3FN: 0x7F -> +qNaN, 0xFF -> -qNaN (never +-480.0 or 0.0!)
+                lut[b] = np.copysign(np.float32(np.nan), np.float32(s))
             else:
                 lut[b] = s * (1.0 + m / 8.0) * (2.0 ** (e - 7))
         _E4M3_LUT = lut
     return _E4M3_LUT
+
+
+def _fp8_e4m3_quant_dequant_vec(x: np.ndarray) -> np.ndarray:
+    """Per-token symmetric OCP FP8-E4M3FN quantize+dequantize for DSA indexer keys."""
+    xf = np.ascontiguousarray(x, dtype=np.float32)
+    amax = float(np.max(np.abs(xf)))
+    if amax <= 1e-12:
+        return np.zeros_like(xf)
+    sc = amax / 448.0
+    y = np.clip(xf / sc, -448.0, 448.0)
+    ay = np.abs(y)
+    nz = ay >= (2.0**-9)
+    safe = np.where(nz, ay, 1.0)
+    exp = np.clip(np.floor(np.log2(safe)), -6.0, 8.0)
+    step = np.ldexp(np.ones_like(exp, dtype=np.float32), (exp - 3.0).astype(np.int32))
+    q = np.minimum(np.rint(ay / step) * step, 448.0)
+    q = np.where(nz, np.copysign(q, y), np.float32(0.0))
+    return (q * sc).astype(np.float32)
 
 
 def _fp8_e4m3_unpack_kv(raw512: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -700,6 +719,10 @@ class NemoChonkEngine:
             ("dsa_k", 256 * 4),
             ("dsa_v", 256 * 4),
             ("dsa_o", 4096 * 4),
+            ("dsa_idx_qin", self.cfg.dim * 4),
+            ("dsa_idx_q", self.cfg.dsa_idx_heads * self.cfg.dsa_idx_dim * 4),
+            ("dsa_idx_k", self.cfg.dsa_idx_dim * 4),
+            ("dsa_idx_w", self.cfg.dsa_idx_heads * 4),
             ("dsa_k_ctx", self.cfg.dsa_topk * 256 * 4),  # 2 MiB gathered K
             ("dsa_v_ctx", self.cfg.dsa_topk * 256 * 4),  # 2 MiB gathered V
             ("logits", self.cfg.vocab_size * 4),         # 1 MiB exact FP32 logits (also CS ub)
@@ -1073,6 +1096,10 @@ class NemoChonkEngine:
             self._dsa_hot_k.fill(0.0)
             self._dsa_hot_v.fill(0.0)
             self._dsa_idx_k.fill(0.0)
+        if self._dsa_hot_kv_buf is not None:
+            self._dsa_hot_kv_buf.u8()[:] = 0
+        if self.kv_pager is not None:
+            self.kv_pager.reset_indexer()
         if self._gdp_state_buf is not None:
             self._gdp_state_buf.u8()[:] = 0
         if self._ws_buf is not None:
@@ -1282,62 +1309,176 @@ class NemoChonkEngine:
         )
         self._dispatch_dense_linear(p + "wo.weight", "gdp_y", upd_ws, barrier_after=True)
 
+    def _read_raw_dense_f32(self, name: str) -> np.ndarray:
+        assert self.dense_buf is not None
+        v = self.dense_views[name]
+        raw = self.dense_buf.u8(v.stream0_off, v.stream0_bytes)
+        if v.dtype == NC16_DTYPE_F32:
+            return raw.view(np.float32).copy()
+        return _bf16_bytes_to_f32(raw).copy()
+
+    def _write_hot_dsa_kv(self, dsa_idx: int, slot_pos: int, k_new: np.ndarray, v_new: np.ndarray) -> None:
+        if self.backend == "loom_gpu" and self._dsa_hot_kv_buf is not None:
+            layer_bytes = self.max_hot_kv_tokens * self.cfg.dsa_head_dim * 4
+            hk_off = (dsa_idx * 2) * layer_bytes + slot_pos * self.cfg.dsa_head_dim * 4
+            hv_off = (dsa_idx * 2 + 1) * layer_bytes + slot_pos * self.cfg.dsa_head_dim * 4
+            self._dsa_hot_kv_buf.f32(hk_off, self.cfg.dsa_head_dim)[:] = k_new
+            self._dsa_hot_kv_buf.f32(hv_off, self.cfg.dsa_head_dim)[:] = v_new
+        else:
+            self._dsa_hot_k[dsa_idx, slot_pos] = k_new
+            self._dsa_hot_v[dsa_idx, slot_pos] = v_new
+
+    def _read_hot_dsa_kv_slots(self, dsa_idx: int, slots: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        if self.backend == "loom_gpu" and self._dsa_hot_kv_buf is not None:
+            layer_bytes = self.max_hot_kv_tokens * self.cfg.dsa_head_dim * 4
+            hk_off = (dsa_idx * 2) * layer_bytes
+            hv_off = (dsa_idx * 2 + 1) * layer_bytes
+            hk = self._dsa_hot_kv_buf.f32(hk_off, self.max_hot_kv_tokens * self.cfg.dsa_head_dim).reshape(
+                self.max_hot_kv_tokens, self.cfg.dsa_head_dim
+            )
+            hv = self._dsa_hot_kv_buf.f32(hv_off, self.max_hot_kv_tokens * self.cfg.dsa_head_dim).reshape(
+                self.max_hot_kv_tokens, self.cfg.dsa_head_dim
+            )
+            return hk[slots], hv[slots]
+        return self._dsa_hot_k[dsa_idx, slots], self._dsa_hot_v[dsa_idx, slots]
+
+    def select_and_gather_dsa_kv(
+        self,
+        dsa_idx: int,
+        n_total: int,
+        iq: np.ndarray,
+        iw: np.ndarray,
+        topk: Optional[int] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+        """0-FN bit-exact Canopy DSA top-k selection + aligned 4096B batched O_DIRECT cold gather.
+
+        Replaces the legacy sliding-window fallback with real DsaExactPruner top-k
+        selection over SsdKvPager's stored per-page (mu_B, r_B) Canopy bounds.
+        Returns (selected_indices[n_ctx], k_buf[n_ctx, 256], v_buf[n_ctx, 256], stats).
+        """
+        req_topk = int(self.cfg.dsa_topk if topk is None else topk)
+        if n_total <= req_topk:
+            sel_idx = np.arange(n_total, dtype=np.uint32)
+            prune_stats = {
+                "total_tokens": n_total,
+                "total_pages": (n_total + self.kv_pager.tokens_per_page - 1) // self.kv_pager.tokens_per_page,
+                "canopy_pruned_pages": 0,
+                "exact_scored_tokens": n_total,
+            }
+        else:
+            sel_idx, _scores, prune_stats = self.kv_pager.select_topk(
+                dsa_idx, iq, iw, n_total, req_topk
+            )
+
+        n_ctx = len(sel_idx)
+        k_buf = np.empty((n_ctx, self.cfg.dsa_head_dim), dtype=np.float32)
+        v_buf = np.empty((n_ctx, self.cfg.dsa_head_dim), dtype=np.float32)
+        if n_ctx == 0:
+            return sel_idx, k_buf, v_buf, prune_stats
+
+        # Split selected positions into hot RAM window vs cold SSD pages
+        ages = np.int64(n_total) - sel_idx.astype(np.int64)
+        hot_mask = ages <= self.max_hot_kv_tokens
+        hot_pos = np.nonzero(hot_mask)[0]
+        cold_pos = np.nonzero(~hot_mask)[0]
+
+        if hot_pos.size > 0:
+            hot_slots = (sel_idx[hot_pos] % self.max_hot_kv_tokens).astype(np.int64)
+            hk_sel, hv_sel = self._read_hot_dsa_kv_slots(dsa_idx, hot_slots)
+            k_buf[hot_pos] = hk_sel
+            v_buf[hot_pos] = hv_sel
+
+        if cold_pos.size > 0:
+            # Single deduplicated 4096B-aligned batched O_DIRECT io_uring gather (0 -EINVAL!)
+            cold_toks = sel_idx[cold_pos]
+            raw_kv = self.kv_pager.gather_tokens(dsa_idx, cold_toks)
+            lut = _e4m3_lut()
+            k_buf[cold_pos] = lut[raw_kv[:, : self.cfg.dsa_head_dim]]
+            v_buf[cold_pos] = lut[raw_kv[:, self.cfg.dsa_head_dim :]]
+
+        prune_stats["hot_selected_tokens"] = int(hot_pos.size)
+        prune_stats["cold_selected_tokens"] = int(cold_pos.size)
+        return sel_idx, k_buf, v_buf, prune_stats
+
     def _run_dsa_mixer(self, sub: int, dsa_idx: int, token_pos: int, x_ws: str, upd_ws: str) -> None:
-        """Executes single-token DSA sparse attention (topk=2048) + SSD FP8 KV paging."""
+        """Executes single-token DSA sparse attention (0-FN Canopy top-2048) + aligned SSD FP8 KV paging."""
         assert self.hal is not None and self._ws_buf is not None
         p = f"layers.{sub}.attention."
-        # 1. Project q[4096], k[256], v[256] in parallel on GPU
+        ip = p + "indexer."
+        has_idx_weights = (ip + "wq_b.weight") in self.dense_views and (ip + "wk.weight") in self.dense_views
+
+        # 1. Project q[4096], k[256], v[256] (and indexer wk[128], weights_proj[4]) in parallel on GPU
         self._dispatch_dense_linear(p + "wq.weight", x_ws, "dsa_q", barrier_after=False)
         self._dispatch_dense_linear(p + "wk.weight", x_ws, "dsa_k", barrier_after=False)
-        self._dispatch_dense_linear(p + "wv.weight", x_ws, "dsa_v", barrier_after=True)
-        self.hal.batch_submit_and_wait()
+        self._dispatch_dense_linear(p + "wv.weight", x_ws, "dsa_v", barrier_after=False)
+        if has_idx_weights:
+            self._dispatch_dense_linear(ip + "wk.weight", x_ws, "dsa_idx_k", barrier_after=False)
+            self._dispatch_dense_linear(ip + "weights_proj.weight", x_ws, "dsa_idx_w", barrier_after=True)
+        else:
+            # Complete previous q/k/v barrier cleanly
+            self.hal.batch_submit_and_wait()
+        if has_idx_weights:
+            self.hal.batch_submit_and_wait()
 
-        # 2. Read new k[256], v[256] from coherent unified memory, store in hot ring + SSD FP8 KV pager
+        # 2. Compute Nemotron4MultiHeadIndexer query/key/weights (unified 1/sqrt(4) * 1/sqrt(128) = 1/sqrt(512))
         k_off, _ = self._ws["dsa_k"]
         v_off, _ = self._ws["dsa_v"]
         k_new = _bf16_round_f32(self._ws_buf.f32(k_off, 256).copy())
         v_new = _bf16_round_f32(self._ws_buf.f32(v_off, 256).copy())
 
+        if has_idx_weights:
+            x_off, _ = self._ws[x_ws]
+            x_f32 = self._ws_buf.f32(x_off, self.cfg.dim).copy()
+            qn_w = self._read_raw_dense_f32(ip + "q_input_norm.weight")
+            qn_b = self._read_raw_dense_f32(ip + "q_input_norm.bias")
+            q_in = _layer_norm_f32(x_f32, qn_w, qn_b, eps=1e-6)
+            qin_off, _ = self._ws["dsa_idx_qin"]
+            self._ws_buf.f32(qin_off, self.cfg.dim)[:] = q_in
+            self.hal.batch_begin()
+            self._dispatch_dense_linear(ip + "wq_b.weight", "dsa_idx_qin", "dsa_idx_q", barrier_after=True)
+            self.hal.batch_submit_and_wait()
+
+            iq_off, _ = self._ws["dsa_idx_q"]
+            ik_off, _ = self._ws["dsa_idx_k"]
+            iw_off, _ = self._ws["dsa_idx_w"]
+            iq_new = self._ws_buf.f32(iq_off, self.cfg.dsa_idx_heads * self.cfg.dsa_idx_dim).copy().reshape(
+                self.cfg.dsa_idx_heads, self.cfg.dsa_idx_dim
+            )
+            # Pre-scale iw by 1/sqrt(4) = 0.5 matching Automodel Nemotron4MultiHeadIndexer
+            iw_raw = self._ws_buf.f32(iw_off, self.cfg.dsa_idx_heads).copy()
+            iw_new = (iw_raw * np.float32(self.cfg.dsa_idx_heads**-0.5)).astype(np.float32)
+            kn_w = self._read_raw_dense_f32(ip + "k_norm.weight")
+            kn_b = self._read_raw_dense_f32(ip + "k_norm.bias")
+            ik_raw = _layer_norm_f32(self._ws_buf.f32(ik_off, self.cfg.dsa_idx_dim).copy(), kn_w, kn_b, eps=1e-6)
+            ik_new = _fp8_e4m3_quant_dequant_vec(ik_raw)
+        else:
+            q_off, _ = self._ws["dsa_q"]
+            q_flat = self._ws_buf.f32(q_off, 4096).copy()
+            iq_new = q_flat[: self.cfg.dsa_idx_heads * self.cfg.dsa_idx_dim].reshape(
+                self.cfg.dsa_idx_heads, self.cfg.dsa_idx_dim
+            )
+            iw_new = np.full(self.cfg.dsa_idx_heads, 0.5, dtype=np.float32)
+            ik_new = _fp8_e4m3_quant_dequant_vec(k_new[: self.cfg.dsa_idx_dim])
+
+        # 3. Append FP8 KV + indexer key to SsdKvPager (auto-computes exact (mu_B, r_B) on every closed 64-tok page)
         kv_fp8 = _fp8_e4m3_pack_kv(k_new, v_new)
-        self.kv_pager.append_token(dsa_idx, token_pos, kv_fp8)
+        self.kv_pager.append_token_with_idx(dsa_idx, token_pos, kv_fp8, ik_new)
 
         slot_pos = token_pos % self.max_hot_kv_tokens
-        self._dsa_hot_k[dsa_idx, slot_pos] = k_new
-        self._dsa_hot_v[dsa_idx, slot_pos] = v_new
+        self._write_hot_dsa_kv(dsa_idx, slot_pos, k_new, v_new)
 
+        # 4. Real 0-FN Canopy top-2048 selection + aligned 4096B batched O_DIRECT cold gather
         n_total = token_pos + 1
+        sel_idx, k_buf, v_buf, _prune_stats = self.select_and_gather_dsa_kv(
+            dsa_idx, n_total, iq_new, iw_new
+        )
+        n_ctx = len(sel_idx)
         k_ctx_off, _ = self._ws["dsa_k_ctx"]
         v_ctx_off, _ = self._ws["dsa_v_ctx"]
+        self._ws_buf.f32(k_ctx_off, n_ctx * 256)[:] = k_buf.ravel()
+        self._ws_buf.f32(v_ctx_off, n_ctx * 256)[:] = v_buf.ravel()
 
-        if n_total <= self.cfg.dsa_topk:
-            n_ctx = n_total
-            self._ws_buf.f32(k_ctx_off, n_ctx * 256)[:] = self._dsa_hot_k[dsa_idx, :n_ctx].ravel()
-            self._ws_buf.f32(v_ctx_off, n_ctx * 256)[:] = self._dsa_hot_v[dsa_idx, :n_ctx].ravel()
-        else:
-            # Sparse top-2048 gather (recent hot window + cold SSD pages via SsdKvPager)
-            n_ctx = self.cfg.dsa_topk
-            start = max(0, n_total - n_ctx)
-            # Pull from hot ring for recent positions, cold SSD pages if evicted
-            k_buf = np.empty((n_ctx, 256), dtype=np.float32)
-            v_buf = np.empty((n_ctx, 256), dtype=np.float32)
-            for j, tp in enumerate(range(start, n_total)):
-                if n_total - tp <= self.max_hot_kv_tokens:
-                    sp = tp % self.max_hot_kv_tokens
-                    k_buf[j] = self._dsa_hot_k[dsa_idx, sp]
-                    v_buf[j] = self._dsa_hot_v[dsa_idx, sp]
-                else:
-                    # Fetch cold FP8 page via C++ io_uring SsdKvPager
-                    pg = tp // self.kv_pager.tokens_per_page
-                    pg_off = (tp % self.kv_pager.tokens_per_page) * 512
-                    tmp = np.empty(self.kv_pager.page_bytes, dtype=np.uint8)
-                    self.kv_pager.gather_pages([dsa_idx], [pg], [tmp.ctypes.data])
-                    kf, vf = _fp8_e4m3_unpack_kv(tmp[pg_off : pg_off + 512])
-                    k_buf[j] = kf
-                    v_buf[j] = vf
-            self._ws_buf.f32(k_ctx_off, n_ctx * 256)[:] = k_buf.ravel()
-            self._ws_buf.f32(v_ctx_off, n_ctx * 256)[:] = v_buf.ravel()
-
-        # 3. Run GPU nc16_dsa_decode + wo projection
+        # 5. Run GPU nc16_dsa_decode + wo projection
         self.hal.batch_begin()
         self.hal.batch_dispatch(
             self.kernels["nc16_dsa_decode"],
@@ -1811,10 +1952,12 @@ class NemoChonkEngine:
                 d = spec.dsa_idx
                 k_vec = streams[0, :256]
                 v_vec = streams[1, :256]
-                self.kv_pager.append_token(d, token_pos, _fp8_e4m3_pack_kv(k_vec, v_vec))
+                ik_vec = _fp8_e4m3_quant_dequant_vec(streams[2, : self.cfg.dsa_idx_dim])
+                self.kv_pager.append_token_with_idx(d, token_pos, _fp8_e4m3_pack_kv(k_vec, v_vec), ik_vec)
                 sp = token_pos % self.max_hot_kv_tokens
                 self._dsa_hot_k[d, sp] = k_vec
                 self._dsa_hot_v[d, sp] = v_vec
+                self._dsa_idx_k[d, sp] = ik_vec
 
             if spec.moe_idx >= 0 and self.cache is not None and self.rls is not None:
                 m = spec.moe_idx

@@ -6,7 +6,11 @@
 // 1. nc16_dsa_fp8_indexer_score:
 //    4 heads x D=128 FP8 E4M3 indexer keys (128 B/tok = 2x less DRAM than F16!).
 //    Exact 1 KiB LDS FP8 E4M3 LUT (0 global LUT reads), 4x-MLP b64 key loads:
-//    score[t, p] = (1/sqrt(512)) * sum_{h=0..3} w[t, h] * ReLU(dot(q[t, h], dequant(k[p]))).
+//    Canonical Nemotron4MultiHeadIndexer / DeepSeek-V3.2 score:
+//      score[t, p] = sum_{h=0..3} iw[t, h] * ReLU((q[t, h] . dequant(k[p])) / sqrt(128))
+//    where caller pre-scales iw[t, h] = (x_t @ weights_proj^T)[h] / sqrt(4) (total
+//    factor on raw weights_proj is 1/sqrt(4) * 1/sqrt(128) = 1/sqrt(512), unified
+//    with gen_dsa_prefill.py, nc16_dsa_exact_prune.loom, and dsa_exact_prune.{h,cc}).
 //
 // 2. nc16_dsa_decode_attn_fp8:
 //    Single-dispatch cooperative Split-KV GQA 16:1 (16 Q heads, 1 KV head, D=256,
@@ -24,6 +28,7 @@
 amdgpu.target<gfx11-generic> @nc16_dsa_w32 {subgroup_size = 32}
 
 // Exact OCP FP8 E4M3FN byte (0..255) -> IEEE-754 FP32 (used once per WG to fill 1 KiB LDS LUT).
+// Per OCP FP8 E4M3FN spec: 0x7F -> +qNaN (0x7FC00000), 0xFF -> -qNaN (0xFFC00000), max finite +-448.0.
 func.def inline @nc16_fp8_e4m3_to_f32(%u: i32) -> (f32) {
   %c0 = scalar.constant 0 : i32
   %c3 = scalar.constant 3 : i32
@@ -33,30 +38,41 @@ func.def inline @nc16_fp8_e4m3_to_f32(%u: i32) -> (f32) {
   %c23 = scalar.constant 23 : i32
   %c24 = scalar.constant 24 : i32
   %c120 = scalar.constant 120 : i32
+  %m_abs = scalar.constant 127 : i32
   %m_sgn = scalar.constant 128 : i32
+  %qnan = scalar.constant 2143289344 : i32 // 0x7FC00000 (IEEE-754 quiet NaN)
   %sgn_b = scalar.andi %u, %m_sgn : i32
   %sgn31 = scalar.shli %sgn_b, %c24 : i32
+  %abs_b = scalar.andi %u, %m_abs : i32
   %exp_s = scalar.shrui %u, %c3 : i32
   %exp = scalar.andi %exp_s, %c15 : i32
   %mant = scalar.andi %u, %c7 : i32
 
-  %is_sub = scalar.cmpi eq, %exp, %c0 : i32
-  %res = scf.if %is_sub -> (f32) {
-    %mf = scalar.sitofp %mant : i32 to f32
-    %sc = scalar.constant 0.001953125 : f32 // 2^-9
-    %mag = scalar.mulf %mf, %sc : f32
-    %mag_i = scalar.bitcast %mag : f32 to i32
-    %out_i = scalar.ori %mag_i, %sgn31 : i32
-    %out_f = scalar.bitcast %out_i : i32 to f32
-    scf.yield %out_f : f32
+  %is_nan = scalar.cmpi eq, %abs_b, %m_abs : i32 // 0x7F / 0xFF -> OCP E4M3FN NaN
+  %res = scf.if %is_nan -> (f32) {
+    %nan_i = scalar.ori %qnan, %sgn31 : i32
+    %nan_f = scalar.bitcast %nan_i : i32 to f32
+    scf.yield %nan_f : f32
   } else {
-    %e32 = scalar.addi %exp, %c120 : i32
-    %e_sh = scalar.shli %e32, %c23 : i32
-    %m_sh = scalar.shli %mant, %c20 : i32
-    %em = scalar.ori %e_sh, %m_sh : i32
-    %out_i = scalar.ori %em, %sgn31 : i32
-    %out_f = scalar.bitcast %out_i : i32 to f32
-    scf.yield %out_f : f32
+    %is_sub = scalar.cmpi eq, %exp, %c0 : i32
+    %r_fin = scf.if %is_sub -> (f32) {
+      %mf = scalar.sitofp %mant : i32 to f32
+      %sc = scalar.constant 0.001953125 : f32 // 2^-9
+      %mag = scalar.mulf %mf, %sc : f32
+      %mag_i = scalar.bitcast %mag : f32 to i32
+      %out_i = scalar.ori %mag_i, %sgn31 : i32
+      %out_f = scalar.bitcast %out_i : i32 to f32
+      scf.yield %out_f : f32
+    } else {
+      %e32 = scalar.addi %exp, %c120 : i32
+      %e_sh = scalar.shli %e32, %c23 : i32
+      %m_sh = scalar.shli %mant, %c20 : i32
+      %em = scalar.ori %e_sh, %m_sh : i32
+      %out_i = scalar.ori %em, %sgn31 : i32
+      %out_f = scalar.bitcast %out_i : i32 to f32
+      scf.yield %out_f : f32
+    }
+    scf.yield %r_fin : f32
   }
   func.return %res : f32
 }
@@ -201,7 +217,10 @@ kernel.def target(@nc16_dsa_w32) export("nc16_dsa_fp8_indexer_score") @nc16_dsa_
   %sq2 = vector.load %iq_v[%tok, %c2, %d8] : view<[%n_tokens]x4x128xf32> -> vector<8xf32>
   %sq3 = vector.load %iq_v[%tok, %c3, %d8] : view<[%n_tokens]x4x128xf32> -> vector<8xf32>
 
-  %w_scale = scalar.constant 0.04419417382415922 : f32 // 1 / sqrt(4 * 128)
+  // Unified with Automodel Nemotron4MultiHeadIndexer / gen_dsa_prefill.py / dsa_exact_prune:
+  // w_idx holds pre-scaled iw = (x @ weights_proj^T) * (1/sqrt(4)), so scoring scales by
+  // 1/sqrt(128) (total effective factor on raw weights_proj = 1/sqrt(4*128) = 1/sqrt(512)).
+  %w_scale = scalar.constant 0.08838834764831845 : f32 // 1 / sqrt(128)
   %sw0_r = view.load %iw_v[%tok, %c0] : view<[%n_tokens]x4xf32> -> f32
   %sw1_r = view.load %iw_v[%tok, %c1] : view<[%n_tokens]x4xf32> -> f32
   %sw2_r = view.load %iw_v[%tok, %c2] : view<[%n_tokens]x4xf32> -> f32

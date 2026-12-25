@@ -135,25 +135,56 @@ def exact_indexer_scores(
     return out[0] if single else out
 
 
+def bf16_round_f32(x: np.ndarray) -> np.ndarray:
+    """Round float32 array to BF16 (round-to-nearest-even) and decode back to float32."""
+    xf = np.ascontiguousarray(x, dtype=np.float32)
+    u32 = xf.view(np.uint32)
+    lsb = (u32 >> np.uint32(16)) & np.uint32(1)
+    rounded = (u32 + np.uint32(0x7FFF) + lsb) & np.uint32(0xFFFF0000)
+    return rounded.view(np.float32)
+
+
+def f64_to_f16_round_up(x: np.ndarray) -> np.ndarray:
+    """Convert non-negative float64/float32 values to IEEE-754 float16 rounding STRICTLY UP.
+
+    Guarantees float64(out) >= x for every x >= 0 (stepping up +1 FP16 ULP toward +inf
+    whenever round-to-nearest rounds down; kills Mutant M2 with zero RuntimeWarnings).
+    """
+    xf = np.asarray(x, dtype=np.float64)
+    overflow = xf > 65504.0
+    safe_x = np.where(overflow, 0.0, np.maximum(xf, 0.0))
+    h = np.ascontiguousarray(safe_x.astype(np.float16))
+    need_up = (~overflow) & (h.astype(np.float64) < safe_x)
+    # Positive binary16 bit patterns 0x0000..0x7BFF are strictly monotonic -> +1 is exact nextafter(+inf).
+    h_u16 = h.view(np.uint16)
+    h_step = np.where(need_up, (h_u16 + np.uint16(1)).astype(np.uint16), h_u16).view(np.float16)
+    return np.where(overflow, np.float16(np.inf), h_step)
+
+
 @dataclass
 class CanopyIndex:
-    """64-token page Canopy metadata (centroid + L2 ball radius + optional AABB).
+    """64-token page Canopy metadata (quantized centroid + L2 ball radius + optional AABB).
 
     Metadata footprint per layer (excluding optional AABB):
-      - mu_B: 128 B (FP8) or 256 B (BF16) per 64-tok page = 2.00-4.00 B/tok
-      - r_B:  4 B (FP32) per 64-tok page = 0.0625 B/tok
-      Total: 2.06 B/tok/layer -> 4.13 MiB @ 256K ctx, 16.5 MiB @ 1M ctx (8 layers).
+      - mu_B: 128 B (FP8) + 4 B scale, or 256 B (BF16) per 64-tok page
+      - r_B:  4 B (FP32) per 64-tok page, ALWAYS computed against the stored quantized mu_B
+      Total: 136 B/pg (FP8) or 260 B/pg (BF16) -> 4.25-8.13 MiB @ 256K ctx (8 layers).
     """
 
     page_size: int
-    mu: np.ndarray       # [P, D] float32
-    radius: np.ndarray   # [P] float32 (exact max ||k_s - mu_B||_2 * (1 + safety))
-    k_min: np.ndarray    # [P, D] float32 (for optional AABB tightening)
-    k_max: np.ndarray    # [P, D] float32
+    mu: np.ndarray         # [P, D] float32 (exact decoded quantized centroid!)
+    radius: np.ndarray     # [P] float32 (upward-rounded max ||k_s - mu_B_quant||_2)
+    k_min: np.ndarray      # [P, D] float32 (for optional AABB tightening)
+    k_max: np.ndarray      # [P, D] float32
     max_knorm: np.ndarray  # [P] float32 (for FP32 rounding slack)
+    centroid_quant: str = "fp8"
 
 
-def build_canopy_index(ik: np.ndarray, page_size: int = PAGE_TOKENS) -> CanopyIndex:
+def build_canopy_index(
+    ik: np.ndarray,
+    page_size: int = PAGE_TOKENS,
+    centroid_quant: str = "fp8",
+) -> CanopyIndex:
     L, D = ik.shape
     assert L % page_size == 0
     P = L // page_size
@@ -167,37 +198,54 @@ def build_canopy_index(ik: np.ndarray, page_size: int = PAGE_TOKENS) -> CanopyIn
     for p0 in range(0, P, p_chunk):
         p1 = min(p0 + p_chunk, P)
         blk = ik[p0 * page_size : p1 * page_size].reshape(p1 - p0, page_size, D)
-        m = blk.mean(axis=1)
-        mu[p0:p1] = m
-        diff = blk - m[:, None, :]
-        # Exact L2 radius with 1e-5 upward safety margin for float32 sqrt rounding
+        m_raw = blk.mean(axis=1, dtype=np.float64).astype(np.float32)
+        if centroid_quant == "fp8":
+            m_q = quant_dequant_fp8_e4m3_sim(m_raw)
+        elif centroid_quant == "bf16":
+            m_q = bf16_round_f32(m_raw)
+        elif centroid_quant == "f32":
+            m_q = m_raw
+        else:
+            raise ValueError(f"Unknown centroid_quant: {centroid_quant}")
+        mu[p0:p1] = m_q
+        # CRITICAL (F11 / Mutant M3 fix): ALWAYS compute r_B strictly against the
+        # stored QUANTIZED centroid m_q so centroid quantization error is 100% absorbed!
+        diff = blk.astype(np.float64) - m_q[:, None, :].astype(np.float64)
         r = np.sqrt(np.sum(diff * diff, axis=-1, dtype=np.float64)).max(axis=-1)
-        radius[p0:p1] = (r * (1.0 + 1e-5)).astype(np.float32)
+        r_safe = (r * (1.0 + 1e-5) + 1e-6).astype(np.float32)
+        radius[p0:p1] = np.nextafter(r_safe, np.float32(np.inf))
         k_min[p0:p1] = blk.min(axis=1)
         k_max[p0:p1] = blk.max(axis=1)
         kn = np.sqrt(np.sum(blk * blk, axis=-1, dtype=np.float64)).max(axis=-1)
-        max_knorm[p0:p1] = kn.astype(np.float32)
-    return CanopyIndex(page_size=page_size, mu=mu, radius=radius, k_min=k_min, k_max=k_max, max_knorm=max_knorm)
+        kn_safe = (kn * (1.0 + 1e-5) + 1e-6).astype(np.float32)
+        max_knorm[p0:p1] = np.nextafter(kn_safe, np.float32(np.inf))
+    return CanopyIndex(
+        page_size=page_size,
+        mu=mu,
+        radius=radius,
+        k_min=k_min,
+        k_max=k_max,
+        max_knorm=max_knorm,
+        centroid_quant=centroid_quant,
+    )
 
 
 @dataclass
 class PenumbraShadowIndex:
-    """Per-key quantized shadow index (Penumbra) with exact L2 residual norms.
+    """Per-key quantized shadow index (Penumbra) with upward-rounded FP16 residual norms.
 
     Stores packed q-bit asymmetric codes relative to global mean mu_g:
       k_hat_s = mu_g + lo_s + q_s * step_s
-      eps_s   = ||k_s - k_hat_s||_2  (exact, rounded upward for soundness)
-    For 4-bit (G=128): 64 B codes + 4 B (lo, step FP16) + 2 B (eps FP16) = 70 B/tok (68 B packed).
-    For 3-bit (G=128): 48 B codes + 4 B (lo, step FP16) + 2 B (eps FP16) = 54 B/tok (52 B packed).
-    In progressive bitplane layout (Plane 0 = 4-bit shadow, Plane 1 = 4-bit exact residual),
-    total RAM is ~132 B/tok (~1.03x native FP8, ZERO key duplication!).
+      eps_s   = round_up_fp16(||k_s - k_hat_s||_2)  (strictly >= exact, kills Mutant M2!)
+    For 4-bit (G=128): 64 B codes + 4 B (lo, step FP16) + 2 B (eps FP16) = 70 B/tok.
+    For 3-bit (G=128): 48 B codes + 4 B (lo, step FP16) + 2 B (eps FP16) = 54 B/tok.
     """
 
     bits: int
     mu_g: np.ndarray      # [D] float32
     lo: np.ndarray        # [L] float16
     step: np.ndarray      # [L] float16
-    eps: np.ndarray       # [L] float32 (exact residual norm)
+    eps: np.ndarray       # [L] float16 (strictly upward-rounded residual norm!)
     knorm: np.ndarray     # [L] float32
     q_codes: np.ndarray   # [L, D] uint8 (packed 4b/3b in production; uint8 in CPU proto for speed)
     bytes_per_tok: float
@@ -209,7 +257,7 @@ def build_penumbra_index(ik: np.ndarray, bits: int = 4, cal_len: int = 2048) -> 
     levels = (1 << bits) - 1
     lo_arr = np.empty(L, dtype=np.float16)
     step_arr = np.empty(L, dtype=np.float16)
-    eps_arr = np.empty(L, dtype=np.float32)
+    eps_arr = np.empty(L, dtype=np.float16)
     knorm_arr = np.empty(L, dtype=np.float32)
     q_arr = np.empty((L, D), dtype=np.uint8)
 
@@ -217,20 +265,27 @@ def build_penumbra_index(ik: np.ndarray, bits: int = 4, cal_len: int = 2048) -> 
     for i0 in range(0, L, chunk):
         i1 = min(i0 + chunk, L)
         xc = ik[i0:i1] - mu_g[None, :]
-        lo = xc.min(axis=-1).astype(np.float16)
-        hi = xc.max(axis=-1).astype(np.float16)
-        st = np.maximum((hi.astype(np.float32) - lo.astype(np.float32)) / levels, 1e-6).astype(np.float16)
+        lo = np.clip(xc.min(axis=-1), -65504.0, 65504.0).astype(np.float16)
+        hi = np.clip(xc.max(axis=-1), -65504.0, 65504.0).astype(np.float16)
+        st = np.clip(
+            np.maximum((hi.astype(np.float32) - lo.astype(np.float32)) / levels, 1e-6),
+            1e-6,
+            65504.0,
+        ).astype(np.float16)
         lo_f = lo.astype(np.float32)[:, None]
         st_f = np.maximum(st.astype(np.float32), 1e-6)[:, None]
         q = np.clip(np.rint((xc - lo_f) / st_f), 0, levels).astype(np.uint8)
-        kh = mu_g[None, :] + lo_f + q.astype(np.float32) * st_f
-        diff = ik[i0:i1] - kh
-        eps = np.sqrt(np.sum(diff * diff, axis=-1, dtype=np.float64)) * (1.0 + 1e-5)
+        kh = mu_g[None, :].astype(np.float64) + lo_f.astype(np.float64) + q.astype(np.float64) * st_f.astype(np.float64)
+        diff = ik[i0:i1].astype(np.float64) - kh
+        eps_exact = np.sqrt(np.sum(diff * diff, axis=-1, dtype=np.float64))
+        # CRITICAL (F11 / Mutant M2 fix): ALWAYS round FP16 eps STRICTLY UPWARD!
+        eps_f16 = f64_to_f16_round_up(eps_exact * (1.0 + 1e-5) + 1e-6)
         kn = np.sqrt(np.sum(ik[i0:i1] * ik[i0:i1], axis=-1, dtype=np.float64))
+        kn_safe = np.nextafter((kn * (1.0 + 1e-5) + 1e-6).astype(np.float32), np.float32(np.inf))
         lo_arr[i0:i1] = lo
         step_arr[i0:i1] = st
-        eps_arr[i0:i1] = eps.astype(np.float32)
-        knorm_arr[i0:i1] = kn.astype(np.float32)
+        eps_arr[i0:i1] = eps_f16
+        knorm_arr[i0:i1] = kn_safe
         q_arr[i0:i1] = q
 
     # Packed wire size: D*bits/8 bytes codes + 2B fp16 lo + 2B fp16 step + 2B fp16 eps
@@ -342,7 +397,7 @@ def compute_penumbra_subset_ub(
         idx = key_indices[c0:c1]
         lo = pen.lo[idx].astype(np.float32)
         st = np.maximum(pen.step[idx].astype(np.float32), 1e-6)
-        eps = pen.eps[idx]
+        eps = pen.eps[idx].astype(np.float32)
         kn = pen.knorm[idx]
         q_blk = pen.q_codes[idx].astype(np.float32)  # [C, D]
 
@@ -721,16 +776,26 @@ def estimate_decode_ms(
     canopy_surv_frac: float,
     exact_eval_frac: float,
     pen_bits: int | None,
-    progressive_bitplane: bool = True,
+    progressive_bitplane: bool = False,
+    use_aabb: bool = False,
+    centroid_quant: str = "fp8",
 ) -> dict:
-    """Compute exact gfx1151 (212 GB/s) decode bandwidth & ms/tok across all 8 DSA layers."""
+    """Compute honest gfx1151 (212 GB/s) decode bandwidth & ms/tok across all 8 DSA layers."""
     # Baseline exhaustive FP8 indexer: 128 B/tok/layer * 8 layers
     base_bytes = DSA_LAYERS * L * 128.0
     base_ms = (base_bytes / 1e9) / FLOWZ13_GPU_BW_GBS * 1e3
 
-    # Canopy metadata scanned: 132 B per 64-tok page (FP8 centroid + FP32 radius) = 2.0625 B/tok
-    # (If AABB enabled: +256 B/page = 6.0625 B/tok; still tiny vs 128 B/tok!)
-    canopy_bytes = DSA_LAYERS * (L / PAGE_TOKENS) * 132.0
+    # Canopy metadata scanned per 64-tok page:
+    #   fp8:  128 B mu + 4 B scale + 4 B radius = 136 B (+256 B if FP8 AABB)
+    #   bf16: 256 B mu + 4 B radius = 260 B (+512 B if BF16 AABB)
+    #   f32:  512 B mu + 4 B radius = 516 B (+1024 B if FP32 AABB)
+    if centroid_quant == "fp8":
+        pg_bytes = 136.0 + (256.0 if use_aabb else 0.0)
+    elif centroid_quant == "bf16":
+        pg_bytes = 260.0 + (512.0 if use_aabb else 0.0)
+    else:
+        pg_bytes = 516.0 + (1024.0 if use_aabb else 0.0)
+    canopy_bytes = DSA_LAYERS * (L / PAGE_TOKENS) * pg_bytes
     if pen_bits is None:
         # Canopy-only -> exact FP8 on surviving pages
         pen_bytes = 0.0
@@ -738,7 +803,8 @@ def estimate_decode_ms(
     else:
         bpt_pen = (DSA_IDX_DIM * pen_bits) / 8.0 + 6.0  # 70B (4b) or 54B (3b)
         pen_bytes = DSA_LAYERS * L * canopy_surv_frac * bpt_pen
-        # Progressive bitplane: exact survivors only read remaining (128 - D*bits/8) residual bytes!
+        # Uniform q-bit codes are not prefix bitplanes of FP8 E4M3FN, so honest
+        # billing reads the full 128 B exact FP8 key unless progressive_bitplane=True.
         rem_b = max(128.0 - (DSA_IDX_DIM * pen_bits) / 8.0, 0.0) if progressive_bitplane else 128.0
         exact_bytes = DSA_LAYERS * L * exact_eval_frac * rem_b
 

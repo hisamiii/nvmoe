@@ -171,7 +171,7 @@ void BuildE4M3Lut(float lut[256]) {
     if (e == 0) {
       lut[b] = s * (static_cast<float>(m) / 512.0f);
     } else if (e == 15 && m == 7) {
-      lut[b] = 0.0f;
+      lut[b] = std::copysign(std::numeric_limits<float>::quiet_NaN(), s);
     } else {
       lut[b] = s * (1.0f + static_cast<float>(m) / 8.0f) * ldexpf(1.0f, e - 7);
     }
@@ -601,6 +601,8 @@ struct DecodeContext {
     const uint32_t start = n_total - n_ctx;
     float* k_ctx = WsF32(ws.dsa_k_ctx);
     float* v_ctx = WsF32(ws.dsa_v_ctx);
+    std::vector<uint32_t> cold_tokens;
+    std::vector<uint32_t> cold_slots;
     for (uint32_t j = 0; j < n_ctx; ++j) {
       const uint32_t tp = start + j;
       if (n_total - tp <= max_hot_kv_tokens) {
@@ -612,16 +614,26 @@ struct DecodeContext {
                     hot_v_layer + static_cast<uint64_t>(sp) * 256ULL,
                     256 * sizeof(float));
       } else if (kv_pager) {
-        const uint32_t tpp = kv_pager->TokensPerPage();
-        const uint32_t pg = tp / tpp;
-        const uint32_t pg_off = (tp % tpp) * 512u;
-        if (dsa_page_tmp.size() < kv_pager->PageBytes()) {
-          dsa_page_tmp.resize(kv_pager->PageBytes());
-        }
-        std::vector<nc16::KvPageKey> keys = {{static_cast<uint32_t>(dsa_idx), pg}};
-        std::vector<uint8_t*> ptrs = {dsa_page_tmp.data()};
-        kv_pager->GatherPages(keys, ptrs);
-        const uint8_t* src = dsa_page_tmp.data() + pg_off;
+        cold_tokens.push_back(tp);
+        cold_slots.push_back(j);
+      }
+    }
+    if (!cold_tokens.empty() && kv_pager) {
+      const size_t n_cold = cold_tokens.size();
+      if (dsa_page_tmp.size() < n_cold * 512ULL) {
+        dsa_page_tmp.resize(n_cold * 512ULL);
+      }
+      // Single deduplicated, 4096B-aligned batched O_DIRECT GatherTopKTokens call!
+      if (kv_pager->GatherTopKTokens(static_cast<uint32_t>(dsa_idx),
+                                     cold_tokens.data(),
+                                     static_cast<uint32_t>(n_cold),
+                                     dsa_page_tmp.data()) != 0) {
+        SetDecodeError("kv_pager->GatherTopKTokens failed");
+        return -1;
+      }
+      for (size_t ci = 0; ci < n_cold; ++ci) {
+        const uint8_t* src = dsa_page_tmp.data() + ci * 512ULL;
+        const uint32_t j = cold_slots[ci];
         float* kd = k_ctx + static_cast<uint64_t>(j) * 256ULL;
         float* vd = v_ctx + static_cast<uint64_t>(j) * 256ULL;
         for (int c = 0; c < 256; ++c) {
