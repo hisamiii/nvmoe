@@ -459,6 +459,8 @@ int  sfc_mx4_bpl_rans2_decode_w2_zskip(const sfc_mx4_bpl_rans2_tbl_t *tbl,
  * v6 pack helpers (used by packer/pack_v6.py via ctypes)
  * ========================================================================== */
 void sfc_hist_u8(const uint8_t *data, size_t n, uint64_t counts_out[256]); /* accumulates */
+void sfc_compute_bfk2_base(const uint16_t *w, size_t n, size_t k,
+                           int shift_mode, uint8_t *base_out);
 void sfc_count_w1_scales_ctx(const uint8_t *scales, size_t n_rows, size_t n_blk,
                              uint8_t base_e8m0,
                              uint64_t ctx0_out[256], uint64_t ctx1_out[256]); /* accumulates */

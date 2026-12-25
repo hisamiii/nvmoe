@@ -748,8 +748,33 @@ def test_bench() -> None:
 # 8. synthetic DWZ-48 roundtrip (dense/shared BF16 w2 codec)
 # ---------------------------------------------------------------------------
 
+def test_base_and_crc_equivalence() -> None:
+    print("\n=== 8. C base computation + crc chaining equivalence ===", flush=True)
+    random.seed(31337)
+    # C sfc_compute_bfk2_base must match the python reference exactly
+    for (n, k) in [(64, 256), (130, 96), (1024, 64), (37, 1000)]:
+        vals = [random.randint(0, 0xFFFF) for _ in range(n * k)]
+        # skew exponents so percentiles/modes are nontrivial
+        for i in range(0, len(vals), 7):
+            vals[i] = (vals[i] & 0x80FF) | (118 << 7)
+        w_buf = struct.pack(f"<{n * k}H", *vals)
+        for sm in (0, 1, 2):
+            c_base = v6.compute_bfk2_base(w_buf, n, k, sm)
+            py_base = v6._compute_bfk2_base_py(w_buf, n, k, sm)
+            check(f"base equivalence {n}x{k} sm={sm}", c_base == py_base)
+    # crc32c chaining must equal one-shot
+    sfc = v6.load_sfc()
+    data = bytes(random.randint(0, 255) for _ in range(100000))
+    one_shot = v6.crc32c(sfc, data)
+    chained = 0
+    for i in range(0, len(data), 7777):
+        chained = v6.crc32c_update(sfc, chained, data[i:i + 7777])
+    check("crc32c chaining == one-shot", chained == one_shot,
+          f"{chained:#010x} vs {one_shot:#010x}")
+
+
 def test_synthetic_dwz48() -> None:
-    print("\n=== 8. synthetic NC16-DWZ-48 roundtrip ===", flush=True)
+    print("\n=== 9. synthetic NC16-DWZ-48 roundtrip ===", flush=True)
     tans = v6.load_tans()
     dwz = v6.load_dwz()
     random.seed(20261226)
@@ -857,7 +882,7 @@ def _synth_scale_tables(sfc, tans, w1s_sorted, na, base, w2s_list):
 
 
 def test_synthetic_scales_tans() -> None:
-    print("\n=== 9. synthetic E8M0 scale tANS roundtrip ===", flush=True)
+    print("\n=== 10. synthetic E8M0 scale tANS roundtrip ===", flush=True)
     sfc = v6.load_sfc()
     tans = v6.load_tans()
     random.seed(77)
@@ -916,7 +941,7 @@ def test_synthetic_scales_tans() -> None:
 # ---------------------------------------------------------------------------
 
 def test_real_dwz48() -> None:
-    print("\n=== 10. real dense/shared w2 DWZ-48 roundtrip ===", flush=True)
+    print("\n=== 11. real dense/shared w2 DWZ-48 roundtrip ===", flush=True)
     tans = v6.load_tans()
     dwz = v6.load_dwz()
     idx = v6.SafetensorsIndex(v6.DEFAULT_MODEL_DIR)
@@ -946,7 +971,7 @@ def test_real_dwz48() -> None:
 
 
 def test_real_scales_tans() -> None:
-    print("\n=== 11. real expert E8M0 scale compression roundtrip ===", flush=True)
+    print("\n=== 12. real expert E8M0 scale compression roundtrip ===", flush=True)
     sfc = v6.load_sfc()
     tans = v6.load_tans()
     idx = v6.SafetensorsIndex(v6.DEFAULT_MODEL_DIR)
@@ -985,7 +1010,7 @@ def test_real_scales_tans() -> None:
 # ---------------------------------------------------------------------------
 
 def test_file_roundtrip_v6plus() -> None:
-    print("\n=== 12. file roundtrip: dwz48 + compressed scales + 4k page table ===", flush=True)
+    print("\n=== 13. file roundtrip: dwz48 + compressed scales + 4k page table ===", flush=True)
     sfc = v6.load_sfc()
     tans = v6.load_tans()
     dwz = v6.load_dwz()
@@ -1195,6 +1220,7 @@ def main() -> int:
     if args.mode in ("all", "synthetic"):
         test_synthetic_bf16()
         test_synthetic_mxfp4()
+        test_base_and_crc_equivalence()
         test_synthetic_dwz48()
         test_synthetic_scales_tans()
     if args.mode in ("all", "real"):

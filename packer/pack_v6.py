@@ -113,6 +113,13 @@ DEFAULT_MODEL_DIR = (
     "NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL"
 )
 
+# Tensors larger than this are stored RAW via chunked streaming copies: the
+# SHK2/DWZ pack paths need the whole tensor plus side buffers in RAM, which
+# would exceed the 2.0 GiB peak-RSS hard cap for multi-GiB tensors (only
+# output.weight [262144,3072] = 1.5 GiB hits this on this model).
+RAW_STREAM_THRESHOLD = 256 * 1024 * 1024
+STREAM_CHUNK = 64 * 1024 * 1024
+
 
 def align_up(x: int, a: int) -> int:
     return (x + a - 1) & ~(a - 1)
@@ -186,6 +193,20 @@ class SafetensorsIndex:
             raise IOError(f"short range read on {name}")
         return data
 
+    def iter_chunks(self, name: str, chunk: int = 64 * 1024 * 1024):
+        """Yield the tensor's raw bytes in bounded chunks (RSS-capped copies)."""
+        path, abs_off, _dt, _sh, o0, o1 = self.tensors[name]
+        f = self._get_file(path)
+        f.seek(abs_off)
+        remaining = o1 - o0
+        while remaining > 0:
+            n = min(chunk, remaining)
+            data = f.read(n)
+            if len(data) != n:
+                raise IOError(f"short chunk read on {name}")
+            yield data
+            remaining -= n
+
     def classify(self) -> Tuple[List[str], List[str], str]:
         dense, vision = [], []
         for k in sorted(self.tensors.keys()):
@@ -223,8 +244,9 @@ def choose_bfk2_shift_mode(name: str, shape: Sequence[int]) -> int:
     return NC16_BFK2_SHIFT_CONST
 
 
-def compute_bfk2_base(u16_buf: bytes, n: int, k: int, shift_mode: int) -> bytes:
-    """Compute per-tensor/row/col exponent base for Shift+K2. Returns bytes."""
+def _compute_bfk2_base_py(u16_buf: bytes, n: int, k: int, shift_mode: int) -> bytes:
+    """Reference python implementation of the Shift+K2 base vector (kept for
+    equivalence testing against the C fast path)."""
     u16 = struct.unpack(f"<{n * k}H", u16_buf)
     if shift_mode == NC16_BFK2_SHIFT_CONST:
         # mode of all exponents
@@ -248,6 +270,18 @@ def compute_bfk2_base(u16_buf: bytes, n: int, k: int, shift_mode: int) -> bytes:
     for c in range(k):
         exps = sorted((u16[r * k + c] >> 7) & 0xFF for r in range(n))
         out[c] = exps[idx_p65]
+    return bytes(out)
+
+
+def compute_bfk2_base(u16_buf: bytes, n: int, k: int, shift_mode: int) -> bytes:
+    """BF16 Shift+K2 base vector via the C fast path (sfc_compute_bfk2_base),
+    which mirrors _compute_bfk2_base_py exactly (equivalence-tested)."""
+    lib = load_sfc()
+    w_arr = (ctypes.c_uint16 * (n * k)).from_buffer_copy(u16_buf)
+    out_len = (1 if shift_mode == NC16_BFK2_SHIFT_CONST
+               else (n if shift_mode == NC16_BFK2_SHIFT_ROW else k))
+    out = (ctypes.c_uint8 * out_len)()
+    lib.sfc_compute_bfk2_base(w_arr, n, k, shift_mode, out)
     return bytes(out)
 
 
@@ -564,9 +598,11 @@ def load_sfc() -> ctypes.CDLL:
     lib.sfc_mx4_huf_pair_decode_w2_rm.argtypes = [vp, vp, vp, u16, u8, u32, vp, vp, vp, sz, vp]
     lib.sfc_mx4_huf_pair_decode_w2_rm.restype = i32
 
-    # v6 pack helpers (histograms + w2 4k page table)
+    # v6 pack helpers (histograms + w2 4k page table + bfk2 base)
     lib.sfc_hist_u8.argtypes = [vp, sz, vp]
     lib.sfc_hist_u8.restype = None
+    lib.sfc_compute_bfk2_base.argtypes = [vp, sz, sz, i32, vp]
+    lib.sfc_compute_bfk2_base.restype = None
     lib.sfc_count_w1_scales_ctx.argtypes = [vp, sz, sz, u8, vp, vp]
     lib.sfc_count_w1_scales_ctx.restype = None
     lib.sfc_w2_page_table.argtypes = [vp, vp, u32, vp, u32]
@@ -647,6 +683,14 @@ def crc32c(lib: ctypes.CDLL, data: bytes) -> int:
         return 0
     arr = (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
     return lib.nc16_crc32c(arr, len(data), 0) & 0xFFFFFFFF
+
+
+def crc32c_update(lib: ctypes.CDLL, crc: int, data: bytes) -> int:
+    """Incremental CRC32C: crc32c_update(lib, crc32c(a), b) == crc32c(a+b)."""
+    if not data:
+        return crc
+    arr = (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
+    return lib.nc16_crc32c(arr, len(data), crc) & 0xFFFFFFFF
 
 
 def crc32c_buf(lib: ctypes.CDLL, buf, length: int) -> int:
@@ -1694,6 +1738,34 @@ def pack_nc16_v6(
     dwz_count = 0
 
     for name in selected_dense:
+        _p0, _ao0, dt_str0, shape0, o0_0, o1_0 = idx.tensors[name]
+        full_raw_len = o1_0 - o0_0
+        if (name not in tensor_max_rows and name not in dwz_tables
+                and full_raw_len > RAW_STREAM_THRESHOLD):
+            # giant tensor: stream RAW in bounded chunks (RSS hard cap)
+            off = align_up(w.tell(), NC16_PAGE_ALIGN)
+            w.pad_to(off)
+            td = Nc16TensorDesc()
+            td.name = name.encode("utf-8")
+            td.file_offset = off
+            td.raw_bytes = full_raw_len
+            td.ndim = len(shape0)
+            for si in range(min(4, len(shape0))):
+                td.shape[si] = shape0[si]
+            td.dtype = (NC16_DTYPE_BF16 if dt_str0 == "BF16"
+                        else (NC16_DTYPE_F32 if dt_str0 == "F32" else NC16_DTYPE_U8))
+            td.codec = NC16_CODEC_RAW
+            crc = 0
+            for chunk in idx.iter_chunks(name, STREAM_CHUNK):
+                crc = crc32c_update(sfc, crc, chunk)
+                w.write(chunk)
+            td.crc32 = crc
+            td.stream0_bytes = full_raw_len
+            dense_raw_sum += full_raw_len
+            dense_packed_sum += full_raw_len
+            dense_descs.append(td)
+            continue
+
         raw, shape = _read_tensor(name)
         raw_len = len(raw)
         dense_raw_sum += raw_len
@@ -2015,9 +2087,14 @@ def pack_nc16_v6(
         embed_row_stride = embed_cols * 2
         embed_off = align_up(w.tell(), NC16_PAGE_ALIGN)
         w.pad_to(embed_off)
-        raw_embed = idx.read_range(embed_name, 0, embed_rows * embed_cols * 2)
-        w.write(raw_embed)
-        embed_bytes = len(raw_embed)
+        # chunked copy (RSS hard cap): never hold the full embed in RAM
+        remaining = embed_rows * embed_cols * 2
+        pos = 0
+        while pos < remaining:
+            n = min(STREAM_CHUNK, remaining - pos)
+            w.write(idx.read_range(embed_name, pos, n))
+            pos += n
+        embed_bytes = remaining
         w.pad_to(align_up(w.tell(), NC16_PAGE_ALIGN))
 
     # vision section (raw)
@@ -2032,6 +2109,28 @@ def pack_nc16_v6(
         vision_data_off = align_up(w.tell(), NC16_PAGE_ALIGN)
         w.pad_to(vision_data_off)
         for name in selected_vision:
+            _pv, _aov, dt_strv, shapev, o0v, o1v = idx.tensors[name]
+            if o1v - o0v > STREAM_CHUNK:
+                # chunked RAW copy (RSS hard cap)
+                off = align_up(w.tell(), NC16_PAGE_ALIGN)
+                w.pad_to(off)
+                td = Nc16TensorDesc()
+                td.name = name.encode("utf-8")
+                td.file_offset = off
+                td.raw_bytes = o1v - o0v
+                td.ndim = len(shapev)
+                for si in range(min(4, len(shapev))):
+                    td.shape[si] = shapev[si]
+                td.dtype = NC16_DTYPE_BF16 if dt_strv == "BF16" else NC16_DTYPE_F32
+                td.codec = NC16_CODEC_RAW
+                crc = 0
+                for chunk in idx.iter_chunks(name, STREAM_CHUNK):
+                    crc = crc32c_update(sfc, crc, chunk)
+                    w.write(chunk)
+                td.crc32 = crc
+                td.stream0_bytes = o1v - o0v
+                vision_descs.append(td)
+                continue
             raw, shape = _read_tensor(name)
             off = align_up(w.tell(), NC16_PAGE_ALIGN if len(raw) >= 4096 else NC16_STREAM_ALIGN)
             w.pad_to(off)

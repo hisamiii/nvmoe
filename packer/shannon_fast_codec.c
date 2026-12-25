@@ -3331,6 +3331,49 @@ int sfc_mx4_bpl_rans2_decode_w2_zskip(const sfc_mx4_bpl_rans2_tbl_t *tbl,
  * v6 pack helpers (additive; used by packer/pack_v6.py via ctypes)
  * ========================================================================== */
 
+/* BF16 Shift+K2 base vector, mirroring pack_v6.py compute_bfk2_base exactly:
+ *   shift_mode 0 (CONST): modal exponent over all weights, lowest exponent
+ *                         wins ties (python max() first-max semantics)
+ *   shift_mode 1 (ROW):   per row, value at 0-based rank (k*65)/100 of the
+ *                         ascending-sorted row exponents
+ *   shift_mode 2 (COL):   per column, value at 0-based rank (n*65)/100 of the
+ *                         ascending-sorted column exponents
+ * base_out must hold 1 (CONST), n (ROW) or k (COL) bytes. */
+void sfc_compute_bfk2_base(const uint16_t *w, size_t n, size_t k,
+                           int shift_mode, uint8_t *base_out) {
+    if (shift_mode == 0) {
+        uint32_t hist[256] = {0};
+        for (size_t i = 0; i < n * k; i++) hist[(w[i] >> 7) & 0xFFU]++;
+        uint32_t best = 0;
+        for (uint32_t e = 1; e < 256U; e++) {
+            if (hist[e] > hist[best]) best = e;
+        }
+        base_out[0] = (uint8_t)best;
+        return;
+    }
+    uint32_t hist[256];
+    if (shift_mode == 1) {
+        const size_t idx = (k * 65U) / 100U;
+        for (size_t r = 0; r < n; r++) {
+            memset(hist, 0, sizeof(hist));
+            const uint16_t *row = w + r * k;
+            for (size_t c = 0; c < k; c++) hist[(row[c] >> 7) & 0xFFU]++;
+            uint32_t cum = 0, e = 0;
+            while (e < 255U && cum + hist[e] <= idx) { cum += hist[e]; e++; }
+            base_out[r] = (uint8_t)e;
+        }
+        return;
+    }
+    const size_t idx = (n * 65U) / 100U;
+    for (size_t c = 0; c < k; c++) {
+        memset(hist, 0, sizeof(hist));
+        for (size_t r = 0; r < n; r++) hist[(w[r * k + c] >> 7) & 0xFFU]++;
+        uint32_t cum = 0, e = 0;
+        while (e < 255U && cum + hist[e] <= idx) { cum += hist[e]; e++; }
+        base_out[c] = (uint8_t)e;
+    }
+}
+
 /* Flat u8 histogram, ACCUMULATED into counts_out[256] (caller zeroes). */
 void sfc_hist_u8(const uint8_t *data, size_t n, uint64_t counts_out[256]) {
     for (size_t i = 0; i < n; i++) counts_out[data[i]]++;
