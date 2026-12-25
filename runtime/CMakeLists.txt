@@ -63,6 +63,43 @@ target_include_directories(nc16_runtime_c PUBLIC
 target_compile_options(nc16_runtime_c PRIVATE -O3 -march=native -Wall -Wextra)
 target_link_libraries(nc16_runtime_c PUBLIC PkgConfig::LIBURING Threads::Threads)
 
+# Zero-duplicate progressive Penumbra lm_head codec (#896)
+add_library(nc16_penumbra_lmhead SHARED
+  penumbra_lmhead.cc
+)
+target_include_directories(nc16_penumbra_lmhead PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+)
+target_compile_options(nc16_penumbra_lmhead PRIVATE -O3 -march=native -Wall -Wextra)
+target_link_libraries(nc16_penumbra_lmhead PUBLIC Threads::Threads m)
+
+# Zero-weight SuffixDecoding trie + Radix prefix cache (#878)
+add_library(nc16_suffix_radix SHARED
+  suffix_trie.cc
+  radix_prefix.cc
+)
+target_include_directories(nc16_suffix_radix PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+)
+target_compile_options(nc16_suffix_radix PRIVATE -O3 -march=native -Wall -Wextra -Wpedantic)
+target_link_libraries(nc16_suffix_radix PUBLIC Threads::Threads m)
+
+# Bit-exact WarmPrefillEngine (FP32 RadixPrefix + DSA KV + Dual-EMA pinner + zero-bubble io_uring, #886)
+add_library(nc16_warm_prefill SHARED
+  warm_prefill_engine.cc
+  radix_prefix.cc
+  npu_prefill_stream.cc
+  rls_cache.cc
+)
+target_include_directories(nc16_warm_prefill PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+)
+target_compile_options(nc16_warm_prefill PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra)
+target_link_libraries(nc16_warm_prefill PUBLIC PkgConfig::LIBURING Threads::Threads m)
+
 # Pure hrx-loom 0.3.0 (iree_hal + libamdf) GPU HAL shared library (rdna://0?completion_spin_ns=0)
 option(NC16_BUILD_LOOM_HAL "Build pure hrx-loom 0.3.0 gfx1151 GPU HAL bridge" ON)
 set(LOOM_BUILD_DIR "/home/q/Development/Scratch/loom-0.3/build" CACHE PATH "Path to loom-0.3 build dir")
@@ -129,16 +166,54 @@ if(NC16_BUILD_LOOM_HAL AND EXISTS "${LOOM_BUILD_DIR}/libamdf/libamdf_static.a")
   target_link_libraries(nc16_decode PRIVATE
     nc16_runtime_c
     nc16_loom_hal
+    nc16_penumbra_lmhead
+    nc16_suffix_radix
     Threads::Threads
     m
   )
 endif()
 
-# C++ unit + O_DIRECT throughput + RSS test binary
+# C++ unit + O_DIRECT throughput + RSS test binaries
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_uring_rls.cc")
   add_executable(test_uring_rls
     ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_uring_rls.cc
   )
   target_compile_options(test_uring_rls PRIVATE -O3 -march=native -Wall -Wextra)
   target_link_libraries(test_uring_rls PRIVATE nc16_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_penumbra_lmhead.cc")
+  add_executable(test_penumbra_lmhead
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_penumbra_lmhead.cc
+  )
+  target_include_directories(test_penumbra_lmhead PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(test_penumbra_lmhead PRIVATE -O3 -march=native -Wall -Wextra)
+  target_link_libraries(test_penumbra_lmhead PRIVATE nc16_penumbra_lmhead Threads::Threads m)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_suffix_radix.cc")
+  add_executable(test_suffix_radix
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_suffix_radix.cc
+  )
+  target_include_directories(test_suffix_radix PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(test_suffix_radix PRIVATE -O3 -march=native -Wall -Wextra -Wpedantic)
+  target_link_libraries(test_suffix_radix PRIVATE nc16_suffix_radix Threads::Threads m)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_warm_prefill_minmax.cc")
+  add_executable(test_warm_prefill_minmax
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_warm_prefill_minmax.cc
+  )
+  target_include_directories(test_warm_prefill_minmax PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(test_warm_prefill_minmax PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra)
+  target_link_libraries(test_warm_prefill_minmax PRIVATE nc16_warm_prefill PkgConfig::LIBURING Threads::Threads m)
 endif()

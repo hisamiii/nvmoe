@@ -45,6 +45,7 @@ struct HalBuffer {
   bool mapped = false;
   bool is_host_imported = false;
   uint64_t byte_length = 0;
+  uint64_t alloc_length = 0;
 };
 
 struct ConstParamDesc {
@@ -336,6 +337,7 @@ void* nc16_hal_alloc_direct_io_buffer(void* ctx, uint64_t byte_length,
 
       auto hb = std::make_unique<HalBuffer>();
       hb->byte_length = byte_length;
+      hb->alloc_length = alloc_len;
       hb->host_ptr = ptr;
       hb->is_host_imported = true;
 
@@ -371,8 +373,11 @@ void nc16_hal_free_buffer(void* ctx, void* buf_handle) {
   if (it != c->buffers.end()) {
     c->buffers.erase(it);
     if (hb->is_host_imported) {
-      if (c->total_imported_bytes >= hb->byte_length) {
-        c->total_imported_bytes -= hb->byte_length;
+      const uint64_t sub = hb->alloc_length ? hb->alloc_length : hb->byte_length;
+      if (c->total_imported_bytes >= sub) {
+        c->total_imported_bytes -= sub;
+      } else {
+        c->total_imported_bytes = 0;
       }
     } else if (c->total_allocated_bytes >= hb->byte_length) {
       c->total_allocated_bytes -= hb->byte_length;

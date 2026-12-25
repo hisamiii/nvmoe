@@ -311,6 +311,11 @@ int UringWeightProvider::SubmitAsync(const std::vector<SlabReadRequest>& request
   if (requests.empty()) return 0;
 
   for (const auto& req : requests) {
+    if (in_flight_ >= config_.queue_depth) {
+      // Flush any prepared SQEs to the kernel before blocking on CQEs!
+      int sub = io_uring_submit(ring_.get());
+      if (sub < 0) return sub;
+    }
     while (in_flight_ >= config_.queue_depth) {
       int rc = ReapOneCqe(/*blocking=*/true, nullptr);
       if (rc < 0) return rc;
