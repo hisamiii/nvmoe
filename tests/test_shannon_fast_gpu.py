@@ -649,7 +649,7 @@ def test_gpu_mxfp4_parity() -> dict:
             )
         elif fam == "F3_HUF_PAIR":
             h_gpu = _run_loom(
-                MXFP4_LOOM, "sfc_mx4_huf_pair_w1", (16, n_slots, n_tok),
+                MXFP4_LOOM, "sfc_mx4_huf_pair_w1", (8, n_slots, n_tok),
                 [n_slots, m_off, g_off, w1_st_all.size],
                 [lat_in, top_ids, w1_desc, lut1, w1_oc_all, w1_gb_all, w1_st_all, w1_sc_3d, h_init],
                 out_idx=8, out_shape=(n_tok, n_slots, 4096),
@@ -757,17 +757,18 @@ def test_gpu_mxfp4_parity() -> dict:
             g64_all = np.concatenate(g64_l)
             cl_all = np.concatenate(cl_l)
             stz_all = np.concatenate(stz_l)
-            slot_z_init = np.zeros((n_tok, n_slots * 16, 768), dtype=np.float32)
+            wg_z = 4 if fam == "F3_HUF_PAIR" else 16
+            slot_z_init = np.zeros((n_tok, n_slots * wg_z, 768), dtype=np.float32)
             kname = "sfc_mx4_huf_pair_w2_zskip" if fam == "F3_HUF_PAIR" else "sfc_mx4_bpl_rans2_w2_zskip"
             slot_z_got = _run_loom(
-                MXFP4_LOOM, kname, (16, n_slots, n_tok),
+                MXFP4_LOOM, kname, (wg_z, n_slots, n_tok),
                 [n_slots, n_slots * 128, g64_all.size, cl_all.size, stz_all.size],
                 [h_ref, top_ids, top_w, w2z_desc, lut2, w2_sc_t, g64_all, cl_all, stz_all, slot_z_init],
-                out_idx=9, out_shape=(n_tok, n_slots * 16, 768),
+                out_idx=9, out_shape=(n_tok, n_slots * wg_z, 768),
             )
             lat_z = _run_loom(
                 MXFP4_LOOM, "sfc_mx4_w2_combine", (3, n_tok, 1),
-                [n_slots * 16],
+                [n_slots * wg_z],
                 [slot_z_got, np.zeros((n_tok, 768), dtype=np.float32)],
                 out_idx=1, out_shape=(n_tok, 768),
             )
@@ -1148,9 +1149,9 @@ check.benchmark<@case_bf16_bpl_k3> @bench_bf16_bpl_k3
     wpr4b = 436
     sl4b = ng_bf * 64 * wpr4b + 128
     cb4b = n_bf * 6 + n_bf * 2 + ng_bf * 4 + n_bf + sl4b * 4 + sm6_len * 4
-    # [31:26]=sym(48) | [25:15]=mask | [14:11]=nb | [10:0]=base
-    e_shk4 = ((48 << 26) | (15 << 15) | (4 << 11) | 64) - (1 << 32)
-    e_shk5 = ((48 << 26) | (31 << 15) | (5 << 11) | 128) - (1 << 32)
+    # [31]=is_esc(0) | [26:21]=sym(48) | [19:16]=nb | [15:5]=base | [4:0]=rsh(32-nb)
+    e_shk4 = (48 << 21) | (4 << 16) | (64 << 5) | 28
+    e_shk5 = (48 << 21) | (5 << 16) | (128 << 5) | 27
     case_f4b = f"""
 kernel.def target(@sfc_bf16_w64) @bench_init_shk2(%n_rows: index) {{
   %c1 = index.constant 1 : index
@@ -1527,7 +1528,8 @@ check.benchmark<@case_w2rm_{tag}> @bench_w2rm_{tag}
     tot_st_z = n_exp * st_z_exp
     act_bytes = n_exp * (4096 * (1.0 / 6.0) * col_u16 * 2 + 4096 + 256 + 768 * 128)
 
-    def bench_w2_zskip(tag: str, kname: str, lut_ty: str, lut_val: int, st_fill: int):
+    def bench_w2_zskip(tag: str, kname: str, lut_ty: str, lut_val: int, st_fill: int, wg_per_slot: int = 16):
+        n_zslots = n_exp * wg_per_slot
         src = f"""
 kernel.def target(@sfc_mx4_w64) @bench_init_w2z_{tag}() {{
   %c1 = index.constant 1 : index
@@ -1607,7 +1609,7 @@ kernel.def target(@sfc_mx4_w64) @bench_init_w2z_{tag}() {{
 check.case public @case_w2z_{tag} {{
   %c1 = check.literal value(1) : index
   %c10 = check.literal value(10) : index
-  %c160 = check.literal value(160) : index
+  %czs = check.literal value({n_zslots}) : index
   %tsb = check.literal value(1280) : index
   %tg = check.literal value(640) : index
   %tc = check.literal value(40960) : index
@@ -1621,7 +1623,7 @@ check.case public @case_w2z_{tag} {{
   %g64 = check.generate.fill value(0) : tensor<640xi32>
   %cl = check.generate.fill value({col_u16_i8}) : tensor<40960xi8>
   %st = check.generate.fill value({st_fill}) : tensor<{tot_st_z}xi16>
-  %sout = check.generate.fill value(0.0) : tensor<1x160x768xf32>
+  %sout = check.generate.fill value(0.0) : tensor<1x{n_zslots}x768xf32>
   %lout = check.generate.fill value(0.0) : tensor<1x768xf32>
   kernel.launch @bench_init_w2z_{tag}[](%hin, %ids, %desc, %g64)
       : [](tensor<1x10x4096xf32>, tensor<1x10xi32>, tensor<10x8xi32>, tensor<640xi32>)
@@ -1629,9 +1631,9 @@ check.case public @case_w2z_{tag} {{
       : [index, index](index, index, index, index, index,
           tensor<1x10x4096xf32>, tensor<1x10xi32>, tensor<1x10xf32>, tensor<10x8xi32>,
           tensor<2048x{lut_ty}>, tensor<1280x768xi8>, tensor<640xi32>, tensor<40960xi8>,
-          tensor<{tot_st_z}xi16>, tensor<1x160x768xf32>)
-  kernel.launch @sfc_mx4_w2_combine[%c1](%c160, %sout, %lout)
-      : [index](index, tensor<1x160x768xf32>, tensor<1x768xf32>)
+          tensor<{tot_st_z}xi16>, tensor<1x{n_zslots}x768xf32>)
+  kernel.launch @sfc_mx4_w2_combine[%c1](%czs, %sout, %lout)
+      : [index](index, tensor<1x{n_zslots}x768xf32>, tensor<1x768xf32>)
   check.return
 }}
 check.benchmark<@case_w2z_{tag}> @bench_w2z_{tag}
@@ -1641,8 +1643,8 @@ check.benchmark<@case_w2z_{tag}> @bench_w2z_{tag}
         out[f"w2_zskip_{tag}"] = d
         print(f"[BENCH] MX4 w2_zskip+comb {tag:12s}: p50={p50:.1f} us (min={mn:.1f}) | DRAM={d['dram_GB_s']} GB/s | eff_raw={d['eff_raw_GB_s']} GB/s", flush=True)
 
-    bench_w2_zskip("F3_HUF_PAIR", "sfc_mx4_huf_pair_w2_zskip", "i16", huf_i16, 21845)
-    bench_w2_zskip("F4_BPL_RANS2", "sfc_mx4_bpl_rans2_w2_zskip", "i32", (1 << 27) | (1 << 26) | (1 << 23) | (1 << 20) | (22 << 10) | 11, 21845)
+    bench_w2_zskip("F3_HUF_PAIR", "sfc_mx4_huf_pair_w2_zskip", "i16", huf_i16, 21845, wg_per_slot=4)
+    bench_w2_zskip("F4_BPL_RANS2", "sfc_mx4_bpl_rans2_w2_zskip", "i32", (1 << 27) | (1 << 26) | (1 << 23) | (1 << 20) | (22 << 10) | 11, 21845, wg_per_slot=16)
     return out
 
 

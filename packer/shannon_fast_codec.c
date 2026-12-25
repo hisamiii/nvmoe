@@ -1990,6 +1990,9 @@ int sfc_mx4_huf_pair_pack_w2_rm(const sfc_mx4_huf_pair_tbl_t *tbl,
         for (size_t g = 0; g < 12U && rc == 0; g++) {
             uint32_t ml = 0;
             for (size_t l = 0; l < 64U; l++) if (rlens[g * 64U + l].n_words > ml) ml = rlens[g * 64U + l].n_words;
+            /* Round ml to even u16 count so each lane stores contiguous u32 words (2 u16s) per 64-lane slab:
+             * enables single 128B-coalesced global_load_b32 in wave32 (+1 B/row avg, same u16 API)! */
+            if (ml & 1U) ml++;
             size_t tw = (size_t)ml * 64U;
             if (cur + tw + 256U > cap_u16) { rc = -3; break; }
             grp_base_out[(size_t)ks * 12U + g] = (uint32_t)cur;
@@ -2000,7 +2003,12 @@ int sfc_mx4_huf_pair_pack_w2_rm(const sfc_mx4_huf_pair_tbl_t *tbl,
                 uint32_t orig_r = rlens[ri].row_idx;
                 orig_row_out[(size_t)ks * 768U + ri] = (uint16_t)orig_r;
                 const uint16_t *sw = arena + (size_t)orig_r * max_u16;
-                for (uint32_t wi = 0; wi < rlens[ri].n_words; wi++) tile[(size_t)wi * 64U + l] = sw[wi];
+                uint32_t nw = rlens[ri].n_words;
+                for (uint32_t wi = 0; wi < nw; wi++) {
+                    size_t w32 = (size_t)(wi >> 1);
+                    size_t half = (size_t)(wi & 1U);
+                    tile[(w32 * 64U + l) * 2U + half] = sw[wi];
+                }
             }
             cur += tw;
         }
@@ -2033,15 +2041,17 @@ int sfc_mx4_huf_pair_decode_w2_rm(const sfc_mx4_huf_pair_tbl_t *tbl,
             size_t orow = orig_row[(size_t)ks * 768U + r];
             const uint8_t *sr = w2_scales + orow * 128U;
             uint8_t *dst = w2_nib_out + orow * n_alive;
-            size_t pos = (size_t)grp_base[(size_t)ks * 12U + g] + l;
+            size_t pos32 = ((size_t)grp_base[(size_t)ks * 12U + g] >> 1) + l;
             uint64_t bb = 0;
             uint32_t ba = 0;
             for (size_t c = c0; c < c1; c += 2U) {
-                while (ba < 16U) {
-                    uint16_t w16 = (pos < stream_u16) ? stream[pos] : 0U;
-                    pos += 64U;
-                    bb |= ((uint64_t)w16) << ba;
-                    ba += 16U;
+                if (ba < 32U) {
+                    size_t u16_i = pos32 * 2U;
+                    uint32_t lo = (u16_i < stream_u16) ? (uint32_t)stream[u16_i] : 0U;
+                    uint32_t hi = (u16_i + 1U < stream_u16) ? (uint32_t)stream[u16_i + 1U] : 0U;
+                    pos32 += 64U;
+                    bb |= ((uint64_t)(lo | (hi << 16))) << ba;
+                    ba += 32U;
                 }
                 int eh = (sr[alive_idx[c] >> 5] > base_e8m0) ? 1 : 0;
                 uint16_t e = tbl->lut[(size_t)eh * 1024U + (size_t)(bb & 1023U)];
@@ -2584,10 +2594,27 @@ int sfc_bf16_shk2_build(sfc_bf16_shk2_tbl_t *tbl, const uint64_t counts[64]) {
     if (cu[SFC_BF16_SHK2_ESC] == 0) cu[SFC_BF16_SHK2_ESC] = 1;
     if (sfc_norm_freq_kl(cu, SFC_BF16_SHK2_ALPHA, SFC_BF16_SHK2_L, 1U, tbl->freq) != 0) return -2;
 
+    /* Clamp max freq <= L/2 (1024) so every slot has 1 <= nb <= 11 and 21 <= rsh=(32-nb) <= 31.
+     * Real BF16 weight tensors have max freq < 400 (0.0000 b/wt impact). */
+    for (uint32_t s = 0; s < SFC_BF16_SHK2_ALPHA; s++) {
+        if (tbl->freq[s] > (SFC_BF16_SHK2_L >> 1)) {
+            uint32_t excess = tbl->freq[s] - (SFC_BF16_SHK2_L >> 1);
+            tbl->freq[s] = (SFC_BF16_SHK2_L >> 1);
+            for (uint32_t t = 0; t < SFC_BF16_SHK2_ALPHA && excess > 0U; t++) {
+                if (t != s && tbl->freq[t] < (SFC_BF16_SHK2_L >> 1)) {
+                    uint32_t add = (SFC_BF16_SHK2_L >> 1) - tbl->freq[t];
+                    if (add > excess) add = excess;
+                    tbl->freq[t] += add;
+                    excess -= add;
+                }
+            }
+        }
+    }
+
     uint32_t cum = 0;
     for (uint32_t s = 0; s < SFC_BF16_SHK2_ALPHA; s++) {
         tbl->cum[s] = (uint16_t)cum;
-        if (tbl->freq[s] >= SFC_BF16_SHK2_L) return -3;
+        if (tbl->freq[s] > (SFC_BF16_SHK2_L >> 1)) return -3;
         cum += tbl->freq[s];
     }
     if (cum != SFC_BF16_SHK2_L) return -4;
@@ -2611,13 +2638,23 @@ int sfc_bf16_shk2_build(sfc_bf16_shk2_tbl_t *tbl, const uint64_t counts[64]) {
         uint32_t y = f + k;
         tbl->sym_slots[tbl->cum[s] + k] = (uint16_t)slot;
 
-        uint32_t nb = (y >= SFC_BF16_SHK2_L) ? 0U : (SFC_BF16_SHK2_TLOG - floor_log2_u32(y));
+        /* MSB-first 32-bit LUT packing:
+         *   [4:0]   = rsh = 32 - nb (21..31 -> hardware v_lshrrev_b32(e, b0) extracts k in 1 op!)
+         *   [15:5]  = base (0..2047)
+         *   [19:16] = nb (1..11)
+         *   [20]    = 0 (carry guard)
+         *   [26:21] = sym (0..63 -> ALREADY aligned at bit 21, zero e>>5 shift!)
+         *   [30:27] = 0 (headroom for rb_adj + sym<<21)
+         *   [31]    = is_esc (1 iff sym == 63 -> sign-bit OR check!) */
+        uint32_t nb = SFC_BF16_SHK2_TLOG - floor_log2_u32(y);
         uint32_t base = (y << nb) - SFC_BF16_SHK2_L;
-        uint32_t mask = (1U << nb) - 1U;
-        tbl->lut[slot] = ((s & 63U) << 26)
-                       | ((mask & 2047U) << 15)
-                       | ((nb & 15U) << 11)
-                       | (base & 2047U);
+        uint32_t rsh = 32U - nb;
+        uint32_t is_esc = (s == SFC_BF16_SHK2_ESC) ? 1U : 0U;
+        tbl->lut[slot] = (is_esc << 31)
+                       | ((s & 63U) << 21)
+                       | ((nb & 15U) << 16)
+                       | ((base & 2047U) << 5)
+                       | (rsh & 31U);
     }
     return 0;
 }
@@ -2695,19 +2732,21 @@ int sfc_bf16_shk2_pack(const sfc_bf16_shk2_tbl_t *tbl, const uint16_t *w,
                 m2s[lane] = m2;
                 des[lane] = de;
             }
+            /* Push escapes FIRST (lane 3..0), then tANS bits (lane 3..0), so in forward
+             * decoder order (reverse pop) tANS bits (0..3) come FIRST, escapes (0..3) AFTER! */
+            for (int lane = 3; lane >= 0; lane--) {
+                if (syms[lane] == SFC_BF16_SHK2_ESC) {
+                    stk[slen].val = (uint16_t)(((uint16_t)des[lane] << 2) | m2s[lane]);
+                    stk[slen].nb = 10U;
+                    slen++;
+                }
+            }
             for (int lane = 3; lane >= 0; lane--) {
                 uint16_t eb; uint8_t enb;
                 bf16_shk2_tans11_enc(tbl, &st[lane], syms[lane], &eb, &enb);
                 if (enb > 0U) {
                     stk[slen].val = eb;
                     stk[slen].nb = enb;
-                    slen++;
-                }
-            }
-            for (int lane = 3; lane >= 0; lane--) {
-                if (syms[lane] == SFC_BF16_SHK2_ESC) {
-                    stk[slen].val = (uint16_t)(((uint16_t)des[lane] << 2) | m2s[lane]);
-                    stk[slen].nb = 10U;
                     slen++;
                 }
             }
@@ -2718,15 +2757,27 @@ int sfc_bf16_shk2_pack(const sfc_bf16_shk2_tbl_t *tbl, const uint16_t *w,
         all_st[r * 3U + 1] = (uint16_t)((st[1] >> 5) | ((st[2] & 0x3FFU) << 6));
         all_st[r * 3U + 2] = (uint16_t)((st[2] >> 10) | (st[3] << 1));
 
-        u32_bw_t bw;
-        bw32_init(&bw, tmp_u32, max_u32);
+        /* Flush in forward MSB-first bit order into 32-bit words! */
+        uint64_t mbb = 0;
+        uint32_t mcnt = 0;
+        size_t nw = 0;
         for (size_t p = slen; p > 0 && rc == 0; p--) {
-            if (bw32_put(&bw, stk[p - 1U].val, stk[p - 1U].nb) != 0) rc = -4;
+            uint32_t val = stk[p - 1U].val;
+            uint32_t nb = stk[p - 1U].nb;
+            mbb |= ((uint64_t)val << (64U - mcnt - nb));
+            mcnt += nb;
+            if (mcnt >= 32U) {
+                if (nw >= max_u32) { rc = -4; break; }
+                tmp_u32[nw++] = (uint32_t)(mbb >> 32);
+                mbb <<= 32;
+                mcnt -= 32U;
+            }
         }
-        if (rc == 0 && bw32_flush(&bw) != 0) rc = -4;
+        if (rc == 0 && mcnt > 0U) {
+            if (nw >= max_u32) rc = -4;
+            else tmp_u32[nw++] = (uint32_t)(mbb >> 32);
+        }
         if (rc != 0) break;
-
-        size_t nw = bw.len;
         if (arena_len + nw > arena_cap) {
             size_t nc = arena_cap * 2U;
             if (nc < arena_len + nw) nc = arena_len + nw;
@@ -2811,37 +2862,41 @@ int sfc_bf16_shk2_decode(const sfc_bf16_shk2_tbl_t *tbl, size_t n, size_t k,
 
         for (size_t c = 0; c < k; c += 4U) {
             uint32_t e[4] = {tbl->lut[st[0]], tbl->lut[st[1]], tbl->lut[st[2]], tbl->lut[st[3]]};
-            uint32_t esc_raw[4] = {0, 0, 0, 0};
+            /* Step 1: 4-way tANS11 transitions (MSB-first, k = top nb bits of bb!) */
             for (int lane = 0; lane < 4; lane++) {
-                if (e[lane] >= 0xFC000000U) {
-                    if (ba < 16U) {
-                        uint32_t w32 = (pos < stream_u32) ? stream[pos] : 0U;
-                        pos += 64U;
-                        bb |= ((uint64_t)w32) << ba;
-                        ba += 32U;
-                    }
-                    esc_raw[lane] = (uint32_t)(bb & 0x3FFU);
-                    bb >>= 10;
-                    ba -= 10U;
-                }
-            }
-            for (int lane = 0; lane < 4; lane++) {
-                if (ba < 16U) {
+                while (ba < 32U) {
                     uint32_t w32 = (pos < stream_u32) ? stream[pos] : 0U;
                     pos += 64U;
-                    bb |= ((uint64_t)w32) << ba;
+                    bb |= ((uint64_t)w32) << (32U - ba);
                     ba += 32U;
                 }
                 uint32_t el = e[lane];
-                uint32_t base = el & 2047U;
-                uint32_t nb = (el >> 11) & 15U;
-                uint32_t mask = (el >> 15) & 2047U;
-                uint32_t sym = el >> 26;
-
-                st[lane] = base + ((uint32_t)bb & mask);
-                bb >>= nb;
+                uint32_t rsh = el & 31U;
+                uint32_t base = (el >> 5) & 2047U;
+                uint32_t nb = (el >> 16) & 15U;
+                uint32_t kbits = (uint32_t)(bb >> (32U + rsh));
+                st[lane] = base + kbits;
+                bb <<= nb;
                 ba -= nb;
-
+            }
+            /* Step 2: 10-bit escapes AFTER tANS bits */
+            uint32_t esc_raw[4] = {0, 0, 0, 0};
+            for (int lane = 0; lane < 4; lane++) {
+                if (e[lane] & 0x80000000U) {
+                    while (ba < 32U) {
+                        uint32_t w32 = (pos < stream_u32) ? stream[pos] : 0U;
+                        pos += 64U;
+                        bb |= ((uint64_t)w32) << (32U - ba);
+                        ba += 32U;
+                    }
+                    esc_raw[lane] = (uint32_t)(bb >> 54U);
+                    bb <<= 10U;
+                    ba -= 10U;
+                }
+            }
+            /* Step 3: reconstruct 4 BF16 weights */
+            for (int lane = 0; lane < 4; lane++) {
+                uint32_t sym = (e[lane] >> 21) & 63U;
                 uint8_t b = (shift_mode == SFC_SHIFT_COL) ? base_sorted[c + (size_t)lane] : rb;
                 uint8_t de_u8, m2;
                 if (sym == SFC_BF16_SHK2_ESC) {

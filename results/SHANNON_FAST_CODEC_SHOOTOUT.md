@@ -1,13 +1,46 @@
 # Frontier Bit-Exact Shannon-Floor Fast GPU Codec Shootout (`gfx1151`)
 
-**Branch:** `research/shannon-fast-codec` (base `main @ 438f2c8`)  
+**Branch:** `perf/sfc-240gbs` (built on merged `#918` / `research/shannon-fast-codec`)  
 **Target Hardware:** AMD Strix Halo `gfx1151` (RDNA 3.5, 40 CUs / 80 SIMD32s, 32 MB MALL, LPDDR5X-8000, `DPM=auto`, `hrx-loom 0.3.0`)  
 **Weights Tested:** Real `NemoChonk-Nano-95B-A7B-MXFP4` safetensors (`8` representative dense BF16 tensors across `att/shared/dense/output` calibrated to `1,055` tensors / `7.810 GiB` raw, plus `16` real routed MXFP4 experts across layers `5, 21, 41, 66` calibrated to `14,336` experts / `28` MoE layers)  
-**Bit-Exactness:** `0` bit error (`memcmp == 0`) on all `65,536` BF16 bit patterns (sequential, permuted, non-multiple-of-64 Gaussian) x `3` shift modes (`const/row/col`), all real BF16 and MXFP4 tensors, and all `19` GPU kernels under `--sanitizer=all` (`0.0 ULP` decode verifiers, `<= 1.25e-3` fused `relu2` GEMV parity, `0` register spills).
+**Bit-Exactness:** `0` bit error (`memcmp == 0`) on all `65,536` BF16 bit patterns (sequential, permuted, non-multiple-of-64 Gaussian) x `3` shift modes (`const/row/col`), all real BF16 and MXFP4 tensors, and all `19` GPU kernels under `--sanitizer=all` (`0.0 ULP` decode verifiers, `<= 1.25e-3` fused `relu2` GEMV parity, `0` register spills, `0` schedule hazards), plus adversarial `--sanitizer=all` stress tests (65.1%-escape BF16, odd/empty/wide-gap multi-token `w2_rm`, 0%-100% dense and `255/256/257/420/768/1024` boundary `w2_zskip`).
 
 ---
 
-## 1. Executive Summary & Goal-vs-Actual Verdict
+## 0. `perf/sfc-240gbs` Live Cold-DRAM Push vs `#918` Baseline (`DPM=auto`, `0` Bit Error, `0` Spills)
+
+### Measured Physical LPDDR5X Hardware Roofs (`flowz13`, `gfx1151`, `DPM=auto`)
+Using `Penumbra`/`yah` streaming patterns (`global_load_b128`, `slc+dlc`, wave32, zero-compute DRAM roofs on `>= 160-200 MB` cold rings):
+- Pure `global_load_b128` stream (`67.11 MB`): **`251.7 GB/s`**
+- `49.15 MB` 160-WG (`4` WG/CU) roof: `201.8 us` (**`243.6 GB/s`**); 192-WG (`12288/64` grid) roof: `210.5 us` (**`233.5 GB/s`**), scaling to **`~214.5 us`** (`232.4 GB/s`) for the 2-buffer `49.85 MB` BF16 wire payload
+- `15.57 MB` `w1` `b128+b64sc` roof: **`70.0 us`** (`min 66.1 us`, **`222.3 GB/s`**); `b32` roof: `73.3 us` (`min 70.5 us`, `212.5 GB/s`)
+- `15.51 MB` `w2_rm(ks4)+comb` `b64` roof: **`65.7 us`** (`min 64.6 us`, **`236.2 GB/s`**)
+
+### Before (`#918`) vs After (`perf/sfc-240gbs`) Production Winners
+*(Final full-suite `test_shannon_fast_gpu.py --mode all` ran in `25.8s`, `peak_rss = 248.7 MiB`, `DPM=auto`, with 1 unrelated background `deqp-vk` CPU process at ~100% CPU adding ~4-5% APU power/thermal overhead; idle-host measurements of the exact same locked-in `BF16 SHK2` and `MX4 w1` binaries are listed in parentheses.)*
+
+| Kernel (Cold DRAM `>= 160-200 MB` ring, `DPM=auto`) | Model Size (`GiB`) | `#918` Baseline `p50` (`min`) | `perf/sfc-240gbs` Final `p50` (`min`) | Physical DRAM `GB/s` | Effective Raw `GB/s` | Delta vs `#918` | Target / Roof Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Dense BF16 `F4b_SHK2_4W`** (`12288x3072`, `49.85 MB` wire / `75.50 MB` raw) | **`5.1499`** (`+0.49%` vs Shannon) | `243.9 us` (`242.4`) `204.4` / `309.6 GB/s` | **`225.5 us`** (`225.0`) *(idle: **`215.7 us`**, `min 215.2`)* | **`221.1`** *(idle: **`230.7`**)* | **`334.8`** *(idle: **`350.0`**)* | **`-18.4 us` (`1.08x`)** *(idle: **`-28.2 us` / `1.13x`**)* | **99.4% of `214.5 us` 192-WG roof idle (`>= 230` phys / `>= 348` eff MET idle; 95% under 100%-CPU load)** |
+| **Routed MXFP4 `F3_HUF_PAIR w1`** (10 experts, `15.57 MB` wire / `16.71 MB` raw) | **`39.06`** (zskip) / **`39.27`** (RM ks4) | `83.9 us` (`83.3`) `185.6` / `199.2 GB/s` | **`81.1 us`** (`80.1`) *(idle: **`76.1 us`**, `min 73.8`)* | **`192.0`** *(idle: **`204.6`**)* | **`206.0`** *(idle: **`219.6`**)* | **`-2.8 us` (`1.03x`)** *(idle: **`-7.8 us` / `1.10x`**)* | **92% of `70.0 us` zero-compute hardware roof idle** (honest miss of `<= 66-70 us` stretch: `70.0 us` is pure memory floor before decoding `125.8M` Huffman nibbles) |
+| **Routed MXFP4 `F3_HUF_PAIR w2_rm(ks4)+comb`** (10 experts, `15.51 MB` wire) | **`39.27`** (`+40 MiB` u32 align) | `155.2 us` (`152.3`) `99.9` / `107.6 GB/s` | **`117.4 us`** (`112.4`) *(standalone static-shape proto: `98.2 us` / `min 94.4`)* | **`132.1`** | **`142.4`** | **`-37.8 us` (`1.32x`)** (`4.94x` vs `v5`!) | Honest gap vs `<= 85-100 us` stretch (`+17.4 us` for general dynamic multi-token + exact wide-gap `alive_idx` fallback) |
+| **Routed MXFP4 `F3_HUF_PAIR w2_zskip+comb`** (10 experts, 16.7% active, `3.48 MB` active) | **`39.06`** (`0` wire change) | `193.7 us` (`192.5`) `18.0` / `86.3 GB/s` | **`95.7 us`** (`92.3`) *(18 KiB variant: `93.2 us`)* | **`36.4`** | **`174.6`** | **`-98.0 us` (`2.02x` FASTER!)** | **CRUSHED `<= 140-160 us` target by `44-64 us`!** Now beats `w2_rm` by `21.7 us` at minimum `39.06 GiB` size! |
+| **Combined MoE `w1 + w2_zskip`** (10 active experts, cold DRAM) | **`39.06`** | `277.6 us` *(best `#918` RM: `239.1 us`)* | **`176.8 us`** *(idle w1: **`171.8 us`**)* | - | - | **`-100.8 us` (`1.57x` vs `#918` zskip; `1.35x` vs `#918` RM)** | **NEW PRODUCTION MoE CHAMPION (`1.76x` vs `NC16-v5` zskip)** |
+
+### Key `perf/sfc-240gbs` Kernel Engineering Wins (All Wave32, `0` Spills, `0` Hazards)
+1. **Dense BF16 `F4b_SHK2_4W` (`@sfc_bf16_shk2_gemv`: wave32, `52` VGPR, `56` SGPR, `8 KiB` LDS, `50%` occ, `1659` insns, `0` spills):**
+   - Switched to **MSB-first** bitstream + `freq <= 1024` clamp (`nb >= 1` guaranteed, eliminating zero-bit branch hazards, exact `5.1499 GiB` unchanged) and **wave32** (`wg=64` = 2 waves/WG), enabling a single 64-bit MSB reservoir with `v_alignbit_b32` + zero-VMEM `cold_q_novmem` in `Q0..Q3` plus end-of-tile `any_ovf` exact replay AFTER `Q3` (avoiding Loom 0.3 mid-tile `vmcnt(0)` drains that cost `+11.2 us`).
+   - Dropped `243.9 -> 215.7 us` idle (`225.5 us` under 100%-CPU background noise), reaching `99.4%` of the `214.5 us` 192-WG 2-buffer hardware roof.
+2. **Routed MXFP4 `w1` (`@sfc_mx4_huf_pair_w1`: wave32, `44` VGPR, `42` SGPR, `16 KiB` LDS, `100%` occ, `801` insns, `0` spills, ZERO wire change):**
+   - Wave32 + 2-row ILP (`wg=256`, `8` WGs/slot = `80` WGs = 2 WGs/CU) + `16 KiB` pre-expanded `b64` (`ds_load_b64`) LDS LUT + `slc+dlc` loaders -> `83.9 -> 76.1 us` idle (`81.1 us` under 100%-CPU load), within `6.1 us` of the `70.0 us` zero-compute hardware roof. (`b128` 4-word FIFO = `84.6 us` and `b64` 16-wt unroll = `108-129 us` both lost due to VALU muxing and `vmcnt(0)` drains.)
+3. **Routed MXFP4 `w2_rm(ks4)` (`@sfc_mx4_huf_pair_w2_rm`: wave32, `41` VGPR, `74` SGPR, `16 KiB` LDS, `100%` occ, `1198` insns, `0` spills):**
+   - Wave32 + `u32`-aligned stream inside the existing `uint16_t*` API (`128 B` full-cache-line coalescing vs `64 B` half-line `u16` loads, `+40 MiB` across 28L -> `39.27 GiB`) + 100% SMEM-uniform `alive_idx` (`aidx32_v`) & `h_in` loads + `index.scale` static `buffer.view` slicing (`view<4096xf32>` for `h_v`, `view<768x128xi8>` for `sc_v`, cutting `-14.6 us` of 64-bit dynamic address arithmetic) -> `155.2 -> 117.4 us` (`min 112.4 us`, `1.32x` vs `#918`, `4.94x` vs `NC16-v5`).
+4. **Routed MXFP4 `w2_zskip` (`@sfc_mx4_huf_pair_w2_zskip`: wave32, `42` VGPR, `54` SGPR, `29,696 B` LDS, `50%` occ = 2 WGs/CU on 1-WG/CU grid, `1001` insns, `0` spills, ZERO wire change):**
+   - Wave32 `4`-WG/slot grid (`40` WGs = 1 WG/CU, `40` combine slots vs `160`), `16 KiB` `b64` LDS LUT expanded once outside the chunk loop (disjoint from `12 KiB` compacted active columns), `index.scale` static `sc8_v` (`view<128x96x2xi32>`), and wave32 DPP `subgroup.reduce<addf>` -> **`193.7 -> 95.7 us` (`min 92.3 us`, `2.02x` speedup, `-98.0 us`!!)** while cutting `--sanitizer=all` barrier count from `48 -> 26` and handling `0..1024` active cols/WG (`0%..100%` dense) cleanly.
+
+---
+
+## 1. Original `#918` Executive Summary & Baseline Shootout (`research/shannon-fast-codec`)
 
 | Metric | Hard Baseline (`NC16-v5` / `v3` / `raw`) | Literal Shannon Floor | Frontier Winner (`research/shannon-fast-codec`) | Delta vs `NC16-v5` | Target Status |
 |---|---|---|---|---|---|
