@@ -1,0 +1,526 @@
+// =========================================================================
+// NemoChonk-Nano-95B-A7B 16 GiB Engine: 0-FN Bit-Exact Cauchy-Schwarz DSA
+// Lightning Indexer Pruning Kernels (gfx1151, RDNA3.5, wave64, hrx-loom 0.3)
+//
+// Exact NemoChonk-Nano DSA Lightning Indexer:
+//   H_I = 4 indexer heads, d_I = 128, page_size = 64 tokens, topk = 2048
+//   I(t, s) = sum_{h=0..3} iw[h] * ReLU((iq[h] . ik[s]) / sqrt(128))
+//   (iw[h] is SIGNED: 56.45% negative on real Layer 5!)
+//
+// Certified Upper Bound (Theorem 1-3, results/npu_dsa_frontier.md):
+//   q_s[h] = iq[h] / sqrt(128),  q_eff = sum_h iw[h] * q_s[h]
+//   d_h    = q_s[h] . mu_B[p]
+//   U_h    = d_h + ||q_s[h]||_2 * r_B[p],  L_h = d_h - ||q_s[h]||_2 * r_B[p]
+//   UB_2side = sum_{w>=0} w * ReLU(U_h) + sum_{w<0} w * ReLU(L_h)
+//   UB_coll  = (sum_h w * d_h) + ||q_eff||_2 * r_B[p] + sum_{w>0} w * ReLU(-L_h)
+//   UB_safe  = min(UB_2side, UB_coll) + 2e-5 * (sum |w| ||q_s||) * max_knorm + 1e-4
+//
+// Kernels (all wave64, 0 spills, coalesced across d=128):
+//   1. nc16_dsa_canopy_prep      : Precompute q_s[4,128], q_norm[4], q_eff[128],
+//                                  q_eff_norm, sum_abs_w_qnorm, zero surv_cnt
+//   2. nc16_dsa_canopy_page_ub   : 1 wave64 per 64-tok page; computes certified
+//                                  ub_safe[p] and centroid score i_cent[p]
+//   3. nc16_dsa_canopy_filter    : Strictly prunes ub_safe[p] < tau_2048 (skipping
+//                                  seed_mask[p] != 0) & atomically collects surv_pages
+//   4. nc16_dsa_exact_score_pages: Evaluates exact I(t, s) on all 64 tokens of
+//                                  each surviving/seed page in coalesced wave64
+// =========================================================================
+
+amdgpu.target<gfx11-generic> @nc16_dsa_w64 {subgroup_size = 64}
+
+// ---------------------------------------------------------------------------
+// 1. Precompute Scaled Query, Norms, Collapsed q_eff & Zero surv_cnt
+//    Grid: workgroups(1, 1, 1), workgroup_size(64, 1, 1)
+//    Buffers:
+//      iq[4, 128] f32, iw[4] f32
+//      -> q_s[4, 128] f32, q_eff[128] f32, q_meta[8] f32, surv_cnt[1] i32
+//    q_meta layout: [0..3]=q_norm[0..3], [4]=q_eff_norm, [5]=sum_abs_w_qnorm
+// ---------------------------------------------------------------------------
+kernel.def target(@nc16_dsa_w64) export("nc16_dsa_canopy_prep") @nc16_dsa_canopy_prep() {
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c64, %c1, %c1) : index
+} launch(
+    %iq_arg: buffer, %iw_arg: buffer,
+    %qs_arg: buffer, %qeff_arg: buffer, %qmeta_arg: buffer, %scnt_arg: buffer) {
+  %iq_b, %iw_b, %qs_b, %qe_b, %qm_b, %sc_b = buffer.assume.noalias
+      %iq_arg, %iw_arg, %qs_arg, %qeff_arg, %qmeta_arg, %scnt_arg
+      : buffer, buffer, buffer, buffer, buffer, buffer
+
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 63)] : index
+
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c64 = index.constant 64 : index
+  %o0 = index.constant 0 : offset
+
+  %d1 = index.add %tid, %c64 : index
+
+  %iq_v = buffer.view %iq_b[%o0] : buffer -> view<4x128xf32>
+  %iw_v = buffer.view %iw_b[%o0] : buffer -> view<4xf32>
+  %qs_v = buffer.view %qs_b[%o0] : buffer -> view<4x128xf32>
+  %qe_v = buffer.view %qe_b[%o0] : buffer -> view<128xf32>
+  %qm_v = buffer.view %qm_b[%o0] : buffer -> view<8xf32>
+  %sc_v = buffer.view %sc_b[%o0] : buffer -> view<1xi32>
+
+  %inv_sqrt128 = scalar.constant 0.0883883476 : f32
+  %z0 = scalar.constant 0.0 : f32
+  %z0_i = scalar.constant 0 : i32
+  %up_mul = scalar.constant 1.00001 : f32
+  %up_add = scalar.constant 1.0e-6 : f32
+
+  %w0 = view.load %iw_v[%c0] : view<4xf32> -> f32
+  %w1 = view.load %iw_v[%c1] : view<4xf32> -> f32
+  %w2 = view.load %iw_v[%c2] : view<4xf32> -> f32
+  %w3 = view.load %iw_v[%c3] : view<4xf32> -> f32
+
+  // Head 0
+  %q0a = view.load %iq_v[%c0, %tid] : view<4x128xf32> -> f32
+  %q0b = view.load %iq_v[%c0, %d1] : view<4x128xf32> -> f32
+  %s0a = scalar.mulf %q0a, %inv_sqrt128 : f32
+  %s0b = scalar.mulf %q0b, %inv_sqrt128 : f32
+  view.store %s0a, %qs_v[%c0, %tid] : f32, view<4x128xf32>
+  view.store %s0b, %qs_v[%c0, %d1] : f32, view<4x128xf32>
+  %sq0_a = scalar.mulf %s0a, %s0a : f32
+  %sq0_l = scalar.fmaf %s0b, %s0b, %sq0_a : f32
+  %sq0_t = kernel.workgroup.reduce<addf> %sq0_l : f32
+  %n0_r = scalar.sqrtf %sq0_t : f32
+  %n0 = scalar.fmaf %n0_r, %up_mul, %up_add : f32
+
+  // Head 1
+  %q1a = view.load %iq_v[%c1, %tid] : view<4x128xf32> -> f32
+  %q1b = view.load %iq_v[%c1, %d1] : view<4x128xf32> -> f32
+  %s1a = scalar.mulf %q1a, %inv_sqrt128 : f32
+  %s1b = scalar.mulf %q1b, %inv_sqrt128 : f32
+  view.store %s1a, %qs_v[%c1, %tid] : f32, view<4x128xf32>
+  view.store %s1b, %qs_v[%c1, %d1] : f32, view<4x128xf32>
+  %sq1_a = scalar.mulf %s1a, %s1a : f32
+  %sq1_l = scalar.fmaf %s1b, %s1b, %sq1_a : f32
+  %sq1_t = kernel.workgroup.reduce<addf> %sq1_l : f32
+  %n1_r = scalar.sqrtf %sq1_t : f32
+  %n1 = scalar.fmaf %n1_r, %up_mul, %up_add : f32
+
+  // Head 2
+  %q2a = view.load %iq_v[%c2, %tid] : view<4x128xf32> -> f32
+  %q2b = view.load %iq_v[%c2, %d1] : view<4x128xf32> -> f32
+  %s2a = scalar.mulf %q2a, %inv_sqrt128 : f32
+  %s2b = scalar.mulf %q2b, %inv_sqrt128 : f32
+  view.store %s2a, %qs_v[%c2, %tid] : f32, view<4x128xf32>
+  view.store %s2b, %qs_v[%c2, %d1] : f32, view<4x128xf32>
+  %sq2_a = scalar.mulf %s2a, %s2a : f32
+  %sq2_l = scalar.fmaf %s2b, %s2b, %sq2_a : f32
+  %sq2_t = kernel.workgroup.reduce<addf> %sq2_l : f32
+  %n2_r = scalar.sqrtf %sq2_t : f32
+  %n2 = scalar.fmaf %n2_r, %up_mul, %up_add : f32
+
+  // Head 3
+  %q3a = view.load %iq_v[%c3, %tid] : view<4x128xf32> -> f32
+  %q3b = view.load %iq_v[%c3, %d1] : view<4x128xf32> -> f32
+  %s3a = scalar.mulf %q3a, %inv_sqrt128 : f32
+  %s3b = scalar.mulf %q3b, %inv_sqrt128 : f32
+  view.store %s3a, %qs_v[%c3, %tid] : f32, view<4x128xf32>
+  view.store %s3b, %qs_v[%c3, %d1] : f32, view<4x128xf32>
+  %sq3_a = scalar.mulf %s3a, %s3a : f32
+  %sq3_l = scalar.fmaf %s3b, %s3b, %sq3_a : f32
+  %sq3_t = kernel.workgroup.reduce<addf> %sq3_l : f32
+  %n3_r = scalar.sqrtf %sq3_t : f32
+  %n3 = scalar.fmaf %n3_r, %up_mul, %up_add : f32
+
+  // Collapsed q_eff = sum_h w_h * q_s[h]
+  %ea0 = scalar.mulf %w0, %s0a : f32
+  %ea1 = scalar.fmaf %w1, %s1a, %ea0 : f32
+  %ea2 = scalar.fmaf %w2, %s2a, %ea1 : f32
+  %ea = scalar.fmaf %w3, %s3a, %ea2 : f32
+
+  %eb0 = scalar.mulf %w0, %s0b : f32
+  %eb1 = scalar.fmaf %w1, %s1b, %eb0 : f32
+  %eb2 = scalar.fmaf %w2, %s2b, %eb1 : f32
+  %eb = scalar.fmaf %w3, %s3b, %eb2 : f32
+
+  view.store %ea, %qe_v[%tid] : f32, view<128xf32>
+  view.store %eb, %qe_v[%d1] : f32, view<128xf32>
+
+  %sqe_a = scalar.mulf %ea, %ea : f32
+  %sqe_l = scalar.fmaf %eb, %eb, %sqe_a : f32
+  %sqe_t = kernel.workgroup.reduce<addf> %sqe_l : f32
+  %ne_r = scalar.sqrtf %sqe_t : f32
+  %ne = scalar.fmaf %ne_r, %up_mul, %up_add : f32
+
+  %is0 = index.cmp eq, %tid, %c0 : index
+  scf.if %is0 {
+    %aw0 = scalar.absf %w0 : f32
+    %aw1 = scalar.absf %w1 : f32
+    %aw2 = scalar.absf %w2 : f32
+    %aw3 = scalar.absf %w3 : f32
+    %sw0 = scalar.mulf %aw0, %n0 : f32
+    %sw1 = scalar.fmaf %aw1, %n1, %sw0 : f32
+    %sw2 = scalar.fmaf %aw2, %n2, %sw1 : f32
+    %sw3 = scalar.fmaf %aw3, %n3, %sw2 : f32
+
+    view.store %n0, %qm_v[%c0] : f32, view<8xf32>
+    view.store %n1, %qm_v[%c1] : f32, view<8xf32>
+    view.store %n2, %qm_v[%c2] : f32, view<8xf32>
+    view.store %n3, %qm_v[%c3] : f32, view<8xf32>
+    view.store %ne, %qm_v[%c4] : f32, view<8xf32>
+    view.store %sw3, %qm_v[%c5] : f32, view<8xf32>
+    view.store %z0_i, %sc_v[%c0] : i32, view<1xi32>
+  }
+  kernel.return
+}
+
+// ---------------------------------------------------------------------------
+// 2. Coarse Canopy Page Upper-Bound Scan (Unified min(UB_2side, UB_coll))
+//    Grid: workgroups(n_pages, 1, 1), workgroup_size(64, 1, 1)
+//    Buffers:
+//      qs[4, 128] f32, iw[4] f32, qmeta[8] f32
+//      mu_bf16[P, 128] bf16, radius[P] f32, max_knorm[P] f32
+//      -> ub_out[P] f32, cent_out[P] f32
+// ---------------------------------------------------------------------------
+kernel.def target(@nc16_dsa_w64) export("nc16_dsa_canopy_page_ub") @nc16_dsa_canopy_page_ub(
+    %n_pages: index) {
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  kernel.launch.config workgroups(%n_pages, %c1, %c1) workgroup_size(%c64, %c1, %c1) : index
+} launch(
+    %qs_arg: buffer, %iw_arg: buffer, %qm_arg: buffer,
+    %mu_arg: buffer, %rad_arg: buffer, %kn_arg: buffer,
+    %ub_arg: buffer, %cent_arg: buffer) {
+  %qs_b, %iw_b, %qm_b, %mu_b, %rad_b, %kn_b, %ub_b, %ct_b = buffer.assume.noalias
+      %qs_arg, %iw_arg, %qm_arg, %mu_arg, %rad_arg, %kn_arg, %ub_arg, %cent_arg
+      : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+
+  %p_raw = kernel.workgroup.id<x> : index
+  %n_pages = kernel.workgroup.count<x> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %p = index.assume %p_raw [ge(%p_raw, 0), lt(%p_raw, %n_pages)] : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 63)] : index
+
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c64 = index.constant 64 : index
+  %o0 = index.constant 0 : offset
+
+  %d1 = index.add %tid, %c64 : index
+
+  %qs_v = buffer.view %qs_b[%o0] : buffer -> view<4x128xf32>
+  %iw_v = buffer.view %iw_b[%o0] : buffer -> view<4xf32>
+  %qm_v = buffer.view %qm_b[%o0] : buffer -> view<8xf32>
+  %mu_v = buffer.view %mu_b[%o0] : buffer -> view<[%n_pages]x128xbf16>
+  %rad_v = buffer.view %rad_b[%o0] : buffer -> view<[%n_pages]xf32>
+  %kn_v = buffer.view %kn_b[%o0] : buffer -> view<[%n_pages]xf32>
+  %ub_v = buffer.view %ub_b[%o0] : buffer -> view<[%n_pages]xf32>
+  %ct_v = buffer.view %ct_b[%o0] : buffer -> view<[%n_pages]xf32>
+
+  // Coalesced BF16 centroid loads (2 dims/lane across 64 lanes = full 128 dims)
+  %ma_b = view.load %mu_v[%p, %tid] : view<[%n_pages]x128xbf16> -> bf16
+  %mb_b = view.load %mu_v[%p, %d1] : view<[%n_pages]x128xbf16> -> bf16
+  %ma = scalar.extf %ma_b : bf16 to f32
+  %mb = scalar.extf %mb_b : bf16 to f32
+
+  %q0a = view.load %qs_v[%c0, %tid] : view<4x128xf32> -> f32
+  %q0b = view.load %qs_v[%c0, %d1] : view<4x128xf32> -> f32
+  %p0 = scalar.mulf %q0a, %ma : f32
+  %l0 = scalar.fmaf %q0b, %mb, %p0 : f32
+  %dot0 = kernel.workgroup.reduce<addf> %l0 : f32
+
+  %q1a = view.load %qs_v[%c1, %tid] : view<4x128xf32> -> f32
+  %q1b = view.load %qs_v[%c1, %d1] : view<4x128xf32> -> f32
+  %p1 = scalar.mulf %q1a, %ma : f32
+  %l1 = scalar.fmaf %q1b, %mb, %p1 : f32
+  %dot1 = kernel.workgroup.reduce<addf> %l1 : f32
+
+  %q2a = view.load %qs_v[%c2, %tid] : view<4x128xf32> -> f32
+  %q2b = view.load %qs_v[%c2, %d1] : view<4x128xf32> -> f32
+  %p2 = scalar.mulf %q2a, %ma : f32
+  %l2 = scalar.fmaf %q2b, %mb, %p2 : f32
+  %dot2 = kernel.workgroup.reduce<addf> %l2 : f32
+
+  %q3a = view.load %qs_v[%c3, %tid] : view<4x128xf32> -> f32
+  %q3b = view.load %qs_v[%c3, %d1] : view<4x128xf32> -> f32
+  %p3 = scalar.mulf %q3a, %ma : f32
+  %l3 = scalar.fmaf %q3b, %mb, %p3 : f32
+  %dot3 = kernel.workgroup.reduce<addf> %l3 : f32
+
+  %is0 = index.cmp eq, %tid, %c0 : index
+  scf.if %is0 {
+    %z0 = scalar.constant 0.0 : f32
+    %rel_sl = scalar.constant 2.0e-5 : f32
+    %abs_sl = scalar.constant 1.0e-4 : f32
+
+    %w0 = view.load %iw_v[%c0] : view<4xf32> -> f32
+    %w1 = view.load %iw_v[%c1] : view<4xf32> -> f32
+    %w2 = view.load %iw_v[%c2] : view<4xf32> -> f32
+    %w3 = view.load %iw_v[%c3] : view<4xf32> -> f32
+
+    %qn0 = view.load %qm_v[%c0] : view<8xf32> -> f32
+    %qn1 = view.load %qm_v[%c1] : view<8xf32> -> f32
+    %qn2 = view.load %qm_v[%c2] : view<8xf32> -> f32
+    %qn3 = view.load %qm_v[%c3] : view<8xf32> -> f32
+    %qen = view.load %qm_v[%c4] : view<8xf32> -> f32
+    %swq = view.load %qm_v[%c5] : view<8xf32> -> f32
+
+    %r = view.load %rad_v[%p] : view<[%n_pages]xf32> -> f32
+    %kn = view.load %kn_v[%p] : view<[%n_pages]xf32> -> f32
+
+    // Centroid ranking score
+    %rd0 = scalar.maxnumf %dot0, %z0 : f32
+    %rd1 = scalar.maxnumf %dot1, %z0 : f32
+    %rd2 = scalar.maxnumf %dot2, %z0 : f32
+    %rd3 = scalar.maxnumf %dot3, %z0 : f32
+    %ic0 = scalar.mulf %w0, %rd0 : f32
+    %ic1 = scalar.fmaf %w1, %rd1, %ic0 : f32
+    %ic2 = scalar.fmaf %w2, %rd2, %ic1 : f32
+    %ic = scalar.fmaf %w3, %rd3, %ic2 : f32
+
+    // Per-head Cauchy-Schwarz intervals [L_h, U_h]
+    %rad0 = scalar.mulf %qn0, %r : f32
+    %rad1 = scalar.mulf %qn1, %r : f32
+    %rad2 = scalar.mulf %qn2, %r : f32
+    %rad3 = scalar.mulf %qn3, %r : f32
+
+    %u0 = scalar.addf %dot0, %rad0 : f32
+    %lo0 = scalar.subf %dot0, %rad0 : f32
+    %u1 = scalar.addf %dot1, %rad1 : f32
+    %lo1 = scalar.subf %dot1, %rad1 : f32
+    %u2 = scalar.addf %dot2, %rad2 : f32
+    %lo2 = scalar.subf %dot2, %rad2 : f32
+    %u3 = scalar.addf %dot3, %rad3 : f32
+    %lo3 = scalar.subf %dot3, %rad3 : f32
+
+    // Bound 1: Two-sided per-head bound
+    %p_w0 = scalar.cmpf oge, %w0, %z0 : f32
+    %p_w1 = scalar.cmpf oge, %w1, %z0 : f32
+    %p_w2 = scalar.cmpf oge, %w2, %z0 : f32
+    %p_w3 = scalar.cmpf oge, %w3, %z0 : f32
+
+    %b0_raw = scf.select %p_w0, %u0, %lo0 : f32
+    %b1_raw = scf.select %p_w1, %u1, %lo1 : f32
+    %b2_raw = scf.select %p_w2, %u2, %lo2 : f32
+    %b3_raw = scf.select %p_w3, %u3, %lo3 : f32
+    %b0_r = scalar.maxnumf %b0_raw, %z0 : f32
+    %b1_r = scalar.maxnumf %b1_raw, %z0 : f32
+    %b2_r = scalar.maxnumf %b2_raw, %z0 : f32
+    %b3_r = scalar.maxnumf %b3_raw, %z0 : f32
+    %t0 = scalar.mulf %w0, %b0_r : f32
+    %t1 = scalar.fmaf %w1, %b1_r, %t0 : f32
+    %t2 = scalar.fmaf %w2, %b2_r, %t1 : f32
+    %ub_2s = scalar.fmaf %w3, %b3_r, %t2 : f32
+
+    // Bound 2: Collapsed-head linear + exact ReLU-hinge slack
+    %lm0 = scalar.mulf %w0, %dot0 : f32
+    %lm1 = scalar.fmaf %w1, %dot1, %lm0 : f32
+    %lm2 = scalar.fmaf %w2, %dot2, %lm1 : f32
+    %lm3 = scalar.fmaf %w3, %dot3, %lm2 : f32
+    %lin_c = scalar.fmaf %qen, %r, %lm3 : f32
+
+    %pw0 = scalar.maxnumf %w0, %z0 : f32
+    %pw1 = scalar.maxnumf %w1, %z0 : f32
+    %pw2 = scalar.maxnumf %w2, %z0 : f32
+    %pw3 = scalar.maxnumf %w3, %z0 : f32
+
+    %nl0 = scalar.negf %lo0 : f32
+    %nl1 = scalar.negf %lo1 : f32
+    %nl2 = scalar.negf %lo2 : f32
+    %nl3 = scalar.negf %lo3 : f32
+    %h0 = scalar.maxnumf %nl0, %z0 : f32
+    %h1 = scalar.maxnumf %nl1, %z0 : f32
+    %h2 = scalar.maxnumf %nl2, %z0 : f32
+    %h3 = scalar.maxnumf %nl3, %z0 : f32
+    %hc0 = scalar.fmaf %pw0, %h0, %lin_c : f32
+    %hc1 = scalar.fmaf %pw1, %h1, %hc0 : f32
+    %hc2 = scalar.fmaf %pw2, %h2, %hc1 : f32
+    %ub_coll = scalar.fmaf %pw3, %h3, %hc2 : f32
+
+    // Unified minimum + IEEE-754 FP32 rounding slack
+    %ub_min = scalar.minnumf %ub_2s, %ub_coll : f32
+    %sl_a = scalar.mulf %rel_sl, %swq : f32
+    %sl_b = scalar.fmaf %sl_a, %kn, %abs_sl : f32
+    %ub_safe = scalar.addf %ub_min, %sl_b : f32
+
+    view.store %ub_safe, %ub_v[%p] : f32, view<[%n_pages]xf32>
+    view.store %ic, %ct_v[%p] : f32, view<[%n_pages]xf32>
+  }
+  kernel.return
+}
+
+// ---------------------------------------------------------------------------
+// 3. Certified Canopy Page Filter (strict UB < tau pruned; UB >= tau kept)
+//    Grid: workgroups(ceil(n_pages/64), 1, 1), workgroup_size(64, 1, 1)
+// ---------------------------------------------------------------------------
+kernel.def target(@nc16_dsa_w64) export("nc16_dsa_canopy_filter") @nc16_dsa_canopy_filter(
+    %n_pages: index) {
+  %c1 = index.constant 1 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %np = index.add %n_pages, %c63 : index
+  %wg = index.div %np, %c64 : index
+  kernel.launch.config workgroups(%wg, %c1, %c1) workgroup_size(%c64, %c1, %c1) : index
+} launch(
+    %n_pages_arg: index, %max_surv_arg: index,
+    %ub_arg: buffer, %seed_mask_arg: buffer, %tau_arg: buffer,
+    %surv_cnt_arg: buffer, %surv_pages_arg: buffer) {
+  %ub_b, %sm_b, %tau_b, %sc_b, %sp_b = buffer.assume.noalias
+      %ub_arg, %seed_mask_arg, %tau_arg, %surv_cnt_arg, %surv_pages_arg
+      : buffer, buffer, buffer, buffer, buffer
+
+  %wg_x = kernel.workgroup.id<x> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 63)] : index
+  %n_pages = index.assume %n_pages_arg [range(%n_pages_arg, 1, 65536)] : index
+  %max_surv = index.assume %max_surv_arg [range(%max_surv_arg, 1, 65536)] : index
+
+  %c0 = index.constant 0 : index
+  %c64 = index.constant 64 : index
+  %o0 = index.constant 0 : offset
+  %z0_i = scalar.constant 0 : i32
+  %one_i = scalar.constant 1 : i32
+
+  %p = index.madd %wg_x, %c64, %tid : index
+  %in_b = index.cmp ult, %p, %n_pages : index
+  scf.if %in_b {
+    %pk = index.assume %p [ge(%p, 0), lt(%p, %n_pages)] : index
+    %ub_v = buffer.view %ub_b[%o0] : buffer -> view<[%n_pages]xf32>
+    %sm_v = buffer.view %sm_b[%o0] : buffer -> view<[%n_pages]xi32>
+    %tau_v = buffer.view %tau_b[%o0] : buffer -> view<1xf32>
+    %sc_v = buffer.view %sc_b[%o0] : buffer -> view<1xi32>
+    %sp_v = buffer.view %sp_b[%o0] : buffer -> view<[%max_surv]xi32>
+
+    %is_seed = view.load %sm_v[%pk] : view<[%n_pages]xi32> -> i32
+    %not_seed = scalar.cmpi eq, %is_seed, %z0_i : i32
+    scf.if %not_seed {
+      %u = view.load %ub_v[%pk] : view<[%n_pages]xf32> -> f32
+      %tau = view.load %tau_v[%c0] : view<1xf32> -> f32
+      %keep = scalar.cmpf oge, %u, %tau : f32
+      scf.if %keep {
+        %slot = view.atomic.rmw<addi> %one_i, %sc_v[%c0] {ordering = relaxed, scope = device}
+            : i32, view<1xi32> -> i32
+        %max_i = index.cast %max_surv : index to i32
+        %fits = scalar.cmpi slt, %slot, %max_i : i32
+        scf.if %fits {
+          %si = index.cast %slot : i32 to index
+          %sk = index.assume %si [ge(%si, 0), lt(%si, %max_surv)] : index
+          %pid = index.cast %pk : index to i32
+          view.store %pid, %sp_v[%sk] : i32, view<[%max_surv]xi32>
+        }
+      }
+    }
+  }
+  kernel.return
+}
+
+// ---------------------------------------------------------------------------
+// 4. Exact Token Scoring on Surviving / Seed 64-Token Pages
+//    Grid: workgroups(n_eval_pages, 1, 1), workgroup_size(64, 1, 1)
+//    1 wave64 per page, loops t=0..63 with 2 dims/lane coalesced across D=128.
+//    Writes out_scores[wg, 64] f32 for page_ids[wg].
+// ---------------------------------------------------------------------------
+kernel.def target(@nc16_dsa_w64) export("nc16_dsa_exact_score_pages") @nc16_dsa_exact_score_pages(
+    %n_eval_pages: index) {
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  kernel.launch.config workgroups(%n_eval_pages, %c1, %c1) workgroup_size(%c64, %c1, %c1) : index
+} launch(
+    %total_tokens_arg: index,
+    %qs_arg: buffer, %iw_arg: buffer, %page_ids_arg: buffer,
+    %ik_arg: buffer, %out_scores_arg: buffer) {
+  %qs_b, %iw_b, %pid_b, %ik_b, %os_b = buffer.assume.noalias
+      %qs_arg, %iw_arg, %page_ids_arg, %ik_arg, %out_scores_arg
+      : buffer, buffer, buffer, buffer, buffer
+
+  %wg_raw = kernel.workgroup.id<x> : index
+  %n_eval = kernel.workgroup.count<x> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %wg = index.assume %wg_raw [ge(%wg_raw, 0), lt(%wg_raw, %n_eval)] : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 63)] : index
+  %total_toks = index.assume %total_tokens_arg [range(%total_tokens_arg, 1, 2097152)] : index
+
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c64 = index.constant 64 : index
+  %o0 = index.constant 0 : offset
+  %z0 = scalar.constant 0.0 : f32
+  %neginf = scalar.constant -3.40282347e+38 : f32
+
+  %d1 = index.add %tid, %c64 : index
+
+  %qs_v = buffer.view %qs_b[%o0] : buffer -> view<4x128xf32>
+  %iw_v = buffer.view %iw_b[%o0] : buffer -> view<4xf32>
+  %pid_v = buffer.view %pid_b[%o0] : buffer -> view<[%n_eval]xi32>
+  %ik_v = buffer.view %ik_b[%o0] : buffer -> view<[%total_toks]x128xf32>
+  %os_v = buffer.view %os_b[%o0] : buffer -> view<[%n_eval]x64xf32>
+
+  // Hoist all 4 scaled query heads into VGPRs once for all 64 tokens in page
+  %q0a = view.load %qs_v[%c0, %tid] : view<4x128xf32> -> f32
+  %q0b = view.load %qs_v[%c0, %d1] : view<4x128xf32> -> f32
+  %q1a = view.load %qs_v[%c1, %tid] : view<4x128xf32> -> f32
+  %q1b = view.load %qs_v[%c1, %d1] : view<4x128xf32> -> f32
+  %q2a = view.load %qs_v[%c2, %tid] : view<4x128xf32> -> f32
+  %q2b = view.load %qs_v[%c2, %d1] : view<4x128xf32> -> f32
+  %q3a = view.load %qs_v[%c3, %tid] : view<4x128xf32> -> f32
+  %q3b = view.load %qs_v[%c3, %d1] : view<4x128xf32> -> f32
+
+  %w0 = view.load %iw_v[%c0] : view<4xf32> -> f32
+  %w1 = view.load %iw_v[%c1] : view<4xf32> -> f32
+  %w2 = view.load %iw_v[%c2] : view<4xf32> -> f32
+  %w3 = view.load %iw_v[%c3] : view<4xf32> -> f32
+
+  %pid_i = view.load %pid_v[%wg] : view<[%n_eval]xi32> -> i32
+  %pid = index.cast %pid_i : i32 to index
+  %base_tok = index.mul %pid, %c64 : index
+  %is0 = index.cmp eq, %tid, %c0 : index
+
+  scf.for %t = [%c0 to %c64 step %c1] {
+    %tk = index.assume %t [range(%t, 0, 63)] : index
+    %tok = index.add %base_tok, %tk : index
+    %valid = index.cmp ult, %tok, %total_toks : index
+    scf.if %valid {
+      %tok_ok = index.assume %tok [ge(%tok, 0), lt(%tok, %total_toks)] : index
+      %ka = view.load %ik_v[%tok_ok, %tid] : view<[%total_toks]x128xf32> -> f32
+      %kb = view.load %ik_v[%tok_ok, %d1] : view<[%total_toks]x128xf32> -> f32
+
+      %m0 = scalar.mulf %q0a, %ka : f32
+      %s0 = scalar.fmaf %q0b, %kb, %m0 : f32
+      %d0_t = kernel.workgroup.reduce<addf> %s0 : f32
+
+      %m1 = scalar.mulf %q1a, %ka : f32
+      %s1 = scalar.fmaf %q1b, %kb, %m1 : f32
+      %d1_t = kernel.workgroup.reduce<addf> %s1 : f32
+
+      %m2 = scalar.mulf %q2a, %ka : f32
+      %s2 = scalar.fmaf %q2b, %kb, %m2 : f32
+      %d2_t = kernel.workgroup.reduce<addf> %s2 : f32
+
+      %m3 = scalar.mulf %q3a, %ka : f32
+      %s3 = scalar.fmaf %q3b, %kb, %m3 : f32
+      %d3_t = kernel.workgroup.reduce<addf> %s3 : f32
+
+      scf.if %is0 {
+        %r0 = scalar.maxnumf %d0_t, %z0 : f32
+        %r1 = scalar.maxnumf %d1_t, %z0 : f32
+        %r2 = scalar.maxnumf %d2_t, %z0 : f32
+        %r3 = scalar.maxnumf %d3_t, %z0 : f32
+        %a0 = scalar.mulf %w0, %r0 : f32
+        %a1 = scalar.fmaf %w1, %r1, %a0 : f32
+        %a2 = scalar.fmaf %w2, %r2, %a1 : f32
+        %sc = scalar.fmaf %w3, %r3, %a2 : f32
+        view.store %sc, %os_v[%wg, %tk] : f32, view<[%n_eval]x64xf32>
+      }
+    } else {
+      scf.if %is0 {
+        view.store %neginf, %os_v[%wg, %tk] : f32, view<[%n_eval]x64xf32>
+      }
+    }
+  }
+  kernel.return
+}
