@@ -13,6 +13,307 @@
 // =========================================================================
 
 amdgpu.target<gfx11-generic> @nc16_mx_w64 {subgroup_size = 64}
+amdgpu.target<gfx1151> @nc16_mx_w32 {subgroup_size = 32}
+
+// -------------------------------------------------------------------------
+// Low-level gfx1151 RDNA3.5 wave32 ISA wrappers (64-bit base + slc+dlc)
+// -------------------------------------------------------------------------
+
+low.func.def inline target<amdgpu.rdna3_5.core>(@nc16_mx_w32) @mx32_bfe_nb_raw(
+    %e: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>) asm {
+  %r = v_bfe_u32_offset_width_inline %e {offset = 10, width = 4}
+  return %r
+}
+
+low.func.def inline target<amdgpu.rdna3_5.core>(@nc16_mx_w32) @mx32_bfe_mk8_raw(
+    %e: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>) asm {
+  %r = v_bfe_u32_offset_width_inline %e {offset = 14, width = 8}
+  return %r
+}
+
+low.func.def inline target<amdgpu.rdna3_5.core>(@nc16_mx_w32) @mx32_ld_b128_base_raw(
+    %ptr: reg<amdgpu.sgpr x2>, %of_lo: reg<amdgpu.vgpr>, %of_hi: reg<amdgpu.vgpr>, %voff: reg<amdgpu.vgpr>)
+    -> (reg<amdgpu.vgpr x4>) asm {
+  %slo = v_readfirstlane_b32 %of_lo
+  %shi = v_readfirstlane_b32 %of_hi
+  %p0 = slice %ptr[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %p1 = slice %ptr[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %b0, %cc = s_add_co_u32 %p0, %slo
+  %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
+  %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %r = global_load_b128_saddr %voff, %base
+  return %r
+}
+
+low.func.def inline target<amdgpu.rdna3_5.core>(@nc16_mx_w32) @mx32_ld_u8_slc_base_raw(
+    %ptr: reg<amdgpu.sgpr x2>, %of_lo: reg<amdgpu.vgpr>, %of_hi: reg<amdgpu.vgpr>, %voff: reg<amdgpu.vgpr>)
+    -> (reg<amdgpu.vgpr>) asm {
+  %slo = v_readfirstlane_b32 %of_lo
+  %shi = v_readfirstlane_b32 %of_hi
+  %p0 = slice %ptr[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %p1 = slice %ptr[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %b0, %cc = s_add_co_u32 %p0, %slo
+  %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
+  %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %r = global_load_u8_saddr %voff, %base {slc = 1, dlc = 1}
+  return %r
+}
+
+low.func.def inline target<amdgpu.rdna3_5.core>(@nc16_mx_w32) @mx32_ld_u16_slc_base_raw(
+    %ptr: reg<amdgpu.sgpr x2>, %of_lo: reg<amdgpu.vgpr>, %of_hi: reg<amdgpu.vgpr>, %voff: reg<amdgpu.vgpr>)
+    -> (reg<amdgpu.vgpr>) asm {
+  %slo = v_readfirstlane_b32 %of_lo
+  %shi = v_readfirstlane_b32 %of_hi
+  %p0 = slice %ptr[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %p1 = slice %ptr[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %b0, %cc = s_add_co_u32 %p0, %slo
+  %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
+  %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %r = global_load_u16_saddr %voff, %base {slc = 1, dlc = 1}
+  return %r
+}
+
+low.func.def inline target<amdgpu.rdna3_5.core>(@nc16_mx_w32) @mx32_ld_u16_pair_slc_base_raw(
+    %ptr: reg<amdgpu.sgpr x2>, %of_lo: reg<amdgpu.vgpr>, %of_hi: reg<amdgpu.vgpr>,
+    %voff0: reg<amdgpu.vgpr>, %voff1: reg<amdgpu.vgpr>)
+    -> (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) asm {
+  %slo = v_readfirstlane_b32 %of_lo
+  %shi = v_readfirstlane_b32 %of_hi
+  %p0 = slice %ptr[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %p1 = slice %ptr[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %b0, %cc = s_add_co_u32 %p0, %slo
+  %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
+  %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %r0 = global_load_u16_saddr %voff0, %base {slc = 1, dlc = 1}
+  %r1 = global_load_u16_saddr %voff1, %base {slc = 1, dlc = 1}
+  return %r0, %r1
+}
+
+low.func.def inline target<amdgpu.rdna3_5.core>(@nc16_mx_w32) @mx32_ld_u32_slc_base_raw(
+    %ptr: reg<amdgpu.sgpr x2>, %of_lo: reg<amdgpu.vgpr>, %of_hi: reg<amdgpu.vgpr>, %voff: reg<amdgpu.vgpr>)
+    -> (reg<amdgpu.vgpr>) asm {
+  %slo = v_readfirstlane_b32 %of_lo
+  %shi = v_readfirstlane_b32 %of_hi
+  %p0 = slice %ptr[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %p1 = slice %ptr[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %b0, %cc = s_add_co_u32 %p0, %slo
+  %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
+  %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %r = global_load_b32_saddr %voff, %base {slc = 1, dlc = 1}
+  return %r
+}
+
+func.def inline @mx32_get_nb(%e: i32) -> (i32) {
+  %v = vector.from_elements %e : vector<1xi32>
+  %r = low.invoke @mx32_bfe_nb_raw(%v) : (vector<1xi32>) -> (vector<1xi32>)
+  %c0 = index.constant 0 : index
+  %o = vector.extract %r[%c0] : vector<1xi32> -> i32
+  func.return %o : i32
+}
+
+func.def inline @mx32_get_mk8(%e: i32) -> (i32) {
+  %v = vector.from_elements %e : vector<1xi32>
+  %r = low.invoke @mx32_bfe_mk8_raw(%v) : (vector<1xi32>) -> (vector<1xi32>)
+  %c0 = index.constant 0 : index
+  %o = vector.extract %r[%c0] : vector<1xi32> -> i32
+  func.return %o : i32
+}
+
+func.def inline @mx32_ld_b128_base(%b: buffer, %lo: i32, %hi: i32, %voff_idx: index) -> (vector<4xi32>) {
+  %vi = index.cast %voff_idx : index to i32
+  %vlo = vector.from_elements %lo : vector<1xi32>
+  %vhi = vector.from_elements %hi : vector<1xi32>
+  %vvo = vector.from_elements %vi : vector<1xi32>
+  %r = low.invoke @mx32_ld_b128_base_raw(%b, %vlo, %vhi, %vvo)
+      : (buffer, vector<1xi32>, vector<1xi32>, vector<1xi32>) -> (vector<4xi32>)
+  func.return %r : vector<4xi32>
+}
+
+func.def inline @mx32_ld_u8_slc(%b: buffer, %lo: i32, %hi: i32, %voff_idx: index) -> (i32) {
+  %vi = index.cast %voff_idx : index to i32
+  %vlo = vector.from_elements %lo : vector<1xi32>
+  %vhi = vector.from_elements %hi : vector<1xi32>
+  %vvo = vector.from_elements %vi : vector<1xi32>
+  %vr = low.invoke @mx32_ld_u8_slc_base_raw(%b, %vlo, %vhi, %vvo)
+      : (buffer, vector<1xi32>, vector<1xi32>, vector<1xi32>) -> (vector<1xi32>)
+  %c0 = index.constant 0 : index
+  %r = vector.extract %vr[%c0] : vector<1xi32> -> i32
+  func.return %r : i32
+}
+
+func.def inline @mx32_ld_u16_slc(%b: buffer, %lo: i32, %hi: i32, %pos: index, %slen_m1: index) -> (i32) {
+  %lt = index.cmp ult, %pos, %slen_m1 : index
+  %pc = scf.select %lt, %pos, %slen_m1 : index
+  %c2 = index.constant 2 : index
+  %bo = index.mul %pc, %c2 : index
+  %vi = index.cast %bo : index to i32
+  %vlo = vector.from_elements %lo : vector<1xi32>
+  %vhi = vector.from_elements %hi : vector<1xi32>
+  %vvo = vector.from_elements %vi : vector<1xi32>
+  %vr = low.invoke @mx32_ld_u16_slc_base_raw(%b, %vlo, %vhi, %vvo)
+      : (buffer, vector<1xi32>, vector<1xi32>, vector<1xi32>) -> (vector<1xi32>)
+  %c0 = index.constant 0 : index
+  %r = vector.extract %vr[%c0] : vector<1xi32> -> i32
+  func.return %r : i32
+}
+
+func.def inline @mx32_ld_u32_slc(%b: buffer, %lo: i32, %hi: i32, %idx: index) -> (i32) {
+  %c4 = index.constant 4 : index
+  %bo = index.mul %idx, %c4 : index
+  %vi = index.cast %bo : index to i32
+  %vlo = vector.from_elements %lo : vector<1xi32>
+  %vhi = vector.from_elements %hi : vector<1xi32>
+  %vvo = vector.from_elements %vi : vector<1xi32>
+  %vr = low.invoke @mx32_ld_u32_slc_base_raw(%b, %vlo, %vhi, %vvo)
+      : (buffer, vector<1xi32>, vector<1xi32>, vector<1xi32>) -> (vector<1xi32>)
+  %c0 = index.constant 0 : index
+  %r = vector.extract %vr[%c0] : vector<1xi32> -> i32
+  func.return %r : i32
+}
+
+func.def inline @mx32_ld_u16_1_hoisted(
+    %slab_b: buffer, %lo: i32, %hi: i32, %pos: i32, %slen_m1: i32) -> (i32) {
+  %c1 = scalar.constant 1 : i32
+  %lt = scalar.cmpi ult, %pos, %slen_m1 : i32
+  %pc = scf.select %lt, %pos, %slen_m1 : i32
+  %bo = scalar.shli %pc, %c1 : i32
+  %vlo = vector.from_elements %lo : vector<1xi32>
+  %vhi = vector.from_elements %hi : vector<1xi32>
+  %vvo = vector.from_elements %bo : vector<1xi32>
+  %vr = low.invoke @mx32_ld_u16_slc_base_raw(%slab_b, %vlo, %vhi, %vvo)
+      : (buffer, vector<1xi32>, vector<1xi32>, vector<1xi32>) -> (vector<1xi32>)
+  %c0 = index.constant 0 : index
+  %r = vector.extract %vr[%c0] : vector<1xi32> -> i32
+  func.return %r : i32
+}
+
+func.def inline @mx32_ld_u16_pair_hoisted(
+    %slab_b: buffer, %lo: i32, %hi: i32,
+    %pos: i32, %stride: i32, %slen_m1: i32) -> (i32, i32) {
+  %c1 = scalar.constant 1 : i32
+  %lt0 = scalar.cmpi ult, %pos, %slen_m1 : i32
+  %p0 = scf.select %lt0, %pos, %slen_m1 : i32
+  %pos1 = scalar.addi %pos, %stride : i32
+  %lt1 = scalar.cmpi ult, %pos1, %slen_m1 : i32
+  %p1 = scf.select %lt1, %pos1, %slen_m1 : i32
+  %bo0 = scalar.shli %p0, %c1 : i32
+  %bo1 = scalar.shli %p1, %c1 : i32
+  %vlo = vector.from_elements %lo : vector<1xi32>
+  %vhi = vector.from_elements %hi : vector<1xi32>
+  %vvo0 = vector.from_elements %bo0 : vector<1xi32>
+  %vvo1 = vector.from_elements %bo1 : vector<1xi32>
+  %v0, %v1 = low.invoke @mx32_ld_u16_pair_slc_base_raw(%slab_b, %vlo, %vhi, %vvo0, %vvo1)
+      : (buffer, vector<1xi32>, vector<1xi32>, vector<1xi32>, vector<1xi32>)
+      -> (vector<1xi32>, vector<1xi32>)
+  %c0 = index.constant 0 : index
+  %w0 = vector.extract %v0[%c0] : vector<1xi32> -> i32
+  %w1 = vector.extract %v1[%c0] : vector<1xi32> -> i32
+  func.return %w0, %w1 : i32, i32
+}
+
+func.def inline @mx32_ld_u16_pair32_hoisted(
+    %slab_b: buffer, %lo: i32, %hi: i32,
+    %pos: i32, %stride: i32, %slen_m1: i32) -> (i32) {
+  %w0, %w1 = func.call @mx32_ld_u16_pair_hoisted(%slab_b, %lo, %hi, %pos, %stride, %slen_m1)
+      : (buffer, i32, i32, i32, i32, i32) -> (i32, i32)
+  %c16 = scalar.constant 16 : i32
+  %w1_hi = scalar.shli %w1, %c16 : i32
+  %w32 = scalar.ori %w0, %w1_hi : i32
+  func.return %w32 : i32
+}
+
+func.def inline @mx32_adv_q64(
+    %e0: i32, %e1: i32, %e2: i32, %e3: i32, %bb: i64, %ba: i32)
+    -> (i32, i32, i32, i32, i64, i32) {
+  %m255 = scalar.constant 255 : i32
+  %bb32 = scalar.trunci %bb : i64 to i32
+  %bs0 = scalar.andi %e0, %m255 : i32
+  %nb0 = func.call @mx32_get_nb(%e0) : (i32) -> (i32)
+  %mk0 = func.call @mx32_get_mk8(%e0) : (i32) -> (i32)
+  %k0 = scalar.andi %bb32, %mk0 : i32
+  %st0 = scalar.addi %bs0, %k0 : i32
+  %b_1 = scalar.shrui %bb32, %nb0 : i32
+  %bs1 = scalar.andi %e1, %m255 : i32
+  %nb1 = func.call @mx32_get_nb(%e1) : (i32) -> (i32)
+  %mk1 = func.call @mx32_get_mk8(%e1) : (i32) -> (i32)
+  %k1 = scalar.andi %b_1, %mk1 : i32
+  %st1 = scalar.addi %bs1, %k1 : i32
+  %t01 = scalar.addi %nb0, %nb1 : i32
+  %t01_64 = scalar.extui %t01 : i32 to i64
+  %bb_m = scalar.shrui %bb, %t01_64 : i64
+  %bb_m32 = scalar.trunci %bb_m : i64 to i32
+  %bs2 = scalar.andi %e2, %m255 : i32
+  %nb2 = func.call @mx32_get_nb(%e2) : (i32) -> (i32)
+  %mk2 = func.call @mx32_get_mk8(%e2) : (i32) -> (i32)
+  %k2 = scalar.andi %bb_m32, %mk2 : i32
+  %st2 = scalar.addi %bs2, %k2 : i32
+  %b_3 = scalar.shrui %bb_m32, %nb2 : i32
+  %bs3 = scalar.andi %e3, %m255 : i32
+  %nb3 = func.call @mx32_get_nb(%e3) : (i32) -> (i32)
+  %mk3 = func.call @mx32_get_mk8(%e3) : (i32) -> (i32)
+  %k3 = scalar.andi %b_3, %mk3 : i32
+  %st3 = scalar.addi %bs3, %k3 : i32
+  %t23 = scalar.addi %nb2, %nb3 : i32
+  %t23_64 = scalar.extui %t23 : i32 to i64
+  %bb_n = scalar.shrui %bb_m, %t23_64 : i64
+  %tot = scalar.addi %t01, %t23 : i32
+  %ba_n = scalar.subi %ba, %tot : i32
+  func.return %st0, %st1, %st2, %st3, %bb_n, %ba_n : i32, i32, i32, i32, i64, i32
+}
+
+func.def inline @mx32_e8_step_o0(
+    %st: i32, %bb: i64, %ba: i32, %lds_lut: view<512xi32>) -> (i8, i32, i64, i32) {
+  %c24 = scalar.constant 24 : i32
+  %m255 = scalar.constant 255 : i32
+  %lidx_u = index.cast %st : i32 to index
+  %lidx = index.assume %lidx_u [range(%lidx_u, 0, 255)] : index
+  %e = view.load %lds_lut[%lidx] : view<512xi32> -> i32
+  %sym_i = scalar.shrui %e, %c24 : i32
+  %sym_8 = scalar.trunci %sym_i : i32 to i8
+  %bs = scalar.andi %e, %m255 : i32
+  %nb = func.call @mx32_get_nb(%e) : (i32) -> (i32)
+  %mk = func.call @mx32_get_mk8(%e) : (i32) -> (i32)
+  %bb32 = scalar.trunci %bb : i64 to i32
+  %bits = scalar.andi %bb32, %mk : i32
+  %nst = scalar.addi %bs, %bits : i32
+  %nb64 = scalar.extui %nb : i32 to i64
+  %nbb = scalar.shrui %bb, %nb64 : i64
+  %nba = scalar.subi %ba, %nb : i32
+  func.return %sym_8, %nst, %nbb, %nba : i8, i32, i64, i32
+}
+
+func.def inline @mx32_e8_step_o1(
+    %st: i32, %bb: i64, %ba: i32, %prev: i32, %bp: i32, %nbr: i32, %base_e8m0: i32,
+    %lds_lut: view<512xi32>) -> (i8, i32, i64, i32, i32, i32) {
+  %z0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c24 = scalar.constant 24 : i32
+  %c256 = scalar.constant 256 : i32
+  %m255 = scalar.constant 255 : i32
+  %bp_gt0 = scalar.cmpi sgt, %bp, %z0 : i32
+  %prev_gt = scalar.cmpi sgt, %prev, %base_e8m0 : i32
+  %use_c1 = scalar.andi %bp_gt0, %prev_gt : i1
+  %ctx_off = scf.select %use_c1, %c256, %z0 : i32
+  %lidx_i = scalar.addi %ctx_off, %st : i32
+  %lidx_u = index.cast %lidx_i : i32 to index
+  %lidx = index.assume %lidx_u [range(%lidx_u, 0, 511)] : index
+  %e = view.load %lds_lut[%lidx] : view<512xi32> -> i32
+  %sym_i = scalar.shrui %e, %c24 : i32
+  %sym_8 = scalar.trunci %sym_i : i32 to i8
+  %bp1 = scalar.addi %bp, %c1 : i32
+  %bp_wrap = scalar.cmpi eq, %bp1, %nbr : i32
+  %nbp = scf.select %bp_wrap, %z0, %bp1 : i32
+  %bs = scalar.andi %e, %m255 : i32
+  %nb = func.call @mx32_get_nb(%e) : (i32) -> (i32)
+  %mk = func.call @mx32_get_mk8(%e) : (i32) -> (i32)
+  %bb32 = scalar.trunci %bb : i64 to i32
+  %bits = scalar.andi %bb32, %mk : i32
+  %nst = scalar.addi %bs, %bits : i32
+  %nb64 = scalar.extui %nb : i32 to i64
+  %nbb = scalar.shrui %bb, %nb64 : i64
+  %nba = scalar.subi %ba, %nb : i32
+  func.return %sym_8, %nst, %nbb, %nba, %sym_i, %nbp : i8, i32, i64, i32, i32, i32
+}
 
 // -------------------------------------------------------------------------
 // Low-level gfx11 ISA wrappers (64-bit base + {slc=1} cache bypass)
@@ -54,7 +355,7 @@ low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_mx_w64) @mx_ld_u8_sl
   %b0, %cc = s_add_co_u32 %p0, %slo
   %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
   %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
-  %r = global_load_u8_saddr %voff, %base {slc = 1}
+  %r = global_load_u8_saddr %voff, %base {slc = 1, dlc = 1}
   return %r
 }
 
@@ -68,7 +369,7 @@ low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_mx_w64) @mx_ld_u16_s
   %b0, %cc = s_add_co_u32 %p0, %slo
   %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
   %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
-  %r = global_load_u16_saddr %voff, %base {slc = 1}
+  %r = global_load_u16_saddr %voff, %base {slc = 1, dlc = 1}
   return %r
 }
 
@@ -83,8 +384,8 @@ low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_mx_w64) @mx_ld_u16_p
   %b0, %cc = s_add_co_u32 %p0, %slo
   %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
   %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
-  %r0 = global_load_u16_saddr %voff0, %base {slc = 1}
-  %r1 = global_load_u16_saddr %voff1, %base {slc = 1}
+  %r0 = global_load_u16_saddr %voff0, %base {slc = 1, dlc = 1}
+  %r1 = global_load_u16_saddr %voff1, %base {slc = 1, dlc = 1}
   return %r0, %r1
 }
 
@@ -128,7 +429,7 @@ low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_mx_w64) @mx_ld_u32_s
   %b0, %cc = s_add_co_u32 %p0, %slo
   %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
   %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
-  %r = global_load_b32_saddr %voff, %base {slc = 1}
+  %r = global_load_b32_saddr %voff, %base {slc = 1, dlc = 1}
   return %r
 }
 
@@ -1040,11 +1341,10 @@ kernel.def target(@nc16_mx_w64) export("nc16_k1_e8m0_v5_batch") @nc16_k1_e8m0_v5
 }
 
 // =========================================================================
-// 2. nc16_k1_mxfp4_v5_w1_batch: Single-Dispatch Batched S-Expert MXFP4 w1
+// 2. nc16_k1_mxfp4_v5_w1_batch: Single-Dispatch Batched S-Expert MXFP4 w1 (Wave32 + slc+dlc!)
 //    Grid: workgroups(32, n_items, 1), workgroup_size(128, 1, 1), 4 KiB LDS.
-//    1-VGPR w_pend prefetch hides 100% DRAM latency in q=0..7 loop!
 // =========================================================================
-kernel.def target(@nc16_mx_w64) export("nc16_k1_mxfp4_v5_w1_batch") @nc16_k1_mxfp4_v5_w1_batch(
+kernel.def target(@nc16_mx_w32) export("nc16_k1_mxfp4_v5_w1_batch") @nc16_k1_mxfp4_v5_w1_batch(
     %n_items: index) {
   %c32 = index.constant 32 : index
   %c128 = index.constant 128 : index
@@ -1102,7 +1402,7 @@ kernel.def target(@nc16_mx_w64) export("nc16_k1_mxfp4_v5_w1_batch") @nc16_k1_mxf
       %idx_r = index.madd %i, %c128, %tid : index
       %idx = index.assume %idx_r [range(%idx_r, 0, 255)] : index
       %bo = index.mul %idx, %c16 : index
-      %v4 = func.call @mx_ld_b128_base(%dense_b, %lut_lo, %lut_hi, %bo)
+      %v4 = func.call @mx32_ld_b128_base(%dense_b, %lut_lo, %lut_hi, %bo)
           : (buffer, i32, i32, index) -> (vector<4xi32>)
       vector.store %v4, %lds_lut4[%idx, %c0] : vector<4xi32>, view<256x4xi32>
     }
@@ -1133,12 +1433,12 @@ kernel.def target(@nc16_mx_w64) export("nc16_k1_mxfp4_v5_w1_batch") @nc16_k1_mxf
 
       %row_cl = scf.select %row_alive, %row, %c0 : index
       %row_ok = index.assume %row_cl [range(%row_cl, 0, 4095)] : index
-      %ps = func.call @mx_ld_u32_slc(%slab_b, %meta_lo, %meta_hi, %row_ok)
+      %ps = func.call @mx32_ld_u32_slc(%slab_b, %meta_lo, %meta_hi, %row_ok)
           : (buffer, i32, i32, index) -> (i32)
       %c4095 = index.constant 4095 : index
-      %oc_i32 = func.call @mx_ld_u16_slc(%slab_b, %oc_lo, %oc_hi, %row_ok, %c4095)
+      %oc_i32 = func.call @mx32_ld_u16_slc(%slab_b, %oc_lo, %oc_hi, %row_ok, %c4095)
           : (buffer, i32, i32, index, index) -> (i32)
-      %rel_gb_i32 = func.call @mx_ld_u32_slc(%slab_b, %gb_lo, %gb_hi, %grp)
+      %rel_gb_i32 = func.call @mx32_ld_u32_slc(%slab_b, %gb_lo, %gb_hi, %grp)
           : (buffer, i32, i32, index) -> (i32)
 
       %str_lo, %str_hi = func.call @mx_sh64(%str_o64_i) : (i32) -> (i32, i32)
@@ -1173,10 +1473,10 @@ kernel.def target(@nc16_mx_w64) export("nc16_k1_mxfp4_v5_w1_batch") @nc16_k1_mxf
 
       // Preload 3 u16s (ba=48) AND prefetch 1 single u16 w_pend0 at pos + 192!
       // 4 MXFP4 weights consume ~13 bits avg -> 1 single u16/quad = 2x fewer VMEM loads!
-      %iw32 = func.call @mx_ld_u16_pair32_hoisted(%slab_b, %str_lo, %str_hi, %pos0, %c64_i, %slen_m1)
+      %iw32 = func.call @mx32_ld_u16_pair32_hoisted(%slab_b, %str_lo, %str_hi, %pos0, %c64_i, %slen_m1)
           : (buffer, i32, i32, i32, i32, i32) -> (i32)
       %p_2 = scalar.addi %pos0, %c128_i : i32
-      %iw2_u = func.call @mx_ld_u16_1_hoisted(%slab_b, %str_lo, %str_hi, %p_2, %slen_m1)
+      %iw2_u = func.call @mx32_ld_u16_1_hoisted(%slab_b, %str_lo, %str_hi, %p_2, %slen_m1)
           : (buffer, i32, i32, i32, i32) -> (i32)
       %c32_64 = scalar.constant 32 : i64
       %bb0_lo = scalar.extui %iw32 : i32 to i64
@@ -1185,7 +1485,7 @@ kernel.def target(@nc16_mx_w64) export("nc16_k1_mxfp4_v5_w1_batch") @nc16_k1_mxf
       %bb0 = scalar.ori %bb0_lo, %iw2_hi : i64
       %c48_i = scalar.constant 48 : i32
       %pos1 = scalar.addi %p_2, %c64_i : i32
-      %wp0 = func.call @mx_ld_u16_1_hoisted(%slab_b, %str_lo, %str_hi, %pos1, %slen_m1)
+      %wp0 = func.call @mx32_ld_u16_1_hoisted(%slab_b, %str_lo, %str_hi, %pos1, %slen_m1)
           : (buffer, i32, i32, i32, i32) -> (i32)
       %sc0_8 = view.load %sc_v[%slot, %grp, %c0, %lane] : view<[%max_slots_arg]x64x24x64xi8> -> i8
       %c23_idx = index.constant 23 : index
@@ -1250,7 +1550,7 @@ kernel.def target(@nc16_mx_w64) export("nc16_k1_mxfp4_v5_w1_batch") @nc16_k1_mxf
           %wv = vector.from_elements %w0, %w1, %w2, %w3 : vector<4xf32>
           %nbd = vector.dotf<reassoc|contract> %wv, %xv, %bd : vector<4xf32>, vector<4xf32>, f32
 
-          %ns0, %ns1, %ns2, %ns3, %nbb, %nba = func.call @mx_adv_q64(
+          %ns0, %ns1, %ns2, %ns3, %nbb, %nba = func.call @mx32_adv_q64(
               %e0, %e1, %e2, %e3, %qbb, %qba)
               : (i32, i32, i32, i32, i64, i32) -> (i32, i32, i32, i32, i64, i32)
 
@@ -1272,7 +1572,7 @@ kernel.def target(@nc16_mx_w64) export("nc16_k1_mxfp4_v5_w1_batch") @nc16_k1_mxf
           %need2 = scalar.cmpi slt, %ra1, %c32_i : i32
           %any2 = kernel.subgroup.vote.any %need2 : i1
           %fb, %fa, %fp = scf.if %any2 -> (i64, i32, i32) {
-            %ld2 = func.call @mx_ld_u16_1_hoisted(%slab_b, %str_lo, %str_hi, %rp1, %slen_m1)
+            %ld2 = func.call @mx32_ld_u16_1_hoisted(%slab_b, %str_lo, %str_hi, %rp1, %slen_m1)
                 : (buffer, i32, i32, i32, i32) -> (i32)
             %w2_64 = scalar.extui %ld2 : i32 to i64
             %a2_cl = scf.select %need2, %ra1, %z0_i : i32
@@ -1290,7 +1590,7 @@ kernel.def target(@nc16_mx_w64) export("nc16_k1_mxfp4_v5_w1_batch") @nc16_k1_mxf
           }
 
           // Single-u16 branchless async prefetch AFTER all branches (ZERO s_waitcnt vmcnt(0)!)
-          %wp_nx = func.call @mx_ld_u16_1_hoisted(%slab_b, %str_lo, %str_hi, %fp, %slen_m1)
+          %wp_nx = func.call @mx32_ld_u16_1_hoisted(%slab_b, %str_lo, %str_hi, %fp, %slen_m1)
               : (buffer, i32, i32, i32, i32) -> (i32)
           scf.yield %nbd, %ns0, %ns1, %ns2, %ns3, %fb, %fa, %fp, %wp_nx, %nseen
               : f32, i32, i32, i32, i32, i64, i32, i32, i32, i32

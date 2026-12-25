@@ -213,7 +213,7 @@ def main() -> int:
             )
         _, lut0_off = luts[0]
         hal.batch_dispatch(
-            k_multi, ((gdp_tot_grps[0] + 1) // 2, 1, 1),
+            k_multi, (gdp_tot_grps[0], 1, 1),
             [6, 3072, gdp_tot_y, gdp_tot_grps[0], dense_buf.nbytes],
             [
                 (x_buf, 0, 3072 * 4), (dense_buf, lut0_off, 4096),
@@ -260,7 +260,7 @@ def main() -> int:
             hal.batch_begin()
             for idx, li in enumerate(gdp_layers):
                 hal.batch_dispatch(
-                    k_multi, ((gdp_tot_grps[idx] + 1) // 2, 1, 1),
+                    k_multi, (gdp_tot_grps[idx], 1, 1),
                     [6, 3072, gdp_tot_y, gdp_tot_grps[idx], dense_buf.nbytes],
                     [
                         (x_buf, 0, 3072 * 4), (dense_buf, lut0_off, 4096),
@@ -924,9 +924,9 @@ def main() -> int:
                 if it >= 1: ts.append(dt)
             print(f"[STAGE] {lbl:32s}: {float(np.median(ts))*2.8:6.3f} ms (28L)")
 
-        b_stage("e8m0_batch (20 WG seq)", lambda: (hal.batch_begin(), [hal.batch_dispatch(k_e8_b, (20,1,1), [ws_m.nbytes, slab_buf.nbytes], [(ws_m,os1,ls1),(dense_buf,0,dense_buf.nbytes),(slab_buf,0,slab_buf.nbytes),(ws_m,0,ws_m.nbytes)], True) for os1,ls1,ow1,lw1,ow2,lw2 in desc_sets], hal.wait(hal.batch_submit_async())))
-        b_stage("w1_batch (32x10 WG)", lambda: (hal.batch_begin(), [hal.batch_dispatch(k_w1_b, (32,10,1), [10, slab_buf.nbytes], [(ws_m,o_hlat,768*4),(ws_m,ow1,lw1),(dense_buf,0,dense_buf.nbytes),(slab_buf,0,slab_buf.nbytes),(ws_m,o_w1sc_n,10*64*24*64),(ws_m,o_hact_n,10*4096*4)], True) for os1,ls1,ow1,lw1,ow2,lw2 in desc_sets], hal.wait(hal.batch_submit_async())))
-        b_stage("w1_batch + w2_e8m0 (overlap!)", lambda: (hal.batch_begin(), [(hal.batch_dispatch(k_w1_b, (32,10,1), [10, slab_buf.nbytes], [(ws_m,o_hlat,768*4),(ws_m,ow1,lw1),(dense_buf,0,dense_buf.nbytes),(slab_buf,0,slab_buf.nbytes),(ws_m,o_w1sc_n,10*64*24*64),(ws_m,o_hact_n,10*4096*4)], False), hal.batch_dispatch(k_e8_b, (10,1,1), [ws_m.nbytes, slab_buf.nbytes], [(ws_m,os1+10*40,10*40),(dense_buf,0,dense_buf.nbytes),(slab_buf,0,slab_buf.nbytes),(ws_m,0,ws_m.nbytes)], True)) for os1,ls1,ow1,lw1,ow2,lw2 in desc_sets], hal.wait(hal.batch_submit_async())))
+        b_stage("e8m0_batch (20 WG wave64)", lambda: (hal.batch_begin(), [hal.batch_dispatch(k_e8_b, (20,2,1), [ws_m.nbytes, slab_buf.nbytes], [(ws_m,os1,ls1),(dense_buf,0,dense_buf.nbytes),(slab_buf,0,slab_buf.nbytes),(ws_m,0,ws_m.nbytes)], True) for os1,ls1,ow1,lw1,ow2,lw2 in desc_sets], hal.wait(hal.batch_submit_async())))
+        b_stage("w1_batch (32x10 WG wave32)", lambda: (hal.batch_begin(), [hal.batch_dispatch(k_w1_b, (32,10,1), [10, slab_buf.nbytes], [(ws_m,o_hlat,768*4),(ws_m,ow1,lw1),(dense_buf,0,dense_buf.nbytes),(slab_buf,0,slab_buf.nbytes),(ws_m,o_w1sc_n,10*64*24*64),(ws_m,o_hact_n,10*4096*4)], True) for os1,ls1,ow1,lw1,ow2,lw2 in desc_sets], hal.wait(hal.batch_submit_async())))
+        b_stage("w1_batch + w2_e8m0 (overlap!)", lambda: (hal.batch_begin(), [(hal.batch_dispatch(k_w1_b, (32,10,1), [10, slab_buf.nbytes], [(ws_m,o_hlat,768*4),(ws_m,ow1,lw1),(dense_buf,0,dense_buf.nbytes),(slab_buf,0,slab_buf.nbytes),(ws_m,o_w1sc_n,10*64*24*64),(ws_m,o_hact_n,10*4096*4)], False), hal.batch_dispatch(k_e8_b, (10,2,1), [ws_m.nbytes, slab_buf.nbytes], [(ws_m,os1+10*40,10*40),(dense_buf,0,dense_buf.nbytes),(slab_buf,0,slab_buf.nbytes),(ws_m,0,ws_m.nbytes)], True)) for os1,ls1,ow1,lw1,ow2,lw2 in desc_sets], hal.wait(hal.batch_submit_async())))
         ws_m.f32(o_hact_n, 10*4096)[:] = np.where(rng.random(10*4096) < 0.182, rng.uniform(0.1, 4.0, size=10*4096), 0.0).astype(np.float32)
         b_stage("w2_zskip_batch (nz=.182 8x10 WG)", lambda: (hal.batch_begin(), [hal.batch_dispatch(k_w2z_b, (8,10,1), [10, slab_buf.nbytes], [(ws_m,o_hact_n,10*4096*4),(ws_m,o_tw,10*4),(ws_m,ow2,lw2),(dense_buf,0,dense_buf.nbytes),(ws_m,o_w2sc_n,10*768*128),(slab_buf,0,slab_buf.nbytes),(ws_m,o_sout_n,80*768*4)], True) for os1,ls1,ow1,lw1,ow2,lw2 in desc_sets], hal.wait(hal.batch_submit_async())))
         b_stage("combine_rmsnorm (80 slots b128)", lambda: (hal.batch_begin(), [hal.batch_dispatch(k_comb_rn, (1,1,1), [80, eps_u64], [(ws_m,o_sout_n,80*768*4),(nw_buf,0,768*2),(y_new,0,768*4)], True) for _ in desc_sets], hal.wait(hal.batch_submit_async())))

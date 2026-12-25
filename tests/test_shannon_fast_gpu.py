@@ -649,7 +649,7 @@ def test_gpu_mxfp4_parity() -> dict:
             )
         elif fam == "F3_HUF_PAIR":
             h_gpu = _run_loom(
-                MXFP4_LOOM, "sfc_mx4_huf_pair_w1", (8, n_slots, n_tok),
+                MXFP4_LOOM, "sfc_mx4_huf_pair_w1", (16, n_slots, n_tok),
                 [n_slots, m_off, g_off, w1_st_all.size],
                 [lat_in, top_ids, w1_desc, lut1, w1_oc_all, w1_gb_all, w1_st_all, w1_sc_3d, h_init],
                 out_idx=8, out_shape=(n_tok, n_slots, 4096),

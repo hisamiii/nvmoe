@@ -353,8 +353,8 @@ class NemoChonkEngine:
         gdp_edit_ring_ram_mib: int = 32,
         enable_k1_megakernels: bool = True,
         enable_spec_prefetch: bool = True,
-        spec_prefetch_max_per_layer: int = 3,
-        spec_prefetch_min_score: float = 0.04,
+        spec_prefetch_max_per_layer: int = 4,
+        spec_prefetch_min_score: float = 0.08,
         enable_multiclass_slabs: bool = True,
     ):
         assert backend in ("loom_gpu", "cpu_mock"), f"invalid backend {backend!r}"
@@ -1045,14 +1045,14 @@ class NemoChonkEngine:
         # 5. Live-measured slab pool sizing (strictly <= max_rss_gib = 16.00 GiB, 0 swap!)
         live_rss_gib = process_rss_gib()
         hal_dev_gib = self.hal.total_allocated_bytes / (1024.0**3)
-        # Account for k1_aux (~25 MiB) + embed cache (3 MiB), legacy CS if active, KV hot cap, radix cap, and 97 MiB peak safety margin
+        # Account for k1_aux (~15 MiB with m_ks=1, moe_up ks=4) + embed cache (3 MiB), legacy CS if active, KV hot cap, radix cap, and 36 MiB peak safety margin
         extra_res_gib = (
-            (29.0 / 1024.0 if self._k1_active else 0.0)
+            (18.0 / 1024.0 if self._k1_active else 0.0)
             + (0.40 if (self.enable_lm_head_cs and not self._exclude_output_weight_from_dense) else 0.0)
             + (self.cfg.dsa_hot_ram_cap_bytes / (1024.0**3))
             + (self.warm_prefill_radix_ram_mib / 1024.0 if self.enable_warm_prefill else 0.0)
             + (0.07 if self.enable_suffix_spec else 0.0)
-            + 0.095  # ~97 MiB safety margin for Cholesky scratch, slot_hdrs, & Python GC
+            + 0.035  # ~36 MiB safety margin for Cholesky scratch, slot_hdrs, & Python GC
         )
         avail_gib = max(MIN_EXPERT_CACHE_GIB, self.max_rss_gib - live_rss_gib - hal_dev_gib - extra_res_gib)
         chosen_gib = min(float(expert_cache_gib), avail_gib) if expert_cache_gib > 0 else avail_gib
@@ -1085,8 +1085,8 @@ class NemoChonkEngine:
                 use_mc = False
             else:
                 n1 = rem_bytes // s1
-                spare0 = 16 if self.enable_spec_prefetch else 10
-                spare1 = 24 if self.enable_spec_prefetch else 10
+                spare0 = 14 if self.enable_spec_prefetch else 10
+                spare1 = 18 if self.enable_spec_prefetch else 10
                 cap0 = max(1, n0 - spare0)
                 cap1 = max(1, n1 - spare1)
                 cap2 = n2
@@ -1347,9 +1347,9 @@ class NemoChonkEngine:
             ("pen_full_cnt", 64),
             ("k1_ks_partial", 128 * 3072 * 4),
             ("k1_ks_partial2", 32 * 768 * 4),
-            ("k1_ks_partial3", 32 * 512 * 4),
-            ("k1_spec_routed_in", 3072 * 4),
-            ("k1_spec_router_logits", 512 * 4),
+            ("k1_ks_partial3", 4 * 16 * 512 * 4),
+            ("k1_spec_routed_in", 4 * 3072 * 4),
+            ("k1_spec_router_logits", 4 * 512 * 4),
             ("k1_gdp_multi_y", 18688 * 4),
             ("k1_dsa_multi_y", 4608 * 4),
             ("k1_dsa_po", 8 * 16 * 256 * 4),

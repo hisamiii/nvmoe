@@ -629,20 +629,28 @@ int UringWeightProvider::ReadEmbeddingRow(uint64_t table_base_offset,
   const uint64_t read_len = nc16_align_up(intra_off + row_bytes, kNc16Alignment);
   if (read_len > embed_bounce_.SlotBytes()) return -E2BIG;
 
-  SlabReadRequest req;
-  req.file_offset = aligned_off;
-  req.length = read_len;
-  req.dst = embed_bounce_.SlotPtr(0);
-  req.user_tag = row_index;
-  req.is_prefetch = false;
-
-  std::vector<SlabReadCompletion> comps;
-  int rc = ReadBatchBlocking({req}, &comps);
-  if (rc < 0) return rc;
-  if (comps.empty() || comps[0].res < static_cast<int32_t>(intra_off + row_bytes)) {
+  // Use O_DIRECT aligned pread() so 8 KiB embedding lookup NEVER steals or
+  // collides with in-flight io_uring speculative prefetch CQEs across tokens!
+  uint8_t* dst_buf = static_cast<uint8_t*>(embed_bounce_.SlotPtr(0));
+  uint64_t done = 0;
+  while (done < read_len) {
+    ssize_t n = ::pread(fd_, dst_buf + done, static_cast<size_t>(read_len - done),
+                        static_cast<off_t>(aligned_off + done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      stats_.io_errors++;
+      return -errno;
+    }
+    if (n == 0) break;
+    done += static_cast<uint64_t>(n);
+  }
+  if (done < intra_off + row_bytes) {
+    stats_.io_errors++;
     return -EIO;
   }
-  std::memcpy(out_row, static_cast<const uint8_t*>(req.dst) + intra_off, row_bytes);
+  stats_.demand_reads++;
+  stats_.demand_bytes += done;
+  std::memcpy(out_row, dst_buf + intra_off, row_bytes);
   return 0;
 }
 

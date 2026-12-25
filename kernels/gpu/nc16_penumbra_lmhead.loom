@@ -36,11 +36,12 @@
 //   7. nc16_penumbra_reconstruct_rows : 12-way parallel exact BF16 uint16 decode
 // =========================================================================
 
-amdgpu.target<gfx11-generic> @nc16_penumbra_w64 {subgroup_size = 64}
+amdgpu.target<gfx1151> @nc16_penumbra_w32 {subgroup_size = 32}
+amdgpu.target<gfx1151> @nc16_penumbra_w64 {subgroup_size = 64}
 
-// Non-temporal (slc=1) 4x b128 burst load for Phase A q4_nib [n_grp, n_blk, 4, 64, 4] i32
-// Each 64-lane c-slice is 64 * 16 B = 1024 B -> 4 slices = 4096 B contiguous burst, 0 MALL thrash!
-low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_penumbra_w64) @nc16_pen_ld_q4_4x_slc_raw(
+// Non-temporal (slc=1, dlc=1) 4x b128 burst load for Phase A q4_nib [n_grp, n_blk, 4, 64, 4] i32
+// Each 64-lane c-slice is 64 * 16 B = 1024 B -> 4 slices = 4096 B contiguous burst, 0 MALL/GL1 thrash!
+low.func.def inline target<amdgpu.rdna3_5.core>(@nc16_penumbra_w32) @nc16_pen_ld_q4_4x_slc_raw(
     %ptr: reg<amdgpu.sgpr x2>, %of_lo: reg<amdgpu.vgpr>, %of_hi: reg<amdgpu.vgpr>, %voff: reg<amdgpu.vgpr>)
     -> (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) asm {
   %slo = v_readfirstlane_b32 %of_lo
@@ -50,10 +51,10 @@ low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_penumbra_w64) @nc16_
   %b0, %cc = s_add_co_u32 %p0, %slo
   %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
   %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
-  %a0 = global_load_b128_saddr %voff, %base {offset = 0, slc = 1}
-  %a1 = global_load_b128_saddr %voff, %base {offset = 1024, slc = 1}
-  %a2 = global_load_b128_saddr %voff, %base {offset = 2048, slc = 1}
-  %a3 = global_load_b128_saddr %voff, %base {offset = 3072, slc = 1}
+  %a0 = global_load_b128_saddr %voff, %base {offset = 0, slc = 1, dlc = 1}
+  %a1 = global_load_b128_saddr %voff, %base {offset = 1024, slc = 1, dlc = 1}
+  %a2 = global_load_b128_saddr %voff, %base {offset = 2048, slc = 1, dlc = 1}
+  %a3 = global_load_b128_saddr %voff, %base {offset = 3072, slc = 1, dlc = 1}
   return %a0, %a1, %a2, %a3
 }
 
@@ -517,7 +518,7 @@ func.def inline @nc16_pen_dot_chunk(
 //    + Deterministic Lowest-ID Shard Winners (#882 F13)
 //    Grid: workgroups(n_shards, T, 1), workgroup_size(64, 1, 1)
 // ---------------------------------------------------------------------------
-kernel.def target(@nc16_penumbra_w64) export("nc16_penumbra_screen") @nc16_penumbra_screen(
+kernel.def target(@nc16_penumbra_w32) export("nc16_penumbra_screen") @nc16_penumbra_screen(
     %n_shards: index, %n_tokens: index) {
   %c64 = index.constant 64 : index
   %c1 = index.constant 1 : index
@@ -1016,7 +1017,8 @@ kernel.def target(@nc16_penumbra_w64) export("nc16_penumbra_eval_ids") @nc16_pen
       %ids_arg, %n_ids_arg, %out_logits_arg
       : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
 
-  %slot = kernel.workgroup.id<x> : index
+  %wg_x = kernel.workgroup.id<x> : index
+  %n_wg = kernel.workgroup.count<x> : index
   %tok_raw = kernel.workgroup.id<y> : index
   %n_tokens = kernel.workgroup.count<y> : index
   %tid_raw = kernel.workitem.id<x> : index
@@ -1040,29 +1042,30 @@ kernel.def target(@nc16_penumbra_w64) export("nc16_penumbra_eval_ids") @nc16_pen
   %cnt_lt = index.cmp ult, %cnt_raw, %max_ids_arg : index
   %cnt = scf.select %cnt_lt, %cnt_raw, %max_ids_arg : index
 
-  %in_cnt = index.cmp ult, %slot, %cnt : index
-  scf.if %in_cnt {
-    %slot_ok = index.assume %slot [ge(%slot, 0), lt(%slot, %max_ids_arg)] : index
-    %v_dim = index.assume %v_arg [range(%v_arg, 1, 262144)] : index
-    %k_dim = index.assume %k_arg [range(%k_arg, 128, 3072)] : index
-    %rlen = index.assume %res_len_arg [range(%res_len_arg, 2, 536870912)] : index
-    %n_blk_r = index.div %k_dim, %c128 : index
-    %n_blk = index.assume %n_blk_r [range(%n_blk_r, 1, 24)] : index
-    %n_blk_p1 = index.add %n_blk, %c1 : index
-    %n_ch_r = index.div %n_blk_p1, %c2 : index
-    %n_chunks = index.assume %n_ch_r [range(%n_ch_r, 1, 12)] : index
-    %v_p63 = index.add %v_dim, %c63 : index
-    %n_grp = index.div %v_p63, %c64 : index
+  %v_dim = index.assume %v_arg [range(%v_arg, 1, 262144)] : index
+  %k_dim = index.assume %k_arg [range(%k_arg, 128, 3072)] : index
+  %rlen = index.assume %res_len_arg [range(%res_len_arg, 2, 536870912)] : index
+  %n_blk_r = index.div %k_dim, %c128 : index
+  %n_blk = index.assume %n_blk_r [range(%n_blk_r, 1, 24)] : index
+  %n_blk_p1 = index.add %n_blk, %c1 : index
+  %n_ch_r = index.div %n_blk_p1, %c2 : index
+  %n_chunks = index.assume %n_ch_r [range(%n_ch_r, 1, 12)] : index
+  %v_p63 = index.add %v_dim, %c63 : index
+  %n_grp = index.div %v_p63, %c64 : index
 
-    %ids_v = buffer.view %ids_b[%o0] : buffer -> view<[%n_tokens]x[%max_ids_arg]xi32>
+  %lds_buf = buffer.alloca<workgroup> align(16) %o256 : buffer
+  %lds_ch = buffer.view %lds_buf[%o0] : buffer -> view<64xf32>
+  %ids_v = buffer.view %ids_b[%o0] : buffer -> view<[%n_tokens]x[%max_ids_arg]xi32>
+  %out_v = buffer.view %out_b[%o0] : buffer -> view<[%n_tokens]x[%max_ids_arg]xf32>
+  %is_ch = index.cmp ult, %tid, %n_chunks : index
+  %is0 = index.cmp eq, %tid, %c0 : index
+
+  scf.for %slot = [%wg_x to %cnt step %n_wg] {
+    %slot_ok = index.assume %slot [ge(%slot, 0), lt(%slot, %max_ids_arg)] : index
     %row_i32 = view.load %ids_v[%tok, %slot_ok] : view<[%n_tokens]x[%max_ids_arg]xi32> -> i32
     %row_u = index.cast %row_i32 : i32 to index
     %row_ok = index.assume %row_u [ge(%row_u, 0), lt(%row_u, %v_dim)] : index
 
-    %lds_buf = buffer.alloca<workgroup> align(16) %o256 : buffer
-    %lds_ch = buffer.view %lds_buf[%o0] : buffer -> view<64xf32>
-
-    %is_ch = index.cmp ult, %tid, %n_chunks : index
     scf.if %is_ch {
       %ch_ok = index.assume %tid [ge(%tid, 0), lt(%tid, %n_chunks)] : index
       %ch_pos = func.call @nc16_pen_chunk_start_pos(
@@ -1077,7 +1080,6 @@ kernel.def target(@nc16_penumbra_w64) export("nc16_penumbra_eval_ids") @nc16_pen
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
-    %is0 = index.cmp eq, %tid, %c0 : index
     scf.if %is0 {
       %tot = scf.for %ch = [%c0 to %n_chunks step %c1](%s = %z0_f : f32) -> (f32) {
         %ch_k = index.assume %ch [ge(%ch, 0), lt(%ch, %n_chunks)] : index
@@ -1085,9 +1087,9 @@ kernel.def target(@nc16_penumbra_w64) export("nc16_penumbra_eval_ids") @nc16_pen
         %ns = scalar.addf %s, %v : f32
         scf.yield %ns : f32
       }
-      %out_v = buffer.view %out_b[%o0] : buffer -> view<[%n_tokens]x[%max_ids_arg]xf32>
       view.store %tot, %out_v[%tok, %slot_ok] : f32, view<[%n_tokens]x[%max_ids_arg]xf32>
     }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   }
   kernel.return
 }

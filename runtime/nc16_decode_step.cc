@@ -570,10 +570,17 @@ struct DecodeContext {
   int32_t global_cache_tok = 0;
 
   // Cross-layer async SpecPrefetch state (zero cache pollution!)
+  static constexpr uint32_t kSpecMaxDepth = 4u;
   bool enable_spec_prefetch = false;
-  uint32_t spec_prefetch_max_per_layer = 3;
+  uint32_t spec_prefetch_max_per_layer = 6;
   float spec_prefetch_min_score = 0.0f;
-  int32_t spec_next_b_idx = -1;
+  uint32_t spec_lookahead_depth = 2;
+  uint32_t spec_max_active = 6;
+  float spec_depth_margin = 0.14f;
+  bool spec_enable_boundary_prefetch = false;
+  bool spec_defer_on_miss = true;
+  int32_t spec_cand_b_idx[kSpecMaxDepth] = {-1, -1, -1, -1};
+  uint32_t spec_cand_count = 0;
   uint32_t consec_zero_miss_layers = 0;
   uint64_t next_io_tag = 1;
   std::vector<PrefetchEntry> active_prefetches;
@@ -651,8 +658,9 @@ struct DecodeContext {
   // Performance counters
   nc16_decode_perf_stats_t perf = {};
 
-  // Optional per-stage live GPU profiler (enabled ONLY when NC16_PROFILE_STAGES=1)
+  // Optional per-stage live GPU profiler (enabled ONLY when NC16_PROFILE_STAGES=1 or NC16_PROFILE_K1=1)
   bool profile_stages = false;
+  bool profile_k1 = false;
   uint32_t profile_warmup_tokens = 8;
   uint32_t profile_tokens_done = 0;
   struct StageBuckets {
@@ -676,6 +684,9 @@ struct DecodeContext {
 
   inline bool ProfActive() const {
     return profile_stages && profile_tokens_done >= profile_warmup_tokens;
+  }
+  inline bool ProfDisableK1() const {
+    return ProfActive() && !profile_k1;
   }
 
   int ProfSyncFlush(uint64_t* bucket_us) {
@@ -897,128 +908,158 @@ struct DecodeContext {
     }
   }
 
-  // Speculative router(L+1) lookahead prefetch: evaluates next MoE block's
-  // speculative router logits (computed concurrently inside RecordMoeStepA(L)
-  // at ~18 us / 0 extra sync!) and prefetches ONLY cold experts in spec_top10!
+  // Multi-layer speculative router(L+1..L+D) lookahead prefetch: evaluates
+  // upcoming MoE blocks' speculative router logits (computed concurrently inside
+  // RecordMoeStepA(L) with 0 extra sync!) and prefetches cold experts early!
   void IssueRouterLookaheadPrefetches(
-      int32_t next_b_idx, std::vector<nc16::SlabReadRequest>& out_reqs) {
+      std::vector<nc16::SlabReadRequest>& out_reqs) {
     if (!enable_spec_prefetch || !slab_direct_io_safe ||
         consec_zero_miss_layers >= 28u ||
-        spec_prefetch_max_per_layer == 0 || next_b_idx < 0 ||
-        static_cast<size_t>(next_b_idx) >= blocks.size() ||
+        spec_prefetch_max_per_layer == 0 || spec_cand_count == 0 ||
         ws.k1_spec_router_logits.len == 0) {
       return;
     }
-    const auto& nb = blocks[static_cast<size_t>(next_b_idx)];
-    if (nb.moe_idx < 0 || static_cast<uint32_t>(nb.moe_idx) >= n_moe_layers) {
-      return;
-    }
-    const uint32_t next_moe = static_cast<uint32_t>(nb.moe_idx);
-    const uint32_t max_active = 12u;
+    const uint32_t max_active = spec_max_active;
     if (active_prefetches.size() >= max_active) return;
 
-    const float* r_logits = WsF32(ws.k1_spec_router_logits);
-    const float* r_bias =
-        reinterpret_cast<const float*>(param_f32_host + nb.moe_router_biases.off);
-    float keys[512];
-    int32_t order[512];
-    for (uint32_t e = 0; e < n_experts; ++e) {
-      float x = r_logits[e];
-      if (x > 60.0f) x = 60.0f;
-      if (x < -60.0f) x = -60.0f;
-      keys[e] = (1.0f / (1.0f + expf(-x))) + r_bias[e];
-      order[e] = static_cast<int32_t>(e);
-    }
-    const uint32_t k_chk = std::min<uint32_t>(topk + 1u, n_experts);
-    std::partial_sort(order, order + k_chk, order + n_experts,
-                      [&keys](int32_t a, int32_t b_id) {
-                        if (keys[a] != keys[b_id]) return keys[a] > keys[b_id];
-                        return a < b_id;
-                      });
-    // Optional confidence margin above 11th expert (keys[order[topk]])
-    const float cutoff =
-        (topk < n_experts) ? (keys[order[topk]] + spec_prefetch_min_score) : -1e9f;
-
-    uint32_t queued = 0;
-    for (uint32_t sk = 0;
-         sk < topk && queued < spec_prefetch_max_per_layer &&
-         active_prefetches.size() < max_active;
-         ++sk) {
-      const int32_t eid = order[sk];
-      if (keys[eid] < cutoff) break;
-      const int32_t iid = expert_map[static_cast<size_t>(next_moe) * n_experts +
-                                     static_cast<size_t>(eid)];
-      if (iid < 0 || cache->IsResident(iid) ||
-          prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+    for (uint32_t d = 0;
+         d < spec_cand_count && active_prefetches.size() < max_active; ++d) {
+      const int32_t next_b_idx = spec_cand_b_idx[d];
+      if (next_b_idx < 0 || static_cast<size_t>(next_b_idx) >= blocks.size()) {
         continue;
       }
-      const uint8_t cls = ItemClass(iid);
-      const uint32_t min_res = (use_multiclass_slabs && cls == 2u) ? 2u : 10u;
-      if (FreeSlotCount(cls) <= min_res) continue;
-      const int32_t ss = AllocFreeSlot(cls);
-      if (ss < 0) continue;
-      const auto& ed = expert_toc[static_cast<size_t>(iid)];
-      const uint64_t tag = next_io_tag++;
-      PrefetchEntry pe;
-      pe.item_id = iid;
-      pe.slab_slot = ss;
-      pe.moe_layer = static_cast<int32_t>(next_moe);
-      pe.tag = tag;
-      pe.slab_bytes = ed.slab_bytes;
-      pe.cls = cls;
-      pe.ready = false;
-      pe.abandoned = false;
-      active_prefetches.push_back(pe);
-      prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+      const auto& nb = blocks[static_cast<size_t>(next_b_idx)];
+      if (nb.moe_idx < 0 || static_cast<uint32_t>(nb.moe_idx) >= n_moe_layers) {
+        continue;
+      }
+      const uint32_t next_moe = static_cast<uint32_t>(nb.moe_idx);
+      const uint32_t depth_cap =
+          (d == 0u)
+              ? spec_prefetch_max_per_layer
+              : std::max<uint32_t>(
+                    1u, (spec_prefetch_max_per_layer > d)
+                            ? (spec_prefetch_max_per_layer - d)
+                            : 1u);
+      uint32_t already_L = 0;
+      for (const auto& pf : active_prefetches) {
+        if (!pf.abandoned && pf.moe_layer == static_cast<int32_t>(next_moe)) {
+          already_L++;
+        }
+      }
+      if (already_L >= depth_cap) continue;
 
-      nc16::SlabReadRequest req;
-      req.file_offset = ed.file_offset;
-      req.length = ed.slab_bytes;
-      req.dst = static_cast<void*>(slab_pool_host + SlotBaseOff(ss));
-      req.user_tag = tag;
-      req.is_prefetch = true;
-      out_reqs.push_back(req);
-      perf.spec_prefetch_issued++;
-      queued++;
+      float r_logits_loc[512];
+      std::memcpy(r_logits_loc,
+                  WsF32(ws.k1_spec_router_logits) +
+                      static_cast<size_t>(d) * n_experts,
+                  static_cast<size_t>(n_experts) * sizeof(float));
+      const float* r_bias =
+          (cached_router_biases.size() >=
+           static_cast<size_t>(next_moe + 1u) * n_experts)
+              ? (cached_router_biases.data() +
+                 static_cast<size_t>(next_moe) * n_experts)
+              : reinterpret_cast<const float*>(param_f32_host +
+                                               nb.moe_router_biases.off);
+      float keys[512];
+      int32_t order[512];
+      for (uint32_t e = 0; e < n_experts; ++e) {
+        float x = r_logits_loc[e];
+        if (x > 60.0f) x = 60.0f;
+        if (x < -60.0f) x = -60.0f;
+        keys[e] = (1.0f / (1.0f + expf(-x))) + r_bias[e];
+        order[e] = static_cast<int32_t>(e);
+      }
+      const uint32_t k_chk = std::min<uint32_t>(topk + 1u, n_experts);
+      std::partial_sort(order, order + k_chk, order + n_experts,
+                        [&keys](int32_t a, int32_t b_id) {
+                          if (keys[a] != keys[b_id]) return keys[a] > keys[b_id];
+                          return a < b_id;
+                        });
+      const float eff_margin =
+          std::max(spec_prefetch_min_score,
+                   static_cast<float>(d) * spec_depth_margin);
+      const float cutoff =
+          (topk < n_experts) ? (keys[order[topk]] + eff_margin) : -1e9f;
+
+      uint32_t queued = already_L;
+      for (uint32_t sk = 0;
+           sk < topk && queued < depth_cap &&
+           active_prefetches.size() < max_active;
+           ++sk) {
+        const int32_t eid = order[sk];
+        if (keys[eid] < cutoff) break;
+        const int32_t iid = expert_map[static_cast<size_t>(next_moe) * n_experts +
+                                       static_cast<size_t>(eid)];
+        if (iid < 0 || cache->IsResident(iid) ||
+            prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+          continue;
+        }
+        const uint8_t cls = ItemClass(iid);
+        const uint32_t min_res = (use_multiclass_slabs && cls == 2u) ? 2u : 10u;
+        if (FreeSlotCount(cls) <= min_res) continue;
+        const int32_t ss = AllocFreeSlot(cls);
+        if (ss < 0) continue;
+        const auto& ed = expert_toc[static_cast<size_t>(iid)];
+        const uint64_t tag = next_io_tag++;
+        PrefetchEntry pe;
+        pe.item_id = iid;
+        pe.slab_slot = ss;
+        pe.moe_layer = static_cast<int32_t>(next_moe);
+        pe.tag = tag;
+        pe.slab_bytes = ed.slab_bytes;
+        pe.cls = cls;
+        pe.ready = false;
+        pe.abandoned = false;
+        active_prefetches.push_back(pe);
+        prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+
+        nc16::SlabReadRequest req;
+        req.file_offset = ed.file_offset;
+        req.length = ed.slab_bytes;
+        req.dst = static_cast<void*>(slab_pool_host + SlotBaseOff(ss));
+        req.user_tag = tag;
+        req.is_prefetch = true;
+        out_reqs.push_back(req);
+        perf.spec_prefetch_issued++;
+        queued++;
+      }
     }
   }
 
   void IssueSpecPrefetches(uint32_t start_moe_layer, uint32_t lookahead,
-                           std::vector<nc16::SlabReadRequest>& out_reqs) {
+                           std::vector<nc16::SlabReadRequest>& out_reqs,
+                           uint32_t per_layer_cap = 3u,
+                           double min_rls_score = 0.08) {
     if (!enable_spec_prefetch || !slab_direct_io_safe ||
+        consec_zero_miss_layers >= 28u ||
         spec_prefetch_max_per_layer == 0 || start_moe_layer >= n_moe_layers) {
       return;
     }
-    // Keep total active prefetches bounded so demand reads always have plenty of
-    // SQ/CQ headroom and physical spare slots!
-    const uint32_t max_active = 12u;
+    const uint32_t max_active = std::min<uint32_t>(spec_max_active, 24u);
     if (active_prefetches.size() >= max_active) return;
 
+    const uint32_t cap_l = std::min(per_layer_cap, spec_prefetch_max_per_layer);
     const uint32_t end_layer =
         std::min<uint32_t>(n_moe_layers, start_moe_layer + lookahead);
     for (uint32_t L = start_moe_layer;
          L < end_layer && active_prefetches.size() < max_active; ++L) {
-      // Count how many non-abandoned prefetches we already issued for layer L
       uint32_t already_L = 0;
       for (const auto& pf : active_prefetches) {
         if (!pf.abandoned && pf.moe_layer == static_cast<int32_t>(L)) {
           already_L++;
         }
       }
-      if (already_L >= spec_prefetch_max_per_layer) continue;
+      if (already_L >= cap_l) continue;
       const uint32_t want = std::min<uint32_t>(
-          spec_prefetch_max_per_layer - already_L,
+          cap_l - already_L,
           max_active - static_cast<uint32_t>(active_prefetches.size()));
       int32_t cands[16];
       float cscores[16];
       const uint32_t nc = cache->TopColdPrefetchCandidates(
-          L, want, static_cast<double>(spec_prefetch_min_score),
-          prefetch_item_mask.data(), cands, cscores);
+          L, want, min_rls_score, prefetch_item_mask.data(), cands, cscores);
       for (uint32_t ci = 0; ci < nc; ++ci) {
         const int32_t iid = cands[ci];
         const uint8_t cls = ItemClass(iid);
-        // Strict reserve: never dip into the last 10 free slots of any class
-        // (except class 2 which holds all 17 outliers with zero contention).
         const uint32_t min_res = (use_multiclass_slabs && cls == 2u) ? 2u : 10u;
         if (FreeSlotCount(cls) <= min_res) continue;
         const int32_t ss = AllocFreeSlot(cls);
@@ -1099,7 +1140,7 @@ struct DecodeContext {
       return DispatchK1Combine(md.tot_y, md.ks, /*mode=0*/ 0, ws.k1_ks_partial,
                                ws.upd, {}, {}, y_ws, barrier_after);
     }
-    const uint32_t gx = (md.tot_grps + 1u) / 2u;
+    const uint32_t gx = md.tot_grps;
     const uint64_t sc[5] = {md.n_tensors, md.k_in, md.tot_y, md.tot_grps,
                             dense_buf_bytes};
     void* const bufs[5] = {ws_buf, dense_buf, k1_aux_buf, dense_buf, ws_buf};
@@ -1195,8 +1236,9 @@ struct DecodeContext {
   }
 
   int DispatchK1E8m0Batch(const SlotDispatchInfo* subset, uint32_t count,
-                          uint64_t desc_rel_off, int barrier_after) {
-    if (count == 0) return 0;
+                          uint64_t desc_rel_off, int barrier_after,
+                          uint32_t mask = 3u) {
+    if (count == 0 || (mask & 3u) == 0u) return 0;
     const uint64_t desc_off = ws.k1_e8_desc.off + desc_rel_off;
     int32_t* d = reinterpret_cast<int32_t*>(ws_host + desc_off);
     const uint64_t w2_rel_base = ws.v5_w2_scales.off - ws.v5_w1_scales.off;
@@ -1207,7 +1249,7 @@ struct DecodeContext {
       const auto& si = subset[i];
       const uint64_t s_base = SlotBaseOff(si.slab_slot);
       // 1. w1_scales (order-1, reset every 24 rows)
-      {
+      if (mask & 1u) {
         const uint32_t n_grp = (si.hdr.n_alive + 63u) / 64u;
         const uint32_t out_rows = n_grp * 24u;
         int32_t* e = d + static_cast<size_t>(n_it++) * 10u;
@@ -1223,7 +1265,7 @@ struct DecodeContext {
         e[9] = 0;
       }
       // 2. w2_scales (order-0, 1536 rows)
-      {
+      if (mask & 2u) {
         int32_t* e = d + static_cast<size_t>(n_it++) * 10u;
         e[0] = 1536;
         e[1] = static_cast<int32_t>((s_base + si.hdr.w2_scales_off) >> 6);
@@ -1359,6 +1401,9 @@ struct DecodeContext {
         !kernels.tans_bf16_v5_ksplit || !kernels.tans_bf16_v5_ksplit_combine) {
       return 0;
     }
+    if (enable_k1_megakernels && !profile_stages && !kernels.vk_bf16_v5_k4) {
+      return 0;
+    }
     if (const char* env = std::getenv("NC16_V5_KSPLIT")) {
       if (env[0] == '0' && env[1] == '\0') return 0;
     }
@@ -1381,7 +1426,8 @@ struct DecodeContext {
 
     auto maybe_add = [&](const nc16_dense_lin_desc_t& d, uint32_t ks) {
       if (d.codec != NC16_CODEC_BF16_SHIFT_K2 || d.n_out == 0 || d.k_in < 256u ||
-          ks <= 1u || d.n_out > 12288u || ks > 16u) {
+          d.s0_len == 0 || d.s1_len == 0 || ks <= 1u || d.n_out > 12288u ||
+          ks > 16u) {
         return;
       }
       if (static_cast<uint64_t>(ks) * static_cast<uint64_t>(d.n_out) * 4ULL >
@@ -3014,7 +3060,7 @@ struct DecodeContext {
                                      1) != 0)
         return -1;
       if (ProfSyncFlush(&stg.streams_rw) != 0) return -1;
-      if (k1 && !ProfActive() && k1_blocks[b_idx].mlp_w1_ks.valid) {
+      if (k1 && !ProfDisableK1() && k1_blocks[b_idx].mlp_w1_ks.valid) {
         const auto& k1b = k1_blocks[b_idx];
         if (DispatchK1KsplitOnly(b.mlp_w1, k1b.mlp_w1_ks, ws.x_norm,
                                  ws.k1_ks_partial, 1) != 0)
@@ -3023,11 +3069,13 @@ struct DecodeContext {
                               ws.k1_ks_partial, ws.upd, {}, {}, ws.mlp_a, 1) !=
             0)
           return -1;
+        if (ProfSyncFlush(&stg.mlp_w1) != 0) return -1;
         if (k1_zskip_ready && k1b.w2_zskip.valid && kernels.k1_bf16_w2_zskip) {
           if (DispatchK1W2ZskipAndCombine(k1b.w2_zskip, ws.mlp_a, /*mode=2*/ 2,
                                           b.ffn_write_logit, b.ffn_ret_logit,
                                           ws.upd, 1) != 0)
             return -1;
+          if (ProfSyncFlush(&stg.mlp_w2) != 0) return -1;
           return DispatchMaybeAbliterate(b, abliterate);
         }
         if (k1b.mlp_w2_ks.valid && b.mlp_w2.s1_len > 0) {
@@ -3086,17 +3134,19 @@ struct DecodeContext {
                                      ws.x_norm, 1) != 0)
         return -1;
       if (ProfSyncFlush(&stg.streams_rw) != 0) return -1;
-      if (k1 && !ProfActive() && k1_blocks[b_idx].gdp_multi.valid &&
+      if (k1 && !ProfDisableK1() && k1_blocks[b_idx].gdp_multi.valid &&
           k1_blocks[b_idx].gdp_wo_ks.valid) {
         const auto& k1b = k1_blocks[b_idx];
         if (DispatchK1Multi(k1b.gdp_multi, ws.x_norm, ws.k1_gdp_multi_y, 1) !=
             0)
           return -1;
+        if (ProfSyncFlush(&stg.gdp_wq) != 0) return -1;
         const uint64_t mb = ws.k1_gdp_multi_y.off;
         if (DispatchGdpStepBuffers(b, mb + 0ULL, mb + 6144ULL, mb + 24576ULL,
                                    mb + 61440ULL, mb + 73728ULL, mb + 74240ULL,
                                    1) != 0)
           return -1;
+        if (ProfSyncFlush(&stg.gdp_step) != 0) return -1;
         if (DispatchK1KsplitOnly(b.gdp_wo, k1b.gdp_wo_ks, ws.gdp_y,
                                  ws.k1_ks_partial, 1) != 0)
           return -1;
@@ -3104,6 +3154,7 @@ struct DecodeContext {
                               ws.k1_ks_partial, ws.upd, b.attn_write_logit,
                               b.attn_ret_logit, ws.upd, 1) != 0)
           return -1;
+        if (ProfSyncFlush(&stg.gdp_wo) != 0) return -1;
         return DispatchMaybeAbliterate(b, abliterate);
       }
       if (DispatchGdpMixer(b, ws.x_norm, ws.upd) != 0) return -1;
@@ -3117,45 +3168,70 @@ struct DecodeContext {
   }
 
   int RecordMoeStepA(uint32_t b_idx, const nc16_block_desc_t& b) {
-    spec_next_b_idx = -1;
+    spec_cand_count = 0;
     if (ProfSyncFlush(nullptr) != 0) return -1;
-    // Find next MoE block (adjacent b_idx+1 OR across a single intervening LINEAR_ATTN b_idx+2!)
-    uint32_t cand_next = static_cast<uint32_t>(blocks.size());
-    if ((b_idx + 1u) < blocks.size() &&
-        blocks[b_idx + 1u].moe_idx == b.moe_idx + 1) {
-      cand_next = b_idx + 1u;
-    } else if ((b_idx + 2u) < blocks.size() &&
-               blocks[b_idx + 1u].ltype == NC16_BLOCK_LINEAR_ATTN &&
-               blocks[b_idx + 2u].moe_idx == b.moe_idx + 1) {
-      cand_next = b_idx + 2u;
+    // Collect up to spec_lookahead_depth (1..4) upcoming MoE blocks for
+    // concurrent real-gate speculative prefetching (0.000 ms when GPU-only!).
+    const uint32_t target_depth =
+        std::min<uint32_t>(spec_lookahead_depth, kSpecMaxDepth);
+    if (!ProfDisableK1() && enable_spec_prefetch && slab_direct_io_safe &&
+        consec_zero_miss_layers < 28u && UseK1FastPath() && target_depth > 0 &&
+        b_idx < k1_blocks.size() && k1_blocks[b_idx].moe_gate_ks.valid &&
+        k1_blocks[b_idx].moe_down_ks.valid && ws.k1_ks_partial2.len > 0 &&
+        ws.k1_spec_routed_in.len >=
+            static_cast<uint64_t>(target_depth) * 3072ULL * 4ULL &&
+        ws.k1_spec_router_logits.len >=
+            static_cast<uint64_t>(target_depth) * 512ULL * 4ULL &&
+        ws.k1_ks_partial3.len >=
+            static_cast<uint64_t>(target_depth) * 16ULL * 512ULL * 4ULL) {
+      for (uint32_t nb_i = b_idx + 1u;
+           nb_i < blocks.size() && spec_cand_count < target_depth; ++nb_i) {
+        if (blocks[nb_i].moe_idx >= 0 && nb_i < k1_blocks.size() &&
+            k1_blocks[nb_i].moe_gate_ks.valid &&
+            k1_blocks[nb_i].moe_gate_ks.ks <= 16u) {
+          spec_cand_b_idx[spec_cand_count++] = static_cast<int32_t>(nb_i);
+        }
+      }
     }
-    const bool can_spec_next =
-        !ProfActive() && enable_spec_prefetch && slab_direct_io_safe &&
-        consec_zero_miss_layers < 28u && UseK1FastPath() &&
-        ws.k1_spec_routed_in.len > 0 && ws.k1_spec_router_logits.len > 0 &&
-        ws.k1_ks_partial3.len > 0 && cand_next < blocks.size() &&
-        cand_next < k1_blocks.size() && k1_blocks[cand_next].moe_gate_ks.valid;
 
-    if (can_spec_next) {
-      // Overlap cur_b and next_b pre-norms (2 WGs on 40 CUs -> 0 extra us!)
+    if (spec_cand_count > 0) {
+      // Overlap cur_b and spec_cand[0..D-1] pre-norms (<=5 WGs on 40 CUs -> 0 extra us!)
       if (DispatchReadStreamsRmsNorm(b.moe_read_logit, b.moe_pre_norm_w,
                                      ws.routed_in, 0) != 0)
         return -1;
-      const auto& nb = blocks[cand_next];
-      if (DispatchReadStreamsRmsNorm(nb.moe_read_logit, nb.moe_pre_norm_w,
-                                     ws.k1_spec_routed_in, 1) != 0)
-        return -1;
+      for (uint32_t d = 0; d < spec_cand_count; ++d) {
+        const auto& nb = blocks[static_cast<size_t>(spec_cand_b_idx[d])];
+        const nc16_buf_slice_t sr_in = {
+            ws.k1_spec_routed_in.off + static_cast<uint64_t>(d) * 3072ULL * 4ULL,
+            3072ULL * 4ULL};
+        if (DispatchReadStreamsRmsNorm(nb.moe_read_logit, nb.moe_pre_norm_w,
+                                       sr_in,
+                                       (d + 1u == spec_cand_count) ? 1 : 0) != 0)
+          return -1;
+      }
+      if (ProfSyncFlush(&stg.moe_step_a_norm) != 0) return -1;
       const auto& k1b = k1_blocks[b_idx];
-      const auto& k1n = k1_blocks[cand_next];
       if (DispatchK1KsplitOnly(b.moe_gate, k1b.moe_gate_ks, ws.routed_in,
                                ws.k1_ks_partial, 0) != 0)
         return -1;
       if (DispatchK1KsplitOnly(b.moe_down_proj, k1b.moe_down_ks, ws.routed_in,
                                ws.k1_ks_partial2, 0) != 0)
         return -1;
-      if (DispatchK1KsplitOnly(nb.moe_gate, k1n.moe_gate_ks,
-                               ws.k1_spec_routed_in, ws.k1_ks_partial3, 1) != 0)
-        return -1;
+      for (uint32_t d = 0; d < spec_cand_count; ++d) {
+        const uint32_t nbi = static_cast<uint32_t>(spec_cand_b_idx[d]);
+        const auto& nb = blocks[nbi];
+        const auto& k1n = k1_blocks[nbi];
+        const nc16_buf_slice_t sr_in = {
+            ws.k1_spec_routed_in.off + static_cast<uint64_t>(d) * 3072ULL * 4ULL,
+            3072ULL * 4ULL};
+        const nc16_buf_slice_t p3 = {
+            ws.k1_ks_partial3.off +
+                static_cast<uint64_t>(d) * 16ULL * 512ULL * 4ULL,
+            16ULL * 512ULL * 4ULL};
+        if (DispatchK1KsplitOnly(nb.moe_gate, k1n.moe_gate_ks, sr_in, p3,
+                                 (d + 1u == spec_cand_count) ? 1 : 0) != 0)
+          return -1;
+      }
       if (DispatchK1Combine(b.moe_gate.n_out, k1b.moe_gate_ks.ks, /*mode=0*/ 0,
                             ws.k1_ks_partial, ws.upd, {}, {}, ws.router_logits,
                             0) != 0)
@@ -3164,17 +3240,31 @@ struct DecodeContext {
                             /*mode=4 bf16_round*/ 4, ws.k1_ks_partial2, ws.upd,
                             {}, {}, ws.h_lat, 0) != 0)
         return -1;
-      spec_next_b_idx = static_cast<int32_t>(cand_next);
-      return DispatchK1Combine(nb.moe_gate.n_out, k1n.moe_gate_ks.ks,
-                               /*mode=0*/ 0, ws.k1_ks_partial3, ws.upd, {}, {},
-                               ws.k1_spec_router_logits, 1);
+      for (uint32_t d = 0; d < spec_cand_count; ++d) {
+        const uint32_t nbi = static_cast<uint32_t>(spec_cand_b_idx[d]);
+        const auto& nb = blocks[nbi];
+        const auto& k1n = k1_blocks[nbi];
+        const nc16_buf_slice_t p3 = {
+            ws.k1_ks_partial3.off +
+                static_cast<uint64_t>(d) * 16ULL * 512ULL * 4ULL,
+            16ULL * 512ULL * 4ULL};
+        const nc16_buf_slice_t slg = {
+            ws.k1_spec_router_logits.off +
+                static_cast<uint64_t>(d) * 512ULL * 4ULL,
+            512ULL * 4ULL};
+        if (DispatchK1Combine(nb.moe_gate.n_out, k1n.moe_gate_ks.ks,
+                              /*mode=0*/ 0, p3, ws.upd, {}, {}, slg,
+                              (d + 1u == spec_cand_count) ? 1 : 0) != 0)
+          return -1;
+      }
+      return ProfSyncFlush(&stg.moe_gate);
     }
 
     if (DispatchReadStreamsRmsNorm(b.moe_read_logit, b.moe_pre_norm_w,
                                    ws.routed_in, 1) != 0)
       return -1;
     if (ProfSyncFlush(&stg.moe_step_a_norm) != 0) return -1;
-    if (!ProfActive() && UseK1FastPath() && b_idx < k1_blocks.size() &&
+    if (!ProfDisableK1() && UseK1FastPath() && b_idx < k1_blocks.size() &&
         k1_blocks[b_idx].moe_gate_ks.valid &&
         k1_blocks[b_idx].moe_down_ks.valid && ws.k1_ks_partial2.len > 0) {
       const auto& k1b = k1_blocks[b_idx];
@@ -3188,9 +3278,11 @@ struct DecodeContext {
                             ws.k1_ks_partial, ws.upd, {}, {}, ws.router_logits,
                             0) != 0)
         return -1;
-      return DispatchK1Combine(b.moe_down_proj.n_out, k1b.moe_down_ks.ks,
-                               /*mode=4 bf16_round*/ 4, ws.k1_ks_partial2,
-                               ws.upd, {}, {}, ws.h_lat, 1);
+      if (DispatchK1Combine(b.moe_down_proj.n_out, k1b.moe_down_ks.ks,
+                            /*mode=4 bf16_round*/ 4, ws.k1_ks_partial2,
+                            ws.upd, {}, {}, ws.h_lat, 1) != 0)
+        return -1;
+      return ProfSyncFlush(&stg.moe_gate);
     }
     const V5KsEntry* ks_g = (!ProfActive()) ? FindV5Ksplit(b.moe_gate) : nullptr;
     const V5KsEntry* ks_d =
@@ -3221,19 +3313,22 @@ struct DecodeContext {
 
   int RecordSharedExperts(uint32_t b_idx, const nc16_block_desc_t& b,
                           const SlotDispatchInfo* overlap_hits = nullptr,
-                          uint32_t n_overlap_hits = 0) {
+                          uint32_t n_overlap_hits = 0,
+                          bool skip_w1_launch = false) {
     if (ProfSyncFlush(nullptr) != 0) return -1;
     if (DispatchReadStreamsRmsNorm(b.ffn_read_logit, b.ffn_norm_w, ws.shared_in,
                                    1) != 0)
       return -1;
     if (ProfSyncFlush(&stg.shared_norm) != 0) return -1;
-    if (!ProfActive() && UseK1FastPath() && b_idx < k1_blocks.size() &&
+    if (!ProfDisableK1() && UseK1FastPath() && b_idx < k1_blocks.size() &&
         k1_blocks[b_idx].shared_w1_ks.valid) {
       const auto& k1b = k1_blocks[b_idx];
       // Overlap hit w1_batch (320 WGs) with shared_w1 (256 WGs) -> 0 gdp_wo stall!
-      if (n_overlap_hits > 0 && overlap_hits != nullptr) {
-        if (DispatchK1MoeW1Batch(overlap_hits, n_overlap_hits, 0ULL, 0) != 0)
+      if (!skip_w1_launch && n_overlap_hits > 0 && overlap_hits != nullptr) {
+        if (DispatchK1MoeW1Batch(overlap_hits, n_overlap_hits, 0ULL,
+                                 ProfActive() ? 1 : 0) != 0)
           return -1;
+        if (ProfSyncFlush(&stg.moe_w1) != 0) return -1;
       }
       if (DispatchK1KsplitOnly(b.shared_w1, k1b.shared_w1_ks, ws.shared_in,
                                ws.k1_ks_partial, 1) != 0)
@@ -3242,15 +3337,20 @@ struct DecodeContext {
                             /*mode=1 clamped_relu2*/ 1, ws.k1_ks_partial,
                             ws.upd, {}, {}, ws.shared_a, 1) != 0)
         return -1;
+      if (ProfSyncFlush(&stg.shared_w1) != 0) return -1;
       // Overlap hit w2_zskip_batch (80 WGs) with shared_w2!
       if (n_overlap_hits > 0 && overlap_hits != nullptr) {
-        if (DispatchK1MoeW2Batch(overlap_hits, n_overlap_hits, 0ULL, 0) != 0)
+        if (DispatchK1MoeW2Batch(overlap_hits, n_overlap_hits, 0ULL,
+                                 ProfActive() ? 1 : 0) != 0)
           return -1;
+        if (ProfSyncFlush(&stg.moe_w2) != 0) return -1;
       }
       if (k1_zskip_ready && k1b.w2_zskip.valid && kernels.k1_bf16_w2_zskip) {
-        return DispatchK1W2ZskipAndCombine(k1b.w2_zskip, ws.shared_a,
-                                           /*mode=0*/ 0, {}, {}, ws.shared_out,
-                                           1);
+        if (DispatchK1W2ZskipAndCombine(k1b.w2_zskip, ws.shared_a,
+                                        /*mode=0*/ 0, {}, {}, ws.shared_out,
+                                        1) != 0)
+          return -1;
+        return ProfSyncFlush(&stg.shared_w2);
       }
       if (k1b.shared_w2_ks.valid && b.shared_w2.s1_len > 0) {
         if (DispatchK1KsplitOnly(b.shared_w2, k1b.shared_w2_ks, ws.shared_a,
@@ -3306,7 +3406,7 @@ struct DecodeContext {
   int RecordMoeMergeAndWrite(uint32_t b_idx, const nc16_block_desc_t& b,
                              int32_t abliterate) {
     if (ProfSyncFlush(nullptr) != 0) return -1;
-    if (!ProfActive() && cur_moe_is_k1_batched && UseK1FastPath() &&
+    if (!ProfDisableK1() && cur_moe_is_k1_batched && UseK1FastPath() &&
         b_idx < k1_blocks.size() && k1_blocks[b_idx].moe_up_ks.valid &&
         kernels.k1_w2_combine_rmsnorm) {
       // 1. Fused 40-slot b128 combine + RMSNorm -> routed_norm[768]
@@ -3320,6 +3420,7 @@ struct DecodeContext {
       if (Dispatch(kernels.k1_w2_combine_rmsnorm, 1, 1, 1, c_sc, 2, c_bufs,
                    c_offs, c_lens, 3, 1) != 0)
         return -1;
+      if (ProfSyncFlush(&stg.moe_combine) != 0) return -1;
       // 2. K-split moe_up_proj + fused vec_add(shared_out) + hc_write_streams!
       const auto& k1b = k1_blocks[b_idx];
       if (DispatchK1KsplitOnly(b.moe_up_proj, k1b.moe_up_ks, ws.routed_norm,
@@ -3330,6 +3431,7 @@ struct DecodeContext {
                             ws.shared_out, b.ffn_write_logit, b.ffn_ret_logit,
                             ws.upd, 1) != 0)
         return -1;
+      if (ProfSyncFlush(&stg.moe_up) != 0) return -1;
       return DispatchMaybeAbliterate(b, abliterate);
     }
 
@@ -3493,8 +3595,9 @@ struct DecodeContext {
       *out_used_pen = true;
       const uint32_t V = pen_vocab;
       const uint32_t K = pen_k;
-      const uint32_t n_sh = cs_n_shards;
-      const uint32_t max_s = (mode == NC16_DECODE_GREEDY_CS) ? 8192u : cs_max_surv;
+      const uint32_t n_sh = (cs_n_shards == 256u) ? 200u : cs_n_shards;
+      const uint32_t max_s =
+          (mode == NC16_DECODE_GREEDY_CS) ? cs_max_surv : cs_max_surv;
 
       // 1. Phase A screen (ub aliases ws.logits; zeroes surv_cnt & overflow)
       {
@@ -3567,7 +3670,8 @@ struct DecodeContext {
                                   pen_chunk_len_len, pen_res_words_len,
                                   static_cast<uint64_t>(max_s) * 4ULL, 4ULL,
                                   static_cast<uint64_t>(max_s) * 4ULL};
-        if (Dispatch(kernels.pen_eval_ids, max_s, 1, 1, sc, 4, bufs, offs,
+        const uint32_t eval_wgs = std::min<uint32_t>(max_s, 4096u);
+        if (Dispatch(kernels.pen_eval_ids, eval_wgs, 1, 1, sc, 4, bufs, offs,
                      lens, 9, 1) != 0)
           return -1;
         if (ProfSyncFlush(&stg.pen_eval_ids) != 0) return -1;
@@ -3749,6 +3853,62 @@ struct DecodeContext {
     if (DispatchReadStreamsRmsNorm(b.attn_read_logit, b.attn_norm_w, ws.x_norm,
                                    1) != 0)
       return -1;
+    if (!ProfDisableK1() && UseK1FastPath() && b_idx < k1_blocks.size()) {
+      const auto& k1b = k1_blocks[b_idx];
+      if (b.ltype == NC16_BLOCK_SHORTCUT_MOE_GDP) {
+        if (DispatchK1Multi(k1b.gdp_multi, ws.x_norm, ws.k1_gdp_multi_y, 1) !=
+            0)
+          return -1;
+        const uint64_t mb = ws.k1_gdp_multi_y.off;
+        if (DispatchGdpStepBuffers(b, mb + 0ULL, mb + 6144ULL, mb + 24576ULL,
+                                   mb + 61440ULL, mb + 73728ULL, mb + 74240ULL,
+                                   1) != 0)
+          return -1;
+        if (DispatchK1KsplitOnly(b.gdp_wo, k1b.gdp_wo_ks, ws.gdp_y,
+                                 ws.k1_ks_partial, 1) != 0)
+          return -1;
+        if (DispatchK1Combine(b.gdp_wo.n_out, k1b.gdp_wo_ks.ks, /*mode=2*/ 2,
+                              ws.k1_ks_partial, ws.upd, b.attn_write_logit,
+                              b.attn_ret_logit, ws.upd, 1) != 0)
+          return -1;
+      } else {
+        if (DispatchK1Multi(k1b.dsa_multi, ws.x_norm, ws.k1_dsa_multi_y, 1) !=
+            0)
+          return -1;
+        const uint64_t q_off = ws.k1_dsa_multi_y.off + 0ULL;
+        const uint64_t k_off = ws.k1_dsa_multi_y.off + 4096ULL * 4ULL;
+        const uint64_t v_off = ws.k1_dsa_multi_y.off + 4352ULL * 4ULL;
+        const int32_t dsa_idx = b.dsa_idx;
+        const uint32_t n_total = static_cast<uint32_t>(token_pos + 1);
+        const uint64_t hk_off = DsaHotKOff(dsa_idx);
+        const uint64_t hv_off = DsaHotVOff(dsa_idx);
+        const uint64_t layer_bytes = DsaLayerBytes();
+        const uint64_t app_sc[2] = {static_cast<uint64_t>(token_pos),
+                                    static_cast<uint64_t>(max_hot_kv_tokens)};
+        void* const app_bufs[4] = {ws_buf, ws_buf, dsa_hot_kv_buf,
+                                   dsa_hot_kv_buf};
+        const uint64_t app_offs[4] = {k_off, v_off, hk_off, hv_off};
+        const uint64_t app_lens[4] = {ws.dsa_k.len, ws.dsa_v.len, layer_bytes,
+                                      layer_bytes};
+        if (Dispatch(kernels.dsa_kv_append_bf16, 1, 1, 1, app_sc, 2, app_bufs,
+                     app_offs, app_lens, 4, 1) != 0)
+          return -1;
+        if (DispatchDsaDecodeCore(n_total, q_off, dsa_hot_kv_buf, hk_off,
+                                  hv_off, 1) != 0)
+          return -1;
+        pending_dsa_kv.push_back({dsa_idx, token_pos, token_pos, 0u});
+        if (DispatchK1KsplitOnly(b.dsa_wo, k1b.dsa_wo_ks, ws.dsa_o,
+                                 ws.k1_ks_partial, 1) != 0)
+          return -1;
+        if (DispatchK1Combine(b.dsa_wo.n_out, k1b.dsa_wo_ks.ks, /*mode=2*/ 2,
+                              ws.k1_ks_partial, ws.upd, b.attn_write_logit,
+                              b.attn_ret_logit, ws.upd, 1) != 0)
+          return -1;
+      }
+      if (RecordSharedExperts(b_idx, b) != 0) return -1;
+      uint64_t ms_sig = 0;
+      return SubmitAsync(&ms_sig, /*device_only=*/true);
+    }
     if (b.ltype == NC16_BLOCK_SHORTCUT_MOE_GDP) {
       if (DispatchGdpMixer(b, ws.x_norm, ws.upd) != 0) return -1;
     } else {
@@ -4006,10 +4166,12 @@ struct DecodeContext {
     } else if (consec_zero_miss_layers < 1000000u) {
       consec_zero_miss_layers++;
     }
-    // Append high-precision speculative router(L+1) lookahead prefetches into the SAME submit!
-    // (Only prefetches cold experts predicted in L+1's top-10 by the real trained gate[L+1]!)
-    if (enable_spec_prefetch && chain_tail && spec_next_b_idx >= 0) {
-      IssueRouterLookaheadPrefetches(spec_next_b_idx, uring_reqs_scratch);
+    // Append high-precision multi-layer speculative router(L+1..L+D) lookahead prefetches!
+    // When n_miss > 0 and spec_defer_on_miss is enabled, defer prefetch submission until
+    // AFTER WaitForTags(L) so L's demand misses get 100% of NVMe BW with zero contention!
+    const bool defer_spec = (n_miss > 0 && spec_defer_on_miss);
+    if (enable_spec_prefetch && chain_tail && spec_cand_count > 0 && !defer_spec) {
+      IssueRouterLookaheadPrefetches(uring_reqs_scratch);
     }
     if (!uring_reqs_scratch.empty()) {
       const uint64_t t_sub0 = NowUs();
@@ -4026,7 +4188,7 @@ struct DecodeContext {
     // 5. GPU Batch 1 (overlapped with NVMe DMA!):
     //    When UseK1FastPath(), overlap hit e8m0 + w1 + w2 with K1 Mixer + Shared!
     //    Otherwise preserve #909 CB-MS prelaunch or v5/v3 fallback.
-    const bool use_k1 = !ProfActive() && UseK1FastPath() && b_idx < k1_blocks.size();
+    const bool use_k1 = !ProfDisableK1() && UseK1FastPath() && b_idx < k1_blocks.size();
     const bool use_k1_hit_moe =
         use_k1 && !ms_prelaunched &&
         (n_hit == 0 || UseK1MoeBatched(hit_slots, n_hit));
@@ -4047,23 +4209,26 @@ struct DecodeContext {
       if (DispatchReadStreamsRmsNorm(b.attn_read_logit, b.attn_norm_w,
                                      ws.x_norm, 1) != 0)
         return -1;
-
+      if (ProfSyncFlush(&stg.streams_rw) != 0) return -1;
       // Stage 2: Overlap hit e8m0_batch (w1+w2 scales!) with 6-way GDP / 3-way DSA in_proj!
       if (n_hit > 0) {
-        if (DispatchK1E8m0Batch(hit_slots, n_hit, /*desc_rel_off=*/0ULL, 0) !=
-            0)
+        if (DispatchK1E8m0Batch(hit_slots, n_hit, /*desc_rel_off=*/0ULL,
+                                ProfActive() ? 1 : 0) != 0)
           return -1;
+        if (ProfSyncFlush(&stg.moe_e8m0_w1) != 0) return -1;
       }
       if (b.ltype == NC16_BLOCK_SHORTCUT_MOE_GDP) {
         if (DispatchK1Multi(k1b.gdp_multi, ws.x_norm, ws.k1_gdp_multi_y, 1) !=
             0)
           return -1;
+        if (ProfSyncFlush(&stg.gdp_wq) != 0) return -1;
         // Stage 3: gdp_step_fast -> gdp_wo -> hc_write (ZERO stall on w1_batch!)
         const uint64_t mb = ws.k1_gdp_multi_y.off;
         if (DispatchGdpStepBuffers(b, mb + 0ULL, mb + 6144ULL, mb + 24576ULL,
                                    mb + 61440ULL, mb + 73728ULL, mb + 74240ULL,
                                    1) != 0)
           return -1;
+        if (ProfSyncFlush(&stg.gdp_step) != 0) return -1;
         // Stage 4: gdp_wo (ks=8) + fused hc_write_streams!
         if (DispatchK1KsplitOnly(b.gdp_wo, k1b.gdp_wo_ks, ws.gdp_y,
                                  ws.k1_ks_partial, 1) != 0)
@@ -4072,11 +4237,13 @@ struct DecodeContext {
                               ws.k1_ks_partial, ws.upd, b.attn_write_logit,
                               b.attn_ret_logit, ws.upd, 1) != 0)
           return -1;
+        if (ProfSyncFlush(&stg.gdp_wo) != 0) return -1;
       } else {
         // DSA Mixer with 3-way multi QKV + coop attention + ks=4 wo+hc_write!
         if (DispatchK1Multi(k1b.dsa_multi, ws.x_norm, ws.k1_dsa_multi_y, 1) !=
             0)
           return -1;
+        if (ProfSyncFlush(&stg.dsa_qkv) != 0) return -1;
         const uint64_t q_off = ws.k1_dsa_multi_y.off + 0ULL;
         const uint64_t k_off = ws.k1_dsa_multi_y.off + 4096ULL * 4ULL;
         const uint64_t v_off = ws.k1_dsa_multi_y.off + 4352ULL * 4ULL;
@@ -4217,6 +4384,26 @@ struct DecodeContext {
         }
         ProcessCqeCompletions(uring_comps_scratch);
 
+        // Now that L's demand misses completed at 100% NVMe BW, immediately issue
+        // L+1..L+D lookahead prefetches to fill NVMe during Batch 2 + Merge + L+1 Step A!
+        if (defer_spec && enable_spec_prefetch && chain_tail &&
+            spec_cand_count > 0) {
+          uring_reqs_scratch.clear();
+          IssueRouterLookaheadPrefetches(uring_reqs_scratch);
+          if (!uring_reqs_scratch.empty()) {
+            const uint64_t t_sub1 = NowUs();
+            uring_comps_scratch.clear();
+            int prc = uring->SubmitAsync(uring_reqs_scratch, &uring_comps_scratch);
+            perf.uring_wait_us += (NowUs() - t_sub1);
+            if (prc != 0) {
+              SetDecodeError("uring->SubmitAsync (deferred spec) failed rc=" +
+                             std::to_string(prc));
+              return -1;
+            }
+            ProcessCqeCompletions(uring_comps_scratch);
+          }
+        }
+
         SlotDispatchInfo miss_slots[16];
         for (uint32_t i = 0; i < n_miss; ++i) {
           const auto& mr = miss_reqs[i];
@@ -4240,15 +4427,30 @@ struct DecodeContext {
           return -1;
         }
         if (UseK1MoeBatched(miss_slots, n_miss)) {
-          if (DispatchK1E8m0Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
-                                  1) != 0)
-            return -1;
-          if (DispatchK1MoeW1Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
-                                   1) != 0)
-            return -1;
-          if (DispatchK1MoeW2Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
-                                   1) != 0)
-            return -1;
+          if (n_miss <= 4u) {
+            if (DispatchK1E8m0Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
+                                    1, 3u) != 0)
+              return -1;
+            if (DispatchK1MoeW1Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
+                                     1) != 0)
+              return -1;
+            if (DispatchK1MoeW2Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
+                                     1) != 0)
+              return -1;
+          } else {
+            if (DispatchK1E8m0Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
+                                    1, 1u) != 0)
+              return -1;
+            if (DispatchK1MoeW1Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
+                                     0) != 0)
+              return -1;
+            if (DispatchK1E8m0Batch(miss_slots, n_miss, /*desc_rel_off=*/1536ULL,
+                                    1, 2u) != 0)
+              return -1;
+            if (DispatchK1MoeW2Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
+                                     1) != 0)
+              return -1;
+          }
         } else {
           if (DispatchMoeExpertsW1(miss_slots, n_miss, 1, false, 16u) != 0)
             return -1;
@@ -7371,7 +7573,32 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
   ctx->item_to_slot.assign(init->n_expert_items, -1);
   ctx->slot_hdrs.resize(ctx->slab_num_slots);
   ctx->prefetch_item_mask.assign(init->n_expert_items, 0u);
-  ctx->active_prefetches.reserve(32);
+  ctx->active_prefetches.reserve(64);
+  if (const char* ev = std::getenv("NC16_SPEC_DEPTH")) {
+    const int d = std::atoi(ev);
+    ctx->spec_lookahead_depth =
+        static_cast<uint32_t>(std::clamp(d, 0, static_cast<int>(DecodeContext::kSpecMaxDepth)));
+  }
+  if (const char* ev = std::getenv("NC16_SPEC_MAX_ACTIVE")) {
+    const int m = std::atoi(ev);
+    ctx->spec_max_active = static_cast<uint32_t>(std::clamp(m, 4, 48));
+  }
+  if (const char* ev = std::getenv("NC16_SPEC_DEPTH_MARGIN")) {
+    ctx->spec_depth_margin = std::max(0.0f, static_cast<float>(std::atof(ev)));
+  }
+  if (const char* ev = std::getenv("NC16_SPEC_BOUNDARY")) {
+    ctx->spec_enable_boundary_prefetch = (std::atoi(ev) != 0);
+  }
+  if (const char* ev = std::getenv("NC16_SPEC_DEFER_ON_MISS")) {
+    ctx->spec_defer_on_miss = (std::atoi(ev) != 0);
+  }
+  if (const char* ev = std::getenv("NC16_SPEC_MIN_SCORE")) {
+    ctx->spec_prefetch_min_score = static_cast<float>(std::atof(ev));
+  }
+  if (const char* ev = std::getenv("NC16_SPEC_MAX_PER_LAYER")) {
+    ctx->spec_prefetch_max_per_layer =
+        static_cast<uint32_t>(std::clamp(std::atoi(ev), 0, 10));
+  }
 
   ctx->embed_offset = init->embed_offset;
   ctx->embed_rows = init->embed_rows;
@@ -7469,6 +7696,12 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
   BuildE4M3Lut(ctx->e4m3_lut);
   if (const char* ps = std::getenv("NC16_PROFILE_STAGES")) {
     ctx->profile_stages = (ps[0] != '\0' && ps[0] != '0');
+  }
+  if (const char* pk = std::getenv("NC16_PROFILE_K1")) {
+    if (pk[0] != '\0' && pk[0] != '0') {
+      ctx->profile_k1 = true;
+      ctx->profile_stages = true;
+    }
   }
   if (const char* pw = std::getenv("NC16_PROFILE_WARMUP")) {
     int w = std::atoi(pw);
@@ -7753,10 +7986,9 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
         const uint32_t tot_rows = b.gdp_wo_gate.n_out + b.gdp_wv.n_out +
                                   b.gdp_wk.n_out + b.gdp_wq.n_out +
                                   b.gdp_w_beta.n_out + b.gdp_w_decay.n_out;
-        const uint32_t m_ks = 2u;
-        const uint64_t c_len =
-            static_cast<uint64_t>(m_ks) * static_cast<uint64_t>(tot_rows) * 8ULL;
-        const uint64_t c_off = alloc_aux(c_len);
+        const uint32_t m_ks = 1u;
+        const uint64_t c_len = 0ULL;
+        const uint64_t c_off = 0ULL;
         if (km) {
           km->gdp_multi.n_tensors = 6u;
           km->gdp_multi.k_in = b.gdp_wo_gate.k_in;
@@ -7805,7 +8037,7 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
       add_ks(b.shared_w2, 8u, km ? &km->shared_w2_ks : nullptr);
       add_ks(b.moe_gate, 16u, km ? &km->moe_gate_ks : nullptr);
       add_ks(b.moe_down_proj, 16u, km ? &km->moe_down_ks : nullptr);
-      add_ks(b.moe_up_proj, 8u, km ? &km->moe_up_ks : nullptr);
+      add_ks(b.moe_up_proj, 4u, km ? &km->moe_up_ks : nullptr);
     }
   }
   return nc16_align_up(std::max<uint64_t>(cur, 4096ULL), NC16_PAGE_ALIGN);
@@ -8533,6 +8765,27 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
     cur_ms_prelaunched = true;
   }
 
+  // Hide cold MoE 0..3 slabs behind the ~4 ms pre-MoE-0 dense window (4x MLP + 4x GDP)!
+  if (c->enable_spec_prefetch && c->spec_enable_boundary_prefetch &&
+      c->slab_direct_io_safe && c->consec_zero_miss_layers < 28u &&
+      cur_idx < c->blocks.size()) {
+    c->uring_reqs_scratch.clear();
+    c->IssueSpecPrefetches(0u, 3u, c->uring_reqs_scratch, 2u, 0.25);
+    if (!c->uring_reqs_scratch.empty()) {
+      const uint64_t t_sub0 = NowUs();
+      c->uring_comps_scratch.clear();
+      int rc = c->uring->SubmitAsync(c->uring_reqs_scratch,
+                                     &c->uring_comps_scratch);
+      c->perf.uring_wait_us += (NowUs() - t_sub0);
+      if (rc != 0) {
+        SetDecodeError("uring->SubmitAsync (pre-MoE-0) failed rc=" +
+                       std::to_string(rc));
+        return -1;
+      }
+      c->ProcessCqeCompletions(c->uring_comps_scratch);
+    }
+  }
+
   // 3. Pipelined loop over all 28 Shortcut-MoE blocks (0 GPU bubble across routing!)
   while (cur_idx < c->blocks.size()) {
     if (c->WaitSignal(pending_sig) != 0) return -1;
@@ -8556,6 +8809,25 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
   // Advance RLS mini-batch token counter (hands off async Cholesky at 128 tok,
   // running on background thread while GPU finishes trailing blocks + lm_head!)
   c->rls->EndToken();
+  // Hide next-token MoE 0..2 cold slabs behind the ~5-6 ms trailing + lm_head window!
+  if (c->enable_spec_prefetch && c->spec_enable_boundary_prefetch &&
+      c->slab_direct_io_safe && c->consec_zero_miss_layers < 28u) {
+    c->uring_reqs_scratch.clear();
+    c->IssueSpecPrefetches(0u, 2u, c->uring_reqs_scratch, 2u, 0.25);
+    if (!c->uring_reqs_scratch.empty()) {
+      const uint64_t t_sub0 = NowUs();
+      c->uring_comps_scratch.clear();
+      int rc = c->uring->SubmitAsync(c->uring_reqs_scratch,
+                                     &c->uring_comps_scratch);
+      c->perf.uring_wait_us += (NowUs() - t_sub0);
+      if (rc != 0) {
+        SetDecodeError("uring->SubmitAsync (lm_head boundary) failed rc=" +
+                       std::to_string(rc));
+        return -1;
+      }
+      c->ProcessCqeCompletions(c->uring_comps_scratch);
+    }
+  }
   if (c->WaitSignal(pending_sig) != 0) return -1;
   c->FlushPendingDsaKv();
   if (c->ProfActive()) {
