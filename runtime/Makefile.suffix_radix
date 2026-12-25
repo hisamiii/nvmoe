@@ -1,0 +1,31 @@
+# Standalone self-contained Makefile for SuffixDecoding + Radix Prefix Cache
+# Zero edits to runtime/CMakeLists.txt -> zero merge conflicts with sibling branches.
+
+CXX ?= g++
+CXXFLAGS ?= -std=c++20 -O3 -march=native -Wall -Wextra -Wpedantic -fno-omit-frame-pointer
+BUILD_DIR ?= runtime/build
+SO_TARGET := $(BUILD_DIR)/libnc16_suffix_radix.so
+TEST_TARGET := $(BUILD_DIR)/test_suffix_radix
+
+.PHONY: all clean test
+
+all: $(SO_TARGET) $(TEST_TARGET)
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(SO_TARGET): runtime/suffix_trie.h runtime/suffix_trie.cc runtime/radix_prefix.h runtime/radix_prefix.cc | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -fPIC -shared -Iruntime \
+		runtime/suffix_trie.cc runtime/radix_prefix.cc \
+		-o $(SO_TARGET)
+
+$(TEST_TARGET): runtime/suffix_trie.h runtime/suffix_trie.cc runtime/radix_prefix.h runtime/radix_prefix.cc tests/test_suffix_radix.cc | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Iruntime \
+		runtime/suffix_trie.cc runtime/radix_prefix.cc tests/test_suffix_radix.cc \
+		-o $(TEST_TARGET)
+
+test: $(TEST_TARGET)
+	HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" nice -n 10 ./$(TEST_TARGET)
+
+clean:
+	rm -f $(SO_TARGET) $(TEST_TARGET)
