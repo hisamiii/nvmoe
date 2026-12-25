@@ -45,6 +45,7 @@ import numpy as np
 
 NC16_MAGIC = b"NC16\x00\x00\x00\x01"
 NC16_VERSION = 3
+NC16_VERSION_V4 = 4
 NC16_PAGE_ALIGN = 4096
 NC16_STREAM_ALIGN = 64
 NC16_TABLE_LOG = 10
@@ -53,7 +54,12 @@ NC16_MIN_FREQ = 4
 NC16_N_WAYS = 4
 NC16_LUT_BYTES = NC16_TABLE_SIZE * 4  # exact 4096 B
 NC16_MAX_ALPHA = 256
-NC16_MAX_TABLES = 128
+NC16_MAX_TABLES = 192
+
+NC16_V4_TABLE_LOG = 9
+NC16_V4_TABLE_SIZE = 1 << NC16_V4_TABLE_LOG  # 512
+NC16_V4_MIN_FREQ = 2
+NC16_ESC_SYM_NONE = 0xFFFF
 
 NC16_N_LAYERS = 72
 NC16_N_MOE_LAYERS = 28
@@ -66,6 +72,9 @@ NC16_ALIVE_BITMAP_WORDS = 64
 
 NC16_TANS_FLAG_MXFP4_NIB = 1
 NC16_TANS_FLAG_BF16_EXP = 2
+NC16_TANS_FLAG_BF16_EXP_ESC = 4
+NC16_TANS_FLAG_MXFP4_DUAL9 = 8
+NC16_TANS_FLAG_E8M0_SC9 = 16
 
 NC16_DTYPE_BF16 = 1
 NC16_DTYPE_F32 = 2
@@ -74,6 +83,7 @@ NC16_DTYPE_U8 = 3
 NC16_CODEC_RAW = 0
 NC16_CODEC_BF16_TANS_W64 = 1
 NC16_CODEC_BF16_W2_ZSKIP = 2
+NC16_CODEC_BF16_TANS_V4 = 3
 
 NC16_HDR_FLAG_PARTIAL_PACK = 1
 NC16_HDR_FLAG_EMBED_PAD8K = 2
@@ -81,7 +91,12 @@ NC16_HDR_FLAG_EMBED_PAD8K = 2
 NC16_SLAB_FLAG_W1_SCATTER = 1
 NC16_SLAB_FLAG_W2_ZSKIP = 2
 NC16_SLAB_FLAG_W2_RAW_KM = 4
-NC16_TBL_NONE = 0xFFFF  # tbl_w2_nib sentinel when w2 is raw (no tANS table)
+NC16_SLAB_FLAG_W1_V4_SORTED = 8
+NC16_SLAB_FLAG_W1_SCALES_TANS = 16
+NC16_SLAB_FLAG_W2_V4_ZSKIP_1L = 32
+NC16_SLAB_FLAG_W2_V4_ROWMAJOR = 64
+NC16_SLAB_FLAG_W2_SCALES_TANS = 128
+NC16_TBL_NONE = 0xFFFF  # sentinel when no tANS table is used
 
 NC16_SLAB_MAGIC = 0x3253434E  # "NCS2"
 
@@ -116,6 +131,34 @@ class TansTable(ctypes.Structure):
         ("sym_at", ctypes.c_uint8 * NC16_TABLE_SIZE),
         ("esym", TansEncSym * NC16_MAX_ALPHA),
         ("enc_state", ctypes.c_uint16 * NC16_TABLE_SIZE),
+    ]
+
+
+class TansBf16V4Table(ctypes.Structure):
+    _fields_ = [
+        ("esc_sym", ctypes.c_uint16),
+        ("n_kept", ctypes.c_uint16),
+        ("is_kept", ctypes.c_uint8 * 256),
+        ("base", TansTable),
+    ]
+
+
+class TansV4Table(ctypes.Structure):
+    _fields_ = [
+        ("alpha_size", ctypes.c_uint16),
+        ("is_mxfp4", ctypes.c_uint16),
+        ("norm_freq", ctypes.c_int16 * NC16_MAX_ALPHA),
+        ("lut", ctypes.c_uint32 * NC16_V4_TABLE_SIZE),
+        ("sym_at", ctypes.c_uint8 * NC16_V4_TABLE_SIZE),
+        ("esym", TansEncSym * NC16_MAX_ALPHA),
+        ("enc_state", ctypes.c_uint16 * NC16_V4_TABLE_SIZE),
+    ]
+
+
+class TansV4DualTable(ctypes.Structure):
+    _fields_ = [
+        ("bkt", TansV4Table * 2),
+        ("lut_combined", ctypes.c_uint32 * NC16_TABLE_SIZE),
     ]
 
 
@@ -224,7 +267,15 @@ class Nc16ExpertSlabHdr(ctypes.Structure):
         ("w2_stream_len", ctypes.c_uint32),
         ("neg0_canon_count", ctypes.c_uint32),
         ("payload_bytes", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32 * 15),
+        ("w2_base_e8m0", ctypes.c_uint16),
+        ("tbl_w1_scale", ctypes.c_uint16),
+        ("tbl_w2_scale", ctypes.c_uint16),
+        ("pad_v4", ctypes.c_uint16),
+        ("w1_scales_off", ctypes.c_uint32),
+        ("w1_scales_len", ctypes.c_uint32),
+        ("w1_grp_base_off", ctypes.c_uint32),
+        ("w2_grp_base_off", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 9),
         ("alive_bitmap", ctypes.c_uint64 * NC16_ALIVE_BITMAP_WORDS),
     ]
 
@@ -472,6 +523,207 @@ def load_codec(lib_path: Optional[Path] = None) -> ctypes.CDLL:
     ]
     lib.nc16_strip_and_canon_expert.restype = ctypes.c_uint32
 
+    # NC16-v4 bindings
+    lib.tans_bf16_v4_build_table.argtypes = [
+        ctypes.POINTER(TansBf16V4Table),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_double,
+        ctypes.c_uint32,
+    ]
+    lib.tans_bf16_v4_build_table.restype = ctypes.c_int
+
+    lib.tans_bf16_v4_build_from_norm.argtypes = [
+        ctypes.POINTER(TansBf16V4Table),
+        ctypes.POINTER(ctypes.c_int16),
+        ctypes.c_uint32,
+    ]
+    lib.tans_bf16_v4_build_from_norm.restype = ctypes.c_int
+
+    lib.tans_bf16_v4_stream_bound.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+    lib.tans_bf16_v4_stream_bound.restype = ctypes.c_size_t
+
+    lib.tans_pack_bf16_v4.argtypes = [
+        ctypes.POINTER(TansBf16V4Table),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+    ]
+    lib.tans_pack_bf16_v4.restype = ctypes.c_int
+
+    lib.tans_decode_bf16_v4.argtypes = [
+        ctypes.POINTER(TansBf16V4Table),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.tans_decode_bf16_v4.restype = ctypes.c_int
+
+    lib.tans_v4_build_table.argtypes = [
+        ctypes.POINTER(TansV4Table),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.tans_v4_build_table.restype = ctypes.c_int
+
+    lib.tans_v4_build_table_from_norm.argtypes = [
+        ctypes.POINTER(TansV4Table),
+        ctypes.POINTER(ctypes.c_int16),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.tans_v4_build_table_from_norm.restype = ctypes.c_int
+
+    lib.tans_v4_build_dual_table.argtypes = [
+        ctypes.POINTER(TansV4DualTable),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_uint32,
+    ]
+    lib.tans_v4_build_dual_table.restype = ctypes.c_int
+
+    lib.tans_v4_build_dual_from_norm.argtypes = [
+        ctypes.POINTER(TansV4DualTable),
+        ctypes.POINTER(ctypes.c_int16),
+    ]
+    lib.tans_v4_build_dual_from_norm.restype = ctypes.c_int
+
+    lib.tans_v4_scales_w64_bound.argtypes = [ctypes.c_size_t]
+    lib.tans_v4_scales_w64_bound.restype = ctypes.c_size_t
+
+    lib.tans_v4_pack_scales_w64.argtypes = [
+        ctypes.POINTER(TansV4Table),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.tans_v4_pack_scales_w64.restype = ctypes.c_int
+
+    lib.tans_v4_decode_scales_w64.argtypes = [
+        ctypes.POINTER(TansV4Table),
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.tans_v4_decode_scales_w64.restype = ctypes.c_int
+
+    lib.tans_v4_w1_stream_bound.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+    lib.tans_v4_w1_stream_bound.restype = ctypes.c_size_t
+
+    lib.tans_v4_pack_w1_w64_sorted.argtypes = [
+        ctypes.POINTER(TansV4DualTable),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_uint8,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+    ]
+    lib.tans_v4_pack_w1_w64_sorted.restype = ctypes.c_int
+
+    lib.tans_v4_decode_w1_w64_sorted.argtypes = [
+        ctypes.POINTER(TansV4DualTable),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_uint8,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.tans_v4_decode_w1_w64_sorted.restype = ctypes.c_int
+
+    lib.tans_v4_w2_zskip_1l_bound.argtypes = [ctypes.c_uint16]
+    lib.tans_v4_w2_zskip_1l_bound.restype = ctypes.c_size_t
+
+    lib.tans_v4_pack_w2_zskip_1l.argtypes = [
+        ctypes.POINTER(TansV4DualTable),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint16,
+        ctypes.c_uint8,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.tans_v4_pack_w2_zskip_1l.restype = ctypes.c_int
+
+    lib.tans_v4_decode_w2_zskip_1l.argtypes = [
+        ctypes.POINTER(TansV4DualTable),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint16,
+        ctypes.c_uint8,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.tans_v4_decode_w2_zskip_1l.restype = ctypes.c_int
+
+    lib.tans_v4_w2_rm_bound.argtypes = [ctypes.c_uint16]
+    lib.tans_v4_w2_rm_bound.restype = ctypes.c_size_t
+
+    lib.tans_v4_pack_w2_rm_w64.argtypes = [
+        ctypes.POINTER(TansV4DualTable),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint16,
+        ctypes.c_uint8,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.tans_v4_pack_w2_rm_w64.restype = ctypes.c_int
+
+    lib.tans_v4_decode_w2_rm_w64.argtypes = [
+        ctypes.POINTER(TansV4DualTable),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint16,
+        ctypes.c_uint8,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.tans_v4_decode_w2_rm_w64.restype = ctypes.c_int
+
     return lib
 
 
@@ -604,26 +856,255 @@ def build_table_from_counts(
     return tbl
 
 
-def serialize_table(lib: ctypes.CDLL, table_id: int, tbl: TansTable) -> bytes:
+def serialize_table(lib: ctypes.CDLL, table_id: int, tbl) -> bytes:
     hdr = Nc16TansTableHdr()
     hdr.table_id = table_id
-    hdr.table_log = tbl.table_log
-    hdr.alphabet_size = tbl.alpha_size
     hdr.n_ways = NC16_N_WAYS
-    ctypes.memmove(hdr.norm_freq, tbl.norm_freq, ctypes.sizeof(hdr.norm_freq))
 
-    if tbl.is_mxfp4:
-        hdr.flags = NC16_TANS_FLAG_MXFP4_NIB
-        lut_bytes = bytes(tbl.lut_mxfp4)  # exact 4096 B
+    if isinstance(tbl, TansBf16V4Table):
+        hdr.table_log = NC16_TABLE_LOG
+        hdr.alphabet_size = 256
+        hdr.flags = NC16_TANS_FLAG_BF16_EXP_ESC
+        hdr.reserved[0] = (
+            int(tbl.esc_sym) if int(tbl.esc_sym) < 256 else 0xFFFFFFFF
+        )
+        ctypes.memmove(hdr.norm_freq, tbl.base.norm_freq, ctypes.sizeof(hdr.norm_freq))
+        lut_bytes = bytes(tbl.base.lut_bf16)
+    elif isinstance(tbl, TansV4DualTable):
+        hdr.table_log = NC16_V4_TABLE_LOG
+        hdr.alphabet_size = 16
+        hdr.flags = NC16_TANS_FLAG_MXFP4_DUAL9
+        for i in range(16):
+            hdr.norm_freq[i] = tbl.bkt[0].norm_freq[i]
+            hdr.norm_freq[16 + i] = tbl.bkt[1].norm_freq[i]
+        lut_bytes = bytes(tbl.lut_combined)  # exact 4096 B
+    elif isinstance(tbl, TansV4Table):
+        hdr.table_log = NC16_V4_TABLE_LOG
+        hdr.alphabet_size = tbl.alpha_size
+        hdr.flags = NC16_TANS_FLAG_E8M0_SC9
+        ctypes.memmove(hdr.norm_freq, tbl.norm_freq, ctypes.sizeof(hdr.norm_freq))
+        # Pad 2048 B LUT to uniform 4096 B LDS LUT slot
+        lut_bytes = bytes(tbl.lut) + (b"\x00" * (NC16_LUT_BYTES - NC16_V4_TABLE_SIZE * 4))
     else:
-        hdr.flags = NC16_TANS_FLAG_BF16_EXP
-        lut_bytes = bytes(tbl.lut_bf16)  # exact 4096 B
+        hdr.table_log = tbl.table_log
+        hdr.alphabet_size = tbl.alpha_size
+        ctypes.memmove(hdr.norm_freq, tbl.norm_freq, ctypes.sizeof(hdr.norm_freq))
+        if tbl.is_mxfp4:
+            hdr.flags = NC16_TANS_FLAG_MXFP4_NIB
+            lut_bytes = bytes(tbl.lut_mxfp4)  # exact 4096 B
+        else:
+            hdr.flags = NC16_TANS_FLAG_BF16_EXP
+            lut_bytes = bytes(tbl.lut_bf16)  # exact 4096 B
+
     assert len(lut_bytes) == NC16_LUT_BYTES
     hdr.dtable_bytes = len(lut_bytes)
     hdr.crc32 = crc32_bytes(lib, bytes(hdr.norm_freq) + lut_bytes)
     raw = bytes(hdr) + lut_bytes
     pad_len = align_up(len(raw), NC16_STREAM_ALIGN) - len(raw)
     return raw + (b"\x00" * pad_len)
+
+
+def build_bf16_v4_table(
+    lib: ctypes.CDLL, counts: np.ndarray, esc_thresh: float = 0.0, min_freq: int = NC16_MIN_FREQ
+) -> TansBf16V4Table:
+    c_counts = (ctypes.c_uint64 * 256)()
+    for i in range(256):
+        c_counts[i] = int(counts[i])
+    tbl = TansBf16V4Table()
+    rc = lib.tans_bf16_v4_build_table(ctypes.byref(tbl), c_counts, float(esc_thresh), int(min_freq))
+    if rc != 0:
+        raise RuntimeError(f"tans_bf16_v4_build_table failed: rc={rc}")
+    return tbl
+
+
+def build_v4_scale_table(
+    lib: ctypes.CDLL, counts: np.ndarray, min_freq: int = 1
+) -> TansV4Table:
+    c_counts = (ctypes.c_uint64 * 256)()
+    for i in range(256):
+        c_counts[i] = int(counts[i])
+    tbl = TansV4Table()
+    rc = lib.tans_v4_build_table(ctypes.byref(tbl), c_counts, 256, int(min_freq), 0)
+    if rc != 0:
+        raise RuntimeError(f"tans_v4_build_table (scale) failed: rc={rc}")
+    return tbl
+
+
+def build_v4_dual_table(
+    lib: ctypes.CDLL, cnt0: np.ndarray, cnt1: np.ndarray, min_freq: int = NC16_V4_MIN_FREQ
+) -> TansV4DualTable:
+    c0 = (ctypes.c_uint64 * 16)()
+    c1 = (ctypes.c_uint64 * 16)()
+    for i in range(16):
+        c0[i] = int(cnt0[i])
+        c1[i] = int(cnt1[i])
+    dtbl = TansV4DualTable()
+    rc = lib.tans_v4_build_dual_table(ctypes.byref(dtbl), c0, c1, int(min_freq))
+    if rc != 0:
+        raise RuntimeError(f"tans_v4_build_dual_table failed: rc={rc}")
+    return dtbl
+
+
+def pack_bf16_v4_c(
+    lib: ctypes.CDLL, tbl: TansBf16V4Table, w_u16: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    n, k = w_u16.shape
+    assert w_u16.dtype == np.uint16 and w_u16.flags.c_contiguous and (k % 16 == 0)
+    n_grp = (n + 63) // 64
+    row_meta2 = np.empty((n, 2), dtype=np.uint32)
+    grp_base = np.empty(n_grp, dtype=np.uint32)
+    cap = int(lib.tans_bf16_v4_stream_bound(n, k))
+    stream = np.empty(cap, dtype=np.uint32)
+    out_words = ctypes.c_size_t(0)
+    sm = np.empty((n_grp, k // 16, 64, 16), dtype=np.uint8)
+    rc = lib.tans_pack_bf16_v4(
+        ctypes.byref(tbl),
+        w_u16.ctypes.data,
+        n,
+        k,
+        row_meta2.ctypes.data,
+        grp_base.ctypes.data,
+        stream.ctypes.data,
+        cap,
+        ctypes.byref(out_words),
+        sm.ctypes.data,
+    )
+    if rc != 0:
+        raise RuntimeError(f"tans_pack_bf16_v4 failed: rc={rc}")
+    return row_meta2, grp_base, stream[: int(out_words.value)].copy(), sm
+
+
+def pack_v4_scales_w64_c(
+    lib: ctypes.CDLL, sc_tbl: TansV4Table, scales_n_x_64: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    sc = np.ascontiguousarray(scales_n_x_64, dtype=np.uint8)
+    assert sc.ndim == 2 and sc.shape[1] == 64
+    n_per_lane = sc.shape[0]
+    init_states = np.empty(64, dtype=np.uint16)
+    cap = int(lib.tans_v4_scales_w64_bound(n_per_lane))
+    stream = np.empty(cap, dtype=np.uint32)
+    out_words = ctypes.c_size_t(0)
+    rc = lib.tans_v4_pack_scales_w64(
+        ctypes.byref(sc_tbl),
+        sc.ctypes.data,
+        n_per_lane,
+        init_states.ctypes.data,
+        stream.ctypes.data,
+        cap,
+        ctypes.byref(out_words),
+    )
+    if rc != 0:
+        raise RuntimeError(f"tans_v4_pack_scales_w64 failed: rc={rc}")
+    return init_states, stream[: int(out_words.value)].copy()
+
+
+def pack_v4_w1_c(
+    lib: ctypes.CDLL,
+    dtbl: TansV4DualTable,
+    nibbles: np.ndarray,
+    scales: np.ndarray,
+    base_e8m0: int,
+    orig_col_map: Optional[np.ndarray] = None,
+    inline_scales: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    nib = np.ascontiguousarray(nibbles, dtype=np.uint8)
+    sc = np.ascontiguousarray(scales, dtype=np.uint8)
+    n_rows, n_blocks = sc.shape
+    n_grp = (n_rows + 63) // 64
+    row_meta2 = np.empty((n_rows, 2), dtype=np.uint32)
+    grp_base = np.empty(n_grp, dtype=np.uint32)
+    cap = int(lib.tans_v4_w1_stream_bound(n_rows, n_blocks))
+    stream = np.empty(cap, dtype=np.uint32)
+    out_words = ctypes.c_size_t(0)
+    sorted_order = np.empty(n_rows, dtype=np.uint32)
+    oc_ptr = orig_col_map.ctypes.data if orig_col_map is not None else 0
+    rc = lib.tans_v4_pack_w1_w64_sorted(
+        ctypes.byref(dtbl),
+        nib.ctypes.data,
+        sc.ctypes.data,
+        n_rows,
+        n_blocks,
+        base_e8m0,
+        oc_ptr,
+        int(inline_scales),
+        row_meta2.ctypes.data,
+        grp_base.ctypes.data,
+        stream.ctypes.data,
+        cap,
+        ctypes.byref(out_words),
+        sorted_order.ctypes.data,
+    )
+    if rc != 0:
+        raise RuntimeError(f"tans_v4_pack_w1_w64_sorted failed: rc={rc}")
+    return row_meta2, grp_base, stream[: int(out_words.value)].copy(), sorted_order
+
+
+def pack_v4_w2_zskip_1l_c(
+    lib: ctypes.CDLL,
+    dtbl: TansV4DualTable,
+    w2_nib_alive: np.ndarray,
+    w2_scales: np.ndarray,
+    alive_idx: np.ndarray,
+    base_e8m0: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    nib = np.ascontiguousarray(w2_nib_alive, dtype=np.uint8)
+    sc = np.ascontiguousarray(w2_scales, dtype=np.uint8)
+    aidx = np.ascontiguousarray(alive_idx, dtype=np.uint16)
+    na = int(aidx.size)
+    col_off = np.empty(NC16_EXPERT_HIDDEN_DIM, dtype=np.uint32)
+    cap = int(lib.tans_v4_w2_zskip_1l_bound(na))
+    stream = np.empty(cap, dtype=np.uint32)
+    out_words = ctypes.c_size_t(0)
+    rc = lib.tans_v4_pack_w2_zskip_1l(
+        ctypes.byref(dtbl),
+        nib.ctypes.data,
+        sc.ctypes.data,
+        aidx.ctypes.data,
+        na,
+        base_e8m0,
+        col_off.ctypes.data,
+        stream.ctypes.data,
+        cap,
+        ctypes.byref(out_words),
+    )
+    if rc != 0:
+        raise RuntimeError(f"tans_v4_pack_w2_zskip_1l failed: rc={rc}")
+    return col_off, stream[: int(out_words.value)].copy()
+
+
+def pack_v4_w2_rm_c(
+    lib: ctypes.CDLL,
+    dtbl: TansV4DualTable,
+    w2_nib_alive: np.ndarray,
+    w2_scales: np.ndarray,
+    alive_idx: np.ndarray,
+    base_e8m0: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    nib = np.ascontiguousarray(w2_nib_alive, dtype=np.uint8)
+    sc = np.ascontiguousarray(w2_scales, dtype=np.uint8)
+    aidx = np.ascontiguousarray(alive_idx, dtype=np.uint16)
+    na = int(aidx.size)
+    row_meta2 = np.empty((NC16_EXPERT_IN_DIM, 2), dtype=np.uint32)
+    grp_base = np.empty(12, dtype=np.uint32)
+    cap = int(lib.tans_v4_w2_rm_bound(na))
+    stream = np.empty(cap, dtype=np.uint32)
+    out_words = ctypes.c_size_t(0)
+    rc = lib.tans_v4_pack_w2_rm_w64(
+        ctypes.byref(dtbl),
+        nib.ctypes.data,
+        sc.ctypes.data,
+        aidx.ctypes.data,
+        na,
+        base_e8m0,
+        row_meta2.ctypes.data,
+        grp_base.ctypes.data,
+        stream.ctypes.data,
+        cap,
+        ctypes.byref(out_words),
+    )
+    if rc != 0:
+        raise RuntimeError(f"tans_v4_pack_w2_rm_w64 failed: rc={rc}")
+    return row_meta2, grp_base, stream[: int(out_words.value)].copy()
 
 
 def strip_expert_c(
@@ -954,7 +1435,15 @@ def pack_nc16(
     embed_pad8k: bool = False,
     lib_path: Optional[Path] = None,
     workers: int = 8,
+    fmt: str = "v3",
+    w2_mode: str = "zskip1l",
 ) -> dict:
+    if fmt not in ("v3", "v4"):
+        raise ValueError(f"unsupported format: {fmt} (expected 'v3' or 'v4')")
+    if w2_mode not in ("zskip1l", "rowmajor"):
+        raise ValueError(f"unsupported w2_mode: {w2_mode} (expected 'zskip1l' or 'rowmajor')")
+    is_v4 = (fmt == "v4")
+
     t_start = time.monotonic()
     lib = load_codec(lib_path)
     # warm the crc32 table init before worker threads start (lazy init race)
@@ -996,9 +1485,9 @@ def pack_nc16(
             return raw, [mr, int(shape[1])]
         return idx.read_bytes(name), list(shape)
 
-    tables: List[TansTable] = []
+    tables: List = []
 
-    def add_table(tbl: TansTable) -> int:
+    def add_table(tbl) -> int:
         tid = len(tables)
         if tid >= NC16_MAX_TABLES:
             raise RuntimeError("exceeded NC16_MAX_TABLES")
@@ -1009,10 +1498,12 @@ def pack_nc16(
         _p, _ao, dt_str, shape, _o0, _o1 = idx.tensors[name]
         if dt_str != "BF16" or len(shape) != 2:
             return False
+        if is_v4:
+            return shape[1] % 16 == 0 and shape[0] * shape[1] >= 4096
         return is_dense_w2_zskip_tensor(name, shape) or (shape[1] % 16 == 0 and shape[0] * shape[1] >= 4096)
 
     # ------------------------------------------------------------------
-    # Phase 1: Build unified table_log=10 (4096 B LDS LUT) tANS tables
+    # Phase 1: Build tANS tables (v3: table_log=10; v4: BF16 escape + dual-9 + E8M0-9)
     # ------------------------------------------------------------------
     dense_cls_hists: Dict[str, np.ndarray] = {}
     dense_cls_members: Dict[str, List[str]] = {}
@@ -1031,13 +1522,19 @@ def pack_nc16(
     dense_cls_tbl_ids: Dict[str, int] = {}
     dense_cls_min_freq: Dict[str, int] = {}
     for cls, hist in dense_cls_hists.items():
-        members = dense_cls_members[cls]
-        is_zskip_cls = all(
-            is_dense_w2_zskip_tensor(nm, idx.tensors[nm][3]) for nm in members
-        )
-        mf = choose_class_min_freq(lib, idx, cls, hist, members, is_zskip_cls)
-        dense_cls_min_freq[cls] = mf
-        dense_cls_tbl_ids[cls] = add_table(build_table_from_counts(lib, hist, 256, mf))
+        if is_v4:
+            dense_cls_min_freq[cls] = NC16_MIN_FREQ
+            dense_cls_tbl_ids[cls] = add_table(
+                build_bf16_v4_table(lib, hist, esc_thresh=0.0, min_freq=NC16_MIN_FREQ)
+            )
+        else:
+            members = dense_cls_members[cls]
+            is_zskip_cls = all(
+                is_dense_w2_zskip_tensor(nm, idx.tensors[nm][3]) for nm in members
+            )
+            mf = choose_class_min_freq(lib, idx, cls, hist, members, is_zskip_cls)
+            dense_cls_min_freq[cls] = mf
+            dense_cls_tbl_ids[cls] = add_table(build_table_from_counts(lib, hist, 256, mf))
 
     vision_tbl_id = 0
     if any(_is_bf16_tans_eligible(k) for k in selected_vision):
@@ -1049,28 +1546,86 @@ def pack_nc16(
             u16 = np.frombuffer(raw, dtype=np.uint16)
             exp = (u16 >> 7) & 0xFF
             v_hist += np.bincount(exp, minlength=256).astype(np.uint64)
-        vision_tbl_id = add_table(build_table_from_counts(lib, v_hist, 256))
+        if is_v4:
+            vision_tbl_id = add_table(
+                build_bf16_v4_table(lib, v_hist, esc_thresh=0.0, min_freq=NC16_MIN_FREQ)
+            )
+        else:
+            vision_tbl_id = add_table(build_table_from_counts(lib, v_hist, 256))
 
-    # Per-layer MXFP4 w1 nibble tables (1 table/layer = 28 total; routed w2 is
-    # raw K-major in v3 and needs no tANS table -> tbl_w2_nib = NC16_TBL_NONE)
-    layer_tbl_ids: Dict[int, Tuple[int, int]] = {}
+    # Per-layer MXFP4 tables:
+    #   v3: (tbl_w1_nib, NC16_TBL_NONE, NC16_TBL_NONE, NC16_TBL_NONE)
+    #   v4: (tbl_w1_dual9, tbl_w2_dual9, tbl_w1_sc9, tbl_w2_sc9)
+    layer_tbl_ids: Dict[int, Tuple[int, int, int, int]] = {}
     for ml in selected_moe_layers:
-        h_w1n = np.zeros(16, dtype=np.uint64)
-        for s in range(16):
-            if s != 8:
-                h_w1n[s] = 1  # seed: every canonical nibble must be encodable
         nib_sample = set(selected_experts)
         if len(selected_experts) > 32:
             step = max(1, len(selected_experts) // 32)
             nib_sample = set(selected_experts[::step][:32])
-        for e in nib_sample:
-            w1 = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
-            w1s = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale")
-            w2 = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight")
-            _bm, _na, _aidx, w1n, _w1sa, _w2n, _neg0 = strip_expert_c(lib, w1, w1s, w2)
-            h_w1n += np.bincount(w1n, minlength=16).astype(np.uint64)
-        t_w1n = add_table(build_table_from_counts(lib, h_w1n, 16))
-        layer_tbl_ids[ml] = (t_w1n, NC16_TBL_NONE)
+
+        if not is_v4:
+            h_w1n = np.zeros(16, dtype=np.uint64)
+            for s in range(16):
+                if s != 8:
+                    h_w1n[s] = 1
+            for e in nib_sample:
+                w1 = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
+                w1s = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale")
+                w2 = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight")
+                _bm, _na, _aidx, w1n, _w1sa, _w2n, _neg0 = strip_expert_c(lib, w1, w1s, w2)
+                h_w1n += np.bincount(w1n, minlength=16).astype(np.uint64)
+            t_w1n = add_table(build_table_from_counts(lib, h_w1n, 16))
+            layer_tbl_ids[ml] = (t_w1n, NC16_TBL_NONE, NC16_TBL_NONE, NC16_TBL_NONE)
+        else:
+            w1_bkt = np.zeros((2, 16), dtype=np.uint64)
+            w2_bkt = np.zeros((2, 16), dtype=np.uint64)
+            for s in range(16):
+                if s != 8:
+                    w1_bkt[:, s] = 1
+                    w2_bkt[:, s] = 1
+            h_w1sc = np.zeros(256, dtype=np.uint64)
+            h_w2sc = np.zeros(256, dtype=np.uint64)
+
+            for e in nib_sample:
+                w1 = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
+                w1s = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale")
+                w2 = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight")
+                w2s = idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight_scale")
+                _bm, na, aidx, w1n, w1sa, w2n, _neg0 = strip_expert_c(lib, w1, w1s, w2)
+                w1n2 = w1n.reshape(na, NC16_EXPERT_IN_DIM)
+                w1s2 = w1sa.reshape(na, NC16_W1_SCALES_PER_ROW)
+                w2n2 = w2n.reshape(NC16_EXPERT_IN_DIM, na)
+                w2s2 = np.frombuffer(w2s, dtype=np.uint8).reshape(
+                    NC16_EXPERT_IN_DIM, NC16_W2_SCALES_PER_ROW
+                )
+                b1 = int(lib.nc16_best_base_e8m0(w1sa.ctypes.data, w1sa.size))
+                b2 = int(lib.nc16_best_base_e8m0(w2s2.ctypes.data, w2s2.size))
+                m1 = np.repeat(w1s2 > b1, 32, axis=1)
+                w1_bkt[0] += np.bincount(w1n2[~m1], minlength=16).astype(np.uint64)
+                w1_bkt[1] += np.bincount(w1n2[m1], minlength=16).astype(np.uint64)
+                m2 = w2s2[:, aidx >> 5] > b2
+                w2_bkt[0] += np.bincount(w2n2[~m2], minlength=16).astype(np.uint64)
+                w2_bkt[1] += np.bincount(w2n2[m2], minlength=16).astype(np.uint64)
+
+            # Complete scale histogram over all selected experts in this layer so
+            # every E8M0 value present in any expert is guaranteed encodable.
+            for e in selected_experts:
+                w1s = np.frombuffer(
+                    idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale"),
+                    dtype=np.uint8,
+                )
+                w2s = np.frombuffer(
+                    idx.read_bytes(f"layers.{ml}.experts.{e}.w2.weight_scale"),
+                    dtype=np.uint8,
+                )
+                h_w1sc += np.bincount(w1s, minlength=256).astype(np.uint64)
+                h_w2sc += np.bincount(w2s, minlength=256).astype(np.uint64)
+
+            t_w1n = add_table(build_v4_dual_table(lib, w1_bkt[0], w1_bkt[1], NC16_V4_MIN_FREQ))
+            t_w2n = add_table(build_v4_dual_table(lib, w2_bkt[0], w2_bkt[1], NC16_V4_MIN_FREQ))
+            t_w1sc = add_table(build_v4_scale_table(lib, h_w1sc, min_freq=1))
+            t_w2sc = add_table(build_v4_scale_table(lib, h_w2sc, min_freq=1))
+            layer_tbl_ids[ml] = (t_w1n, t_w2n, t_w1sc, t_w2sc)
 
     # ------------------------------------------------------------------
     # Phase 2: Lay out sections and stream GPU-ready payloads to disk
@@ -1080,7 +1635,7 @@ def pack_nc16(
 
     hdr = Nc16GlobalHeader()
     ctypes.memmove(hdr.magic, NC16_MAGIC, 8)
-    hdr.version = NC16_VERSION
+    hdr.version = NC16_VERSION_V4 if is_v4 else NC16_VERSION
     hdr.header_bytes = 4096
     ctypes.memmove(hdr.model_sha256, idx.index_sha256, 32)
     hdr.n_layers = NC16_N_LAYERS
@@ -1160,7 +1715,34 @@ def pack_nc16(
                 td.shape[si] = shape[si]
             td.crc32 = crc32_bytes(lib, raw)
 
-            if dt_str == "BF16" and is_dense_w2_zskip_tensor(name, shape):
+            if is_v4 and dt_str == "BF16" and _is_bf16_tans_eligible(name):
+                bf16_tid = bf16_tid_fn(name)
+                td.dtype = NC16_DTYPE_BF16
+                td.codec = NC16_CODEC_BF16_TANS_V4
+                td.table_id = bf16_tid
+                u16 = np.ascontiguousarray(np.frombuffer(raw, dtype=np.uint16).reshape(shape[0], shape[1]))
+                row_meta2, grp_base, stream_u32, sm_u8 = pack_bf16_v4_c(lib, tables[bf16_tid], u16)
+                bm = row_meta2.tobytes()
+                bg = grp_base.tobytes()
+                gb_off = align_up(len(bm), NC16_STREAM_ALIGN)
+                b0 = bm + (b"\x00" * (gb_off - len(bm))) + bg
+                b1 = stream_u32.tobytes()
+                b2 = sm_u8.tobytes()
+                s1_off = align_up(len(b0), NC16_STREAM_ALIGN)
+                s2_off = align_up(s1_off + len(b1), NC16_STREAM_ALIGN)
+                f.write(b0)
+                if s1_off > len(b0):
+                    f.write(b"\x00" * (s1_off - len(b0)))
+                f.write(b1)
+                if s2_off > s1_off + len(b1):
+                    f.write(b"\x00" * (s2_off - (s1_off + len(b1))))
+                f.write(b2)
+                td.stream0_bytes = len(b0)
+                td.stream1_bytes = len(b1)
+                td.stream1_off = s1_off
+                td.stream2_bytes = len(b2)
+                packed_sum += s2_off + len(b2)
+            elif (not is_v4) and dt_str == "BF16" and is_dense_w2_zskip_tensor(name, shape):
                 bf16_tid = bf16_tid_fn(name)
                 td.dtype = NC16_DTYPE_BF16
                 td.codec = NC16_CODEC_BF16_W2_ZSKIP
@@ -1268,7 +1850,7 @@ def pack_nc16(
             """Pack one routed expert slab. Runs in worker threads; the heavy C
             codec calls release the GIL, numpy glue is small. Read-only shared
             state: lib, idx (thread-local handles), tables, layer_tbl_ids."""
-            t_w1n, _t_w2n = layer_tbl_ids[ml]
+            t_w1n, t_w2n, t_w1sc, t_w2sc = layer_tbl_ids[ml]
             midx = moe_map[ml]
             w1 = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight")
             w1s = idx.read_bytes(f"layers.{ml}.experts.{e}.w1.weight_scale")
@@ -1283,72 +1865,189 @@ def pack_nc16(
             )
 
             base_e8m0 = int(lib.nc16_best_base_e8m0(w1sa.ctypes.data, w1sa.size))
-            w1_meta, w1_stream = pack_mxfp4_rows_w64_c(
-                lib,
-                tables[t_w1n],
-                w1n.reshape(na, NC16_EXPERT_IN_DIM),
-                w1sa_2d,
-                base_e8m0,
-                orig_col_map=alive_idx,
-            )
-            # v3: routed w2 as RAW K-major column-contiguous MXFP4 (408 B/col
-            # amortized incl. scales) instead of 1.92x-expanding tANS tiles.
-            w2_scales, w2_rank, w2_raw = pack_mxfp4_w2_raw_km_c(
-                lib,
-                w2n.reshape(NC16_EXPERT_IN_DIM, na),
-                w2sa_2d,
-                alive_bitmap=bm_arr,
-                n_alive=na,
-            )
 
-            b_w1m = w1_meta.tobytes()
-            b_w1s = w1_stream.tobytes()
-            b_w2sc = w2_scales.tobytes()
-            b_w2co = w2_rank.tobytes()
-            b_w2st = w2_raw.tobytes()
+            if not is_v4:
+                w1_meta, w1_stream = pack_mxfp4_rows_w64_c(
+                    lib,
+                    tables[t_w1n],
+                    w1n.reshape(na, NC16_EXPERT_IN_DIM),
+                    w1sa_2d,
+                    base_e8m0,
+                    orig_col_map=alive_idx,
+                )
+                w2_scales, w2_rank, w2_raw = pack_mxfp4_w2_raw_km_c(
+                    lib,
+                    w2n.reshape(NC16_EXPERT_IN_DIM, na),
+                    w2sa_2d,
+                    alive_bitmap=bm_arr,
+                    n_alive=na,
+                )
 
-            off_w1m = slab_hdr_sz
-            off_w1s = align_up(off_w1m + len(b_w1m), NC16_STREAM_ALIGN)
-            off_w2sc = align_up(off_w1s + len(b_w1s), NC16_STREAM_ALIGN)
-            off_w2co = align_up(off_w2sc + len(b_w2sc), NC16_STREAM_ALIGN)
-            off_w2st = align_up(off_w2co + len(b_w2co), NC16_STREAM_ALIGN)
-            payload_len = off_w2st + len(b_w2st)
-            slab_bytes = align_up(payload_len, NC16_PAGE_ALIGN)
+                b_w1m = w1_meta.tobytes()
+                b_w1s = w1_stream.tobytes()
+                b_w2sc = w2_scales.tobytes()
+                b_w2co = w2_rank.tobytes()
+                b_w2st = w2_raw.tobytes()
 
-            slab_flags = NC16_SLAB_FLAG_W1_SCATTER | NC16_SLAB_FLAG_W2_RAW_KM
-            sh = Nc16ExpertSlabHdr()
-            sh.magic = NC16_SLAB_MAGIC
-            sh.layer_idx = ml
-            sh.moe_idx = midx
-            sh.expert_idx = e
-            sh.n_alive = na
-            sh.tbl_w1_nib = t_w1n
-            sh.tbl_w2_nib = NC16_TBL_NONE
-            sh.w1_base_e8m0 = base_e8m0
-            sh.flags = slab_flags
-            sh.w1_meta_off = off_w1m
-            sh.w1_meta_len = len(b_w1m)
-            sh.w1_stream_off = off_w1s
-            sh.w1_stream_len = len(b_w1s)
-            sh.w2_scales_off = off_w2sc
-            sh.w2_scales_len = len(b_w2sc)
-            sh.w2_col_off_off = off_w2co
-            sh.w2_col_off_len = len(b_w2co)
-            sh.w2_stream_off = off_w2st
-            sh.w2_stream_len = len(b_w2st)
-            sh.neg0_canon_count = neg0
-            sh.payload_bytes = payload_len
-            for wi in range(NC16_ALIVE_BITMAP_WORDS):
-                sh.alive_bitmap[wi] = int(bm_arr[wi])
+                off_w1m = slab_hdr_sz
+                off_w1s = align_up(off_w1m + len(b_w1m), NC16_STREAM_ALIGN)
+                off_w2sc = align_up(off_w1s + len(b_w1s), NC16_STREAM_ALIGN)
+                off_w2co = align_up(off_w2sc + len(b_w2sc), NC16_STREAM_ALIGN)
+                off_w2st = align_up(off_w2co + len(b_w2co), NC16_STREAM_ALIGN)
+                payload_len = off_w2st + len(b_w2st)
+                slab_bytes = align_up(payload_len, NC16_PAGE_ALIGN)
 
-            payload = bytearray(payload_len)
-            payload[0:slab_hdr_sz] = bytes(sh)
-            payload[off_w1m : off_w1m + len(b_w1m)] = b_w1m
-            payload[off_w1s : off_w1s + len(b_w1s)] = b_w1s
-            payload[off_w2sc : off_w2sc + len(b_w2sc)] = b_w2sc
-            payload[off_w2co : off_w2co + len(b_w2co)] = b_w2co
-            payload[off_w2st : off_w2st + len(b_w2st)] = b_w2st
-            payload_bytes_obj = bytes(payload)
+                slab_flags = NC16_SLAB_FLAG_W1_SCATTER | NC16_SLAB_FLAG_W2_RAW_KM
+                sh = Nc16ExpertSlabHdr()
+                sh.magic = NC16_SLAB_MAGIC
+                sh.layer_idx = ml
+                sh.moe_idx = midx
+                sh.expert_idx = e
+                sh.n_alive = na
+                sh.tbl_w1_nib = t_w1n
+                sh.tbl_w2_nib = NC16_TBL_NONE
+                sh.w1_base_e8m0 = base_e8m0
+                sh.flags = slab_flags
+                sh.w1_meta_off = off_w1m
+                sh.w1_meta_len = len(b_w1m)
+                sh.w1_stream_off = off_w1s
+                sh.w1_stream_len = len(b_w1s)
+                sh.w2_scales_off = off_w2sc
+                sh.w2_scales_len = len(b_w2sc)
+                sh.w2_col_off_off = off_w2co
+                sh.w2_col_off_len = len(b_w2co)
+                sh.w2_stream_off = off_w2st
+                sh.w2_stream_len = len(b_w2st)
+                sh.neg0_canon_count = neg0
+                sh.payload_bytes = payload_len
+                for wi in range(NC16_ALIVE_BITMAP_WORDS):
+                    sh.alive_bitmap[wi] = int(bm_arr[wi])
+
+                payload = bytearray(payload_len)
+                payload[0:slab_hdr_sz] = bytes(sh)
+                payload[off_w1m : off_w1m + len(b_w1m)] = b_w1m
+                payload[off_w1s : off_w1s + len(b_w1s)] = b_w1s
+                payload[off_w2sc : off_w2sc + len(b_w2sc)] = b_w2sc
+                payload[off_w2co : off_w2co + len(b_w2co)] = b_w2co
+                payload[off_w2st : off_w2st + len(b_w2st)] = b_w2st
+                payload_bytes_obj = bytes(payload)
+            else:
+                # NC16-v4: dual-bucket table_log=9 + length-sorted w1 + wave64 tANS E8M0 scales
+                # + W2-ZSKIP-1L or W2-ROWMAJOR
+                w2_base_e8m0 = int(lib.nc16_best_base_e8m0(w2sa_2d.ctypes.data, w2sa_2d.size))
+                w1_rm2, w1_gb, w1_stream, sord = pack_v4_w1_c(
+                    lib,
+                    tables[t_w1n],
+                    w1n.reshape(na, NC16_EXPERT_IN_DIM),
+                    w1sa_2d,
+                    base_e8m0,
+                    orig_col_map=alive_idx,
+                    inline_scales=0,
+                )
+                # Pack w1 scales in sorted row order, coalesced [n_grp, 24, 64]
+                n_grp = (na + 63) // 64
+                w1s_pad = np.full((n_grp * 64, NC16_W1_SCALES_PER_ROW), base_e8m0, dtype=np.uint8)
+                w1s_pad[:na] = w1sa_2d[sord]
+                w1s_coal = np.ascontiguousarray(
+                    w1s_pad.reshape(n_grp, 64, NC16_W1_SCALES_PER_ROW).transpose(0, 2, 1)
+                ).reshape(n_grp * NC16_W1_SCALES_PER_ROW, 64)
+                w1sc_init, w1sc_st = pack_v4_scales_w64_c(lib, tables[t_w1sc], w1s_coal)
+
+                # Pack w2 scales [768, 128] viewed directly as [1536, 64]
+                w2sc_init, w2sc_st = pack_v4_scales_w64_c(
+                    lib, tables[t_w2sc], w2sa_2d.reshape(1536, 64)
+                )
+
+                if w2_mode == "zskip1l":
+                    w2_co, w2_st = pack_v4_w2_zskip_1l_c(
+                        lib, tables[t_w2n], w2n.reshape(NC16_EXPERT_IN_DIM, na),
+                        w2sa_2d, alive_idx, w2_base_e8m0,
+                    )
+                    b_w2co = w2_co.tobytes()
+                    b_w2gb = b""
+                    w2_flag = NC16_SLAB_FLAG_W2_V4_ZSKIP_1L
+                else:
+                    w2_rm2, w2_gb, w2_st = pack_v4_w2_rm_c(
+                        lib, tables[t_w2n], w2n.reshape(NC16_EXPERT_IN_DIM, na),
+                        w2sa_2d, alive_idx, w2_base_e8m0,
+                    )
+                    b_w2co = w2_rm2.tobytes()
+                    b_w2gb = w2_gb.tobytes()
+                    w2_flag = NC16_SLAB_FLAG_W2_V4_ROWMAJOR
+
+                b_w1m = w1_rm2.tobytes()
+                b_w1gb = w1_gb.tobytes()
+                b_w1s = w1_stream.tobytes()
+                b_w1sc = w1sc_init.tobytes() + w1sc_st.tobytes()
+                b_w2sc = w2sc_init.tobytes() + w2sc_st.tobytes()
+                b_w2st = w2_st.tobytes()
+
+                off_w1m = slab_hdr_sz
+                off_w1gb = align_up(off_w1m + len(b_w1m), NC16_STREAM_ALIGN)
+                off_w1s = align_up(off_w1gb + len(b_w1gb), NC16_STREAM_ALIGN)
+                off_w1sc = align_up(off_w1s + len(b_w1s), NC16_STREAM_ALIGN)
+                off_w2sc = align_up(off_w1sc + len(b_w1sc), NC16_STREAM_ALIGN)
+                off_w2co = align_up(off_w2sc + len(b_w2sc), NC16_STREAM_ALIGN)
+                if b_w2gb:
+                    off_w2gb = align_up(off_w2co + len(b_w2co), NC16_STREAM_ALIGN)
+                    off_w2st = align_up(off_w2gb + len(b_w2gb), NC16_STREAM_ALIGN)
+                else:
+                    off_w2gb = 0
+                    off_w2st = align_up(off_w2co + len(b_w2co), NC16_STREAM_ALIGN)
+                payload_len = off_w2st + len(b_w2st)
+                slab_bytes = align_up(payload_len, NC16_PAGE_ALIGN)
+
+                slab_flags = (
+                    NC16_SLAB_FLAG_W1_SCATTER
+                    | NC16_SLAB_FLAG_W1_V4_SORTED
+                    | NC16_SLAB_FLAG_W1_SCALES_TANS
+                    | NC16_SLAB_FLAG_W2_SCALES_TANS
+                    | w2_flag
+                )
+                sh = Nc16ExpertSlabHdr()
+                sh.magic = NC16_SLAB_MAGIC
+                sh.layer_idx = ml
+                sh.moe_idx = midx
+                sh.expert_idx = e
+                sh.n_alive = na
+                sh.tbl_w1_nib = t_w1n
+                sh.tbl_w2_nib = t_w2n
+                sh.w1_base_e8m0 = base_e8m0
+                sh.flags = slab_flags
+                sh.w1_meta_off = off_w1m
+                sh.w1_meta_len = len(b_w1m)
+                sh.w1_stream_off = off_w1s
+                sh.w1_stream_len = len(b_w1s)
+                sh.w2_scales_off = off_w2sc
+                sh.w2_scales_len = len(b_w2sc)
+                sh.w2_col_off_off = off_w2co
+                sh.w2_col_off_len = len(b_w2co)
+                sh.w2_stream_off = off_w2st
+                sh.w2_stream_len = len(b_w2st)
+                sh.neg0_canon_count = neg0
+                sh.payload_bytes = payload_len
+                sh.w2_base_e8m0 = w2_base_e8m0
+                sh.tbl_w1_scale = t_w1sc
+                sh.tbl_w2_scale = t_w2sc
+                sh.w1_scales_off = off_w1sc
+                sh.w1_scales_len = len(b_w1sc)
+                sh.w1_grp_base_off = off_w1gb
+                sh.w2_grp_base_off = off_w2gb
+                for wi in range(NC16_ALIVE_BITMAP_WORDS):
+                    sh.alive_bitmap[wi] = int(bm_arr[wi])
+
+                payload = bytearray(payload_len)
+                payload[0:slab_hdr_sz] = bytes(sh)
+                payload[off_w1m : off_w1m + len(b_w1m)] = b_w1m
+                payload[off_w1gb : off_w1gb + len(b_w1gb)] = b_w1gb
+                payload[off_w1s : off_w1s + len(b_w1s)] = b_w1s
+                payload[off_w1sc : off_w1sc + len(b_w1sc)] = b_w1sc
+                payload[off_w2sc : off_w2sc + len(b_w2sc)] = b_w2sc
+                payload[off_w2co : off_w2co + len(b_w2co)] = b_w2co
+                if b_w2gb:
+                    payload[off_w2gb : off_w2gb + len(b_w2gb)] = b_w2gb
+                payload[off_w2st : off_w2st + len(b_w2st)] = b_w2st
+                payload_bytes_obj = bytes(payload)
 
             return {
                 "ml": ml,
@@ -1356,6 +2055,7 @@ def pack_nc16(
                 "midx": midx,
                 "na": na,
                 "t_w1n": t_w1n,
+                "t_w2n": t_w2n,
                 "base_e8m0": base_e8m0,
                 "flags": slab_flags,
                 "neg0": neg0,
@@ -1417,7 +2117,7 @@ def pack_nc16(
             ed.expert_idx = res["e"]
             ed.n_alive = res["na"]
             ed.tbl_w1_nib = res["t_w1n"]
-            ed.tbl_w2_nib = NC16_TBL_NONE
+            ed.tbl_w2_nib = res["t_w2n"]
             ed.w1_base_e8m0 = res["base_e8m0"]
             ed.flags = res["flags"]
             ed.w1_stream_bytes = res["w1_stream_bytes"]
@@ -1514,6 +2214,8 @@ def pack_nc16(
 
     idx.close()
     stats["total_file_bytes"] = hdr.total_file_bytes
+    stats["format"] = fmt
+    stats["w2_mode"] = w2_mode if is_v4 else "raw_km"
     stats["dense_cls_min_freq"] = dict(dense_cls_min_freq)
     stats["workers"] = workers
     stats["elapsed_sec"] = round(time.monotonic() - t_start, 3)
@@ -1535,9 +2237,11 @@ def parse_int_list(spec: str) -> List[int]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Bit-exact NemoChonk-Nano .nc16 v3 packer (table_log=10)")
+    ap = argparse.ArgumentParser(description="Bit-exact NemoChonk-Nano .nc16 v3/v4 packer")
     ap.add_argument("--model-dir", default=DEFAULT_MODEL_DIR)
     ap.add_argument("--output", required=True)
+    ap.add_argument("--format", dest="fmt", choices=("v3", "v4"), default="v4", help="archive wire format (default v4)")
+    ap.add_argument("--w2-mode", choices=("zskip1l", "rowmajor"), default="zskip1l", help="v4 routed w2 layout (default zskip1l)")
     ap.add_argument("--layers", default=None, help="comma/range list of physical MoE layers")
     ap.add_argument("--experts", default=None, help="comma/range list of expert indices (e.g. 0:16)")
     ap.add_argument("--dense", default="all", help="all | none | comma-separated tensor names")
@@ -1573,6 +2277,8 @@ def main() -> int:
         include_vision=not args.no_vision,
         embed_pad8k=args.embed_pad8k,
         workers=args.workers,
+        fmt=args.fmt,
+        w2_mode=args.w2_mode,
     )
     print(json.dumps(stats, indent=2))
     return 0
