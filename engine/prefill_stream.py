@@ -172,12 +172,17 @@ def build_prefill_stream_lib(
     src_stream = REPO_ROOT / "runtime" / "npu_prefill_stream.cc"
     hdr_stream = REPO_ROOT / "runtime" / "npu_prefill_stream.h"
     src_rls = REPO_ROOT / "runtime" / "rls_cache.cc"
+    # #1047: rls_cache.cc needs nc16::HoptDistanceLut's ctor from hopt_cache.cc.
+    src_hopt = REPO_ROOT / "runtime" / "hopt_cache.cc"
+    hdr_hopt = REPO_ROOT / "runtime" / "hopt_cache.h"
     if not force and so_path.is_file():
         so_mtime = so_path.stat().st_mtime
         if so_mtime >= max(
             src_stream.stat().st_mtime,
             hdr_stream.stat().st_mtime,
             src_rls.stat().st_mtime,
+            src_hopt.stat().st_mtime,
+            hdr_hopt.stat().st_mtime,
         ):
             return so_path
 
@@ -196,6 +201,7 @@ def build_prefill_stream_lib(
         f"-I{REPO_ROOT / 'runtime'}",
         str(src_stream),
         str(src_rls),
+        str(src_hopt),
         "-luring",
         "-lpthread",
         "-o",

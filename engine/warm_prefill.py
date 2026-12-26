@@ -321,11 +321,16 @@ def build_warm_prefill_lib(
         REPO_ROOT / "runtime" / "radix_prefix.cc",
         REPO_ROOT / "runtime" / "npu_prefill_stream.cc",
         REPO_ROOT / "runtime" / "rls_cache.cc",
+        # #1047: rls_cache.cc (via rls_cache.h -> hopt_cache.h) calls
+        # nc16::HoptDistanceLut's ctor, defined only in hopt_cache.cc.
+        # without it the .so links with an undefined HoptDistanceLut symbol.
+        REPO_ROOT / "runtime" / "hopt_cache.cc",
     ]
     hdrs = [
         REPO_ROOT / "runtime" / "warm_prefill_engine.h",
         REPO_ROOT / "runtime" / "radix_prefix.h",
         REPO_ROOT / "runtime" / "npu_prefill_stream.h",
+        REPO_ROOT / "runtime" / "hopt_cache.h",
         REPO_ROOT / "include" / "nc16_format.h",
     ]
     if not force and so_path.is_file():
