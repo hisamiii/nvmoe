@@ -29,6 +29,7 @@
 #include "loom_gpu_hal.h"
 #include "nc16_format.h"
 #include "penumbra_lmhead.h"
+#include "ready_first_moe.h"
 #include "rls_cache.h"
 #include "shannon_fast_codec.h"
 #include "ssd_kv_pager.h"
@@ -296,8 +297,27 @@ struct PrefetchEntry {
   uint64_t tag = 0;
   uint32_t slab_bytes = 0;
   uint8_t cls = 0;
+  uint8_t priority = 1;    // 1=L+1, 2=L+2, 3=L+3/prologue/boundary
+  float score = 0.0f;      // Descending confidence within same priority tier
+  bool submitted = true;   // false while staged in userspace priority queue
   bool ready = false;
   bool abandoned = false;
+};
+
+// Compact online token_id -> M00..M05 expert frequency table (400 KiB RAM, 0% GPU).
+// Predicts M00..M02 cold misses at 72-84% precision during the ~4 ms dense prologue!
+struct TokenEarlyEntry {
+  int32_t token_id = -1;
+  uint16_t seen[6] = {};
+  uint16_t exp_id[6][8] = {};
+  uint16_t exp_cnt[6][8] = {};
+};
+
+// Compact online L-1 -> L co-activation Markov row (249 KiB across 27x512 experts).
+struct CoActRow {
+  uint16_t seen = 0;
+  uint16_t dst[4] = {};
+  uint16_t cnt[4] = {};
 };
 
 struct PendingDsaKv {
@@ -638,20 +658,40 @@ struct DecodeContext {
 
   // Cross-layer async SpecPrefetch state (zero cache pollution!)
   static constexpr uint32_t kSpecMaxDepth = 4u;
+  static constexpr uint32_t kTokenTableSlots = 2048u;
+  static constexpr uint32_t kTokenEarlyLayers = 6u;
   bool enable_spec_prefetch = false;
   uint32_t spec_prefetch_max_per_layer = 6;
   float spec_prefetch_min_score = 0.0f;
   uint32_t spec_lookahead_depth = 2;
   uint32_t spec_max_active = 6;
+  uint32_t spec_hw_qd = 4;        // Target kernel NVMe QD (WD PC SN5000S sweet spot)
+  uint32_t spec_max_ready = 16;   // Max completed prefetches staged in RAM (0 NVMe load)
   float spec_depth_margin = 0.14f;
   bool spec_enable_boundary_prefetch = false;
+  bool spec_enable_prologue_prefetch = true;  // TokenExpertTable M00..M02 during ~4ms prologue
   bool spec_defer_on_miss = true;
+  bool spec_backfill_qd = true;   // Demand-first QD=4 backfill + userspace priority staging
+  // Ready-first out-of-order MoE execution (NC16_READY_FIRST_MOE=1, default
+  // off): tracks demand-miss completions incrementally so each miss slab
+  // header is materialized the moment its own read completes instead of
+  // stalling the whole layer on the slowest tag. See runtime/ready_first_moe.h
+  // and results/READY_FIRST_MOE_REPORT.md.
+  bool ready_first_moe = false;
+  nc16::ReadyFirstMissTracker rf_tracker;
   int32_t spec_cand_b_idx[kSpecMaxDepth] = {-1, -1, -1, -1};
   uint32_t spec_cand_count = 0;
   uint32_t consec_zero_miss_layers = 0;
   uint64_t next_io_tag = 1;
+  uint64_t spec_staged_cancelled_zero_io = 0;
+  int32_t cur_step_token_id = -1;
+  int32_t prev_moe_layer_idx = -1;
+  int32_t prev_moe_top10[16] = {};
+  uint32_t prev_moe_topk = 0;
   std::vector<PrefetchEntry> active_prefetches;
   std::vector<uint8_t> prefetch_item_mask;
+  std::vector<TokenEarlyEntry> token_early_table;
+  std::vector<CoActRow> coact_table;
 
   // Embedding & model geometry
   uint64_t embed_offset = 0;
@@ -921,10 +961,15 @@ struct DecodeContext {
 
   void ProcessCqeCompletions(
       const std::vector<nc16::SlabReadCompletion>& comps) {
-    if (comps.empty() || active_prefetches.empty()) return;
+    if (comps.empty()) return;
+    if (ready_first_moe) {
+      for (const auto& comp : comps) rf_tracker.MarkCompleted(comp.user_tag);
+    }
+    if (active_prefetches.empty()) return;
     for (const auto& comp : comps) {
       for (size_t i = 0; i < active_prefetches.size(); ++i) {
-        if (active_prefetches[i].tag == comp.user_tag) {
+        if (active_prefetches[i].submitted &&
+            active_prefetches[i].tag == comp.user_tag) {
           active_prefetches[i].ready = true;
           if (active_prefetches[i].abandoned) {
             ReturnFreeSlot(active_prefetches[i].slab_slot);
@@ -935,6 +980,268 @@ struct DecodeContext {
         }
       }
     }
+  }
+
+  // Materializes every demand miss whose own O_DIRECT read has completed (or
+  // all of them when force_all). Ready-first path only. Returns 0, or -1
+  // after SetDecodeError on corrupt slab magic.
+  int MaterializeReadyMisses(const MissReqInfo* miss_reqs, uint32_t n_miss,
+                             SlotDispatchInfo* miss_slots, bool* rf_done,
+                             bool force_all = false) {
+    for (uint32_t i = 0; i < n_miss; ++i) {
+      if (rf_done[i]) continue;
+      const auto& mr = miss_reqs[i];
+      if (!force_all && !rf_tracker.IsCompleted(mr.slot_k)) continue;
+      uint8_t* dst_slot = slab_pool_host + SlotBaseOff(mr.slab_slot);
+      if (!slab_direct_io_safe) {
+        std::memcpy(dst_slot, fallback_bounce.SlotPtr(i), mr.slab_bytes);
+      }
+      nc16_expert_slab_hdr_t sh;
+      std::memcpy(&sh, dst_slot, sizeof(sh));
+      if (sh.magic != NC16_SLAB_MAGIC) {
+        SetDecodeError("corrupt expert slab magic after O_DIRECT read");
+        return -1;
+      }
+      slot_hdrs[static_cast<size_t>(mr.slab_slot)] = sh;
+      miss_slots[i] = {mr.slot_k, mr.slab_slot, mr.item_id, sh};
+      rf_done[i] = true;
+    }
+    return 0;
+  }
+
+  // Ready-first incremental demand wait (NC16_READY_FIRST_MOE=1, default
+  // off). Reaps demand CQEs one at a time and materializes each miss slab
+  // header the moment its own read completes, overlapping CPU
+  // materialization with the remaining NVMe latency instead of stalling the
+  // whole layer on the slowest tag via WaitForTags(ALL). GPU miss-compute
+  // dispatch is unchanged (descriptor-bank layout constraint); per-miss
+  // early GPU dispatch is the integration seam proven live in
+  // tests/bench_ready_first_moe.cc. Falls back to the classic wait-all path
+  // for any untracked straggler and force-materializes the rest: never
+  // hangs (exits when in-flight drains) and never changes results vs the
+  // default path. Returns 0 or -errno.
+  int ReadyFirstWaitDemand(const uint64_t* demand_tags, uint32_t n_demand_tags,
+                           const MissReqInfo* miss_reqs, uint32_t n_miss,
+                           SlotDispatchInfo* miss_slots, bool* rf_done) {
+    uint32_t guard = 0;
+    while (!rf_tracker.AllCompleted() && uring->InFlight() > 0 &&
+           guard++ < 65536u) {
+      uring_comps_scratch.clear();
+      int rc = uring->WaitCompletions(1, &uring_comps_scratch);
+      if (rc != 0) return rc;
+      ProcessCqeCompletions(uring_comps_scratch);
+      if (MaterializeReadyMisses(miss_reqs, n_miss, miss_slots, rf_done) != 0) {
+        return -1;
+      }
+    }
+    if (!rf_tracker.AllCompleted()) {
+      // Defensive fallback: classic wait-all for untracked stragglers.
+      uring_comps_scratch.clear();
+      int rc = enable_spec_prefetch
+                   ? uring->WaitForTags(demand_tags, n_demand_tags,
+                                        &uring_comps_scratch)
+                   : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+      if (rc != 0) return rc;
+      ProcessCqeCompletions(uring_comps_scratch);
+    }
+    return MaterializeReadyMisses(miss_reqs, n_miss, miss_slots, rf_done,
+                                 /*force_all=*/true);
+  }
+
+  uint32_t InFlightPrefetchCount() const {
+    uint32_t n = 0;
+    for (const auto& pf : active_prefetches) {
+      if (pf.submitted && !pf.ready) n++;
+    }
+    return n;
+  }
+
+  uint32_t ReadyPrefetchCount() const {
+    uint32_t n = 0;
+    for (const auto& pf : active_prefetches) {
+      if (pf.submitted && pf.ready && !pf.abandoned) n++;
+    }
+    return n;
+  }
+
+  // Promotes highest-priority staged prefetches from userspace into kernel SQEs
+  // up to `spec_hw_qd` (keeping SN5000S at peak QD=4 without letting L+2/L+3
+  // starve L's demand misses or L+1's high-confidence prefetches!).
+  void PumpStagedPrefetches(std::vector<nc16::SlabReadRequest>& out_reqs,
+                            uint32_t pending_demand_reads) {
+    if (!enable_spec_prefetch || !slab_direct_io_safe) return;
+    const uint32_t cur_inflight =
+        uring->InFlight() + pending_demand_reads;
+    if (cur_inflight >= spec_hw_qd) return;
+    uint32_t budget = spec_hw_qd - cur_inflight;
+    uint32_t ready_and_inf = InFlightPrefetchCount() + ReadyPrefetchCount();
+    if (ready_and_inf >= spec_max_ready + spec_hw_qd) return;
+    uint32_t ram_budget = (spec_max_ready + spec_hw_qd) - ready_and_inf;
+    if (budget > ram_budget) budget = ram_budget;
+
+    while (budget > 0) {
+      int32_t best_i = -1;
+      for (size_t i = 0; i < active_prefetches.size(); ++i) {
+        const auto& pf = active_prefetches[i];
+        if (pf.submitted || pf.abandoned) continue;
+        if (best_i < 0) {
+          best_i = static_cast<int32_t>(i);
+        } else {
+          const auto& bp = active_prefetches[static_cast<size_t>(best_i)];
+          if (pf.priority < bp.priority ||
+              (pf.priority == bp.priority && pf.moe_layer < bp.moe_layer) ||
+              (pf.priority == bp.priority && pf.moe_layer == bp.moe_layer &&
+               pf.score > bp.score)) {
+            best_i = static_cast<int32_t>(i);
+          }
+        }
+      }
+      if (best_i < 0) break;
+      auto& pf = active_prefetches[static_cast<size_t>(best_i)];
+      const uint8_t cls = pf.cls;
+      const uint32_t min_res = (use_multiclass_slabs && cls == 2u) ? 2u : 10u;
+      if (FreeSlotCount(cls) <= min_res) {
+        // Cannot promote this class right now; cancel cleanly with 0 SSD bytes.
+        if (pf.item_id >= 0 &&
+            static_cast<size_t>(pf.item_id) < prefetch_item_mask.size()) {
+          prefetch_item_mask[static_cast<size_t>(pf.item_id)] = 0u;
+        }
+        active_prefetches[static_cast<size_t>(best_i)] = active_prefetches.back();
+        active_prefetches.pop_back();
+        spec_staged_cancelled_zero_io++;
+        continue;
+      }
+      const int32_t ss = AllocFreeSlot(cls);
+      if (ss < 0) break;
+      const auto& ed = expert_toc[static_cast<size_t>(pf.item_id)];
+      const uint64_t tag = next_io_tag++;
+      pf.slab_slot = ss;
+      pf.tag = tag;
+      pf.submitted = true;
+      pf.ready = false;
+
+      nc16::SlabReadRequest req;
+      req.file_offset = ed.file_offset;
+      req.length = ed.slab_bytes;
+      req.dst = static_cast<void*>(slab_pool_host + SlotBaseOff(ss));
+      req.user_tag = tag;
+      req.is_prefetch = true;
+      out_reqs.push_back(req);
+      perf.spec_prefetch_issued++;
+      budget--;
+    }
+  }
+
+  void ObserveTokenEarlyAndCoAct(uint32_t moe_idx, const int32_t* top10,
+                                 uint32_t k_cnt) {
+    // 1. Update online TokenExpertTable for M00..M05 (< 50 ns)
+    if (cur_step_token_id >= 0 && moe_idx < kTokenEarlyLayers &&
+        !token_early_table.empty()) {
+      const uint32_t slot =
+          static_cast<uint32_t>(cur_step_token_id) & (kTokenTableSlots - 1u);
+      auto& ent = token_early_table[slot];
+      if (ent.token_id != cur_step_token_id) {
+        ent = TokenEarlyEntry{};
+        ent.token_id = cur_step_token_id;
+      }
+      if (ent.seen[moe_idx] < 60000u) ent.seen[moe_idx]++;
+      for (uint32_t k = 0; k < k_cnt; ++k) {
+        const uint16_t eid = static_cast<uint16_t>(top10[k]);
+        int found = -1;
+        int min_j = 0;
+        for (int j = 0; j < 8; ++j) {
+          if (ent.exp_cnt[moe_idx][j] > 0 && ent.exp_id[moe_idx][j] == eid) {
+            found = j;
+            break;
+          }
+          if (ent.exp_cnt[moe_idx][j] < ent.exp_cnt[moe_idx][min_j]) min_j = j;
+        }
+        if (found >= 0) {
+          if (ent.exp_cnt[moe_idx][found] < 60000u) ent.exp_cnt[moe_idx][found]++;
+        } else if (ent.exp_cnt[moe_idx][min_j] <= 1u) {
+          ent.exp_id[moe_idx][min_j] = eid;
+          ent.exp_cnt[moe_idx][min_j] = 1u;
+        }
+      }
+    }
+    // 2. Update online L-1 -> L CoActTable (< 2 us)
+    if (moe_idx > 0 && prev_moe_layer_idx == static_cast<int32_t>(moe_idx - 1u) &&
+        !coact_table.empty()) {
+      const size_t base = static_cast<size_t>(moe_idx - 1u) * n_experts;
+      for (uint32_t a = 0; a < prev_moe_topk; ++a) {
+        const int32_t src_e = prev_moe_top10[a];
+        if (src_e < 0 || static_cast<uint32_t>(src_e) >= n_experts) continue;
+        auto& row = coact_table[base + static_cast<size_t>(src_e)];
+        if (row.seen < 60000u) row.seen++;
+        for (uint32_t b = 0; b < k_cnt; ++b) {
+          const uint16_t dst_e = static_cast<uint16_t>(top10[b]);
+          int found = -1;
+          int min_j = 0;
+          for (int j = 0; j < 4; ++j) {
+            if (row.cnt[j] > 0 && row.dst[j] == dst_e) { found = j; break; }
+            if (row.cnt[j] < row.cnt[min_j]) min_j = j;
+          }
+          if (found >= 0) {
+            if (row.cnt[found] < 60000u) row.cnt[found]++;
+          } else if (row.cnt[min_j] <= 1u) {
+            row.dst[min_j] = dst_e;
+            row.cnt[min_j] = 1u;
+          }
+        }
+      }
+    }
+    prev_moe_layer_idx = static_cast<int32_t>(moe_idx);
+    prev_moe_topk = std::min<uint32_t>(k_cnt, 16u);
+    for (uint32_t k = 0; k < prev_moe_topk; ++k) prev_moe_top10[k] = top10[k];
+  }
+
+  // Zero-GPU dense prologue prefetcher: uses TokenExpertTable to prefetch
+  // high-confidence (72-84% prec) M00..M02 cold experts during the ~4 ms
+  // pre-MoE-0 dense window (4x MLP + 4x GDP) when NVMe is otherwise 100% idle!
+  void IssuePrologueTokenPrefetches(int32_t token_id,
+                                    std::vector<nc16::SlabReadRequest>& out_reqs) {
+    if (!enable_spec_prefetch || !spec_enable_prologue_prefetch ||
+        !slab_direct_io_safe || consec_zero_miss_layers >= 28u ||
+        token_id < 0 || token_early_table.empty()) {
+      return;
+    }
+    const uint32_t slot =
+        static_cast<uint32_t>(token_id) & (kTokenTableSlots - 1u);
+    const auto& ent = token_early_table[slot];
+    if (ent.token_id != token_id) return;
+
+    for (uint32_t L = 0; L < 3u && L < n_moe_layers; ++L) {
+      if (ent.seen[L] < 2u) continue;
+      const float inv_seen = 1.0f / static_cast<float>(ent.seen[L]);
+      for (int j = 0; j < 8; ++j) {
+        if (ent.exp_cnt[L][j] == 0u) continue;
+        const float prob = static_cast<float>(ent.exp_cnt[L][j]) * inv_seen;
+        if (prob < 0.50f) continue;
+        const uint32_t eid = ent.exp_id[L][j];
+        if (eid >= n_experts) continue;
+        const int32_t iid =
+            expert_map[static_cast<size_t>(L) * n_experts + eid];
+        if (iid < 0 || cache->IsResident(iid) ||
+            prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+          continue;
+        }
+        PrefetchEntry pe;
+        pe.item_id = iid;
+        pe.slab_slot = -1;
+        pe.moe_layer = static_cast<int32_t>(L);
+        pe.tag = 0;
+        pe.slab_bytes = expert_toc[static_cast<size_t>(iid)].slab_bytes;
+        pe.cls = ItemClass(iid);
+        pe.priority = static_cast<uint8_t>(1u + L);
+        pe.score = prob;
+        pe.submitted = false;
+        pe.ready = false;
+        pe.abandoned = false;
+        active_prefetches.push_back(pe);
+        prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+      }
+    }
+    PumpStagedPrefetches(out_reqs, /*pending_demand_reads=*/0u);
   }
 
   void DrainAllPrefetches() {
@@ -948,7 +1255,9 @@ struct DecodeContext {
           static_cast<size_t>(pf.item_id) < prefetch_item_mask.size()) {
         prefetch_item_mask[static_cast<size_t>(pf.item_id)] = 0;
       }
-      ReturnFreeSlot(pf.slab_slot);
+      if (pf.submitted && pf.slab_slot >= 0) {
+        ReturnFreeSlot(pf.slab_slot);
+      }
     }
     active_prefetches.clear();
   }
@@ -961,6 +1270,13 @@ struct DecodeContext {
         if (pf.item_id >= 0 &&
             static_cast<size_t>(pf.item_id) < prefetch_item_mask.size()) {
           prefetch_item_mask[static_cast<size_t>(pf.item_id)] = 0;
+        }
+        if (!pf.submitted) {
+          // Zero-I/O cancellation in userspace: 0 SSD bytes wasted!
+          spec_staged_cancelled_zero_io++;
+          active_prefetches[i] = active_prefetches.back();
+          active_prefetches.pop_back();
+          continue;
         }
         perf.spec_prefetch_wasted++;
         if (pf.ready) {
@@ -977,20 +1293,22 @@ struct DecodeContext {
 
   // Multi-layer speculative router(L+1..L+D) lookahead prefetch: evaluates
   // upcoming MoE blocks' speculative router logits (computed concurrently inside
-  // RecordMoeStepA(L) with 0 extra sync!) and prefetches cold experts early!
+  // RecordMoeStepA(L) with 0 extra sync!), fuses L->L+1 CoAct Markov & early
+  // TokenExpertTable priors, stages candidates in userspace priority order, and
+  // promotes up to spec_hw_qd (QD=4) into NVMe!
   void IssueRouterLookaheadPrefetches(
-      std::vector<nc16::SlabReadRequest>& out_reqs) {
+      std::vector<nc16::SlabReadRequest>& out_reqs,
+      uint32_t pending_demand_reads = 0u, bool stage_only = false) {
     if (!enable_spec_prefetch || !slab_direct_io_safe ||
         consec_zero_miss_layers >= 28u ||
         spec_prefetch_max_per_layer == 0 || spec_cand_count == 0 ||
         ws.k1_spec_router_logits.len == 0) {
       return;
     }
-    const uint32_t max_active = spec_max_active;
-    if (active_prefetches.size() >= max_active) return;
+    const uint32_t max_ram_total = spec_max_ready + spec_hw_qd;
+    if (InFlightPrefetchCount() + ReadyPrefetchCount() >= max_ram_total) return;
 
-    for (uint32_t d = 0;
-         d < spec_cand_count && active_prefetches.size() < max_active; ++d) {
+    for (uint32_t d = 0; d < spec_cand_count; ++d) {
       const int32_t next_b_idx = spec_cand_b_idx[d];
       if (next_b_idx < 0 || static_cast<size_t>(next_b_idx) >= blocks.size()) {
         continue;
@@ -1036,7 +1354,45 @@ struct DecodeContext {
         keys[e] = (1.0f / (1.0f + expf(-x))) + r_bias[e];
         order[e] = static_cast<int32_t>(e);
       }
-      const uint32_t k_chk = std::min<uint32_t>(topk + 1u, n_experts);
+
+      // Fuse causal L -> L+1 CoAct Markov & early-layer TokenExpertTable priors
+      // on immediate next layer (d == 0) to lift borderline true-positive recall!
+      float aux_boost[512] = {};
+      if (d == 0u && next_moe > 0u &&
+          prev_moe_layer_idx == static_cast<int32_t>(next_moe - 1u) &&
+          !coact_table.empty()) {
+        const size_t base = static_cast<size_t>(next_moe - 1u) * n_experts;
+        for (uint32_t a = 0; a < prev_moe_topk; ++a) {
+          const int32_t src_e = prev_moe_top10[a];
+          if (src_e < 0 || static_cast<uint32_t>(src_e) >= n_experts) continue;
+          const auto& row = coact_table[base + static_cast<size_t>(src_e)];
+          if (row.seen < 4u) continue;
+          const float inv_s = 0.04f / static_cast<float>(row.seen);
+          for (int j = 0; j < 4; ++j) {
+            if (row.cnt[j] >= 2u && row.dst[j] < n_experts) {
+              aux_boost[row.dst[j]] += static_cast<float>(row.cnt[j]) * inv_s;
+            }
+          }
+        }
+      }
+      if (d == 0u && next_moe < kTokenEarlyLayers && cur_step_token_id >= 0 &&
+          !token_early_table.empty()) {
+        const auto& ent =
+            token_early_table[static_cast<uint32_t>(cur_step_token_id) &
+                              (kTokenTableSlots - 1u)];
+        if (ent.token_id == cur_step_token_id && ent.seen[next_moe] >= 2u) {
+          const float inv_s = 0.06f / static_cast<float>(ent.seen[next_moe]);
+          for (int j = 0; j < 8; ++j) {
+            if (ent.exp_cnt[next_moe][j] > 0u &&
+                ent.exp_id[next_moe][j] < n_experts) {
+              aux_boost[ent.exp_id[next_moe][j]] +=
+                  static_cast<float>(ent.exp_cnt[next_moe][j]) * inv_s;
+            }
+          }
+        }
+      }
+
+      const uint32_t k_chk = std::min<uint32_t>(topk + 2u, n_experts);
       std::partial_sort(order, order + k_chk, order + n_experts,
                         [&keys](int32_t a, int32_t b_id) {
                           if (keys[a] != keys[b_id]) return keys[a] > keys[b_id];
@@ -1049,47 +1405,35 @@ struct DecodeContext {
           (topk < n_experts) ? (keys[order[topk]] + eff_margin) : -1e9f;
 
       uint32_t queued = already_L;
-      for (uint32_t sk = 0;
-           sk < topk && queued < depth_cap &&
-           active_prefetches.size() < max_active;
-           ++sk) {
+      for (uint32_t sk = 0; sk < topk && queued < depth_cap; ++sk) {
         const int32_t eid = order[sk];
-        if (keys[eid] < cutoff) break;
+        const float fused_key = keys[eid] + aux_boost[eid];
+        if (fused_key < cutoff) continue;
         const int32_t iid = expert_map[static_cast<size_t>(next_moe) * n_experts +
                                        static_cast<size_t>(eid)];
         if (iid < 0 || cache->IsResident(iid) ||
             prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
           continue;
         }
-        const uint8_t cls = ItemClass(iid);
-        const uint32_t min_res = (use_multiclass_slabs && cls == 2u) ? 2u : 10u;
-        if (FreeSlotCount(cls) <= min_res) continue;
-        const int32_t ss = AllocFreeSlot(cls);
-        if (ss < 0) continue;
-        const auto& ed = expert_toc[static_cast<size_t>(iid)];
-        const uint64_t tag = next_io_tag++;
         PrefetchEntry pe;
         pe.item_id = iid;
-        pe.slab_slot = ss;
+        pe.slab_slot = -1;
         pe.moe_layer = static_cast<int32_t>(next_moe);
-        pe.tag = tag;
-        pe.slab_bytes = ed.slab_bytes;
-        pe.cls = cls;
+        pe.tag = 0;
+        pe.slab_bytes = expert_toc[static_cast<size_t>(iid)].slab_bytes;
+        pe.cls = ItemClass(iid);
+        pe.priority = static_cast<uint8_t>(std::min<uint32_t>(3u, 1u + d));
+        pe.score = fused_key - keys[order[topk]];
+        pe.submitted = false;
         pe.ready = false;
         pe.abandoned = false;
         active_prefetches.push_back(pe);
         prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
-
-        nc16::SlabReadRequest req;
-        req.file_offset = ed.file_offset;
-        req.length = ed.slab_bytes;
-        req.dst = static_cast<void*>(slab_pool_host + SlotBaseOff(ss));
-        req.user_tag = tag;
-        req.is_prefetch = true;
-        out_reqs.push_back(req);
-        perf.spec_prefetch_issued++;
         queued++;
       }
+    }
+    if (!stage_only) {
+      PumpStagedPrefetches(out_reqs, pending_demand_reads);
     }
   }
 
@@ -4290,6 +4634,7 @@ struct DecodeContext {
                              bool ms_prelaunched = false,
                              bool* out_next_ms_prelaunched = nullptr) {
     if (out_next_ms_prelaunched) *out_next_ms_prelaunched = false;
+    if (ready_first_moe) rf_tracker.Reset();
     const auto& b = blocks[b_idx];
     const uint64_t t_route0 = NowUs();
 
@@ -4417,7 +4762,11 @@ struct DecodeContext {
           // Item became resident already; release redundant prefetch entry cleanly
           auto& pf = active_prefetches[static_cast<size_t>(pf_idx)];
           prefetch_item_mask[static_cast<size_t>(iid)] = 0u;
-          if (pf.ready) {
+          if (!pf.submitted) {
+            spec_staged_cancelled_zero_io++;
+            active_prefetches[static_cast<size_t>(pf_idx)] = active_prefetches.back();
+            active_prefetches.pop_back();
+          } else if (pf.ready) {
             ReturnFreeSlot(pf.slab_slot);
             active_prefetches[static_cast<size_t>(pf_idx)] = active_prefetches.back();
             active_prefetches.pop_back();
@@ -4429,7 +4778,8 @@ struct DecodeContext {
         pinned_slots[n_pinned++] = ss;
         hit_slots[n_hit++] = {static_cast<int32_t>(sk), ss, iid,
                               slot_hdrs[static_cast<size_t>(ss)]};
-      } else if (pf_idx >= 0) {
+      } else if (pf_idx >= 0 &&
+                 active_prefetches[static_cast<size_t>(pf_idx)].submitted) {
         // SpecPrefetch HIT! Adopt its already-allocated slab_slot (0 copy!)
         const PrefetchEntry pf = active_prefetches[static_cast<size_t>(pf_idx)];
         active_prefetches[static_cast<size_t>(pf_idx)] = active_prefetches.back();
@@ -4463,6 +4813,14 @@ struct DecodeContext {
                                  ed.file_offset, ed.slab_bytes, pf.tag, true};
         }
       } else {
+        // If item was staged in userspace queue (not yet submitted), drop staged entry!
+        if (pf_idx >= 0 &&
+            !active_prefetches[static_cast<size_t>(pf_idx)].submitted) {
+          prefetch_item_mask[static_cast<size_t>(iid)] = 0u;
+          active_prefetches[static_cast<size_t>(pf_idx)] = active_prefetches.back();
+          active_prefetches.pop_back();
+          spec_staged_cancelled_zero_io++;
+        }
         int32_t ss = item_to_slot[iid];
         if (ss < 0) {
           ss = AllocFreeSlot(ItemClass(iid));
@@ -4480,8 +4838,10 @@ struct DecodeContext {
       }
     }
 
-    // Release any unused prefetches for layers <= moe_idx before issuing L+1/L+2!
+    // Update online TokenExpertTable + L-1 -> L CoActTable causally!
     if (enable_spec_prefetch) {
+      ObserveTokenEarlyAndCoAct(moe_idx, top10, topk);
+      // Release any unused prefetches for layers <= moe_idx (0-I/O cancel if staged!)
       ReleaseStalePrefetches(static_cast<int32_t>(moe_idx));
     }
 
@@ -4506,6 +4866,10 @@ struct DecodeContext {
       for (uint32_t i = 0; i < n_miss; ++i) {
         const auto& mr = miss_reqs[i];
         demand_tags[n_demand_tags++] = mr.io_tag;
+        if (ready_first_moe) {
+          rf_tracker.RegisterMiss(mr.io_tag, static_cast<uint32_t>(mr.slot_k),
+                                  static_cast<uint32_t>(mr.slab_slot));
+        }
         if (mr.already_submitted) continue;
         nc16::SlabReadRequest req;
         req.file_offset = mr.file_offset;
@@ -4531,11 +4895,17 @@ struct DecodeContext {
       consec_zero_miss_layers++;
     }
     // Append high-precision multi-layer speculative router(L+1..L+D) lookahead prefetches!
-    // When n_miss > 0 and spec_defer_on_miss is enabled, defer prefetch submission until
-    // AFTER WaitForTags(L) so L's demand misses get 100% of NVMe BW with zero contention!
-    const bool defer_spec = (n_miss > 0 && spec_defer_on_miss);
-    if (enable_spec_prefetch && chain_tail && spec_cand_count > 0 && !defer_spec) {
-      IssueRouterLookaheadPrefetches(uring_reqs_scratch);
+    // Priority-aware QD=4 backfill: demand misses are ALREADY first in uring_reqs_scratch;
+    // when spec_backfill_qd is enabled, immediately backfill remaining NVMe slots up to
+    // spec_hw_qd (4) so SN5000S never starves at QD=1..2 on 1-2 miss layers, while keeping
+    // lower-priority L+2/L+3 candidates staged in userspace until WaitForTags completes!
+    const uint32_t pending_dem_new = static_cast<uint32_t>(uring_reqs_scratch.size());
+    const bool defer_spec = (n_miss > 0 && spec_defer_on_miss && !spec_backfill_qd);
+    if (enable_spec_prefetch && chain_tail && spec_cand_count > 0) {
+      IssueRouterLookaheadPrefetches(uring_reqs_scratch, pending_dem_new,
+                                     /*stage_only=*/defer_spec);
+    } else if (enable_spec_prefetch && !defer_spec) {
+      PumpStagedPrefetches(uring_reqs_scratch, pending_dem_new);
     }
     if (!uring_reqs_scratch.empty()) {
       const uint64_t t_sub0 = NowUs();
@@ -4742,31 +5112,38 @@ struct DecodeContext {
         rls->ObserveLayer(moe_idx, h_lat_loc, top10, topk);
 
         const uint64_t t_io0 = NowUs();
-        uring_comps_scratch.clear();
-        int rc = enable_spec_prefetch
-                     ? uring->WaitForTags(demand_tags, n_demand_tags,
-                                          &uring_comps_scratch)
-                     : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+        SlotDispatchInfo miss_slots[16];
+        bool rf_done[16] = {};
+        int rc = 0;
+        if (ready_first_moe) {
+          rc = ReadyFirstWaitDemand(demand_tags, n_demand_tags, miss_reqs,
+                                    n_miss, miss_slots, rf_done);
+        } else {
+          uring_comps_scratch.clear();
+          rc = enable_spec_prefetch
+                   ? uring->WaitForTags(demand_tags, n_demand_tags,
+                                        &uring_comps_scratch)
+                   : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+          if (rc == 0) ProcessCqeCompletions(uring_comps_scratch);
+        }
         perf.uring_wait_us += (NowUs() - t_io0);
         if (rc != 0) {
           SetDecodeError("uring wait failed rc=" + std::to_string(rc));
           return -1;
         }
-        ProcessCqeCompletions(uring_comps_scratch);
 
-        // Now that L's demand misses completed at 100% NVMe BW, immediately issue
-        // L+1..L+D lookahead prefetches to fill NVMe during Batch 2 + Merge + L+1 Step A!
-        if (defer_spec && enable_spec_prefetch && chain_tail &&
-            spec_cand_count > 0) {
+        // Immediately promote staged L+1..L+D prefetches to refill NVMe to QD=4
+        // during Batch 2 + Merge + L+1 Step A!
+        if (enable_spec_prefetch && chain_tail) {
           uring_reqs_scratch.clear();
-          IssueRouterLookaheadPrefetches(uring_reqs_scratch);
+          PumpStagedPrefetches(uring_reqs_scratch, /*pending_demand_reads=*/0u);
           if (!uring_reqs_scratch.empty()) {
             const uint64_t t_sub1 = NowUs();
             uring_comps_scratch.clear();
             int prc = uring->SubmitAsync(uring_reqs_scratch, &uring_comps_scratch);
             perf.uring_wait_us += (NowUs() - t_sub1);
             if (prc != 0) {
-              SetDecodeError("uring->SubmitAsync (deferred spec) failed rc=" +
+              SetDecodeError("uring->SubmitAsync (refill spec) failed rc=" +
                              std::to_string(prc));
               return -1;
             }
@@ -4774,8 +5151,8 @@ struct DecodeContext {
           }
         }
 
-        SlotDispatchInfo miss_slots[16];
         for (uint32_t i = 0; i < n_miss; ++i) {
+          if (ready_first_moe && rf_done[i]) continue;
           const auto& mr = miss_reqs[i];
           uint8_t* dst_slot = slab_pool_host + SlotBaseOff(mr.slab_slot);
           if (!slab_direct_io_safe) {
@@ -4876,20 +5253,28 @@ struct DecodeContext {
           rls->ObserveLayer(moe_idx, h_lat_loc, top10, topk);
 
           const uint64_t t_io0 = NowUs();
-          uring_comps_scratch.clear();
-          int rc = enable_spec_prefetch
-                       ? uring->WaitForTags(demand_tags, n_demand_tags,
-                                            &uring_comps_scratch)
-                       : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+          SlotDispatchInfo miss_slots[16];
+          bool rf_done[16] = {};
+          int rc = 0;
+          if (ready_first_moe) {
+            rc = ReadyFirstWaitDemand(demand_tags, n_demand_tags, miss_reqs,
+                                      n_miss, miss_slots, rf_done);
+          } else {
+            uring_comps_scratch.clear();
+            rc = enable_spec_prefetch
+                     ? uring->WaitForTags(demand_tags, n_demand_tags,
+                                          &uring_comps_scratch)
+                     : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+            if (rc == 0) ProcessCqeCompletions(uring_comps_scratch);
+          }
           perf.uring_wait_us += (NowUs() - t_io0);
           if (rc != 0) {
             SetDecodeError("uring wait failed rc=" + std::to_string(rc));
             return -1;
           }
-          ProcessCqeCompletions(uring_comps_scratch);
 
-          SlotDispatchInfo miss_slots[16];
           for (uint32_t i = 0; i < n_miss; ++i) {
+            if (ready_first_moe && rf_done[i]) continue;
             const auto& mr = miss_reqs[i];
             uint8_t* dst_slot = slab_pool_host + SlotBaseOff(mr.slab_slot);
             if (!slab_direct_io_safe) {
@@ -5028,20 +5413,28 @@ struct DecodeContext {
           rls->ObserveLayer(moe_idx, h_lat_loc, top10, topk);
 
           const uint64_t t_io0 = NowUs();
-          uring_comps_scratch.clear();
-          int rc = enable_spec_prefetch
-                       ? uring->WaitForTags(demand_tags, n_demand_tags,
-                                            &uring_comps_scratch)
-                       : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+          SlotDispatchInfo miss_slots[16];
+          bool rf_done[16] = {};
+          int rc = 0;
+          if (ready_first_moe) {
+            rc = ReadyFirstWaitDemand(demand_tags, n_demand_tags, miss_reqs,
+                                      n_miss, miss_slots, rf_done);
+          } else {
+            uring_comps_scratch.clear();
+            rc = enable_spec_prefetch
+                     ? uring->WaitForTags(demand_tags, n_demand_tags,
+                                          &uring_comps_scratch)
+                     : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+            if (rc == 0) ProcessCqeCompletions(uring_comps_scratch);
+          }
           perf.uring_wait_us += (NowUs() - t_io0);
           if (rc != 0) {
             SetDecodeError("uring wait failed rc=" + std::to_string(rc));
             return -1;
           }
-          ProcessCqeCompletions(uring_comps_scratch);
 
-          SlotDispatchInfo miss_slots[16];
           for (uint32_t i = 0; i < n_miss; ++i) {
+            if (ready_first_moe && rf_done[i]) continue;
             const auto& mr = miss_reqs[i];
             uint8_t* dst_slot = slab_pool_host + SlotBaseOff(mr.slab_slot);
             if (!slab_direct_io_safe) {
@@ -7977,6 +8370,11 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
   ctx->slot_hdrs.resize(ctx->slab_num_slots);
   ctx->prefetch_item_mask.assign(init->n_expert_items, 0u);
   ctx->active_prefetches.reserve(64);
+  ctx->token_early_table.resize(DecodeContext::kTokenTableSlots);
+  if (init->n_moe_layers > 1u && init->n_experts > 0u) {
+    ctx->coact_table.resize(
+        static_cast<size_t>(init->n_moe_layers - 1u) * init->n_experts);
+  }
   if (const char* ev = std::getenv("NC16_SPEC_DEPTH")) {
     const int d = std::atoi(ev);
     ctx->spec_lookahead_depth =
@@ -7986,14 +8384,31 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
     const int m = std::atoi(ev);
     ctx->spec_max_active = static_cast<uint32_t>(std::clamp(m, 4, 48));
   }
+  if (const char* ev = std::getenv("NC16_SPEC_HW_QD")) {
+    const int q = std::atoi(ev);
+    ctx->spec_hw_qd = static_cast<uint32_t>(std::clamp(q, 1, 16));
+  }
+  if (const char* ev = std::getenv("NC16_SPEC_MAX_READY")) {
+    const int r = std::atoi(ev);
+    ctx->spec_max_ready = static_cast<uint32_t>(std::clamp(r, 4, 32));
+  }
   if (const char* ev = std::getenv("NC16_SPEC_DEPTH_MARGIN")) {
     ctx->spec_depth_margin = std::max(0.0f, static_cast<float>(std::atof(ev)));
   }
   if (const char* ev = std::getenv("NC16_SPEC_BOUNDARY")) {
     ctx->spec_enable_boundary_prefetch = (std::atoi(ev) != 0);
   }
+  if (const char* ev = std::getenv("NC16_SPEC_PROLOGUE")) {
+    ctx->spec_enable_prologue_prefetch = (std::atoi(ev) != 0);
+  }
   if (const char* ev = std::getenv("NC16_SPEC_DEFER_ON_MISS")) {
     ctx->spec_defer_on_miss = (std::atoi(ev) != 0);
+  }
+  if (const char* ev = std::getenv("NC16_SPEC_BACKFILL_QD")) {
+    ctx->spec_backfill_qd = (std::atoi(ev) != 0);
+  }
+  if (const char* ev = std::getenv("NC16_READY_FIRST_MOE")) {
+    ctx->ready_first_moe = (std::atoi(ev) != 0);
   }
   if (const char* ev = std::getenv("NC16_SPEC_MIN_SCORE")) {
     ctx->spec_prefetch_min_score = static_cast<float>(std::atof(ev));
@@ -9719,6 +10134,9 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
   auto* c = static_cast<DecodeContext*>(ctx);
   const uint64_t t_start = NowUs();
   c->global_cache_tok++;
+  c->cur_step_token_id = token_id;
+  c->prev_moe_layer_idx = -1;
+  c->prev_moe_topk = 0;
   if (out_used_full_logits) *out_used_full_logits = 0;
   if (out_surv_cnt) *out_surv_cnt = 0;
 
@@ -9774,6 +10192,31 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
   uint32_t cur_idx = 0;
   bool cur_ms_prelaunched = false;
   bool completed_in_1cb = false;
+
+  // Hide cold MoE 0..2 slabs behind the ~4 ms pre-MoE-0 dense window (4x MLP + 4x GDP)!
+  // Uses zero-GPU TokenExpertTable (72-84% precision) first, plus optional RLS boundary!
+  if (c->enable_spec_prefetch && c->slab_direct_io_safe &&
+      c->consec_zero_miss_layers < 28u && cur_idx < c->blocks.size()) {
+    c->uring_reqs_scratch.clear();
+    if (c->spec_enable_prologue_prefetch) {
+      c->IssuePrologueTokenPrefetches(token_id, c->uring_reqs_scratch);
+    }
+    if (c->spec_enable_boundary_prefetch) {
+      c->IssueSpecPrefetches(0u, 3u, c->uring_reqs_scratch, 2u, 0.25);
+    }
+    if (!c->uring_reqs_scratch.empty()) {
+      const uint64_t t_sub0 = NowUs();
+      c->uring_comps_scratch.clear();
+      int rc = c->uring->SubmitAsync(c->uring_reqs_scratch,
+                                     &c->uring_comps_scratch);
+      c->perf.uring_wait_us += (NowUs() - t_sub0);
+      if (rc != 0) {
+        SetDecodeError("uring->SubmitAsync (pre-MoE-0) failed rc=" +
+                       std::to_string(rc));
+        return -1;
+      }
+    }
+  }
 
   const uint32_t n_total_kv = static_cast<uint32_t>(token_pos + 1);
   const bool can_chained_1cb =

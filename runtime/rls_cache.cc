@@ -1049,7 +1049,18 @@ void OnlineGeometricRls::EndToken() {
   const uint32_t L = cfg_.n_layers;
   const uint32_t D = cfg_.latent_dim;
   batch_len_++;
-  if (batch_len_ >= cfg_.update_every) {
+  total_tokens_observed_++;
+  uint32_t trigger_len = cfg_.update_every;
+  if (cfg_.progressive_warmup && cfg_.update_every >= 64u) {
+    if (total_tokens_observed_ <= 16u) {
+      trigger_len = 16u;
+    } else if (total_tokens_observed_ <= 48u) {
+      trigger_len = 32u;
+    } else if (total_tokens_observed_ <= 96u) {
+      trigger_len = 48u;
+    }
+  }
+  if (batch_len_ >= trigger_len) {
     if (cfg_.async_background_solve) {
       // Zero-allocation handoff to background Cholesky thread using pre-allocated spare!
       SolveBatch handoff;

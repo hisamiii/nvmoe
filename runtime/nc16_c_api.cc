@@ -79,6 +79,30 @@ int nc16_uring_read_batch_direct(void* handle, const uint64_t* file_offsets,
   return 0;
 }
 
+// Zero-copy batched O_DIRECT read straight into caller-provided 4K-aligned
+// host-backed pointers (0 g_bounce allocation, 0 CPU memcpy!).
+int nc16_uring_read_batch_zerocopy(void* handle, const uint64_t* file_offsets,
+                                   const uint64_t* lengths,
+                                   void* const* dst_ptrs_aligned,
+                                   uint32_t count) {
+  if (!handle) return -1;
+  if (count == 0) return 0;
+  auto* p = static_cast<nc16::UringWeightProvider*>(handle);
+  std::vector<nc16::SlabReadRequest> batch;
+  batch.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!dst_ptrs_aligned[i] || lengths[i] == 0) return -EINVAL;
+    nc16::SlabReadRequest req;
+    req.file_offset = file_offsets[i];
+    req.length = lengths[i];
+    req.dst = dst_ptrs_aligned[i];
+    req.user_tag = i + 1;
+    req.is_prefetch = false;
+    batch.push_back(req);
+  }
+  return p->ReadBatchBlocking(batch);
+}
+
 // ---------------------------------------------------------------------------
 // 2. UnifiedExpertCache
 // ---------------------------------------------------------------------------
