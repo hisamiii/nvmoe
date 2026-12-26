@@ -36,8 +36,11 @@ extern "C" {
 #define NC16_VERSION       3U
 #define NC16_VERSION_V4    4U
 #define NC16_VERSION_V5    5U
+#define NC16_VERSION_V6    6U
 #define NC16_PAGE_ALIGN    4096U
 #define NC16_STREAM_ALIGN  64U
+#define NC16_V6_W2_CHUNK_ALIGN  (512U * 1024U)  /* 512 KiB NVMe-aligned w2 column chunks */
+#define NC16_V6_W1_SPLIT_ALIGN  4096U           /* 4 KiB split w1 extent alignment */
 
 #define NC16_TABLE_LOG     10U
 #define NC16_TABLE_SIZE    (1U << NC16_TABLE_LOG) /* 1024 entries */
@@ -106,7 +109,139 @@ enum nc16_codec {
     NC16_CODEC_BF16_W2_ZSKIP = 2, /* v2/v3: K-major 2-way wave64 zskip BF16: col_off + stream + sm_i32 */
     NC16_CODEC_BF16_TANS_V4  = 3, /* v4: escape-sym table_log=10 + length-sorted wave64: (meta2+grp_base) + stream + sorted sm */
     NC16_CODEC_BF16_SHIFT_K2 = 4, /* v5: neuron-axis shift + joint (delta_e,m6,m5) wave64: (meta2+grp_base+shift) + stream + coalesced 6b sm6 */
+    NC16_CODEC_BF16_SHK2_4W  = 5, /* v6: BF16-SHK2-4W 4-way pipelined tANS11 + precomputed-mask 8 KiB LUT + sm6 (5.1499 GiB dense) */
+    NC16_CODEC_MXFP4_HUF_PAIR_W1   = 6, /* v6: routed MXFP4 w1 paired-magnitude canonical Huffman (zero init state) */
+    NC16_CODEC_MXFP4_HUF_PAIR_W2Z  = 7, /* v6: routed MXFP4 w2 column-contiguous zskip HUF-PAIR (dead ReLU^2 col skip) */
+    NC16_CODEC_MXFP4_HUF_PAIR_W2RM = 8, /* v6: routed MXFP4 w2 row-major ksplit HUF-PAIR (u32-coalesced) */
+    NC16_CODEC_PENUMBRA_LMHEAD     = 9, /* v6: Penumbra progressive bitplane lm_head (Q4 screen + exact BF16 residual) */
+    NC16_CODEC_BF16_DWZ48          = 10, /* v6: NC16-DWZ-48 column-wise zero-skip BF16 (dense/shared w2):
+                                          *   stream0 = col_off[K]u32 | col_ml[K]u16 | base_col[K]u8 (7 B/col dir)
+                                          *   stream1 = lane-fastest u32 column tiles + 64-word zero sentinel
+                                          *   stream2 = sm6 [K * (N/64/16) * 192] u32 (k1zskip K16-tile layout)
+                                          *   table_id -> NC16_V6_TBL_CODEC_BFK2_V5 table (tans_bf16_v5_table_t) */
 };
+
+/* NC16-v6 slab flags (extend NC16_SLAB_FLAG_* u16 space via v6_ext_flags in desc) */
+#define NC16_SLAB_FLAG_V6_HUF_PAIR_W1   0x0001U  /* w1 payload is HUF_PAIR wave64 u16 stream */
+#define NC16_SLAB_FLAG_V6_HUF_PAIR_W2Z  0x0002U  /* w2 payload is HUF_PAIR column-zskip u16 stream */
+#define NC16_SLAB_FLAG_V6_HUF_PAIR_W2RM 0x0004U  /* w2 payload is HUF_PAIR row-major ksplit u16 stream */
+#define NC16_SLAB_FLAG_V6_SPLIT_W1W2    0x0008U  /* w1 and w2 in separate 4 KiB-aligned extents */
+#define NC16_SLAB_FLAG_V6_W2_CHUNKED    0x0010U  /* w2 stream split into 512 KiB column chunks */
+#define NC16_SLAB_FLAG_V6_SCALES_RAW    0x0020U  /* E8M0 scales stored raw (not entropy-coded) */
+#define NC16_SLAB_FLAG_V6_SCALES_TANS    0x0040U  /* E8M0 scales stored as v5 wave64 tANS: w1 order-1
+                                                   * 2-ctx (tbl_w1_scale + tbl_w1_scale_ctx1, n_blk_reset=24,
+                                                   * base=w1_base_e8m0), w2 order-0 (tbl_w2_scale,
+                                                   * n_blk_reset=0, base=255); payload = init[64]u8 || u16 stream */
+#define NC16_SLAB_FLAG_V6_W2_PAGED4K     0x0080U  /* w2 extent starts with nc16_v6_w2_hdr_t ("W2V6") and
+                                                   * carries a 4 KiB page -> first-column table */
+
+/* NC16-v6 global header flags (hdr.flags upper bits) */
+#define NC16_HDR_FLAG_V6_PENUMBRA_INTEGRATED 0x00010000U /* lm_head Penumbra section inside .nc16 */
+#define NC16_HDR_FLAG_V6_ORDER_TABLE         0x00020000U /* CoAct/Zipf expert ordering table present */
+#define NC16_HDR_FLAG_V6_CRC32C              0x00040000U /* header/payload CRC is CRC32C (Castagnoli) */
+#define NC16_HDR_FLAG_V6_SPLIT_W1W2          0x00080000U /* all expert slabs use split w1/w2 extents */
+#define NC16_HDR_FLAG_V6_W2_CHUNKED          0x00100000U /* all expert slabs use 512 KiB w2 column chunks */
+#define NC16_HDR_FLAG_V6_W2_PAGED4K          0x00200000U /* all expert slabs carry 4 KiB w2 page tables */
+#define NC16_HDR_FLAG_V6_SCALES_TANS         0x00400000U /* all expert slabs use compressed E8M0 scales */
+#define NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL     0x00800000U /* output.weight NOT stored in this file; served
+                                                           * bit-exactly by the Penumbra .penumbra sidecar
+                                                           * named in nc16_v6_extension.lmhead_sidecar */
+
+/* NC16-v6 table codec tags (nc16_v6_table_hdr.codec) */
+#define NC16_V6_TBL_CODEC_SHK2     1U  /* BF16-SHK2-4W: 4352 B meta + 8192 B u32 LUT */
+#define NC16_V6_TBL_CODEC_HUF_PAIR 2U  /* MXFP4-HUF-PAIR: 384 B meta + 4096 B u16 LUT */
+#define NC16_V6_TBL_CODEC_E8M0_SC8 3U  /* v5 E8M0 scale table (tans_v5_table_t, table_log=8):
+                                        *   meta = norm_freq[256]i16 (512 B) || sym_at[256]u8 (256 B) = 768 B
+                                        *   lut  = 256 u32 = 1024 B ([31:24]=sym | [21:14]=mask | [13:10]=nb | [8]=ge67 | [7:0]=base) */
+#define NC16_V6_TBL_CODEC_BFK2_V5  4U  /* v5 BF16 Shift+K2 table (tans_bf16_v5_table_t, table_log=10) for DWZ-48:
+                                        *   meta = norm_freq[64]i16 (128 B) || sym_at[1024]u8 (1024 B) = 1152 B
+                                        *   lut  = 1024 u32 = 4096 B ([31]=esc | [29:24]=sym | [22:14]=mask | [13:10]=nb | [9:0]=base) */
+
+#define NC16_V6_TABLE_MAGIC 0x3656434EU /* "NCV6" */
+#define NC16_V6_W2_MAGIC   0x36563257U /* "W2V6" */
+
+/* V6 codec table record header (32 B), followed by meta[meta_bytes] + lut[lut_bytes].
+ * SHK2:     meta = freq[64]u16 + cum[64]u16 + sym_slots[2048]u16 = 4352 B, lut = 2048 u32 = 8192 B
+ * HUF_PAIR: meta = len[2][64]u8 + code_rev[2][64]u16 = 384 B,          lut = 2048 u16 = 4096 B */
+typedef struct nc16_v6_table_hdr {
+    uint32_t magic;        /* NC16_V6_TABLE_MAGIC */
+    uint16_t codec;        /* NC16_V6_TBL_CODEC_* */
+    uint16_t table_id;     /* index referenced by tensor_desc.table_id / slab hdr */
+    uint32_t meta_bytes;   /* codec-specific encoder metadata byte size */
+    uint32_t lut_bytes;    /* decode LUT byte size (8192 SHK2 / 4096 HUF_PAIR) */
+    uint32_t crc32c;       /* CRC32C (Castagnoli) of meta||lut */
+    uint32_t reserved[3];  /* pad to 32 B */
+} nc16_v6_table_hdr_t;
+
+/* V6 extension block carved from global header pad (offset 304, 256 B reserved).
+ * Enabled when hdr.version == NC16_VERSION_V6. */
+typedef struct nc16_v6_extension {
+    uint64_t penumbra_offset;     /* integrated Penumbra lm_head section (0 if sidecar) */
+    uint64_t penumbra_bytes;
+    uint64_t order_table_offset;  /* CoAct/Zipf physical expert ordering table */
+    uint64_t order_table_bytes;
+    uint32_t order_table_count;   /* number of u16 expert-order entries */
+    uint32_t v6_flags;            /* NC16_HDR_FLAG_V6_* mirror */
+    uint32_t w2_chunk_bytes;      /* 512 KiB default column-chunk size */
+    uint32_t w1_split_align;      /* 4096 default split w1 extent alignment */
+    uint32_t header_crc32c;       /* CRC32C of 4096 B header (this field zeroed) */
+    char     lmhead_sidecar[64];  /* NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL: basename of the
+                                   * Penumbra .penumbra sidecar (relative to the .nc16
+                                   * directory) that serves output.weight bit-exactly */
+    uint32_t reserved_v6[35];     /* pad to 256 B total */
+} nc16_v6_extension_t;
+
+/* V6 per-expert split-extent descriptor (stored in expert TOC reserved[] when
+ * NC16_SLAB_FLAG_V6_SPLIT_W1W2 is set). Allows GPU decode to fetch the w1
+ * extent alone (4 KiB-aligned) and NPU prefill to fetch individual 512 KiB
+ * w2 column chunks while skipping dead ReLU^2 columns bit-exactly. */
+typedef struct nc16_v6_expert_extents {
+    uint64_t w1_extent_off;    /* absolute file offset of 4 KiB-aligned w1 extent */
+    uint32_t w1_extent_bytes;  /* padded byte size of w1 extent */
+    uint32_t w1_payload_bytes; /* exact w1 payload bytes before tail pad */
+    uint64_t w2_extent_off;    /* absolute file offset of 4 KiB-aligned w2 extent */
+    uint32_t w2_extent_bytes;  /* padded byte size of w2 extent */
+    uint32_t w2_payload_bytes; /* exact w2 payload bytes before tail pad */
+    uint32_t w2_chunk_count;   /* number of 512 KiB column chunks in w2 extent */
+    uint32_t w2_chunk_bytes;   /* byte size of each w2 column chunk (512 KiB) */
+    uint32_t crc32c_w1;        /* CRC32C of w1 payload */
+    uint32_t crc32c_w2;        /* CRC32C of w2 payload */
+} nc16_v6_expert_extents_t;
+
+/* NC16-v6 w2 extent header (64 B), present at offset 0 of every w2 extent when
+ * NC16_SLAB_FLAG_V6_W2_PAGED4K is set. All offsets are relative to the w2
+ * extent start. Layout:
+ *   +0              : this header (64 B)
+ *   +scales_off     : E8M0 w2 scales payload (raw 98304 B when scales_codec=0,
+ *                     or init_states[64]u8 || u16 tANS stream when scales_codec=1)
+ *   +col_dir_off    : grp64_off[64]u32 (256 B) || col_u16len[4096]u8 (4096 B) = 4352 B
+ *   +pg_col_off     : pg_first_col[n_4k_pages]u16: orig-col index of the first
+ *                     alive column (stream order) with >=1 u16 word in 4 KiB
+ *                     page p (words [p*2048,(p+1)*2048)); 0xFFFF when page p
+ *                     holds no column words (sentinel/padding only). Columns
+ *                     intersecting page p are pg_first_col[p]..pg_first_col[p+1]
+ *   +stream_off     : 4 KiB-aligned HUF_PAIR column-zskip u16 stream, padded to
+ *                     n_4k_pages * 4096 B; stream_len is the exact byte count
+ *                     (including the 4-u16 zero sentinel) */
+typedef struct nc16_v6_w2_hdr {
+    uint32_t magic;        /* NC16_V6_W2_MAGIC ("W2V6") */
+    uint16_t n_alive;
+    uint16_t n_4k_pages;
+    uint32_t scales_off;
+    uint32_t scales_len;
+    uint32_t col_dir_off;
+    uint32_t col_dir_len;  /* 4352 */
+    uint32_t pg_col_off;
+    uint32_t pg_col_len;   /* n_4k_pages * 2 */
+    uint32_t stream_off;   /* 4 KiB-aligned, relative to extent start */
+    uint32_t stream_len;   /* exact stream bytes incl 4-u16 sentinel */
+    uint32_t stream_u16;   /* exact stream length in u16 words */
+    uint8_t  perm_mode;    /* 0 = natural column order (fallback), 1 = cluC_allH (reserved) */
+    uint8_t  scales_codec; /* 0 = raw, 1 = v5 wave64 tANS order-0 (tbl_w2_scale) */
+    uint16_t base_e8m0;    /* w2 base E8M0 */
+    uint32_t crc32c;       /* CRC32C of col_dir || pg_first_col (this header excluded) */
+    uint32_t reserved[3];
+} nc16_v6_w2_hdr_t;
 
 /* NC16-v5 BF16 Shift+K2 tensor_desc.flags bits */
 #define NC16_BFK2_SHIFT_MASK  3U  /* bits [1:0]: shift axis */
@@ -114,6 +249,12 @@ enum nc16_codec {
 #define NC16_BFK2_SHIFT_ROW   1U  /* 1 B/row shift vector (sorted order when SORTED set) */
 #define NC16_BFK2_SHIFT_COL   2U  /* 1 B/col shift vector (length K) */
 #define NC16_BFK2_FLAG_SORTED 4U  /* bit [2]: length-sorted rows, orig_row in row_meta2[r*2+1]>>10 */
+
+/* tensor_desc.flags bit for NC16_CODEC_PENUMBRA_LMHEAD descriptors:
+ * the tensor payload is NOT in this file (file_offset == 0, all stream
+ * sizes 0); raw_bytes and crc32 describe the original tensor and the
+ * bit-exact payload lives in the Penumbra sidecar named by the v6 extension. */
+#define NC16_TD_FLAG_V6_LMHEAD_EXTERNAL 0x0001U
 
 /* Header flags */
 #define NC16_HDR_FLAG_PARTIAL_PACK  1U /* subset of layers/experts (e.g. unit test pack) */
@@ -319,11 +460,19 @@ static_assert(sizeof(nc16_global_header_t) == 4096, "nc16_global_header_t must b
 static_assert(sizeof(nc16_expert_desc_t) == 64, "nc16_expert_desc_t must be 64 B");
 static_assert(sizeof(nc16_expert_slab_hdr_t) == 640, "nc16_expert_slab_hdr_t must be 640 B");
 static_assert(sizeof(nc16_tensor_desc_t) == 128, "nc16_tensor_desc_t must be 128 B");
+static_assert(sizeof(nc16_v6_table_hdr_t) == 32, "nc16_v6_table_hdr_t must be 32 B");
+static_assert(sizeof(nc16_v6_extension_t) == 256, "nc16_v6_extension_t must be 256 B");
+static_assert(sizeof(nc16_v6_expert_extents_t) == 48, "nc16_v6_expert_extents_t must be 48 B");
+static_assert(sizeof(nc16_v6_w2_hdr_t) == 64, "nc16_v6_w2_hdr_t must be 64 B");
 #else
 _Static_assert(sizeof(nc16_global_header_t) == 4096, "nc16_global_header_t must be 4096 B");
 _Static_assert(sizeof(nc16_expert_desc_t) == 64, "nc16_expert_desc_t must be 64 B");
 _Static_assert(sizeof(nc16_expert_slab_hdr_t) == 640, "nc16_expert_slab_hdr_t must be 640 B");
 _Static_assert(sizeof(nc16_tensor_desc_t) == 128, "nc16_tensor_desc_t must be 128 B");
+_Static_assert(sizeof(nc16_v6_table_hdr_t) == 32, "nc16_v6_table_hdr_t must be 32 B");
+_Static_assert(sizeof(nc16_v6_extension_t) == 256, "nc16_v6_extension_t must be 256 B");
+_Static_assert(sizeof(nc16_v6_expert_extents_t) == 48, "nc16_v6_expert_extents_t must be 48 B");
+_Static_assert(sizeof(nc16_v6_w2_hdr_t) == 64, "nc16_v6_w2_hdr_t must be 64 B");
 #endif
 
 static inline uint64_t nc16_align_up(uint64_t x, uint64_t align) {
@@ -334,6 +483,19 @@ static inline uint64_t nc16_tensor_stream2_off(const nc16_tensor_desc_t *td) {
     return nc16_align_up((uint64_t)td->stream1_off + (uint64_t)td->stream1_bytes,
                          NC16_STREAM_ALIGN);
 }
+
+/* V6 extension lives at byte offset 304 inside the 4096 B global header pad.
+ * Valid when hdr->version == NC16_VERSION_V6. */
+#define NC16_V6_EXT_OFFSET 304U
+static inline const nc16_v6_extension_t *nc16_v6_ext(const nc16_global_header_t *hdr) {
+    return (const nc16_v6_extension_t *)((const uint8_t *)hdr + NC16_V6_EXT_OFFSET);
+}
+static inline nc16_v6_extension_t *nc16_v6_ext_mut(nc16_global_header_t *hdr) {
+    return (nc16_v6_extension_t *)((uint8_t *)hdr + NC16_V6_EXT_OFFSET);
+}
+
+/* CRC32C (Castagnoli, poly 0x1EDC6F41, reflected 0x82F63B78) — v6 integrity. */
+uint32_t nc16_crc32c(const void *data, size_t len, uint32_t seed);
 
 #ifdef __cplusplus
 } /* extern "C" */
@@ -353,6 +515,10 @@ using Nc16TansTableHeader = nc16_tans_table_hdr_t;
 using Nc16ExpertDescriptor = nc16_expert_desc_t;
 using Nc16ExpertSlabHeader = nc16_expert_slab_hdr_t;
 using Nc16TensorDescriptor = nc16_tensor_desc_t;
+using Nc16V6TableHeader = nc16_v6_table_hdr_t;
+using Nc16V6Extension = nc16_v6_extension_t;
+using Nc16V6ExpertExtents = nc16_v6_expert_extents_t;
+using Nc16V6W2Header = nc16_v6_w2_hdr_t;
 #endif
 
 #endif /* NC16_FORMAT_H */

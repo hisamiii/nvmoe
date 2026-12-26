@@ -1,9 +1,17 @@
 # NemoChonk-Nano-95B-A7B 16 GiB Engine Status
 
-Date: 2026-12-24
-Board item: `#613` (unparked, Phase 0 complete)
+Date: 2026-12-25
+Board item: `#613` / `perf/flight-22ms-unify` (Flight-ready 72L decode unified)
 Repo: `/home/q/Development/Projects/nemochonk-16g/`
-Hard cap: **16.00 GiB total process RAM** (100% bit-exact weights and routing, pure `K=1`, zero MTP)
+Hard cap: **16.00 GiB total process RAM** (`0` swap, 100% bit-exact weights and routing, `DPM=auto`, 0 GPU spin-waits)
+
+## Flight-Ready Live 72L Decode Status (`perf/flight-22ms-unify`, vs `ee6c758`)
+- **Live 72L `e2e_gpu` (12 tok, 0 SSD misses, 12/12 bit-exact):** p50 `34.881 -> 32.832 ms best / 33.179 ms suite` (`30.46 / 30.14 tok/s`), mean `37.561 -> 32.789 ms best / 33.291 ms suite` (`-4.27..-4.77 ms`, `+12.8%..+14.6%`), min `33.561 -> 32.272 ms`, `gpu_waits: 29.0 -> 1.0` (reusable pre-recorded 1-CB + wave-fused Shortcut-MoE + exact GPU Top-10 router), `peak = 15.97 GiB`, `swap = 0 KiB`.
+- **Weighted-CS Penumbra `lm_head`:** `lmh` final-CB `7.804 -> 4.467 - 4.766 ms` (`-3.04..-3.34 ms`), `0/12` fallbacks, survivors cut 21.6x avg (`10,433 -> 482.5`) / 56.4x max (`95,432 -> 1,691`).
+- **100% Native RDNA 3.5 `wave32` hot path:** 32/32 live K=1 decode kernels (`nc16_penumbra_lmhead`, `nc16_decode_ops`, `nc16_k1_moe_mix`, `nc16_k1_dense`) on native `wave32`, 0 spills, 0 hazards, `--sanitizer=all` clean, `scf.while` = 0 matches.
+- **Live 72L `e2e_nvme` (32 novel tok, `O_DIRECT io_uring`):** p50 `49.644 -> 49.508 ms` (`20.20 tok/s`), `lmh = 4.467 ms`, `uring_wait = 19.07 ms`, `SpecPrefetch = 64.4%` precision, `peak = 15.97 GiB`, `swap = 0 KiB`.
+- **Live 72L `OmniSuffix-2026` adaptive `K`:** Wired into `NemoChonkEngine` (`use_omni_suffix=True`); **36.43 tok/s (27.45 ms/tok, 1.88x)** on C++20 code-edit (48/48 bit-exact, 42/42 accepted), **23.91 tok/s (1.27x)** on chat quote (24/24 bit-exact, 8/8 accepted), 0% adversarial slowdown in `tests/test_omni_suffix.py`.
+- **`SHK2_4W` / `HUF_PAIR` / `DFlash2`:** `SHK2_4W` wired & benchmarked on real 72L weights (`173.9 GB/s` 32L GDP vs v5 `201.1 GB/s` due to 8 KiB LDS 50% occ + variable-nb divergence; kept opt-in `NC16_K1_SHK2=0` default). `HUF_PAIR` awaits offline v6 42.4 GB expert repack. `DFlash2` (`233 MB` `dflash2_pruned.bin` on disk) not yet wired into live decode. Full report: [results/FLIGHT_22MS_REPORT.md](results/FLIGHT_22MS_REPORT.md).
 
 ## Phase 0 Verification Summary
 

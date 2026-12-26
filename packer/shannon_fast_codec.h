@@ -26,6 +26,9 @@ extern "C" {
 #define SFC_SHIFT_ROW   1
 #define SFC_SHIFT_COL   2
 
+/* CRC32C (Castagnoli) for v6 wire integrity — declared in include/nc16_format.h too */
+uint32_t nc16_crc32c(const void *data, size_t len, uint32_t seed);
+
 /* ---- Common frequency normalization (exact KL-minimizing) ---- */
 int sfc_norm_freq_kl(const uint64_t *counts, uint32_t alpha, uint32_t L,
                      uint32_t min_freq, uint16_t *norm_out);
@@ -250,6 +253,7 @@ typedef struct sfc_mx4_huf_pair_tbl {
 void sfc_mx4_huf_pair_count(const uint8_t *nib, const uint8_t *scales,
                             size_t n_rows, size_t n_blocks, uint8_t base_e8m0,
                             int is_w2, const uint16_t *alive_idx, size_t n_alive,
+                            int pair_mode, /* 0 = horizontal (w2_rm), 1 = vertical (w2_zskip) */
                             uint64_t counts_out[2][64]);
 int  sfc_mx4_huf_pair_build(sfc_mx4_huf_pair_tbl_t *tbl, const uint64_t counts[2][64]);
 size_t sfc_mx4_huf_pair_stream_bound(size_t n_rows, size_t n_cols);
@@ -451,5 +455,17 @@ int  sfc_mx4_bpl_rans2_decode_w2_zskip(const sfc_mx4_bpl_rans2_tbl_t *tbl,
 #ifdef __cplusplus
 }
 #endif
+
+/* ==========================================================================
+ * v6 pack helpers (used by packer/pack_v6.py via ctypes)
+ * ========================================================================== */
+void sfc_hist_u8(const uint8_t *data, size_t n, uint64_t counts_out[256]); /* accumulates */
+void sfc_compute_bfk2_base(const uint16_t *w, size_t n, size_t k,
+                           int shift_mode, uint8_t *base_out);
+void sfc_count_w1_scales_ctx(const uint8_t *scales, size_t n_rows, size_t n_blk,
+                             uint8_t base_e8m0,
+                             uint64_t ctx0_out[256], uint64_t ctx1_out[256]); /* accumulates */
+void sfc_w2_page_table(const uint32_t grp64_off[64], const uint8_t col_u16len[4096],
+                       uint32_t stream_u16, uint16_t *pg_out, uint32_t n_pages);
 
 #endif /* SHANNON_FAST_CODEC_H */

@@ -69,6 +69,13 @@ int nc16_hal_batch_submit_device_only(void* ctx, uint64_t* out_signal_val);
 int nc16_hal_wait(void* ctx, uint64_t signal_val);
 int nc16_hal_batch_submit_and_wait(void* ctx);
 
+// Reusable (non-ONE_SHOT) command-buffer recording & zero-recording replay.
+int nc16_hal_batch_begin_reusable(void* ctx);
+void* nc16_hal_batch_finalize_reusable(void* ctx);
+int nc16_hal_reusable_submit_async(void* ctx, void* cb_handle,
+                                   uint64_t* out_signal_val);
+void nc16_hal_reusable_release(void* ctx, void* cb_handle);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

@@ -84,10 +84,28 @@ int UringWeightProvider::InitRing() {
   if (ring_initialized_) return 0;
   uint32_t qd = std::clamp(config_.queue_depth, 8U, 256U);
   io_uring_params params;
-  std::memset(&params, 0, sizeof(params));
-  // Strictly event-driven: SINGLE_ISSUER + COOP_TASKRUN, ZERO SQPOLL/IOPOLL!
-  params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
-  int rc = io_uring_queue_init_params(qd, ring_.get(), &params);
+  int rc = -EINVAL;
+  using_defer_taskrun_ = false;
+
+  if (config_.use_sqpoll) {
+    std::memset(&params, 0, sizeof(params));
+    params.flags = IORING_SETUP_SQPOLL;
+    params.sq_thread_idle = 2000;
+    rc = io_uring_queue_init_params(qd, ring_.get(), &params);
+  }
+  if (rc < 0 && config_.use_defer_taskrun) {
+    // Best on WD PC SN5000S: SINGLE_ISSUER + DEFER_TASKRUN (+2.8% BW, -8.9% p95,
+    // strictly event-driven, zero busy-spin).
+    std::memset(&params, 0, sizeof(params));
+    params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+    rc = io_uring_queue_init_params(qd, ring_.get(), &params);
+    if (rc == 0) using_defer_taskrun_ = true;
+  }
+  if (rc < 0) {
+    std::memset(&params, 0, sizeof(params));
+    params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+    rc = io_uring_queue_init_params(qd, ring_.get(), &params);
+  }
   if (rc < 0) {
     std::memset(&params, 0, sizeof(params));
     rc = io_uring_queue_init_params(qd, ring_.get(), &params);
@@ -100,8 +118,13 @@ int UringWeightProvider::InitRing() {
 void UringWeightProvider::DestroyRing() {
   if (!ring_initialized_) return;
   UnregisterPoolBuffers();
+  if (fixed_file_registered_) {
+    io_uring_unregister_files(ring_.get());
+    fixed_file_registered_ = false;
+  }
   io_uring_queue_exit(ring_.get());
   ring_initialized_ = false;
+  using_defer_taskrun_ = false;
   in_flight_ = 0;
 }
 
@@ -130,6 +153,12 @@ int UringWeightProvider::Open(const std::string& path,
     ::close(fd_);
     fd_ = -1;
     return rc;
+  }
+
+  if (config_.register_fixed_file) {
+    if (io_uring_register_files(ring_.get(), &fd_, 1) == 0) {
+      fixed_file_registered_ = true;
+    }
   }
 
   if (config_.ring_slots > 0 && config_.ring_slot_bytes > 0) {
@@ -256,12 +285,16 @@ int UringWeightProvider::SubmitOneSqe(const SlabReadRequest& req) {
     }
   }
 
+  const int use_fd = fixed_file_registered_ ? 0 : fd_;
   if (fixed_idx >= 0 && fixed_buffers_registered_) {
-    io_uring_prep_read_fixed(sqe, fd_, req.dst, static_cast<unsigned>(req.length),
+    io_uring_prep_read_fixed(sqe, use_fd, req.dst, static_cast<unsigned>(req.length),
                              req.file_offset, fixed_idx);
   } else {
-    io_uring_prep_read(sqe, fd_, req.dst, static_cast<unsigned>(req.length),
+    io_uring_prep_read(sqe, use_fd, req.dst, static_cast<unsigned>(req.length),
                        req.file_offset);
+  }
+  if (fixed_file_registered_) {
+    sqe->flags |= IOSQE_FIXED_FILE;
   }
   io_uring_sqe_set_data64(sqe, EncodeSqeData(req.user_tag, req.is_prefetch));
   in_flight_++;
@@ -712,6 +745,291 @@ int UringWeightProvider::ReadAlignedToBuffer(uint64_t file_offset,
   }
   free(tmp);
   return rc;
+}
+
+uint32_t UringWeightProvider::BuildSparseW2Extents(
+    uint64_t slab_file_offset, const nc16_expert_slab_hdr_t& sh,
+    const uint32_t* grp64_off, const uint8_t* col_u8,
+    const uint8_t* col_active, uint32_t merge_gap_bytes,
+    std::vector<SparseW2Extent>* out_extents) {
+  if (!out_extents || !grp64_off || !col_u8 || !col_active ||
+      sh.w2_stream_len == 0) {
+    return 0;
+  }
+  out_extents->clear();
+  const uint32_t w2_al_off = sh.w2_stream_off & ~(kNc16Alignment - 1U);
+  const uint32_t w2_al_end = static_cast<uint32_t>(
+      nc16_align_up(static_cast<uint64_t>(sh.w2_stream_off) + sh.w2_stream_len,
+                    kNc16Alignment));
+  const uint32_t n_pages = (w2_al_end - w2_al_off) / kNc16Alignment;
+  if (n_pages == 0) return 0;
+
+  std::vector<uint8_t> pg(n_pages, 0u);
+  for (uint32_t g = 0; g < 64u; ++g) {
+    uint32_t woff_u16 = grp64_off[g];
+    for (uint32_t c = 0; c < 64u; ++c) {
+      const uint32_t col = g * 64u + c;
+      const uint32_t clen_u16 = col_u8[col];
+      if (clen_u16 > 0u && col_active[col] != 0u) {
+        const uint32_t b0 = sh.w2_stream_off + woff_u16 * 2u;
+        const uint32_t b1 = b0 + clen_u16 * 2u;
+        const uint32_t p0 = (b0 - w2_al_off) / kNc16Alignment;
+        uint32_t p1 = (b1 - 1u - w2_al_off) / kNc16Alignment;
+        if (p1 >= n_pages) p1 = n_pages - 1u;
+        for (uint32_t p = p0; p <= p1; ++p) pg[p] = 1u;
+      }
+      woff_u16 += clen_u16;
+    }
+  }
+
+  uint32_t p = 0;
+  while (p < n_pages) {
+    while (p < n_pages && pg[p] == 0u) ++p;
+    if (p >= n_pages) break;
+    const uint32_t start = p;
+    while (p < n_pages && pg[p] != 0u) ++p;
+    const uint32_t end = p;
+    const uint32_t rel = w2_al_off + start * kNc16Alignment;
+    const uint32_t len = (end - start) * kNc16Alignment;
+    if (!out_extents->empty()) {
+      auto& prev = out_extents->back();
+      const uint32_t prev_end = prev.slab_rel_off + prev.length;
+      if (rel >= prev_end && (rel - prev_end) <= merge_gap_bytes) {
+        prev.length = (rel + len) - prev.slab_rel_off;
+        continue;
+      }
+    }
+    SparseW2Extent ext;
+    ext.file_offset = slab_file_offset + rel;
+    ext.slab_rel_off = rel;
+    ext.length = len;
+    out_extents->push_back(ext);
+  }
+  return static_cast<uint32_t>(out_extents->size());
+}
+
+void UringWeightProvider::ComputeSlabSplitSpans(
+    const nc16_expert_slab_hdr_t& sh, uint32_t slab_bytes,
+    uint32_t* out_w1_len, uint32_t* out_w2_rel_off, uint32_t* out_w2_len) {
+  const uint64_t w1_end =
+      static_cast<uint64_t>(sh.w2_col_off_off) + sh.w2_col_off_len;
+  uint32_t w1_len = static_cast<uint32_t>(nc16_align_up(w1_end, kNc16Alignment));
+  if (w1_len > slab_bytes) w1_len = slab_bytes;
+  const uint32_t w2_rel = sh.w2_stream_off & ~(kNc16Alignment - 1U);
+  const uint32_t w2_end = static_cast<uint32_t>(
+      nc16_align_up(static_cast<uint64_t>(sh.w2_stream_off) + sh.w2_stream_len,
+                    kNc16Alignment));
+  uint32_t w2_len = (w2_end > w2_rel) ? (w2_end - w2_rel) : 0u;
+  if (w2_rel + w2_len > slab_bytes) {
+    w2_len = (slab_bytes > w2_rel) ? (slab_bytes - w2_rel) : 0u;
+  }
+  if (out_w1_len) *out_w1_len = w1_len;
+  if (out_w2_rel_off) *out_w2_rel_off = w2_rel;
+  if (out_w2_len) *out_w2_len = w2_len;
+}
+
+SlabReadRequest UringWeightProvider::PrepareW1Read(uint64_t w1_extent_off,
+                                                   uint32_t w1_extent_bytes,
+                                                   void* dst, uint64_t user_tag,
+                                                   bool is_prefetch) {
+  SlabReadRequest req;
+  req.file_offset = w1_extent_off;
+  req.length = static_cast<uint64_t>(nc16_align_up(w1_extent_bytes, kNc16Alignment));
+  req.dst = dst;
+  req.user_tag = user_tag;
+  req.is_prefetch = is_prefetch;
+  return req;
+}
+
+SlabReadRequest UringWeightProvider::PrepareW2Read(uint64_t w2_extent_off,
+                                                   uint32_t w2_extent_bytes,
+                                                   void* dst, uint64_t user_tag,
+                                                   bool is_prefetch) {
+  SlabReadRequest req;
+  req.file_offset = w2_extent_off;
+  req.length = static_cast<uint64_t>(nc16_align_up(w2_extent_bytes, kNc16Alignment));
+  req.dst = dst;
+  req.user_tag = user_tag;
+  req.is_prefetch = is_prefetch;
+  return req;
+}
+
+uint32_t UringWeightProvider::PrepareSparseW2Reads(
+    uint64_t slab_file_offset, const nc16_expert_slab_hdr_t& sh,
+    const uint32_t* grp64_off, const uint8_t* col_u8,
+    const uint8_t* col_active, uint32_t merge_gap_bytes, void* slab_dst_base,
+    uint64_t base_tag, std::vector<SlabReadRequest>* out_reqs) {
+  if (!out_reqs || !slab_dst_base) return 0u;
+  out_reqs->clear();
+  std::vector<SparseW2Extent> exts;
+  BuildSparseW2Extents(slab_file_offset, sh, grp64_off, col_u8, col_active,
+                       merge_gap_bytes, &exts);
+  out_reqs->reserve(exts.size());
+  for (size_t i = 0; i < exts.size(); ++i) {
+    SlabReadRequest r;
+    r.file_offset = exts[i].file_offset;
+    r.length = exts[i].length;
+    r.dst = static_cast<uint8_t*>(slab_dst_base) + exts[i].slab_rel_off;
+    r.user_tag = base_tag + static_cast<uint64_t>(i);
+    r.is_prefetch = false;
+    out_reqs->push_back(r);
+  }
+  return static_cast<uint32_t>(out_reqs->size());
+}
+
+// ============================================================================
+// UringPriorityQueue
+// ============================================================================
+
+UringPriorityQueue::UringPriorityQueue(UringWeightProvider* provider,
+                                       uint32_t hw_qd_target)
+    : prov_(provider), hw_qd_target_(std::clamp(hw_qd_target, 1u, 64u)) {
+  staged_.reserve(32);
+}
+
+void UringPriorityQueue::SetHwQdTarget(uint32_t qd) {
+  hw_qd_target_ = std::clamp(qd, 1u, 64u);
+}
+
+void UringPriorityQueue::StagePrefetch(const StagedIoRequest& item) {
+  staged_.push_back(item);
+}
+
+int UringPriorityQueue::Pump(std::vector<SlabReadCompletion>* out_reaped,
+                             std::vector<uint64_t>* out_promoted_tags) {
+  if (!prov_ || !prov_->IsOpen() || staged_.empty()) return 0;
+  // Non-blocking reap first so hw_in_flight reflects freed NVMe slots!
+  if (prov_->InFlight() > 0) {
+    int rrc = prov_->ReapReadyCompletions(out_reaped);
+    if (rrc < 0) return rrc;
+  }
+  if (prov_->InFlight() >= hw_qd_target_) return 0;
+
+  const uint32_t avail = hw_qd_target_ - prov_->InFlight();
+  // Highest priority first: lowest IoPriority enum, then earliest moe_layer, then highest score.
+  std::sort(staged_.begin(), staged_.end(),
+            [](const StagedIoRequest& a, const StagedIoRequest& b) {
+              if (a.priority != b.priority) {
+                return static_cast<uint8_t>(a.priority) <
+                       static_cast<uint8_t>(b.priority);
+              }
+              if (a.moe_layer != b.moe_layer) return a.moe_layer < b.moe_layer;
+              return a.score > b.score;
+            });
+
+  const uint32_t n_take = std::min<uint32_t>(
+      avail, static_cast<uint32_t>(staged_.size()));
+  std::vector<SlabReadRequest> batch;
+  batch.reserve(n_take);
+  for (uint32_t i = 0; i < n_take; ++i) {
+    batch.push_back(staged_[i].req);
+    if (out_promoted_tags) out_promoted_tags->push_back(staged_[i].req.user_tag);
+    pstats_.prefetch_submitted++;
+    pstats_.backfill_promotions++;
+  }
+  staged_.erase(staged_.begin(), staged_.begin() + n_take);
+  return prov_->SubmitAsync(batch, out_reaped);
+}
+
+int UringPriorityQueue::SubmitDemand(
+    const std::vector<SlabReadRequest>& demand_reqs,
+    std::vector<SlabReadCompletion>* out_reaped,
+    std::vector<uint64_t>* out_promoted_tags) {
+  if (!prov_ || !prov_->IsOpen()) return -EBADF;
+  if (prov_->InFlight() > 0) {
+    int rrc = prov_->ReapReadyCompletions(out_reaped);
+    if (rrc < 0) return rrc;
+  }
+  std::vector<SlabReadRequest> batch;
+  batch.reserve(demand_reqs.size() + hw_qd_target_);
+  for (const auto& r : demand_reqs) {
+    batch.push_back(r);
+    pstats_.demand_submitted++;
+  }
+  // Backfill remaining slots up to hw_qd_target with highest-priority staged prefetches!
+  const uint32_t cur_proj = prov_->InFlight() + static_cast<uint32_t>(batch.size());
+  if (cur_proj < hw_qd_target_ && !staged_.empty()) {
+    const uint32_t avail = hw_qd_target_ - cur_proj;
+    std::sort(staged_.begin(), staged_.end(),
+              [](const StagedIoRequest& a, const StagedIoRequest& b) {
+                if (a.priority != b.priority) {
+                  return static_cast<uint8_t>(a.priority) <
+                         static_cast<uint8_t>(b.priority);
+                }
+                if (a.moe_layer != b.moe_layer) return a.moe_layer < b.moe_layer;
+                return a.score > b.score;
+              });
+    const uint32_t n_take =
+        std::min<uint32_t>(avail, static_cast<uint32_t>(staged_.size()));
+    for (uint32_t i = 0; i < n_take; ++i) {
+      batch.push_back(staged_[i].req);
+      if (out_promoted_tags) out_promoted_tags->push_back(staged_[i].req.user_tag);
+      pstats_.prefetch_submitted++;
+      pstats_.backfill_promotions++;
+    }
+    staged_.erase(staged_.begin(), staged_.begin() + n_take);
+  }
+  if (batch.empty()) return 0;
+  return prov_->SubmitAsync(batch, out_reaped);
+}
+
+uint32_t UringPriorityQueue::CancelStale(
+    int32_t max_layer_done,
+    const std::function<void(const StagedIoRequest&)>& on_cancel) {
+  uint32_t cancelled = 0;
+  size_t i = 0;
+  while (i < staged_.size()) {
+    if (staged_[i].moe_layer <= max_layer_done) {
+      if (on_cancel) on_cancel(staged_[i]);
+      staged_[i] = staged_.back();
+      staged_.pop_back();
+      cancelled++;
+      pstats_.cancelled_zero_io++;
+      continue;
+    }
+    ++i;
+  }
+  return cancelled;
+}
+
+bool UringPriorityQueue::CancelByTag(
+    uint64_t user_tag,
+    const std::function<void(const StagedIoRequest&)>& on_cancel) {
+  for (size_t i = 0; i < staged_.size(); ++i) {
+    if (staged_[i].req.user_tag == user_tag) {
+      if (on_cancel) on_cancel(staged_[i]);
+      staged_[i] = staged_.back();
+      staged_.pop_back();
+      pstats_.cancelled_zero_io++;
+      return true;
+    }
+  }
+  return false;
+}
+
+int UringPriorityQueue::WaitForDemandTags(
+    const uint64_t* tags, uint32_t n_tags,
+    std::vector<SlabReadCompletion>* out_completions,
+    std::vector<uint64_t>* out_promoted_tags) {
+  if (!prov_ || !prov_->IsOpen()) return -EBADF;
+  int rc = prov_->WaitForTags(tags, n_tags, out_completions);
+  if (rc == 0 && !staged_.empty() && prov_->InFlight() < hw_qd_target_) {
+    int prc = Pump(out_completions, out_promoted_tags);
+    if (prc < 0) rc = prc;
+  }
+  return rc;
+}
+
+int UringPriorityQueue::ClearAndDrain(
+    const std::function<void(const StagedIoRequest&)>& on_cancel,
+    std::vector<SlabReadCompletion>* out_completions) {
+  for (const auto& s : staged_) {
+    if (on_cancel) on_cancel(s);
+    pstats_.cancelled_zero_io++;
+  }
+  staged_.clear();
+  if (!prov_ || !prov_->IsOpen() || prov_->InFlight() == 0) return 0;
+  return prov_->DrainCompletions(out_completions);
 }
 
 #ifdef NC16_WITH_LOOM_HEADERS
