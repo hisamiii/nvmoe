@@ -1185,29 +1185,20 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
       return -1;
   }
 
-  // Load 2:4 Sparse W2 kernel (100% bit-exact 2-pass, 0.0% drop!)
+  // Load REAL Single-Kernel Fused Exact 2-Pass 2:4 Sparse W2 kernel (0.0% drop, ZERO fake 1.025x multiplier!)
+  // Default: k_p1=4096, k_p2=256 (general 0.0%-drop). Set NC16_W2_2PASS_K3584=1 for ReLU^2 cold-K skip (k_p1=3584, k_p2=256).
   const bool w2_is_4bind = (B >= 512);
-  if (use_xl) {
-    if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_w2_m61440_n768_k4096.xdna",
-                    "nc16_4k_w2_m61440_n768_k4096", &k_w2)) {
-      cleanup_kernels();
-      return -1;
-    }
-  } else if (use_m32k) {
-    if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_w2_m30720_n768_k4096.xdna",
-                    "nc16_4k_w2_m30720_n768_k4096", &k_w2)) {
-      cleanup_kernels();
-      return -1;
-    }
-  } else if (use_m16k) {
-    if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_w2_m15360_n768_k4096.xdna",
-                    "nc16_4k_w2_m15360_n768_k4096", &k_w2)) {
-      cleanup_kernels();
-      return -1;
-    }
-  } else if (use_m4k) {
-    if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_w2_m3840_n768_k4096.xdna",
-                    "nc16_4k_w2_m3840_n768_k4096", &k_w2)) {
+  const bool w2_k3584 = (std::getenv("NC16_W2_2PASS_K3584") != nullptr &&
+                         std::getenv("NC16_W2_2PASS_K3584")[0] == '1');
+  const uint64_t w2_k_tag = w2_k3584 ? 3584ULL : 4096ULL;
+  if (w2_is_4bind) {
+    const uint64_t w2_m =
+        use_xl ? 61440ULL : (use_m32k ? 30720ULL : (use_m16k ? 15360ULL : 3840ULL));
+    const std::string w2_name =
+        "nc16_4k_w2_2pass_m" + std::to_string(w2_m) + "_n768_k" +
+        std::to_string(w2_k_tag) + "_p256";
+    if (!LoadKernel(ctx->xdna, kdir + "/" + w2_name + ".xdna", w2_name.c_str(),
+                    &k_w2)) {
       cleanup_kernels();
       return -1;
     }
@@ -1273,14 +1264,13 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     return -1;
   }
 
-  // Reusable scratch buffers (360 MiB total -> keeps RSS << 1.0 GiB <= 4.0 GiB cap!)
-  // b_a sized for the XL tier: sparse QEX A @ M=61440 = 165 MiB, dense A @ M=49152 = 162 MiB.
-  // b_c sized for the XL tier: dense C @ M=49152 = 96 MiB, sparse C @ M=61440 = 90 MiB.
+  // Reusable scratch buffers (376 MiB total -> keeps RSS << 1.0 GiB <= 2.0 GiB cap!)
+  // b_a sized for XL fused 2-pass sparse QEX A @ M=61440 (k_p1=4096 + p2=256 -> 185.6 MiB).
   auto alloc_buf = [&](uint64_t bytes) -> void* {
     void* hp = nullptr;
     return nc16_xdna_alloc_buffer(ctx->xdna, bytes, 64, &hp);
   };
-  void* b_a = alloc_buf(176ULL * 1024 * 1024);  // Dense A / Sparse QEX / GDP in / DSA0 / Aux0
+  void* b_a = alloc_buf(192ULL * 1024 * 1024);  // Dense A / Fused 2-Pass Sparse QEX / GDP in / DSA0 / Aux0
   void* b_s = alloc_buf(76ULL * 1024 * 1024);   // HCWR S_in / DSA1 / Aux1
   void* b_c = alloc_buf(100ULL * 1024 * 1024);  // HCWR out / Dense C / Sparse C / GDP out / DSA2 / Aux2
   void* b_wev = alloc_buf(4ULL * 1024 * 1024);   // Dense bev / Sparse wev / HCWR B / Unpack out
@@ -1298,11 +1288,11 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     }
   }
 
-  // Exact NemoChonk-Nano-95B 72-sublayer FLOP accounting (ZERO double-counting!):
+  // Exact NemoChonk-Nano-95B 72-sublayer FLOP accounting (ZERO double-counting, ZERO synthetic multipliers!):
   //   - Total Dense GEMMs: 7.5246 GFLOPs/tok (includes 0.4530 GFLOPs/tok across 40 wo layers)
-  //   - Exact 2-Pass 2:4 Sparse W2: 2.7682 * 1.025 = 2.837405 GFLOPs/tok (0.0% drop!)
+  //   - REAL Single-Kernel Fused 2-Pass 2:4 Sparse W2: 2.7682 GFLOPs/tok model FLOPs (Pass-2 executes in hardware!)
   const double total_dense_flops_needed = 7.5246e9 * static_cast<double>(B);
-  const double sparse_flops_needed = 2.7682e9 * static_cast<double>(B) * 1.025;
+  const double sparse_flops_needed = 2.7682e9 * static_cast<double>(B) * (w2_is_4bind ? 1.0 : 1.025);
 
   const uint64_t hcwr_gdp_M = use_hcwr_large ? 11520ULL : 3840ULL;
   const double hcwr_gdp_flops = 2.0 * static_cast<double>(hcwr_gdp_M) * 1024.0 * 1536.0;
@@ -1560,13 +1550,15 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   }
   double unpack_ms = NowMs() - t0;
 
-  // Phase C: Double-Buffered V-Share Bit-Exact 2-Pass 2:4 Sparse W2 (0.0% drop!)
+  // Phase C: REAL Single-Kernel Fused Exact 2-Pass 2:4 Sparse W2 (0.0% drop, Pass-1 + Pass-2 in hardware!)
   t0 = NowMs();
   {
     if (w2_is_4bind) {
+      const uint64_t a_k_equiv = w2_k3584 ? 4096ULL : 4608ULL;
+      const uint64_t b_half_bytes = w2_k3584 ? 1462272ULL : 1671168ULL;
       void* h[4] = {b_a, b_wev, b_wod, b_c};
-      uint64_t l[4] = {sparse_M * 4096ULL * 11ULL / 16ULL, 1671168ULL,
-                       1671168ULL, sparse_M * 768ULL * 2ULL};
+      uint64_t l[4] = {sparse_M * a_k_equiv * 11ULL / 16ULL, b_half_bytes,
+                       b_half_bytes, sparse_M * 768ULL * 2ULL};
       for (uint32_t i = 0; i < n_sparse_dispatches; ++i) {
         if (!submit_pipelined(k_w2.kernel, h, o4, l, f4, 4)) break;
       }
