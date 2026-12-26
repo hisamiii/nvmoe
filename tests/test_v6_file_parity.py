@@ -90,7 +90,7 @@ def test_abi() -> None:
     print("\n=== 1. ctypes abi mirrors vs compiled c++ (g++ offsetof cross-check) ===", flush=True)
     check("sizeof(Nc16DenseLinDesc)==72", ctypes.sizeof(RB.Nc16DenseLinDesc) == 72,
           f"got {ctypes.sizeof(RB.Nc16DenseLinDesc)}")
-    check("sizeof(Nc16DecodeKernels)==736", ctypes.sizeof(RB.Nc16DecodeKernels) == 736,
+    check("sizeof(Nc16DecodeKernels)==768", ctypes.sizeof(RB.Nc16DecodeKernels) == 768,
           f"got {ctypes.sizeof(RB.Nc16DecodeKernels)}")
     check("sizeof(Nc16WsLayout)==1200", ctypes.sizeof(RB.Nc16WsLayout) == 1200,
           f"got {ctypes.sizeof(RB.Nc16WsLayout)}")
@@ -107,6 +107,12 @@ def test_abi() -> None:
         # g++ offsetof (sizeof grows 720 -> 736).
         "tap_copy": 720,
         "abliterate_v2": 728,
+        # appended by v6 1-CB megakernel fast path (all prior offsets unchanged;
+        # sizeof grows 736 -> 768).
+        "v6_shk2_multi": 736,
+        "v6_shk2_ksplit": 744,
+        "k1_huf_pair_w1_batch": 752,
+        "k1_huf_pair_w2_zskip_batch": 760,
     }
     for f, off in exp_k.items():
         got = getattr(RB.Nc16DecodeKernels, f).offset

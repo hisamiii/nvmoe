@@ -518,13 +518,13 @@ class NemoChonkEngine:
         if (
             self.backend == "loom_gpu"
             and self.archive is not None
-            and self.archive.is_v5
+            and (self.archive.is_v5 or self.archive.is_v6)
             and self.enable_k1_megakernels
             and (self.hsaco_dir / "nc16_k1_dense.hsaco").is_file()
             and (self.hsaco_dir / "nc16_k1_moe_mix.hsaco").is_file()
         ):
             self._k1_active = True
-            use_k1_zskip = os.environ.get("NC16_K1_ZSKIP", "1") == "1"
+            use_k1_zskip = self.archive.is_v5 and os.environ.get("NC16_K1_ZSKIP", "1") == "1"
             if use_k1_zskip and not self.enable_suffix_spec:
                 default_zs = Path(str(self.archive.path) + ".k1zskip")
                 zs_p = default_zs if os.access(default_zs.parent, os.W_OK) else (self.state_dir / "w2.k1zskip")
@@ -539,7 +539,7 @@ class NemoChonkEngine:
                             self._k1_w2_excluded_names.add(p + "ffn.ffn.w2.weight")
                         elif spec.ltype in ("shortcut_moe_gdp", "shortcut_moe_attn"):
                             self._k1_w2_excluded_names.add(p + "shared_experts.w2.weight")
-            use_k1_shk2 = os.environ.get("NC16_K1_SHK2", "0") == "1"
+            use_k1_shk2 = self.archive.is_v5 and os.environ.get("NC16_K1_SHK2", "0") == "1"
             if (
                 use_k1_shk2
                 and not self.enable_suffix_spec
@@ -1122,8 +1122,10 @@ class NemoChonkEngine:
                 "nc16_sfc_bf16.hsaco",
                 [
                     "sfc_bf16_shk2_gemv",
+                    "nc16_v6_shk2_multi",
+                    "nc16_v6_shk2_ksplit",
                 ],
-                self._exclude_shk2_from_dense,
+                self._exclude_shk2_from_dense or self.archive.is_v6,
             ),
             # v6 native HUF_PAIR MoE expert kernels (wave32, gfx1151)
             "sfc_mxfp4": (
@@ -1133,6 +1135,8 @@ class NemoChonkEngine:
                     "sfc_mx4_huf_pair_w2_zskip",
                     "sfc_mx4_huf_pair_w2_rm",
                     "nc16_v6_transpose_w2_scales",
+                    "nc16_k1_huf_pair_w1_batch",
+                    "nc16_k1_huf_pair_w2_zskip_batch",
                 ],
                 self.archive.is_v6,
             ),
@@ -1522,7 +1526,7 @@ class NemoChonkEngine:
             ("pen_out_logit", 64),
             ("pen_full_ids", 16384 * 4),
             ("pen_full_cnt", 64),
-            ("k1_ks_partial", 128 * 3072 * 4),
+            ("k1_ks_partial", 256 * 3072 * 4),
             ("k1_ks_partial2", 32 * 768 * 4),
             ("k1_ks_partial3", 4 * 16 * 512 * 4),
             ("k1_spec_routed_in", 4 * 3072 * 4),
@@ -1965,6 +1969,10 @@ class NemoChonkEngine:
             nc16_v6_transpose_w2_scales=k.get("nc16_v6_transpose_w2_scales", 0),
             tap_copy=k.get("nc16_tap_copy", 0),
             abliterate_v2=k.get("nc16_abliterate_v2", 0),
+            v6_shk2_multi=k.get("nc16_v6_shk2_multi", 0),
+            v6_shk2_ksplit=k.get("nc16_v6_shk2_ksplit", 0),
+            k1_huf_pair_w1_batch=k.get("nc16_k1_huf_pair_w1_batch", 0),
+            k1_huf_pair_w2_zskip_batch=k.get("nc16_k1_huf_pair_w2_zskip_batch", 0),
         )
 
         init.ws = Nc16WsLayout(

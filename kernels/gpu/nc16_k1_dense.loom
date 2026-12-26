@@ -2092,11 +2092,11 @@ kernel.def target(@nc16_k1_w64) export("nc16_k1_bf16_v5_ksplit") @nc16_k1_bf16_v
 kernel.def target(@nc16_k1_w64) export("nc16_k1_ksplit_combine") @nc16_k1_ksplit_combine(
     %n_out: index) {
   %c1 = index.constant 1 : index
-  %c255 = index.constant 255 : index
-  %c256 = index.constant 256 : index
-  %np = index.add %n_out, %c255 : index
-  %wg = index.div %np, %c256 : index
-  kernel.launch.config workgroups(%wg, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %np = index.add %n_out, %c63 : index
+  %wg = index.div %np, %c64 : index
+  kernel.launch.config workgroups(%wg, %c1, %c1) workgroup_size(%c64, %c1, %c1) : index
 } launch(
     %n_arg: index, %ks_arg: index, %mode: i32, %clamp_u64: i64,
     %part_arg: buffer, %add_arg: buffer, %wl_arg: buffer, %rl_arg: buffer,
@@ -2107,23 +2107,45 @@ kernel.def target(@nc16_k1_w64) export("nc16_k1_ksplit_combine") @nc16_k1_ksplit
 
   %wg_x = kernel.workgroup.id<x> : index
   %tid_raw = kernel.workitem.id<x> : index
-  %tid = index.assume %tid_raw [range(%tid_raw, 0, 255)] : index
+  %tid = index.assume %tid_raw [range(%tid_raw, 0, 63)] : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
-  %c256 = index.constant 256 : index
+  %c4 = index.constant 4 : index
+  %c64 = index.constant 64 : index
   %o0 = index.constant 0 : offset
 
   %n_dim = index.assume %n_arg [range(%n_arg, 1, 4194304)] : index
   %ks = index.assume %ks_arg [range(%ks_arg, 1, 256)] : index
-  %idx = index.madd %wg_x, %c256, %tid : index
+  %idx = index.madd %wg_x, %c64, %tid : index
   %in_b = index.cmp ult, %idx, %n_dim : index
 
   scf.if %in_b {
     %i_ok = index.assume %idx [ge(%idx, 0), lt(%idx, %n_dim)] : index
     %pv = buffer.view %part_b[%o0] : buffer -> view<[%ks]x[%n_dim]xf32>
     %z0 = scalar.constant 0.0 : f32
-    %sum = scf.for %s = [%c0 to %ks step %c1](%ac = %z0 : f32) -> (f32) {
+    %ks_q = index.div %ks, %c4 : index
+    %ks4 = index.mul %ks_q, %c4 : index
+    %sum4 = scf.for %s = [%c0 to %ks4 step %c4](%ac = %z0 : f32) -> (f32) {
+      %s0 = index.assume %s [ge(%s, 0), lt(%s, %ks)] : index
+      %s1_r = index.add %s, %c1 : index
+      %s2_r = index.add %s, %c2 : index
+      %s3_r = index.add %s, %c3 : index
+      %s1 = index.assume %s1_r [ge(%s1_r, 0), lt(%s1_r, %ks)] : index
+      %s2 = index.assume %s2_r [ge(%s2_r, 0), lt(%s2_r, %ks)] : index
+      %s3 = index.assume %s3_r [ge(%s3_r, 0), lt(%s3_r, %ks)] : index
+      %v0 = view.load %pv[%s0, %i_ok] : view<[%ks]x[%n_dim]xf32> -> f32
+      %v1 = view.load %pv[%s1, %i_ok] : view<[%ks]x[%n_dim]xf32> -> f32
+      %v2 = view.load %pv[%s2, %i_ok] : view<[%ks]x[%n_dim]xf32> -> f32
+      %v3 = view.load %pv[%s3, %i_ok] : view<[%ks]x[%n_dim]xf32> -> f32
+      %a1 = scalar.addf %ac, %v0 : f32
+      %a2 = scalar.addf %a1, %v1 : f32
+      %a3 = scalar.addf %a2, %v2 : f32
+      %a4 = scalar.addf %a3, %v3 : f32
+      scf.yield %a4 : f32
+    }
+    %sum = scf.for %s = [%ks4 to %ks step %c1](%ac = %sum4 : f32) -> (f32) {
       %s_ok = index.assume %s [ge(%s, 0), lt(%s, %ks)] : index
       %v = view.load %pv[%s_ok, %i_ok] : view<[%ks]x[%n_dim]xf32> -> f32
       %na = scalar.addf %ac, %v : f32

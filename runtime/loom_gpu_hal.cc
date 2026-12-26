@@ -415,6 +415,57 @@ void nc16_hal_close(void* handle) {
         big_subs.push_back(kv.first);
       }
     }
+    if (c->profile_all_subs && s->ts_freq_hz > 0 && !by_sub.empty()) {
+      const double tick_to_ms = 1000.0 / static_cast<double>(s->ts_freq_hz);
+      struct TotAgg {
+        uint64_t count = 0;
+        double sum_ms = 0.0;
+      };
+      std::map<std::string, TotAgg> tot;
+      double tot_ms = 0.0;
+      uint64_t tot_disp = 0;
+      std::vector<uint64_t> all_subs;
+      for (const auto& kv : by_sub) all_subs.push_back(kv.first);
+      const size_t first = all_subs.size() >= 2 ? 1 : 0;
+      for (size_t si = first; si < all_subs.size(); ++si) {
+        for (size_t idx : by_sub[all_subs[si]]) {
+          const auto& ev = s->events[idx];
+          if (ev.end_tick < ev.start_tick) continue;
+          const double dms =
+              static_cast<double>(ev.end_tick - ev.start_tick) * tick_to_ms;
+          const auto it =
+              s->fn_names.find({ev.executable_id, ev.function_ordinal});
+          const std::string nm =
+              (it != s->fn_names.end()) ? it->second : "unknown";
+          char key[160];
+          std::snprintf(key, sizeof(key), "%s [%ux%u]", nm.c_str(),
+                        ev.workgroup_count[0], ev.workgroup_count[1]);
+          auto& a = tot[key];
+          a.count++;
+          a.sum_ms += dms;
+          tot_ms += dms;
+          tot_disp++;
+        }
+      }
+      std::vector<std::pair<std::string, TotAgg>> trows(tot.begin(), tot.end());
+      std::sort(trows.begin(), trows.end(), [](const auto& a, const auto& b) {
+        return a.second.sum_ms > b.second.sum_ms;
+      });
+      std::fprintf(stderr,
+                   "\n=== NC16_HAL_PROFILE=2 whole-run (all submissions after "
+                   "load): %zu subs, %llu dispatches, %.3f ms GPU total ===\n",
+                   all_subs.size() - first,
+                   static_cast<unsigned long long>(tot_disp), tot_ms);
+      size_t shown = 0;
+      for (const auto& r : trows) {
+        if (shown++ >= 36) break;
+        std::fprintf(stderr, "  %-52s n=%5llu %8.3f ms %5.1f%%\n",
+                     r.first.c_str(),
+                     static_cast<unsigned long long>(r.second.count),
+                     r.second.sum_ms,
+                     tot_ms > 0.0 ? 100.0 * r.second.sum_ms / tot_ms : 0.0);
+      }
+    }
     if (best_sub != 0 && s->ts_freq_hz > 0) {
       // Average across last up to 8 steady 1-CB submissions!
       size_t start_si = big_subs.size() > 8 ? (big_subs.size() - 8) : 0;

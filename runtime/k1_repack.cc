@@ -263,6 +263,126 @@ int nc16_k1_build_ksplit_chk(const uint32_t* lut1024, uint32_t n_out,
   return 0;
 }
 
+int nc16_v6_build_shk2_ksplit_chk(const uint32_t* lut2048, uint32_t n_out,
+                                  uint32_t k_in, uint32_t k_split,
+                                  const uint16_t* init_st,
+                                  const uint32_t* grp_base,
+                                  const uint32_t* stream_u32,
+                                  size_t stream_words, uint32_t* ks_chk_out) {
+  if (!lut2048 || !init_st || !grp_base || !stream_u32 || !ks_chk_out)
+    return -1;
+  if (n_out == 0 || k_in == 0 || (k_in & 15u) != 0 || k_split == 0) return -2;
+
+  const uint32_t k16 = k_in >> 4;
+  const uint32_t k_per = (k16 + k_split - 1u) / k_split;
+  const uint32_t n_grp = (n_out + 63u) / 64u;
+
+  auto worker = [&](uint32_t g_start, uint32_t g_end) {
+    for (uint32_t g = g_start; g < g_end; ++g) {
+      const uint32_t r0 = g * 64u;
+      const uint32_t r1 = std::min<uint32_t>(r0 + 64u, n_out);
+      const size_t gbase = static_cast<size_t>(grp_base[g]);
+      for (uint32_t i = r0; i < r1; ++i) {
+        const uint32_t l = i - r0;
+        const uint32_t w0 = init_st[static_cast<size_t>(i) * 3u + 0u];
+        const uint32_t w1 = init_st[static_cast<size_t>(i) * 3u + 1u];
+        const uint32_t w2 = init_st[static_cast<size_t>(i) * 3u + 2u];
+        uint32_t st[4] = {
+            w0 & 2047u,
+            (w0 >> 11) | ((w1 & 63u) << 5),
+            (w1 >> 6) | ((w2 & 1u) << 10),
+            (w2 >> 1) & 2047u,
+        };
+        size_t pos = gbase + l;
+        uint64_t bb = 0;
+        uint32_t ba = 0;
+        uint32_t total_bits = 0;
+        uint32_t next_s = 0;
+        uint32_t next_j = 0;
+
+        for (uint32_t j = 0; j < k16; ++j) {
+          while (next_s < k_split && j == next_j) {
+            const uint32_t woff = total_bits >> 5;
+            const uint32_t boff = total_bits & 31u;
+            const size_t out_idx =
+                (static_cast<size_t>(next_s) * n_out + i) * 2u;
+            ks_chk_out[out_idx + 0u] = (st[0] & 2047u) |
+                                       ((st[1] & 2047u) << 11) |
+                                       ((st[2] & 1023u) << 22);
+            ks_chk_out[out_idx + 1u] = ((st[2] >> 10) & 1u) |
+                                       ((st[3] & 2047u) << 1) |
+                                       ((boff & 31u) << 12) |
+                                       ((woff & 0x7FFFu) << 17);
+            next_s++;
+            next_j = std::min<uint32_t>(next_s * k_per, k16);
+          }
+          if (next_s >= k_split) break;
+
+          for (int q = 0; q < 4; ++q) {
+            const uint32_t e[4] = {lut2048[st[0]], lut2048[st[1]],
+                                   lut2048[st[2]], lut2048[st[3]]};
+            for (int lane = 0; lane < 4; ++lane) {
+              while (ba < 32u) {
+                uint32_t w32 = (pos < stream_words) ? stream_u32[pos] : 0u;
+                pos += 64u;
+                bb |= static_cast<uint64_t>(w32) << (32u - ba);
+                ba += 32u;
+              }
+              const uint32_t el = e[lane];
+              const uint32_t rsh = el & 31u;
+              const uint32_t base = (el >> 5) & 2047u;
+              const uint32_t nb = (el >> 16) & 15u;
+              const uint32_t kbits = static_cast<uint32_t>(bb >> (32u + rsh));
+              st[lane] = base + kbits;
+              bb <<= nb;
+              ba -= nb;
+              total_bits += nb;
+            }
+            for (int lane = 0; lane < 4; ++lane) {
+              if (e[lane] & 0x80000000u) {
+                while (ba < 32u) {
+                  uint32_t w32 = (pos < stream_words) ? stream_u32[pos] : 0u;
+                  pos += 64u;
+                  bb |= static_cast<uint64_t>(w32) << (32u - ba);
+                  ba += 32u;
+                }
+                bb <<= 10u;
+                ba -= 10u;
+                total_bits += 10u;
+              }
+            }
+          }
+        }
+        while (next_s < k_split) {
+          const size_t out_idx =
+              (static_cast<size_t>(next_s) * n_out + i) * 2u;
+          ks_chk_out[out_idx + 0u] = 0u;
+          ks_chk_out[out_idx + 1u] = 0u;
+          next_s++;
+        }
+      }
+    }
+  };
+
+  const uint32_t n_thr = std::min<uint32_t>(
+      std::max<uint32_t>(1u, std::thread::hardware_concurrency()),
+      std::max<uint32_t>(1u, n_grp));
+  if (n_thr <= 1u || n_grp < 4u) {
+    worker(0u, n_grp);
+  } else {
+    std::vector<std::thread> threads;
+    threads.reserve(n_thr);
+    const uint32_t chunk = (n_grp + n_thr - 1u) / n_thr;
+    for (uint32_t t = 0; t < n_thr; ++t) {
+      uint32_t gs = t * chunk;
+      uint32_t ge = std::min<uint32_t>(gs + chunk, n_grp);
+      if (gs < ge) threads.emplace_back(worker, gs, ge);
+    }
+    for (auto& th : threads) th.join();
+  }
+  return 0;
+}
+
 size_t nc16_k1_zskip_stream_bound(uint32_t k_in) {
   // 3 strips/col x max (20 + 16*19 = 324 bits <= 12 u32s/lane -> 768 u32s/strip) = 2304 u32s/col
   return static_cast<size_t>(k_in) * 2304ULL + 128ULL;

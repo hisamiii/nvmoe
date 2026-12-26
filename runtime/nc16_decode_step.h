@@ -252,6 +252,12 @@ typedef struct nc16_decode_kernels {
   // optional; NULL when only legacy v1 vectors are loaded). Appended last so
   // all prior kernel offsets are unchanged.
   void* abliterate_v2;
+  // v6 1-CB megakernels (SHK2_4W multi/ksplit + batched HUF_PAIR w1/w2_zskip).
+  // Appended last so all prior kernel offsets are unchanged.
+  void* v6_shk2_multi;
+  void* v6_shk2_ksplit;
+  void* k1_huf_pair_w1_batch;
+  void* k1_huf_pair_w2_zskip_batch;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {

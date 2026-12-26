@@ -1487,6 +1487,10 @@ class Nc16DecodeKernels(ctypes.Structure):
         ("nc16_v6_transpose_w2_scales", ctypes.c_void_p),
         ("tap_copy", ctypes.c_void_p),
         ("abliterate_v2", ctypes.c_void_p),
+        ("v6_shk2_multi", ctypes.c_void_p),
+        ("v6_shk2_ksplit", ctypes.c_void_p),
+        ("k1_huf_pair_w1_batch", ctypes.c_void_p),
+        ("k1_huf_pair_w2_zskip_batch", ctypes.c_void_p),
     ]
 
 

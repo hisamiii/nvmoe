@@ -24,6 +24,18 @@ int nc16_k1_build_ksplit_chk(const uint32_t* lut1024, uint32_t n_out,
                              const uint32_t* stream_u32, size_t stream_words,
                              uint32_t* ks_chk_out);
 
+// Builds 8 B/row/slice K-split checkpoints ks_chk[k_split, n_out, 2] u32
+// directly from an unmodified on-disk NC16-v6 BF16_SHK2_4W tensor (s0+s1).
+// Packed MSB-first checkpoint format matching nc16_v6_shk2_ksplit:
+//   chk0 = st0 | (st1<<11) | ((st2 & 0x3FF)<<22)
+//   chk1 = (st2>>10) | (st3<<1) | (bit_rem<<12) | (word_idx<<17)
+int nc16_v6_build_shk2_ksplit_chk(const uint32_t* lut2048, uint32_t n_out,
+                                  uint32_t k_in, uint32_t k_split,
+                                  const uint16_t* init_st,
+                                  const uint32_t* grp_base,
+                                  const uint32_t* stream_u32,
+                                  size_t stream_words, uint32_t* ks_chk_out);
+
 // Upper bound in u32 words for 3-strip K-major 2-way SHIFT_COL ZSKIP stream (N=3072).
 size_t nc16_k1_zskip_stream_bound(uint32_t k_in);
 
