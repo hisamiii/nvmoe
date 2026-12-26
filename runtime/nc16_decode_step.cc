@@ -377,6 +377,14 @@ struct VkWsLayout {
   nc16_buf_slice_t u_cnt;
   nc16_buf_slice_t u_col;
   nc16_buf_slice_t v5_alive_idx;
+  // v6 HUF_PAIR verify-k per-token batch descriptors (k1 batch kernels).
+  // Two banks each: bank 0 = hit call (desc_base==0), bank 1 = miss call
+  // (desc_base>0), because the miss host staging runs while GPU batch 1 may
+  // still be reading the hit descriptors. Per-token region strides:
+  // e8 1024 B (<=20 entries x 40 B), w1/w2 512 B (<=10 entries x 48 B).
+  nc16_buf_slice_t v6_vk_e8_desc;
+  nc16_buf_slice_t v6_vk_w1_desc;
+  nc16_buf_slice_t v6_vk_w2_desc;
   // Batched K-token lm_head scratch (Penumbra or legacy CS)
   nc16_buf_slice_t lmh_ub;
   nc16_buf_slice_t lmh_shard_ids;
@@ -453,6 +461,9 @@ uint64_t ComputeVkWsLayout(uint32_t max_k, uint32_t vocab_size,
   l.u_cnt = alloc_sl(max_u * 32ULL * 4ULL);
   l.u_col = alloc_sl(max_u * 32ULL * 128ULL * 4ULL);
   l.v5_alive_idx = alloc_sl(max_u * 4096ULL * 2ULL);
+  l.v6_vk_e8_desc = alloc_sl(2ULL * K * 1024ULL);
+  l.v6_vk_w1_desc = alloc_sl(2ULL * K * 512ULL);
+  l.v6_vk_w2_desc = alloc_sl(2ULL * K * 512ULL);
   l.lmh_ub = alloc_sl(K * static_cast<uint64_t>(vocab_size) * 4ULL);
   l.lmh_shard_ids = alloc_sl(K * 256ULL * 4ULL);
   l.lmh_shard_q = alloc_sl(K * 256ULL * 4ULL);
@@ -906,6 +917,15 @@ struct DecodeContext {
   uint32_t vk_last_k_init = 0;
   uint32_t vk_last_k_executed = 0;
   int32_t vk_input_tokens[NC16_VERIFY_MAX_K] = {};
+  // Sequential bit-exact verify-K (v6 default): K exact K=1 step_token calls
+  // with per-step FP32 GDP snapshots; commit restores the accepted prefix.
+  bool vk_seq_active = false;
+  bool vk_seq_defer_kv = false;
+  bool vk_seq_has_gdp = false;
+  uint32_t vk_seq_k = 0;
+  int32_t vk_seq_pos0 = 0;
+  std::vector<uint8_t> vk_seq_gdp_snaps;   // (k+1) * gdp_state_bytes
+  std::vector<uint8_t> vk_seq_ring_snaps;  // k * n_dsa_layers * 2 * 256 * 4
   uint32_t vk_cum_cold[NC16_VERIFY_MAX_K] = {};
   double vk_cum_cold_f64[NC16_VERIFY_MAX_K] = {};
   float vk_path_probs[NC16_VERIFY_MAX_K] = {};
@@ -2446,6 +2466,17 @@ struct DecodeContext {
   void FlushPendingDsaKv() {
     FlushDeferredFreeSlots();
     if (pending_dsa_kv.empty() || !kv_pager || !dsa_hot_kv_host) return;
+    if (vk_seq_defer_kv) {
+      // Sequential verify-K: defer pager appends until verify_commit so
+      // rejected tail positions never reach the pager (page canopy / indexer
+      // state stays exact). tok_idx = position index inside the verify window.
+      for (auto& p : pending_dsa_kv) {
+        p.tok_idx = static_cast<uint32_t>(p.token_pos - vk_seq_pos0);
+        vk_pending_dsa_kv.push_back(p);
+      }
+      pending_dsa_kv.clear();
+      return;
+    }
     uint8_t fp8[512];
     const uint64_t layer_floats =
         static_cast<uint64_t>(max_hot_kv_tokens) * 256ULL;
@@ -3052,11 +3083,13 @@ struct DecodeContext {
         SetDecodeError("v6 DWZ-48 dense w2: n_out must be 3072 (kernel partial layout)");
         return -1;
       }
-      if (n_tokens != 1u) {
-        SetDecodeError("v6 DWZ-48 dense w2: n_tokens must be 1 (single-token x/combine)");
-        return -1;
-      }
-      if (y_buf != ws_buf) {
+      // K=1 fast path (normal decode) requires y in the decode workspace:
+      // DispatchK1Combine hardwires ws_buf bindings. verify-K calls (any
+      // k_cur, x/y in vk_ws_buf) take the per-token loop below, which runs
+      // the same kernel with the same k_split and combine order, so each
+      // token is bit-identical to a solo K=1 step on that token.
+      const bool k1_fast_path = (n_tokens == 1u && y_buf == ws_buf);
+      if (!k1_fast_path && !vk_ws_buf) {
         SetDecodeError("v6 DWZ-48 dense w2: y buffer must be the decode workspace");
         return -1;
       }
@@ -3073,23 +3106,81 @@ struct DecodeContext {
           d.s0_off + nc16_align_up(col_off_len, NC16_STREAM_ALIGN) +
           nc16_align_up(k * 2ULL, NC16_STREAM_ALIGN);
       const uint64_t sc[3] = {k, d.s1_len / 4ULL, ks};
-      void* const bufs[7] = {x_buf, dense_buf, dense_buf, dense_buf,
-                             dense_buf, dense_buf, ws_buf};
-      const uint64_t offs[7] = {x_off,          lut_off,     d.s0_off,
-                                base_col_off,   d.s1_off,    d.s2_off,
-                                ws.k1_ks_partial.off};
-      const uint64_t lens[7] = {x_len,       4096ULL,    col_off_len,
-                                k,           d.s1_len,   d.s2_len,
-                                p_len};
-      if (Dispatch(kernels.nc16_dwz48_w2_zskip, gx, 1, 1, sc, 3, bufs, offs,
-                   lens, 7, 1) != 0)
+      if (k1_fast_path) {
+        void* const bufs[7] = {x_buf, dense_buf, dense_buf, dense_buf,
+                               dense_buf, dense_buf, ws_buf};
+        const uint64_t offs[7] = {x_off,          lut_off,     d.s0_off,
+                                  base_col_off,   d.s1_off,    d.s2_off,
+                                  ws.k1_ks_partial.off};
+        const uint64_t lens[7] = {x_len,       4096ULL,    col_off_len,
+                                  k,           d.s1_len,   d.s2_len,
+                                  p_len};
+        if (Dispatch(kernels.nc16_dwz48_w2_zskip, gx, 1, 1, sc, 3, bufs, offs,
+                     lens, 7, 1) != 0)
+          return -1;
+        const nc16_buf_slice_t empty_wl{0, 0};
+        const nc16_buf_slice_t y_slice{y_off, y_len};
+        return DispatchK1Combine(3072u, gx, combine_mode, ws.k1_ks_partial,
+                                  ws.upd, (wl && wl->len > 0) ? *wl : empty_wl,
+                                  (rl && rl->len > 0) ? *rl : empty_wl, y_slice,
+                                  barrier_after);
+      }
+      // verify-K path (any k_cur with x/y in vk_ws_buf, including k_cur==1):
+      // per-token loop reusing the SAME kernel,
+      // the SAME k_split (Dwz48Ks) and the SAME 4-split-LDS-reduction combine
+      // order as K=1, so every token's y is bit-identical to a solo K=1 step
+      // on that token. partials reuse ws.k1_ks_partial across tokens, ordered
+      // by the barrier after each dispatch. x/y are token-major [K, dim].
+      const uint64_t x_tok = k * 4ULL;
+      const uint64_t y_tok = 3072ULL * 4ULL;
+      if (x_len < static_cast<uint64_t>(n_tokens) * x_tok ||
+          y_len < static_cast<uint64_t>(n_tokens) * y_tok) {
+        SetDecodeError("v6 DWZ-48 dense w2: verify x/y slices too small");
         return -1;
-      const nc16_buf_slice_t empty_wl{0, 0};
-      const nc16_buf_slice_t y_slice{y_off, y_len};
-      return DispatchK1Combine(3072u, gx, combine_mode, ws.k1_ks_partial,
-                                ws.upd, (wl && wl->len > 0) ? *wl : empty_wl,
-                                (rl && rl->len > 0) ? *rl : empty_wl, y_slice,
-                                barrier_after);
+      }
+      // wl/rl fallback mirrors DispatchK1Combine exactly (kvalues_mxfp4 on
+      // param_f32_buf) so the combine binding is byte-identical to K=1.
+      const nc16_buf_slice_t safe_wl = (wl && wl->len > 0) ? *wl : kvalues_mxfp4;
+      const nc16_buf_slice_t safe_rl = (rl && rl->len > 0) ? *rl : kvalues_mxfp4;
+      const uint64_t c_sc[4] = {3072ULL, static_cast<uint64_t>(gx),
+                                I32ToU64(combine_mode), F32ToU64(clamp_relu2)};
+      for (uint32_t t = 0; t < n_tokens; ++t) {
+        void* const z_bufs[7] = {x_buf, dense_buf, dense_buf, dense_buf,
+                                 dense_buf, dense_buf, ws_buf};
+        const uint64_t z_offs[7] = {
+            x_off + static_cast<uint64_t>(t) * x_tok, lut_off, d.s0_off,
+            base_col_off, d.s1_off, d.s2_off, ws.k1_ks_partial.off};
+        const uint64_t z_lens[7] = {x_tok, 4096ULL, col_off_len,
+                                    k, d.s1_len, d.s2_len, p_len};
+        if (Dispatch(kernels.nc16_dwz48_w2_zskip, gx, 1, 1, sc, 3, z_bufs,
+                     z_offs, z_lens, 7, 1) != 0)
+          return -1;
+        // combine straight into y_buf + t*3072*4; add/streams bind the
+        // per-token vk slices (only read for combine_mode >= 2/3).
+        void* const c_bufs[6] = {ws_buf,   vk_ws_buf ? vk_ws_buf : ws_buf,
+                                 param_f32_buf, param_f32_buf,
+                                 vk_ws_buf ? vk_ws_buf : ws_buf, y_buf};
+        const uint64_t c_offs[6] = {
+            ws.k1_ks_partial.off,
+            vk_ws_buf ? vk.upd.off + static_cast<uint64_t>(t) * y_tok
+                      : ws.upd.off,
+            safe_wl.off,
+            safe_rl.off,
+            vk_ws_buf ? vk.streams.off + static_cast<uint64_t>(t) * 3ULL * y_tok
+                      : ws.streams.off,
+            y_off + static_cast<uint64_t>(t) * y_tok};
+        const uint64_t c_lens[6] = {p_len,
+                                    vk_ws_buf ? y_tok : ws.upd.len,
+                                    safe_wl.len,
+                                    safe_rl.len,
+                                    vk_ws_buf ? 3ULL * y_tok : ws.streams.len,
+                                    y_tok};
+        const int bar = (t + 1u == n_tokens) ? barrier_after : 1;
+        if (Dispatch(kernels.k1_ksplit_combine, (3072u + 63u) / 64u, 1, 1,
+                     c_sc, 4, c_bufs, c_offs, c_lens, 6, bar) != 0)
+          return -1;
+      }
+      return 0;
     }
 
     SetDecodeError("unsupported dense codec=" + std::to_string(d.codec));
@@ -8225,6 +8316,260 @@ struct DecodeContext {
       return 0;
     }
 
+    // v6 HUF_PAIR verify-k (#1045): per-token batched k1 kernels. for each
+    // token t this dispatches nc16_k1_e8m0_v5_batch (e8m0 scale decode) +
+    // nc16_k1_huf_pair_w1_batch + nc16_k1_huf_pair_w2_zskip_batch over THIS
+    // subset's experts routing at t. outputs are indexed by the routing
+    // slot_k carried in each descriptor, so hit and miss calls write disjoint
+    // (t, slot_k) cells and the batch-1/batch-2 pipeline needs no dummy
+    // descriptors:
+    //   h_act    [K, topk, 4096] f32        (vk.h_act band t)
+    //   slot_out [K, topk*8, 768] f32 packed (vk.slot_out band t, n_comb=topk*8)
+    // weight streams are re-read once per token (the k1 batch kernels have no
+    // token axis); the 1x-weight-read token-bucketed v6 batch kernels remain
+    // neon item C. bit-exact vs K=1 because K=1 uses these same kernels.
+    if (IsV6Slab(subset[0].hdr)) {
+      cur_moe_is_v5 = false;
+      cur_moe_is_v6 = true;
+      cur_moe_combine_slots = topk * 8u;
+      if (topk != 10u) {
+        SetDecodeError("v6 verify-k moe: topk must be 10 (vk workspace layout)");
+        return -1;
+      }
+      if (!vk_ws_buf || !vk_ws_host || vk.v6_vk_e8_desc.len == 0 ||
+          vk.h_act.len < static_cast<uint64_t>(k_cur) * topk * 4096ULL * 4ULL ||
+          vk.slot_out.len < static_cast<uint64_t>(k_cur) * topk * 8ULL * 768ULL * 4ULL) {
+        SetDecodeError("v6 verify-k moe: vk workspace / desc slices missing");
+        return -1;
+      }
+      if (!kernels.k1_e8m0_batch || (do_w1 && !kernels.k1_huf_pair_w1_batch) ||
+          (do_w2 && !kernels.k1_huf_pair_w2_zskip_batch)) {
+        SetDecodeError("v6 verify-k moe: k1 batch kernels not loaded");
+        return -1;
+      }
+      if (ws.v5_w1_scales.len < static_cast<uint64_t>(topk) * kV6MoeW1ScalesBytes ||
+          ws.v5_w2_scales.len < static_cast<uint64_t>(topk) * kV6MoeW2ScalesBytes) {
+        SetDecodeError("v6 verify-k moe: scale workspace slices too small");
+        return -1;
+      }
+      // validate every slab once (mirrors UseK1MoeBatched + V6W2ExtentBase)
+      constexpr uint32_t kV6Req =
+          NC16_SLAB_FLAG_V6_HUF_PAIR_W1 | NC16_SLAB_FLAG_V6_HUF_PAIR_W2Z |
+          NC16_SLAB_FLAG_V6_SCALES_TANS | NC16_SLAB_FLAG_V6_SPLIT_W1W2 |
+          NC16_SLAB_FLAG_V6_W2_PAGED4K;
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto& ue = subset[i];
+        const auto& h = ue.hdr;
+        if (!IsV6Slab(h)) {
+          SetDecodeError("v6 verify-k moe: subset mixes slab versions");
+          return -1;
+        }
+        if ((h.flags & kV6Req) != kV6Req || h.n_alive == 0 || h.n_alive > 4096u ||
+            h.w1_scales_len < 64u || h.w1_stream_len < 512u) {
+          SetDecodeError("v6 verify-k moe: slab fails k1 batch requirements");
+          return -1;
+        }
+        if (ue.item_id < 0 ||
+            static_cast<size_t>(ue.item_id) >= expert_toc.size() || ue.slab_slot < 0) {
+          SetDecodeError("v6 verify-k moe: bad item_id/slab_slot");
+          return -1;
+        }
+        const uint64_t s_base = SlotBaseOff(ue.slab_slot);
+        const uint64_t w1_ext = nc16_align_up(h.payload_bytes, NC16_PAGE_ALIGN);
+        const uint64_t w2_base = s_base + w1_ext;
+        const uint64_t slab_bytes =
+            expert_toc[static_cast<size_t>(ue.item_id)].slab_bytes;
+        if (w1_ext > slab_bytes ||
+            w2_base + kV6MoeW2V6HeaderBytes > slab_pool_bytes ||
+            s_base + slab_bytes > slab_pool_bytes) {
+          SetDecodeError("v6 verify-k moe: slab extent outside pool");
+          return -1;
+        }
+        nc16_v6_w2_hdr_t w2h = {};
+        std::memcpy(&w2h, slab_pool_host + w2_base, kV6MoeW2V6HeaderBytes);
+        if (w2h.magic != NC16_V6_W2_MAGIC || w2h.scales_codec != 1u ||
+            w2h.scales_len < 64u || w2h.col_dir_len != 4352u ||
+            w2h.stream_u16 < 4u || w2h.n_alive != h.n_alive) {
+          SetDecodeError("v6 verify-k moe: bad w2 extent header");
+          return -1;
+        }
+        if ((s_base & 63ULL) || (h.w1_scales_off & 63ULL) ||
+            (h.w1_orig_col_off & 63ULL) || (h.w1_grp_base_off & 63ULL) ||
+            (h.w1_stream_off & 63ULL) || ((w2_base + w2h.scales_off) & 63ULL) ||
+            ((w2_base + w2h.col_dir_off) & 63ULL) ||
+            ((w2_base + w2h.stream_off) & 63ULL)) {
+          SetDecodeError("v6 verify-k moe: slab arrays not 64 B aligned");
+          return -1;
+        }
+        const uint16_t tbls[5] = {h.tbl_w1_scale, h.tbl_w1_scale_ctx1, h.tbl_w1_nib,
+                                  h.tbl_w2_scale, h.tbl_w2_nib};
+        for (uint16_t tbl : tbls) {
+          if (tbl >= NC16_DECODE_MAX_TABLES || !lut_valid[tbl]) {
+            SetDecodeError("v6 verify-k moe: invalid lut table id");
+            return -1;
+          }
+        }
+        if (lut_offs[h.tbl_w1_scale] + 2048ULL > dense_buf_bytes ||
+            lut_offs[h.tbl_w1_scale_ctx1] != lut_offs[h.tbl_w1_scale] + 1024ULL ||
+            lut_offs[h.tbl_w2_scale] + 2048ULL > dense_buf_bytes ||
+            lut_offs[h.tbl_w1_nib] + 4096ULL > dense_buf_bytes ||
+            lut_offs[h.tbl_w2_nib] + 4096ULL > dense_buf_bytes) {
+          SetDecodeError("v6 verify-k moe: lut staging out of dense pool");
+          return -1;
+        }
+      }
+      // zero h_act once per layer before the first w1 call that owns bank 0
+      // (dead cols must read 0.0 for the w2 zero-skip); the miss call owns
+      // bank 1 when n_hit > 0 and must not clobber batch-1 h_act cells.
+      if (do_w1 && desc_base == 0u) {
+        std::memset(vk_ws_host + vk.h_act.off, 0,
+                    static_cast<uint64_t>(k_cur) * topk * 4096ULL * 4ULL);
+      }
+      const uint64_t w2_rel_base = ws.v5_w2_scales.off - ws.v5_w1_scales.off;
+      const uint64_t out_total = w2_rel_base + ws.v5_w2_scales.len;
+      const uint64_t bank_sel = (desc_base > 0u) ? 1ULL : 0ULL;
+      const uint64_t e8_bank =
+          vk.v6_vk_e8_desc.off + bank_sel * (vk.v6_vk_e8_desc.len / 2ULL);
+      const uint64_t w1_bank =
+          vk.v6_vk_w1_desc.off + bank_sel * (vk.v6_vk_w1_desc.len / 2ULL);
+      const uint64_t w2_bank =
+          vk.v6_vk_w2_desc.off + bank_sel * (vk.v6_vk_w2_desc.len / 2ULL);
+      const uint64_t hact_tok = static_cast<uint64_t>(topk) * 4096ULL * 4ULL;
+      const uint64_t so_tok = static_cast<uint64_t>(topk) * 8ULL * 768ULL * 4ULL;
+      for (uint32_t t = 0; t < k_cur; ++t) {
+        int32_t* const e8d = reinterpret_cast<int32_t*>(
+            vk_ws_host + e8_bank + static_cast<uint64_t>(t) * 1024ULL);
+        int32_t* const w1d = reinterpret_cast<int32_t*>(
+            vk_ws_host + w1_bank + static_cast<uint64_t>(t) * 512ULL);
+        int32_t* const w2d = reinterpret_cast<int32_t*>(
+            vk_ws_host + w2_bank + static_cast<uint64_t>(t) * 512ULL);
+        uint32_t n_it = 0;
+        uint32_t n_e8 = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+          const auto& ue = subset[i];
+          for (uint32_t m = 0; m < ue.m_cnt; ++m) {
+            if (ue.tok_ids[m] != static_cast<int32_t>(t)) continue;
+            const int32_t slot_k = ue.slot_ids[m];
+            if (n_it >= kV6MoeMaxSubset) {
+              // per-token desc regions are 512 B (10 x 48 B) / 1024 B
+              // (25 x 40 B e8 entries); never stage past them.
+              SetDecodeError("v6 verify-k moe: per-token desc region overflow");
+              return -1;
+            }
+            if (slot_k < 0 || slot_k >= static_cast<int32_t>(topk)) {
+              SetDecodeError("v6 verify-k moe: slot_k out of range");
+              return -1;
+            }
+            const auto& h = ue.hdr;
+            const uint64_t s_base = SlotBaseOff(ue.slab_slot);
+            const uint64_t w2_base =
+                s_base + nc16_align_up(h.payload_bytes, NC16_PAGE_ALIGN);
+            nc16_v6_w2_hdr_t w2h = {};
+            std::memcpy(&w2h, slab_pool_host + w2_base, kV6MoeW2V6HeaderBytes);
+            if (do_w1) {
+              int32_t* const e = w1d + static_cast<size_t>(n_it) * 12;
+              e[0] = slot_k;
+              e[1] = static_cast<int32_t>(h.n_alive);
+              e[2] = static_cast<int32_t>(h.w1_base_e8m0);
+              e[3] = (h.w1_orig_col_off != 0) ? 1 : 0;
+              e[4] = static_cast<int32_t>(lut_offs[h.tbl_w1_nib] >> 6);
+              e[5] = static_cast<int32_t>((s_base + h.w1_orig_col_off) >> 6);
+              e[6] = static_cast<int32_t>((s_base + h.w1_grp_base_off) >> 6);
+              e[7] = static_cast<int32_t>((s_base + h.w1_stream_off) >> 6);
+              e[8] = static_cast<int32_t>(h.w1_stream_len / 2u);
+              e[9] = e[10] = e[11] = 0;
+              int32_t* const q = e8d + static_cast<size_t>(n_e8++) * 10;
+              const uint32_t n_grp = (h.n_alive + 63u) / 64u;
+              q[0] = static_cast<int32_t>(n_grp * 24u);
+              q[1] = static_cast<int32_t>((s_base + h.w1_scales_off) >> 6);
+              q[2] = static_cast<int32_t>((s_base + h.w1_scales_off + 64ULL) >> 6);
+              q[3] = static_cast<int32_t>((h.w1_scales_len - 64u) / 2u);
+              q[4] = static_cast<int32_t>(lut_offs[h.tbl_w1_scale] >> 6);
+              q[5] = static_cast<int32_t>(static_cast<uint64_t>(slot_k) *
+                                          kV6MoeW1ScalesBytes);
+              q[6] = 24;
+              q[7] = static_cast<int32_t>(h.w1_base_e8m0);
+              q[8] = 0;
+              q[9] = 0;
+            }
+            if (do_w2) {
+              int32_t* const e = w2d + static_cast<size_t>(n_it) * 12;
+              e[0] = slot_k;
+              e[1] = static_cast<int32_t>(w2h.base_e8m0);
+              e[2] = static_cast<int32_t>(lut_offs[h.tbl_w2_nib] >> 6);
+              e[3] = static_cast<int32_t>((w2_base + w2h.col_dir_off) >> 6);
+              e[4] = static_cast<int32_t>((w2_base + w2h.col_dir_off + 256ULL) >> 6);
+              e[5] = static_cast<int32_t>((w2_base + w2h.stream_off) >> 6);
+              e[6] = static_cast<int32_t>(w2h.stream_u16);
+              e[7] = e[8] = e[9] = e[10] = e[11] = 0;
+              int32_t* const q = e8d + static_cast<size_t>(n_e8++) * 10;
+              q[0] = 1536;
+              q[1] = static_cast<int32_t>((w2_base + w2h.scales_off) >> 6);
+              q[2] = static_cast<int32_t>((w2_base + w2h.scales_off + 64ULL) >> 6);
+              q[3] = static_cast<int32_t>((w2h.scales_len - 64u) / 2u);
+              q[4] = static_cast<int32_t>(lut_offs[h.tbl_w2_scale] >> 6);
+              q[5] = static_cast<int32_t>(w2_rel_base +
+                                          static_cast<uint64_t>(slot_k) *
+                                              kV6MoeW2ScalesBytes);
+              q[6] = 0;
+              q[7] = 255;
+              q[8] = 1;  // fused transpose into the batch-w2 scale layout
+              q[9] = 0;
+            }
+            ++n_it;
+          }
+        }
+        if (n_it == 0) continue;
+        if (n_e8 > 0) {
+          const uint64_t sc[2] = {out_total, slab_pool_bytes};
+          void* const bufs[4] = {vk_ws_buf, dense_buf, slab_pool_buf, ws_buf};
+          const uint64_t offs[4] = {e8_bank + static_cast<uint64_t>(t) * 1024ULL,
+                                    0ULL, 0ULL, ws.v5_w1_scales.off};
+          const uint64_t lens[4] = {static_cast<uint64_t>(n_e8) * 40ULL,
+                                    dense_buf_bytes, slab_pool_bytes, out_total};
+          if (Dispatch(kernels.k1_e8m0_batch, n_e8, 1, 1, sc, 2, bufs, offs,
+                       lens, 4, 1) != 0)
+            return -1;
+        }
+        if (do_w1) {
+          const uint64_t sc[2] = {topk, slab_pool_bytes};
+          void* const bufs[6] = {vk_ws_buf, vk_ws_buf, dense_buf, slab_pool_buf,
+                                 ws_buf, vk_ws_buf};
+          const uint64_t offs[6] = {
+              vk.h_lat.off + static_cast<uint64_t>(t) * 768ULL * 4ULL,
+              w1_bank + static_cast<uint64_t>(t) * 512ULL, 0ULL, 0ULL,
+              ws.v5_w1_scales.off,
+              vk.h_act.off + static_cast<uint64_t>(t) * hact_tok};
+          const uint64_t lens[6] = {768ULL * 4ULL,
+                                    static_cast<uint64_t>(n_it) * 48ULL,
+                                    dense_buf_bytes, slab_pool_bytes,
+                                    ws.v5_w1_scales.len, hact_tok};
+          if (Dispatch(kernels.k1_huf_pair_w1_batch, kV6MoeW1GridX, n_it, 1, sc,
+                       2, bufs, offs, lens, 6, 1) != 0)
+            return -1;
+        }
+        if (do_w2) {
+          const uint64_t sc[2] = {topk, slab_pool_bytes};
+          void* const bufs[7] = {vk_ws_buf, vk_ws_buf, vk_ws_buf, dense_buf,
+                                 slab_pool_buf, ws_buf, vk_ws_buf};
+          const uint64_t offs[7] = {
+              vk.h_act.off + static_cast<uint64_t>(t) * hact_tok,
+              vk.top_w.off + static_cast<uint64_t>(t) * topk * 4ULL,
+              w2_bank + static_cast<uint64_t>(t) * 512ULL, 0ULL, 0ULL,
+              ws.v5_w2_scales.off,
+              vk.slot_out.off + static_cast<uint64_t>(t) * so_tok};
+          const uint64_t lens[7] = {hact_tok, static_cast<uint64_t>(topk) * 4ULL,
+                                    static_cast<uint64_t>(n_it) * 48ULL,
+                                    dense_buf_bytes, slab_pool_bytes,
+                                    ws.v5_w2_scales.len, so_tok};
+          if (Dispatch(kernels.k1_huf_pair_w2_zskip_batch, 8, n_it, 1, sc, 2,
+                       bufs, offs, lens, 7, 1) != 0)
+            return -1;
+        }
+      }
+      return 0;
+    }
+
     // v3 W2_RAW_KM fast batched unique-expert #884 verify_k kernels!
     cur_moe_is_v5 = false;
     cur_moe_combine_slots = topk * 32u;
@@ -8369,7 +8714,7 @@ struct DecodeContext {
   int VkRecordMoeMergeAndWrite(uint32_t k_cur, const nc16_block_desc_t& b,
                                int32_t abliterate) {
     // 1+2. Combine slots + latent_norm per token -> vk.routed_norm[k_cur, 768]
-    const uint64_t n_comb = cur_moe_is_v5
+    const uint64_t n_comb = (cur_moe_is_v5 || cur_moe_is_v6)
                                 ? static_cast<uint64_t>(cur_moe_combine_slots)
                                 : static_cast<uint64_t>(topk * 32u);
     const uint64_t lat_s = static_cast<uint64_t>(expert_latent_dim) * 4ULL;
@@ -11716,6 +12061,17 @@ void nc16_decode_reset_state(void* ctx) {
   c->DrainAllPrefetches();
   c->consec_zero_miss_layers = 0;
   c->pending_dsa_kv.clear();
+  // Drop any uncommitted sequential-verify window state so the KV deferral
+  // flag can never leak into normal decoding.
+  if (c->vk_seq_active || c->vk_seq_defer_kv) {
+    c->vk_seq_active = false;
+    c->vk_seq_defer_kv = false;
+    c->vk_seq_k = 0;
+    c->vk_seq_has_gdp = false;
+    c->vk_seq_gdp_snaps.clear();
+    c->vk_seq_ring_snaps.clear();
+    c->vk_pending_dsa_kv.clear();
+  }
   if (c->dsa_hot_kv_host) {
     const uint64_t total_bytes =
         static_cast<uint64_t>(c->n_dsa_layers) * 2ULL * c->DsaLayerBytes();
@@ -12624,6 +12980,164 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
     return -1;
   }
   auto* c = static_cast<DecodeContext*>(ctx);
+  // Sequential bit-exact verify-K: default ON for v6 (the batched multi-token
+  // pass is not bit-exact vs the K=1 path: dense/MoE/lm_head kernel choices
+  // differ and the expert hit/miss split changes dispatch grouping, so token
+  // ids drift with pool history). Seq mode runs the exact public K=1
+  // step_token K times with per-step FP32 GDP snapshots, so every position is
+  // bit-identical to a solo K=1 step by construction. NC16_VERIFY_SEQ=0
+  // forces the batched pass (Neon A/B); =1 forces seq on any archive.
+  bool seq_mode = (c->archive_version == NC16_VERSION_V6);
+  if (const char* env = std::getenv("NC16_VERIFY_SEQ")) {
+    seq_mode = (std::atoi(env) != 0);
+  }
+  if (seq_mode) {
+    const uint64_t t_start = NowUs();
+    const uint32_t k_req = std::min<uint32_t>(k_tokens, NC16_VERIFY_MAX_K);
+    for (uint32_t t = 0; t < k_req; ++t) {
+      if (token_ids[t] < 0 ||
+          static_cast<uint32_t>(token_ids[t]) >= c->embed_rows) {
+        SetDecodeError("verify_k token_id out of range");
+        return -1;
+      }
+      c->vk_input_tokens[t] = token_ids[t];
+    }
+    c->WaitAsyncRlsReplay();
+    c->DrainAllPrefetches();
+    c->global_cache_tok++;
+    c->vk_pending_dsa_kv.clear();
+    c->vk_seq_pos0 = token_pos_start;
+    c->vk_seq_defer_kv = true;
+
+    // Prefix-acceptance early exit (default on): stop at the first draft
+    // mismatch. With early exit the executed steps are exactly the accepted
+    // prefix (commit n == ke), so no rollback snapshots are needed; disabling
+    // it (NC16_VERIFY_SEQ_EARLY=0) evaluates all K drafts and exercises the
+    // snapshot restore path at commit.
+    bool early_exit = true;
+    if (const char* env = std::getenv("NC16_VERIFY_SEQ_EARLY")) {
+      early_exit = (std::atoi(env) != 0);
+    }
+    const bool logits_mode = (mode != NC16_DECODE_NO_LOGITS);
+    const bool need_snaps = !(early_exit && logits_mode);
+    // Per-step FP32 GDP snapshots (S_i = state after i steps) + pre-window
+    // DSA hot-ring slot snapshot for the whole window (wrap-safe restore of
+    // rejected tail slots at commit). Skipped when early exit makes the
+    // executed prefix exactly the accepted prefix (commit n == ke always).
+    const bool has_gdp = need_snaps && (c->gdp_state_host != nullptr &&
+                                        c->gdp_state_bytes > 0);
+    const uint64_t gdp_bytes = c->gdp_state_bytes;
+    std::vector<uint8_t> gdp_snaps;
+    if (has_gdp) {
+      gdp_snaps.resize(static_cast<size_t>(k_req + 1u) * gdp_bytes);
+      std::memcpy(gdp_snaps.data(), c->gdp_state_host, gdp_bytes);
+    }
+    std::vector<uint8_t> ring_snaps;
+    const bool has_ring = need_snaps && (c->dsa_hot_kv_host != nullptr &&
+                                         c->n_dsa_layers > 0 &&
+                                         c->max_hot_kv_tokens > 0);
+    const uint64_t ring_slot_bytes =
+        static_cast<uint64_t>(c->n_dsa_layers) * 2ULL * 256ULL * 4ULL;
+    if (has_ring) {
+      ring_snaps.resize(static_cast<size_t>(k_req) * ring_slot_bytes);
+      const uint64_t layer_floats =
+          static_cast<uint64_t>(c->max_hot_kv_tokens) * 256ULL;
+      for (uint32_t t = 0; t < k_req; ++t) {
+        const uint64_t slot_pos =
+            (static_cast<uint64_t>(token_pos_start) + t) % c->max_hot_kv_tokens;
+        for (uint32_t m = 0; m < c->n_dsa_layers; ++m) {
+          uint8_t* dst = ring_snaps.data() +
+                         (static_cast<size_t>(t) * c->n_dsa_layers + m) * 2ULL *
+                             256ULL * 4ULL;
+          const uint8_t* src_k =
+              reinterpret_cast<const uint8_t*>(c->dsa_hot_kv_host) +
+              (static_cast<uint64_t>(m) * 2ULL) * layer_floats * 4ULL +
+              slot_pos * 256ULL * 4ULL;
+          std::memcpy(dst, src_k, 256ULL * 4ULL);
+          std::memcpy(dst + 256ULL * 4ULL, src_k + layer_floats * 4ULL,
+                      256ULL * 4ULL);
+        }
+      }
+    }
+
+    nc16_decode_perf_stats_t perf_save = c->perf;
+    const uint64_t sub0 = c->perf.gpu_submits;
+    const uint64_t wait0 = c->perf.gpu_waits;
+    const uint64_t zc0 = c->perf.zero_copy_slab_reads;
+    const uint64_t bc0 = c->perf.bounce_slab_reads;
+
+    uint32_t ke = 0;
+    int32_t any_full = 0;
+    for (uint32_t t = 0; t < k_req; ++t) {
+      int32_t out_id = -1;
+      int32_t used_full = 0;
+      int32_t surv_cnt = 0;
+      if (nc16_decode_step_token(ctx, c->vk_input_tokens[t],
+                                 token_pos_start + static_cast<int32_t>(t),
+                                 abliterate, mode, cs_margin, &out_id,
+                                 &used_full, &surv_cnt, nullptr, nullptr, 0) != 0) {
+        c->vk_seq_defer_kv = false;
+        return -1;
+      }
+      ke = t + 1u;
+      any_full |= used_full;
+      if (mode != NC16_DECODE_NO_LOGITS) {
+        if (out_argmax_ids) out_argmax_ids[t] = out_id;
+        if (out_argmax_logits) {
+          float lg = 0.0f;
+          if (used_full) {
+            const float* lgv = c->WsF32(c->ws.logits);
+            const uint32_t V =
+                c->pen_ready ? c->pen_vocab : c->output_weight.n_out;
+            float best = lgv[0];
+            for (uint32_t i = 1; i < V; ++i) {
+              if (lgv[i] > best) best = lgv[i];
+            }
+            lg = best;
+          } else if (c->pen_ready) {
+            lg = c->WsF32(c->ws.pen_out_logit)[0];
+          }
+          out_argmax_logits[t] = lg;
+        }
+      }
+      if (has_gdp) {
+        std::memcpy(gdp_snaps.data() + static_cast<size_t>(ke) * gdp_bytes,
+                    c->gdp_state_host, gdp_bytes);
+      }
+      // Prefix-acceptance early exit: once a draft mismatches, later drafts
+      // can never be accepted, so stop evaluating (batched path keeps going).
+      if (early_exit && logits_mode && (t + 1u) < k_req &&
+          out_id != c->vk_input_tokens[t + 1u]) {
+        break;
+      }
+    }
+
+    // Restore perf counters inflated by the inner step_token calls, keeping
+    // honest GPU submit/wait and slab-read deltas.
+    const uint64_t ds = c->perf.gpu_submits - sub0;
+    const uint64_t dw = c->perf.gpu_waits - wait0;
+    const uint64_t dzc = c->perf.zero_copy_slab_reads - zc0;
+    const uint64_t dbc = c->perf.bounce_slab_reads - bc0;
+    c->perf = perf_save;
+    c->perf.gpu_submits += ds;
+    c->perf.gpu_waits += dw;
+    c->perf.zero_copy_slab_reads += dzc;
+    c->perf.bounce_slab_reads += dbc;
+    c->perf.verify_k_calls += 1;
+    c->perf.verify_k_tokens_eval += ke;
+    c->perf.total_us += (NowUs() - t_start);
+
+    c->vk_seq_active = true;
+    c->vk_seq_k = ke;
+    c->vk_seq_has_gdp = has_gdp;
+    c->vk_seq_gdp_snaps = std::move(gdp_snaps);
+    c->vk_seq_ring_snaps = std::move(ring_snaps);
+    c->vk_last_k_init = k_req;
+    c->vk_last_k_executed = ke;
+    if (out_k_executed) *out_k_executed = ke;
+    if (out_used_full_logits) *out_used_full_logits = any_full;
+    return 0;
+  }
   if (!c->vk_ws_buf || !c->vk_ws_host || c->vk_max_k == 0) {
     SetDecodeError("nc16_decode_verify_k called without vk_ws_buf initialized");
     return -1;
@@ -12822,6 +13336,99 @@ int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
   (void)token_pos_start;
   if (!ctx) return -1;
   auto* c = static_cast<DecodeContext*>(ctx);
+  // Sequential verify-K commit: state already advanced by all executed steps;
+  // restore the accepted prefix from the per-step FP32 GDP snapshot, flush
+  // only accepted DSA KV to the pager, and undo rejected tail ring slots.
+  if (c->vk_seq_active) {
+    const uint32_t k_exec = c->vk_seq_k;
+    c->vk_seq_active = false;
+    c->vk_seq_defer_kv = false;
+    if (n_accepted_inputs == 0 || n_accepted_inputs > k_exec) {
+      SetDecodeError("nc16_decode_verify_commit: invalid n_accepted_inputs");
+      return -1;
+    }
+    const bool seq_rolling_state =
+        (c->gdp_state_host != nullptr && c->gdp_state_bytes > 0) ||
+        (c->dsa_hot_kv_host != nullptr && c->n_dsa_layers > 0);
+    if (n_accepted_inputs < k_exec && !c->vk_seq_has_gdp &&
+        c->vk_seq_ring_snaps.empty() && seq_rolling_state) {
+      // Early-exit seq windows always commit n == ke; a smaller n without
+      // snapshots would silently keep the over-advanced state.
+      SetDecodeError(
+          "nc16_decode_verify_commit: seq rollback requested without "
+          "snapshots (early-exit window must commit n == ke)");
+      return -1;
+    }
+    // 1. Flush ONLY accepted DSA KV positions to the pager (deferred during
+    //    the seq window so rejected tails never touch pager/canopy state).
+    if (!c->vk_pending_dsa_kv.empty() && c->kv_pager && c->dsa_hot_kv_host) {
+      uint8_t fp8[512];
+      const uint64_t layer_floats =
+          static_cast<uint64_t>(c->max_hot_kv_tokens) * 256ULL;
+      for (const auto& p : c->vk_pending_dsa_kv) {
+        if (p.tok_idx >= n_accepted_inputs) continue;
+        const float* k_ptr =
+            c->dsa_hot_kv_host +
+            (static_cast<uint64_t>(p.dsa_idx) * 2ULL) * layer_floats +
+            static_cast<uint64_t>(p.slot_pos) * 256ULL;
+        const float* v_ptr =
+            c->dsa_hot_kv_host +
+            (static_cast<uint64_t>(p.dsa_idx) * 2ULL + 1ULL) * layer_floats +
+            static_cast<uint64_t>(p.slot_pos) * 256ULL;
+        PackFp8E4M3Kv(k_ptr, v_ptr, fp8);
+        c->kv_pager->AppendTokenKv(static_cast<uint32_t>(p.dsa_idx),
+                                   static_cast<uint32_t>(p.token_pos), fp8);
+      }
+    }
+    c->vk_pending_dsa_kv.clear();
+    // 2. Restore rejected tail DSA hot-ring slots from the pre-window snapshot
+    //    (wrap-safe: a tail step may have evicted an older position's slot).
+    if (n_accepted_inputs < k_exec && !c->vk_seq_ring_snaps.empty() &&
+        c->dsa_hot_kv_host) {
+      const uint64_t layer_floats =
+          static_cast<uint64_t>(c->max_hot_kv_tokens) * 256ULL;
+      const uint64_t ring_slot_bytes =
+          static_cast<uint64_t>(c->n_dsa_layers) * 2ULL * 256ULL * 4ULL;
+      for (uint32_t t = n_accepted_inputs; t < k_exec; ++t) {
+        const uint64_t slot_pos =
+            (static_cast<uint64_t>(c->vk_seq_pos0) + t) % c->max_hot_kv_tokens;
+        for (uint32_t m = 0; m < c->n_dsa_layers; ++m) {
+          const uint8_t* src = c->vk_seq_ring_snaps.data() +
+                               (static_cast<size_t>(t) * c->n_dsa_layers + m) *
+                                   2ULL * 256ULL * 4ULL;
+          uint8_t* dst_k =
+              reinterpret_cast<uint8_t*>(c->dsa_hot_kv_host) +
+              (static_cast<uint64_t>(m) * 2ULL) * layer_floats * 4ULL +
+              slot_pos * 256ULL * 4ULL;
+          std::memcpy(dst_k, src, 256ULL * 4ULL);
+          std::memcpy(dst_k + layer_floats * 4ULL, src + 256ULL * 4ULL,
+                      256ULL * 4ULL);
+        }
+      }
+      (void)ring_slot_bytes;
+      c->perf.verify_k_dsa_rollbacks++;
+    }
+    c->vk_seq_ring_snaps.clear();
+    // 3. Exact FP32 GDP state restore for the accepted prefix.
+    if (n_accepted_inputs < k_exec && c->vk_seq_has_gdp &&
+        c->gdp_state_host && c->gdp_state_bytes > 0 &&
+        c->vk_seq_gdp_snaps.size() >=
+            static_cast<size_t>(n_accepted_inputs + 1u) * c->gdp_state_bytes) {
+      std::memcpy(c->gdp_state_host,
+                  c->vk_seq_gdp_snaps.data() +
+                      static_cast<size_t>(n_accepted_inputs) * c->gdp_state_bytes,
+                  c->gdp_state_bytes);
+      c->perf.verify_k_gdp_rollbacks++;
+    }
+    c->vk_seq_gdp_snaps.clear();
+    c->vk_seq_k = 0;
+    c->vk_seq_has_gdp = false;
+    c->perf.tokens_stepped += n_accepted_inputs;
+    c->perf.verify_k_tokens_accepted += n_accepted_inputs;
+    c->vk_last_k_init = 0;
+    c->vk_last_k_executed = 0;
+    return 0;
+  }
   const uint32_t k_exec = c->vk_last_k_executed;
   if (k_exec == 0 || n_accepted_inputs == 0 || n_accepted_inputs > k_exec) {
     SetDecodeError("nc16_decode_verify_commit: invalid n_accepted_inputs");

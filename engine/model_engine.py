@@ -1072,7 +1072,11 @@ class NemoChonkEngine:
                     "nc16_lm_head_verify_k_collect_union",
                     "nc16_lm_head_verify_k_tans_eval_union",
                 ],
-                self.enable_suffix_spec,
+                # #1045/#1046: never load the v2/v3 verify_k kernels on a v6
+                # archive. the v3 fallback in VkDispatchUniqueExpertsW1W2 would
+                # misdispatch them on v6 HUF_PAIR slab layouts; v6 verify-k
+                # rides the native v6 kernels instead (IsV6Slab branch).
+                self.enable_suffix_spec and not self.archive.is_v6,
             ),
             "verify_k_v5": (
                 "nc16_verify_k_v5.hsaco",

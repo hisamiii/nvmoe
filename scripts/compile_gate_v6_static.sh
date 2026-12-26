@@ -10,7 +10,10 @@
 #   scf.while == 0 in the pre-scf-to-cfg IR dump AND in the .loom source
 #
 # outputs:
-#   runtime/build/kernels/<name>.hsaco      (sanitizer=all builds)
+#   /tmp/san/v6_static_gate/<name>.hsaco   (sanitizer=all builds; NEVER the
+#                                           production runtime/build/kernels/
+#                                           dir, see #1046: a sanitizer hsaco
+#                                           must never overwrite a deploy build)
 #   runtime/build/loom_ir/<name>.report.txt  (compile report, git-ignored)
 #   runtime/build/loom_ir/<name>.prescf.ir.txt (pre-scf-to-cfg IR, git-ignored)
 #   results/loom_compile_gate_v6_static.log           (human log, committed)
@@ -20,10 +23,12 @@
 set -u
 WT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 LOOMC=${LOOMC:-/home/q/Development/Scratch/loom-0.3/venv/bin/loom-compile}
-OUT=$WT/runtime/build/kernels
+OUT=/tmp/san/v6_static_gate
+PROD=$WT/runtime/build/kernels
 IRDIR=$WT/runtime/build/loom_ir
 LOG=$WT/results/loom_compile_gate_v6_static.log
 TSV=$WT/results/loom_compile_gate_v6_static.tsv
+rm -rf "$OUT"
 mkdir -p "$OUT" "$IRDIR" "$WT/results"
 
 filters=("$@")
@@ -85,6 +90,20 @@ for src in "$WT"/kernels/gpu/*.loom; do
     "$sw_ir" "$sw_src" "${entries:-0}" "$hsaco_bytes" "$res" >> "$TSV"
   echo "RESULT $name rc=$rc status=${st:-none} hazards=${hz:-na} spills=${sp:-na} entry_hazard_gaps_max=${eg:-na} entry_spills_max=${es:-na} scf_while_ir=$sw_ir scf_while_src=$sw_src entries=${entries:-0} hsaco_bytes=$hsaco_bytes $res" | tee -a "$LOG"
 done
+
+# #1046 purity check: production hsacos in runtime/build/kernels/ must NOT
+# carry sanitizer instrumentation (they are deploy builds from
+# scripts/compile_deploy.sh, compiled WITHOUT --sanitizer=all).
+if [ -d "$PROD" ]; then
+  for prod in "$PROD"/*.hsaco; do
+    [ -e "$prod" ] || continue
+    if nm "$prod" 2>/dev/null | grep -qiE '__asan|__ubsan|__sanitizer|__msan|__tsan'; then
+      echo "RESULT production_purity FAIL $prod carries sanitizer symbols" | tee -a "$LOG"
+      fail=1
+    fi
+  done
+  echo "production purity check done (dir=$PROD)" >> "$LOG"
+fi
 
 if [ "$fail" -eq 0 ]; then
   echo "=== gate result: ALL_PASS ===" | tee -a "$LOG"
