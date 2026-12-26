@@ -315,15 +315,48 @@ int DecodeContext::DispatchDenseLinearEx(const nc16_dense_lin_desc_t& d, void* x
             ? 1ULL
             : ((shift_mode == NC16_BFK2_SHIFT_ROW) ? n : k);
     const uint64_t stream_words = d.s1_len / 4ULL;
-    const uint64_t sc[6] = {n, k, stream_words, I32ToU64(add_flag),
-                            I32ToU64(static_cast<int32_t>(shift_mode)), base_len};
-    const uint32_t wg = static_cast<uint32_t>((n + 63ULL) / 64ULL);
     void* const bufs[9] = {x_buf,     dense_buf, dense_buf, dense_buf, dense_buf,
                            dense_buf, dense_buf, dense_buf, y_buf};
     const uint64_t offs[9] = {x_off,   lut_off, ist_off,     orow_off, gb_off,
                               base_off, d.s1_off, d.s2_off,   y_off};
     const uint64_t lens[9] = {x_len,     8192ULL,    ist_len,    orow_len, gb_len,
                               base_len, d.s1_len,  d.s2_len,   y_len};
+    if (n_tokens > 1u) {
+      void* vk_k = nullptr;
+      uint32_t kt = 4u;
+      if (n_tokens <= 4u && kernels.vk_v6_shk2_k4) {
+        vk_k = kernels.vk_v6_shk2_k4;
+        kt = 4u;
+      } else if (n_tokens <= 8u && kernels.vk_v6_shk2_k8) {
+        vk_k = kernels.vk_v6_shk2_k8;
+        kt = 8u;
+      } else if (kernels.vk_v6_shk2_k16) {
+        vk_k = kernels.vk_v6_shk2_k16;
+        kt = 16u;
+      } else if (kernels.vk_v6_shk2_k8) {
+        vk_k = kernels.vk_v6_shk2_k8;
+        kt = 8u;
+      } else if (kernels.vk_v6_shk2_k4) {
+        vk_k = kernels.vk_v6_shk2_k4;
+        kt = 4u;
+      }
+      if (vk_k) {
+        const uint32_t gx = static_cast<uint32_t>((n + 127ULL) / 128ULL);
+        const uint32_t gy = (n_tokens + kt - 1u) / kt;
+        const uint64_t sc_vk[7] = {n,
+                                   k,
+                                   n_tokens,
+                                   stream_words,
+                                   I32ToU64(add_flag),
+                                   I32ToU64(static_cast<int32_t>(shift_mode)),
+                                   base_len};
+        return Dispatch(vk_k, gx, gy, 1, sc_vk, 7, bufs, offs, lens, 9,
+                        barrier_after);
+      }
+    }
+    const uint64_t sc[6] = {n, k, stream_words, I32ToU64(add_flag),
+                            I32ToU64(static_cast<int32_t>(shift_mode)), base_len};
+    const uint32_t wg = static_cast<uint32_t>((n + 63ULL) / 64ULL);
     return Dispatch(kernels.sfc_bf16_shk2_gemv, wg, n_tokens, 1, sc, 6, bufs,
                     offs, lens, 9, barrier_after);
   }
@@ -407,6 +440,92 @@ int DecodeContext::DispatchDenseLinearEx(const nc16_dense_lin_desc_t& d, void* x
     // param_f32_buf) so the combine binding is byte-identical to K=1.
     const nc16_buf_slice_t safe_wl = (wl && wl->len > 0) ? *wl : kvalues_mxfp4;
     const nc16_buf_slice_t safe_rl = (rl && rl->len > 0) ? *rl : kvalues_mxfp4;
+    // Batched 1x-weight-read union-active DWZ-48 verify-K fast path!
+    // Uses k_split=320 (n_part=80, matching K=1!) when vk.zskip_partial fits, else 128/32.
+    if (n_tokens > 1u &&
+        (kernels.vk_v6_dwz48_vk_fast || kernels.vk_v6_dwz48_w2_zskip) &&
+        vk_ws_buf) {
+      const uint32_t vk_dwz_ks =
+          (vk.zskip_partial.len >=
+           static_cast<uint64_t>(n_tokens) * 80ULL * 3072ULL * 4ULL)
+              ? 320u
+              : 128u;
+      const uint32_t vk_dwz_part = (vk_dwz_ks + 3u) / 4u;
+      const uint64_t part_tok =
+          static_cast<uint64_t>(vk_dwz_part) * 3072ULL * 4ULL;
+      const uint64_t part_all = static_cast<uint64_t>(n_tokens) * part_tok;
+      if (vk.zskip_partial.len >= part_all) {
+        void* const z_bufs[7] = {x_buf,     dense_buf, dense_buf, dense_buf,
+                                 dense_buf, dense_buf, vk_ws_buf};
+        const uint64_t z_offs[7] = {x_off,        lut_off,  d.s0_off,
+                                    base_col_off, d.s1_off, d.s2_off,
+                                    vk.zskip_partial.off};
+        const uint64_t z_lens[7] = {static_cast<uint64_t>(n_tokens) * x_tok,
+                                    4096ULL,
+                                    col_off_len,
+                                    k,
+                                    d.s1_len,
+                                    d.s2_len,
+                                    part_all};
+        if (n_tokens <= 8u && kernels.vk_v6_dwz48_vk8) {
+          const uint64_t sc_vk[4] = {k, n_tokens, d.s1_len / 4ULL, vk_dwz_part};
+          if (Dispatch(kernels.vk_v6_dwz48_vk8, vk_dwz_part, 1, 1, sc_vk, 4,
+                       z_bufs, z_offs, z_lens, 7, 1) != 0)
+            return -1;
+        } else if (kernels.vk_v6_dwz48_vk_fast) {
+          const uint32_t gy = (n_tokens + 15u) / 16u;
+          const uint64_t sc_vk[4] = {k, n_tokens, d.s1_len / 4ULL, vk_dwz_part};
+          if (Dispatch(kernels.vk_v6_dwz48_vk_fast, vk_dwz_part, gy, 1, sc_vk,
+                       4, z_bufs, z_offs, z_lens, 7, 1) != 0)
+            return -1;
+        } else {
+          const uint32_t gy = (n_tokens + 3u) / 4u;
+          const uint64_t sc_vk[4] = {k, n_tokens, d.s1_len / 4ULL, vk_dwz_ks};
+          if (Dispatch(kernels.vk_v6_dwz48_w2_zskip, vk_dwz_part, gy, 1, sc_vk,
+                       4, z_bufs, z_offs, z_lens, 7, 1) != 0)
+            return -1;
+        }
+        const uint64_t c_sc_vk[4] = {3072ULL, static_cast<uint64_t>(vk_dwz_part),
+                                     I32ToU64(combine_mode),
+                                     F32ToU64(clamp_relu2)};
+        if (kernels.vk_v6_ksplit_combine) {
+          void* const c_bufs[6] = {vk_ws_buf,     vk_ws_buf,
+                                   param_f32_buf, param_f32_buf,
+                                   vk_ws_buf,     y_buf};
+          const uint64_t c_offs[6] = {vk.zskip_partial.off, vk.upd.off,
+                                      safe_wl.off,          safe_rl.off,
+                                      vk.streams.off,       y_off};
+          const uint64_t c_lens[6] = {part_all,
+                                      static_cast<uint64_t>(n_tokens) * y_tok,
+                                      safe_wl.len,
+                                      safe_rl.len,
+                                      static_cast<uint64_t>(n_tokens) * 3ULL * y_tok,
+                                      static_cast<uint64_t>(n_tokens) * y_tok};
+          return Dispatch(kernels.vk_v6_ksplit_combine, (3072u + 63u) / 64u,
+                          n_tokens, 1, c_sc_vk, 4, c_bufs, c_offs, c_lens, 6,
+                          barrier_after);
+        }
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+          void* const c_bufs[6] = {vk_ws_buf,      vk_ws_buf,
+                                   param_f32_buf,  param_f32_buf,
+                                   vk_ws_buf,      y_buf};
+          const uint64_t c_offs[6] = {
+              vk.zskip_partial.off + static_cast<uint64_t>(t) * part_tok,
+              vk.upd.off + static_cast<uint64_t>(t) * y_tok,
+              safe_wl.off,
+              safe_rl.off,
+              vk.streams.off + static_cast<uint64_t>(t) * 3ULL * y_tok,
+              y_off + static_cast<uint64_t>(t) * y_tok};
+          const uint64_t c_lens[6] = {part_tok, y_tok, safe_wl.len,
+                                      safe_rl.len, 3ULL * y_tok, y_tok};
+          const int bar = (t + 1u == n_tokens) ? barrier_after : 0;
+          if (Dispatch(kernels.k1_ksplit_combine, (3072u + 63u) / 64u, 1, 1,
+                       c_sc_vk, 4, c_bufs, c_offs, c_lens, 6, bar) != 0)
+            return -1;
+        }
+        return 0;
+      }
+    }
     const uint64_t c_sc[4] = {3072ULL, static_cast<uint64_t>(gx),
                               I32ToU64(combine_mode), F32ToU64(clamp_relu2)};
     for (uint32_t t = 0; t < n_tokens; ++t) {

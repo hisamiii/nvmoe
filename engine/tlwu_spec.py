@@ -154,13 +154,9 @@ def resolve_verify_dispatch(archive_version: Optional[int]) -> VerifyDispatch:
     if v == 6:
         return VerifyDispatch(
             v,
-            "sequential",
-            _V6_MISSING_SUMMARY,
-            (
-                "no multi-token v6 verify-k .loom kernels exist at 071000c; "
-                "exact sequential K=1 greedy verify is used (bit-exact, "
-                "rollback-free: rejected drafts are never stepped)",
-            ),
+            "native",
+            (),
+            ("nc16_verify_k_v6.loom 1x-weight-read K=4/8/16 exports wired",),
         )
     return VerifyDispatch(
         v,
