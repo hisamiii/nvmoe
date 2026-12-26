@@ -504,6 +504,7 @@ static constexpr uint32_t kV6MoeDescInts = 8;      // exp_desc row stride (i32)
 static constexpr uint32_t kV6MoeW1GridX = 16;      // sfc_mx4_huf_pair_w1 grid.x
 static constexpr uint32_t kV6MoeW2ZGridX = 4;      // sfc_mx4_huf_pair_w2_zskip grid.x
 static constexpr uint32_t kV6MoeW2RmGridX = 3;     // sfc_mx4_huf_pair_w2_rm grid.x
+static constexpr uint32_t kV6MoeXposeGridX = 6;    // nc16_v6_transpose_w2_scales grid.x (768 rows / 128-row tiles)
 static constexpr uint32_t kV6MoeW1ScalesBytes = 64 * 24 * 64;   // 98304 / expert
 static constexpr uint32_t kV6MoeW2ScalesBytes = 768 * 128;       // 98304 / expert
 static constexpr uint32_t kV6MoeW1GroupBytes = 24 * 64;         // 1536 (sc_base unit)
@@ -3472,12 +3473,13 @@ struct DecodeContext {
     return 0;
   }
 
-  // CPU transpose of one expert's raw w2 scales [768][128] i8 into the zskip
-  // kernel's transposed layout T[sb*768 + row] = raw[row*128 + sb] (matches
-  // test_shannon_fast_gpu.py w2_sc_t and the kernel address formula
-  // 768*scb_base + 768*sb + orig_row). Runs on ws_host after
-  // nc16_hal_batch_submit_and_wait so e8m0 decode writes are visible.
-  static void V6TransposeW2Scales(uint8_t* dst, const uint8_t* raw) {
+  // CPU reference transpose of one expert's raw w2 scales [768][128] i8 into
+  // the zskip kernel's transposed layout T[sb*768 + row] = raw[row*128 + sb]
+  // (matches test_shannon_fast_gpu.py w2_sc_t and the kernel address formula
+  // 768*scb_base + 768*sb + orig_row). production now runs the gpu kernel
+  // nc16_v6_transpose_w2_scales instead (zero mid-token syncs); this stays as
+  // the bit-exact cpu reference mirrored by tests/test_v6_file_parity.py.
+  [[maybe_unused]] static void V6TransposeW2Scales(uint8_t* dst, const uint8_t* raw) {
     for (uint32_t row = 0; row < 768u; ++row) {
       for (uint32_t sb = 0; sb < 128u; ++sb) {
         dst[sb * 768u + row] = raw[row * 128u + sb];
@@ -3531,25 +3533,35 @@ struct DecodeContext {
         return -1;
     }
     if (want_z) {
-      // The zskip kernel reads TRANSPOSED scales; no gpu transpose kernel
-      // exists, so: execute everything recorded so far (e8m0 w2 decodes +
-      // w1), transpose on CPU from the host-visible workspace, then reopen
-      // the batch for the zskip dispatches. Known perf cost: one full gpu
-      // sync + 96 KiB cpu transpose per expert per token (see report).
-      if (nc16_hal_batch_submit_and_wait(hal) != 0) {
+      // The zskip kernel reads TRANSPOSED scales T[sb*768 + row] =
+      // raw[row*128 + sb]. nc16_v6_transpose_w2_scales does the whole subset
+      // in ONE dispatch inside the current command buffer (grid
+      // (kV6MoeXposeGridX, count, 1)): zero host syncs, zero cpu transpose,
+      // so v6 MoE stays 100% single-CB (was: submit_and_wait + 96 KiB cpu
+      // transpose per expert + batch_begin per moe layer per token). The
+      // cb-internal barrier before it orders it after the e8m0 w2 decode and
+      // the w1 dispatches (producers); barrier_after=1 orders the zskip
+      // dispatches (consumers) after it. V6TransposeW2Scales stays only as
+      // the cpu reference mirrored by tests/test_v6_file_parity.py.
+      if (!kernels.nc16_v6_transpose_w2_scales) {
+        SetDecodeError("missing nc16_v6_transpose_w2_scales kernel");
+        return -1;
+      }
+      if (nc16_hal_batch_barrier(hal) != 0) {
         SetDecodeError(nc16_hal_last_error());
         return -1;
       }
-      for (uint32_t idx = 0; idx < count; ++idx) {
-        const uint32_t phys = base + idx;
-        V6TransposeW2Scales(
-            ws_host + ws.v6_w2_xpose.off + (uint64_t)phys * kV6MoeW2ScalesBytes,
-            ws_host + ws.v5_w2_scales.off + (uint64_t)phys * kV6MoeW2ScalesBytes);
-      }
-      if (nc16_hal_batch_begin(hal) != 0) {
-        SetDecodeError(nc16_hal_last_error());
+      const uint64_t sc[1] = {static_cast<uint64_t>(count)};
+      void* const bufs[2] = {ws_buf, ws_buf};
+      const uint64_t offs[2] = {
+          ws.v5_w2_scales.off + (uint64_t)base * kV6MoeW2ScalesBytes,
+          ws.v6_w2_xpose.off + (uint64_t)base * kV6MoeW2ScalesBytes};
+      const uint64_t lens[2] = {
+          static_cast<uint64_t>(count) * kV6MoeW2ScalesBytes,
+          static_cast<uint64_t>(count) * kV6MoeW2ScalesBytes};
+      if (Dispatch(kernels.nc16_v6_transpose_w2_scales, kV6MoeXposeGridX, count, 1,
+                   sc, 1, bufs, offs, lens, 2, /*barrier_after=*/1) != 0)
         return -1;
-      }
     }
 
     uint16_t tbl0 = 0;

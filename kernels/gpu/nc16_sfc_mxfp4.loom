@@ -4567,3 +4567,192 @@ kernel.def target(@sfc_mx4_w64) export("sfc_mx4_w2_combine") @sfc_mx4_w2_combine
   view.store %sum, %l_v[%tok, %col] : f32, view<[%n_tokens]x768xf32>
   kernel.return
 }
+
+// -------------------------------------------------------------------------
+// 3D. nc16_v6_transpose_w2_scales: zero-sync gpu transpose of the v6 w2 raw
+//     scales [768,128] i8 into the zskip layout T[sb*768+row] = raw[row*128+sb]
+//     (98,304 B per physical slot). ONE dispatch transposes the whole subset:
+//     grid (6, n_slots, 1), 256 threads/wg, 16,896 B LDS tile staged as
+//     [128 rows][33 u32] (the +1 u32 pad per row kills the pass-1 store bank
+//     conflicts). pass 1 loads coalesced u32 rows global->lds (one full 128 B
+//     row per warp per instruction); pass 2 gathers 4 rows x 1 u32 column per
+//     output word and stores coalesced u32 words lds->global (128 B per warp
+//     per store). replaces the old submit_and_wait + cpu V6TransposeW2Scales
+//     + batch_begin pipeline flush in DispatchMoeV6HufPairW2 (zskip path).
+// -------------------------------------------------------------------------
+func.def inline @xpose_w2_compose4(%s0: i32, %s1: i32, %s2: i32, %s3: i32) -> (i32, i32, i32, i32) {
+  // out_L = byte L of s0 | (byte L of s1) << 8 | (byte L of s2) << 16
+  //       | (byte L of s3) << 24   (muli stands in for the missing slli)
+  %c255 = scalar.constant 255 : i32
+  %c256 = scalar.constant 256 : i32
+  %c65536 = scalar.constant 65536 : i32
+  %c16777216 = scalar.constant 16777216 : i32
+  %c8 = scalar.constant 8 : i32
+  %c16 = scalar.constant 16 : i32
+  %c24 = scalar.constant 24 : i32
+  // lane 0 (shift 0)
+  %a00 = scalar.andi %s0, %c255 : i32
+  %a01 = scalar.andi %s1, %c255 : i32
+  %a02 = scalar.andi %s2, %c255 : i32
+  %a03 = scalar.andi %s3, %c255 : i32
+  %b01 = scalar.muli %a01, %c256 : i32
+  %b02 = scalar.muli %a02, %c65536 : i32
+  %b03 = scalar.muli %a03, %c16777216 : i32
+  %d00 = scalar.ori %a00, %b01 : i32
+  %d01 = scalar.ori %b02, %b03 : i32
+  %o0 = scalar.ori %d00, %d01 : i32
+  // lane 1 (shift 8)
+  %s0_8 = scalar.shrui %s0, %c8 : i32
+  %s1_8 = scalar.shrui %s1, %c8 : i32
+  %s2_8 = scalar.shrui %s2, %c8 : i32
+  %s3_8 = scalar.shrui %s3, %c8 : i32
+  %a10 = scalar.andi %s0_8, %c255 : i32
+  %a11 = scalar.andi %s1_8, %c255 : i32
+  %a12 = scalar.andi %s2_8, %c255 : i32
+  %a13 = scalar.andi %s3_8, %c255 : i32
+  %b11 = scalar.muli %a11, %c256 : i32
+  %b12 = scalar.muli %a12, %c65536 : i32
+  %b13 = scalar.muli %a13, %c16777216 : i32
+  %d10 = scalar.ori %a10, %b11 : i32
+  %d11 = scalar.ori %b12, %b13 : i32
+  %o1 = scalar.ori %d10, %d11 : i32
+  // lane 2 (shift 16)
+  %s0_16 = scalar.shrui %s0, %c16 : i32
+  %s1_16 = scalar.shrui %s1, %c16 : i32
+  %s2_16 = scalar.shrui %s2, %c16 : i32
+  %s3_16 = scalar.shrui %s3, %c16 : i32
+  %a20 = scalar.andi %s0_16, %c255 : i32
+  %a21 = scalar.andi %s1_16, %c255 : i32
+  %a22 = scalar.andi %s2_16, %c255 : i32
+  %a23 = scalar.andi %s3_16, %c255 : i32
+  %b21 = scalar.muli %a21, %c256 : i32
+  %b22 = scalar.muli %a22, %c65536 : i32
+  %b23 = scalar.muli %a23, %c16777216 : i32
+  %d20 = scalar.ori %a20, %b21 : i32
+  %d21 = scalar.ori %b22, %b23 : i32
+  %o2 = scalar.ori %d20, %d21 : i32
+  // lane 3 (shift 24)
+  %s0_24 = scalar.shrui %s0, %c24 : i32
+  %s1_24 = scalar.shrui %s1, %c24 : i32
+  %s2_24 = scalar.shrui %s2, %c24 : i32
+  %s3_24 = scalar.shrui %s3, %c24 : i32
+  %a30 = scalar.andi %s0_24, %c255 : i32
+  %a31 = scalar.andi %s1_24, %c255 : i32
+  %a32 = scalar.andi %s2_24, %c255 : i32
+  %a33 = scalar.andi %s3_24, %c255 : i32
+  %b31 = scalar.muli %a31, %c256 : i32
+  %b32 = scalar.muli %a32, %c65536 : i32
+  %b33 = scalar.muli %a33, %c16777216 : i32
+  %d30 = scalar.ori %a30, %b31 : i32
+  %d31 = scalar.ori %b32, %b33 : i32
+  %o3 = scalar.ori %d30, %d31 : i32
+  func.return %o0, %o1, %o2, %o3 : i32, i32, i32, i32
+}
+
+kernel.def target(@sfc_mx4_w32) export("nc16_v6_transpose_w2_scales") @nc16_v6_transpose_w2_scales(
+    %n_slots_arg: index) {
+  %c6 = index.constant 6 : index
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%c6, %n_slots_arg, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(
+    %n_slots_arg: index, %src_arg: buffer, %dst_arg: buffer) {
+  %src_b, %dst_b = buffer.assume.noalias %src_arg, %dst_arg : buffer, buffer
+
+  %slot_r = kernel.workgroup.id<y> : index
+  %wg_x_r = kernel.workgroup.id<x> : index
+  %grid_x = kernel.workgroup.count<x> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 255)] : index
+  %n_slots = index.assume %n_slots_arg [range(%n_slots_arg, 1, 1024)] : index
+  %slot_ok = index.cmp ult, %slot_r, %n_slots : index
+
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c6 = index.constant 6 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %o0 = index.constant 0 : offset
+  %o16896 = index.constant 16896 : offset
+
+  // src slot: [768 rows][32 u32 col-groups] = raw[row*128 + sb] bytes.
+  // dst slot: [128 sb-rows][192 u32 words] = T[sb*768 + row] bytes.
+  %src_v = buffer.view %src_b[%o0] : buffer -> view<[%n_slots]x768x32xi32>
+  %dst_v = buffer.view %dst_b[%o0] : buffer -> view<[%n_slots]x128x192xi32>
+  %lds_buf = buffer.alloca<workgroup> align(16) %o16896 : buffer
+  %lds_v = buffer.view %lds_buf[%o0] : buffer -> view<128x33xi32>
+
+  scf.if %slot_ok {
+    %slot = index.assume %slot_r [ge(%slot_r, 0), lt(%slot_r, %n_slots)] : index
+    %wg_x = index.assume %wg_x_r [ge(%wg_x_r, 0), lt(%wg_x_r, %grid_x)] : index
+    // 6 row-tiles of 128 rows; wg x takes tiles x, x+grid_x, ... so any
+    // grid.x >= 1 covers all 6 tiles exactly once across the grid.
+    scf.for %tile = [%wg_x to %c6 step %grid_x] {
+      %tile_a = index.assume %tile [range(%tile, 0, 5)] : index
+      %r0_r = index.mul %tile_a, %c128 : index
+      %r0 = index.assume %r0_r [range(%r0_r, 0, 640)] : index
+      // pass 1: global -> lds, 16 coalesced u32 per thread (warp = one row)
+      scf.for %i = [%c0 to %c16 step %c1] {
+        %w_r = index.madd %i, %c256, %tid : index
+        %w = index.assume %w_r [range(%w_r, 0, 4095)] : index
+        %row_l_r = index.div %w, %c32 : index
+        %row_l = index.assume %row_l_r [range(%row_l_r, 0, 127)] : index
+        %sg_r = index.rem %w, %c32 : index
+        %sg = index.assume %sg_r [range(%sg_r, 0, 31)] : index
+        %row_r = index.add %r0, %row_l : index
+        %row = index.assume %row_r [range(%row_r, 0, 767)] : index
+        %val = view.load %src_v[%slot, %row, %sg] : view<[%n_slots]x768x32xi32> -> i32
+        view.store %val, %lds_v[%row_l, %sg] : i32, view<128x33xi32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      // pass 2: lds -> global, 4 units per thread; unit (g, rg) emits output
+      // words sb = 4g+0..3 at word tile*32+rg (warp stores 128 B contiguous)
+      scf.for %iu = [%c0 to %c4 step %c1] {
+        %u_r = index.madd %iu, %c256, %tid : index
+        %u = index.assume %u_r [range(%u_r, 0, 1023)] : index
+        %g_r = index.div %u, %c32 : index
+        %g = index.assume %g_r [range(%g_r, 0, 31)] : index
+        %rg_r = index.rem %u, %c32 : index
+        %rg = index.assume %rg_r [range(%rg_r, 0, 31)] : index
+        %row0_r = index.mul %rg, %c4 : index
+        %row0 = index.assume %row0_r [range(%row0_r, 0, 124)] : index
+        %row1_r = index.add %row0, %c1 : index
+        %row1 = index.assume %row1_r [range(%row1_r, 0, 125)] : index
+        %row2_r = index.add %row0, %c2 : index
+        %row2 = index.assume %row2_r [range(%row2_r, 0, 126)] : index
+        %row3_r = index.add %row0, %c3 : index
+        %row3 = index.assume %row3_r [range(%row3_r, 0, 127)] : index
+        %s0 = view.load %lds_v[%row0, %g] : view<128x33xi32> -> i32
+        %s1 = view.load %lds_v[%row1, %g] : view<128x33xi32> -> i32
+        %s2 = view.load %lds_v[%row2, %g] : view<128x33xi32> -> i32
+        %s3 = view.load %lds_v[%row3, %g] : view<128x33xi32> -> i32
+        %o0w, %o1w, %o2w, %o3w = func.call @xpose_w2_compose4(%s0, %s1, %s2, %s3)
+            : (i32, i32, i32, i32) -> (i32, i32, i32, i32)
+        %wbase_r = index.mul %tile_a, %c32 : index
+        %wbase = index.assume %wbase_r [range(%wbase_r, 0, 160)] : index
+        %word_r = index.add %wbase, %rg : index
+        %word = index.assume %word_r [range(%word_r, 0, 191)] : index
+        %sb0_r = index.mul %g, %c4 : index
+        %sb0 = index.assume %sb0_r [range(%sb0_r, 0, 124)] : index
+        %sb1_r = index.add %sb0, %c1 : index
+        %sb1 = index.assume %sb1_r [range(%sb1_r, 0, 125)] : index
+        %sb2_r = index.add %sb0, %c2 : index
+        %sb2 = index.assume %sb2_r [range(%sb2_r, 0, 126)] : index
+        %sb3_r = index.add %sb0, %c3 : index
+        %sb3 = index.assume %sb3_r [range(%sb3_r, 0, 127)] : index
+        view.store %o0w, %dst_v[%slot, %sb0, %word] : i32, view<[%n_slots]x128x192xi32>
+        view.store %o1w, %dst_v[%slot, %sb1, %word] : i32, view<[%n_slots]x128x192xi32>
+        view.store %o2w, %dst_v[%slot, %sb2, %word] : i32, view<[%n_slots]x128x192xi32>
+        view.store %o3w, %dst_v[%slot, %sb3, %word] : i32, view<[%n_slots]x128x192xi32>
+      }
+      // stop the next tile's pass-1 stores racing this tile's pass-2 loads
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  kernel.return
+}

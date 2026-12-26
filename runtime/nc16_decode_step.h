@@ -222,6 +222,9 @@ typedef struct nc16_decode_kernels {
   void* sfc_mx4_huf_pair_w2_zskip;
   void* sfc_mx4_huf_pair_w2_rm;
   void* nc16_dwz48_w2_zskip;
+  // v6 zero-sync w2 scale transpose (nc16_sfc_mxfp4.hsaco; appended so all
+  // prior kernel offsets are unchanged).
+  void* nc16_v6_transpose_w2_scales;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {

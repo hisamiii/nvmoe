@@ -1472,6 +1472,7 @@ class Nc16DecodeKernels(ctypes.Structure):
         ("sfc_mx4_huf_pair_w2_zskip", ctypes.c_void_p),
         ("sfc_mx4_huf_pair_w2_rm", ctypes.c_void_p),
         ("nc16_dwz48_w2_zskip", ctypes.c_void_p),
+        ("nc16_v6_transpose_w2_scales", ctypes.c_void_p),
     ]
 
 

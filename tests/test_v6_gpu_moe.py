@@ -217,7 +217,8 @@ def main() -> int:
         print(f"  dense_bytes={dense_bytes} n_experts={experts_per_layer}", flush=True)
         print(f"  e8m0 merged slots: {e8m0_slots}", flush=True)
         print("  kernels: nc16_tans_e8m0_v5_decode (nc16_tans_v5.hsaco)", flush=True)
-        print("           sfc_mx4_huf_pair_w1/w2_zskip/w2_rm (nc16_sfc_mxfp4.hsaco)", flush=True)
+        print("           sfc_mx4_huf_pair_w1/w2_zskip/w2_rm + nc16_v6_transpose_w2_scales"
+              " (nc16_sfc_mxfp4.hsaco)", flush=True)
         print("           nc16_tans_mxfp4_w2_combine (nc16_tans_mxfp4.hsaco)", flush=True)
         print("\nDRY-RUN OK: archive + slabs + lut plan validated, no gpu touched.", flush=True)
         arc.close()
@@ -275,6 +276,7 @@ def main() -> int:
             ("sfc_mx4_huf_pair_w1", "sfc_mx4_huf_pair_w1"),
             ("sfc_mx4_huf_pair_w2_zskip", "sfc_mx4_huf_pair_w2_zskip"),
             ("sfc_mx4_huf_pair_w2_rm", "sfc_mx4_huf_pair_w2_rm"),
+            ("nc16_v6_transpose_w2_scales", "nc16_v6_transpose_w2_scales"),
         ]),
         ("tans_v5", "nc16_tans_v5.hsaco", [
             ("nc16_tans_e8m0_v5_decode", "tans_e8m0_v5_decode"),

@@ -1,5 +1,5 @@
-=== loom compile gate (v6 static audit) 2026-12-26T07:29:57+01:00 ===
-wt=/home/q/.local/share/seimei/worktrees/9bae8fff-nemochonk-v6-hufpair-wire
+=== loom compile gate (v6 static audit) 2026-12-26T07:52:55+01:00 ===
+wt=/home/q/.local/share/seimei/worktrees/71689e2f-nemochonk-v6-gpu-xpose-cpu
 loomc=/home/q/Development/Scratch/loom-0.3/venv/bin/loom-compile
 --- nc16_abliterate
 RESULT nc16_abliterate rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=2 hsaco_bytes=25856 PASS
@@ -24,7 +24,7 @@ RESULT nc16_penumbra_lmhead rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_
 --- nc16_sfc_bf16
 RESULT nc16_sfc_bf16 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=16 hsaco_bytes=559000 PASS
 --- nc16_sfc_mxfp4
-RESULT nc16_sfc_mxfp4 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=22 hsaco_bytes=555192 PASS
+RESULT nc16_sfc_mxfp4 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=24 hsaco_bytes=579872 PASS
 --- nc16_tans_bf16
 RESULT nc16_tans_bf16 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=24 hsaco_bytes=1616272 PASS
 --- nc16_tans_mxfp4

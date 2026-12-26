@@ -10,7 +10,7 @@ nc16_k1_moe_mix	0	OK	0	0	0	0	0	0	20	919720	PASS
 nc16_lm_head_cs	0	OK	0	0	0	0	0	0	14	305008	PASS
 nc16_penumbra_lmhead	0	OK	0	0	0	0	0	0	16	202696	PASS
 nc16_sfc_bf16	0	OK	0	0	0	0	0	0	16	559000	PASS
-nc16_sfc_mxfp4	0	OK	0	0	0	0	0	0	22	555192	PASS
+nc16_sfc_mxfp4	0	OK	0	0	0	0	0	0	24	579872	PASS
 nc16_tans_bf16	0	OK	0	0	0	0	0	0	24	1616272	PASS
 nc16_tans_mxfp4	0	OK	0	0	0	0	0	0	26	870912	PASS
 nc16_tans_v5	0	OK	0	0	0	0	0	0	30	1034984	PASS

@@ -1084,6 +1084,7 @@ class NemoChonkEngine:
                     "sfc_mx4_huf_pair_w1",
                     "sfc_mx4_huf_pair_w2_zskip",
                     "sfc_mx4_huf_pair_w2_rm",
+                    "nc16_v6_transpose_w2_scales",
                 ],
                 self.archive.is_v6,
             ),
@@ -1856,6 +1857,7 @@ class NemoChonkEngine:
             sfc_mx4_huf_pair_w2_zskip=k.get("sfc_mx4_huf_pair_w2_zskip", 0),
             sfc_mx4_huf_pair_w2_rm=k.get("sfc_mx4_huf_pair_w2_rm", 0),
             nc16_dwz48_w2_zskip=k.get("nc16_dwz48_w2_zskip", 0),
+            nc16_v6_transpose_w2_scales=k.get("nc16_v6_transpose_w2_scales", 0),
         )
 
         init.ws = Nc16WsLayout(

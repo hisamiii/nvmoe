@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import random
 import re
 import struct
 import sys
@@ -89,7 +90,7 @@ def test_abi() -> None:
     print("\n=== 1. ctypes abi mirrors vs compiled c++ (g++ offsetof cross-check) ===", flush=True)
     check("sizeof(Nc16DenseLinDesc)==72", ctypes.sizeof(RB.Nc16DenseLinDesc) == 72,
           f"got {ctypes.sizeof(RB.Nc16DenseLinDesc)}")
-    check("sizeof(Nc16DecodeKernels)==712", ctypes.sizeof(RB.Nc16DecodeKernels) == 712,
+    check("sizeof(Nc16DecodeKernels)==720", ctypes.sizeof(RB.Nc16DecodeKernels) == 720,
           f"got {ctypes.sizeof(RB.Nc16DecodeKernels)}")
     check("sizeof(Nc16WsLayout)==1184", ctypes.sizeof(RB.Nc16WsLayout) == 1184,
           f"got {ctypes.sizeof(RB.Nc16WsLayout)}")
@@ -100,6 +101,7 @@ def test_abi() -> None:
         "sfc_mx4_huf_pair_w2_zskip": 688,
         "sfc_mx4_huf_pair_w2_rm": 696,
         "nc16_dwz48_w2_zskip": 704,
+        "nc16_v6_transpose_w2_scales": 712,
     }
     for f, off in exp_k.items():
         got = getattr(RB.Nc16DecodeKernels, f).offset
@@ -426,6 +428,82 @@ def _parse_loom_kernel(src: str, export_name: str) -> dict:
     return {"grid_x": grid_x, "n_index": n_index, "n_buffer": n_buffer}
 
 
+def _extract_fn(src: str, signature: str) -> str:
+    """Extract one c++ member function body by brace counting (line comments
+    stripped first so braces inside them cannot skew the count)."""
+    i = src.find(signature)
+    if i < 0:
+        return ""
+    body = "\n".join(ln.split("//")[0] for ln in src[i:].splitlines())
+    j = body.find("{")
+    if j < 0:
+        return ""
+    depth = 0
+    for k in range(j, len(body)):
+        if body[k] == "{":
+            depth += 1
+        elif body[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return body[: k + 1]
+    return ""
+
+
+def _simulate_gpu_xpose(raw: bytes, n_slots: int, grid_x: int) -> bytes:
+    """Bit-exact cpu mirror of the loom kernel nc16_v6_transpose_w2_scales
+    (kernels/gpu/nc16_sfc_mxfp4.loom): same pass-1/pass-2 index math at u32
+    granularity, same 128-row tiles, same [128][33] lds staging. also asserts
+    every global/lds index stays in bounds and every src/dst u32 word is
+    touched exactly once (coverage == zero-oob == zero-duplicate proof)."""
+    stride = 768 * 128
+    assert len(raw) == n_slots * stride, f"raw {len(raw)} != {n_slots}x{stride}"
+    assert grid_x >= 1
+    out = bytearray(n_slots * stride)
+    src_read = set()
+    dst_written = set()
+    for slot in range(n_slots):
+        base = slot * stride
+        lds = [[0] * 33 for _ in range(128)]  # col 32 = pad, never touched
+        for wg_x in range(grid_x):
+            tile = wg_x
+            while tile < 6:
+                r0 = tile * 128
+                # pass 1: w = tid + 256*i ; row_l = w//32 ; sg = w%32
+                for i in range(16):
+                    for tid in range(256):
+                        w = tid + 256 * i
+                        row_l, sg = divmod(w, 32)
+                        row = r0 + row_l
+                        assert 0 <= row < 768 and 0 <= sg < 32 and row_l < 128
+                        o = base + row * 128 + sg * 4
+                        lds[row_l][sg] = int.from_bytes(raw[o:o + 4], "little")
+                        src_read.add((slot, row, sg))
+                # kernel.barrier<workgroup>
+                # pass 2: u = tid + 256*iu ; g = u//32 ; rg = u%32
+                for iu in range(4):
+                    for tid in range(256):
+                        u = tid + 256 * iu
+                        g, rg = divmod(u, 32)
+                        assert 0 <= g < 32 and 0 <= rg < 32
+                        s = [lds[rg * 4 + k][g] for k in range(4)]
+                        word = tile * 32 + rg
+                        assert 0 <= word < 192
+                        for lane in range(4):
+                            sb = 4 * g + lane
+                            assert 0 <= sb < 128
+                            ow = 0
+                            for k in range(4):
+                                ow |= ((s[k] >> (8 * lane)) & 0xFF) << (8 * k)
+                            o = base + sb * 768 + word * 4
+                            out[o:o + 4] = ow.to_bytes(4, "little")
+                            dst_written.add((slot, sb, word))
+                # kernel.barrier<workgroup> (lds reuse across tiles)
+                tile += grid_x
+    assert len(src_read) == n_slots * 768 * 32, f"src coverage {len(src_read)}"
+    assert len(dst_written) == n_slots * 128 * 192, f"dst coverage {len(dst_written)}"
+    return bytes(out)
+
+
 def test_v6_moe_geometry() -> None:
     print("\n=== 5. v6 HUF_PAIR MoE geometry (kV6Moe* vs .loom signatures) ===", flush=True)
     cc_src = (REPO / "runtime" / "nc16_decode_step.cc").read_text()
@@ -433,7 +511,7 @@ def test_v6_moe_geometry() -> None:
     c = _parse_moe_constants(cc_src)
 
     need = {"kV6MoeMaxSubset", "kV6MoeDescInts", "kV6MoeW1GridX", "kV6MoeW2ZGridX",
-            "kV6MoeW2RmGridX", "kV6MoeW1ScalesBytes", "kV6MoeW2ScalesBytes",
+            "kV6MoeW2RmGridX", "kV6MoeXposeGridX", "kV6MoeW1ScalesBytes", "kV6MoeW2ScalesBytes",
             "kV6MoeAliveStrideBytes", "kV6MoeRmMetaBytesPerKs", "kV6MoeW2V6Magic",
             "kV6MoeMaxKSplit", "kV6MoeHActBytesPerSlot", "kV6MoeSlotOutBytesPerSlot"}
     check("moe constants parse", need <= set(c), f"missing={sorted(need - set(c))}")
@@ -454,6 +532,8 @@ def test_v6_moe_geometry() -> None:
     check("w2v6 magic == 0x36563257", c["kV6MoeW2V6Magic"] == 0x36563257,
           f"{c['kV6MoeW2V6Magic']:#x}")
     check("max ksplit == 16", c["kV6MoeMaxKSplit"] == 16)
+    check("xpose grid.x == 6 (768 rows / 128-row tiles)",
+          c["kV6MoeXposeGridX"] == 6 == 768 // 128, f"{c['kV6MoeXposeGridX']}")
     check("h_act per slot == 4096*4 (16384)",
           c["kV6MoeHActBytesPerSlot"] == 4096 * 4, f"{c['kV6MoeHActBytesPerSlot']}")
     check("slot_out per slot == 768*4 (3072)",
@@ -463,10 +543,12 @@ def test_v6_moe_geometry() -> None:
     k_w1 = _parse_loom_kernel(loom_src, "sfc_mx4_huf_pair_w1")
     k_w2z = _parse_loom_kernel(loom_src, "sfc_mx4_huf_pair_w2_zskip")
     k_w2r = _parse_loom_kernel(loom_src, "sfc_mx4_huf_pair_w2_rm")
+    k_xp = _parse_loom_kernel(loom_src, "nc16_v6_transpose_w2_scales")
 
     check("loom w1 parsed", bool(k_w1), f"{k_w1}")
     check("loom w2_zskip parsed", bool(k_w2z), f"{k_w2z}")
     check("loom w2_rm parsed", bool(k_w2r), f"{k_w2r}")
+    check("loom xpose parsed", bool(k_xp), f"{k_xp}")
     if k_w1:
         check("w1 grid.x: cc==loom==16",
               c["kV6MoeW1GridX"] == k_w1.get("grid_x") == 16,
@@ -485,6 +567,14 @@ def test_v6_moe_geometry() -> None:
               f"cc={c['kV6MoeW2RmGridX']} loom={k_w2r.get('grid_x')}")
         check("w2_rm scalar args == 7", k_w2r.get("n_index") == 7, f"{k_w2r.get('n_index')}")
         check("w2_rm buffer args == 11", k_w2r.get("n_buffer") == 11, f"{k_w2r.get('n_buffer')}")
+    if k_xp:
+        check("xpose grid.x: cc==loom==6",
+              c["kV6MoeXposeGridX"] == k_xp.get("grid_x") == 6,
+              f"cc={c['kV6MoeXposeGridX']} loom={k_xp.get('grid_x')}")
+        check("xpose scalar args == 1 (n_slots)", k_xp.get("n_index") == 1,
+              f"{k_xp.get('n_index')}")
+        check("xpose buffer args == 2 (src, dst)", k_xp.get("n_buffer") == 2,
+              f"{k_xp.get('n_buffer')}")
 
     # --- the C++ dispatch sites must use these constants (tracks real code) ---
     flat = " ".join(cc_src.split())
@@ -497,6 +587,51 @@ def test_v6_moe_geometry() -> None:
     check("cc dispatches w2_rm with kV6MoeW2RmGridX, ksplit, 7 sc, 11 bufs",
           "Dispatch(kernels.sfc_mx4_huf_pair_w2_rm, kV6MoeW2RmGridX, ksplit, 1," in flat
           and "sc, 7, bufs, offs, lens, 11, bar)" in flat)
+    check("cc dispatches xpose with kV6MoeXposeGridX, count, 1 sc, 2 bufs",
+          "Dispatch(kernels.nc16_v6_transpose_w2_scales, kV6MoeXposeGridX, count, 1," in flat
+          and "sc, 1, bufs, offs, lens, 2, /*barrier_after=*/1)" in flat)
+
+    # --- zero-sync regression gate: the v6 w2 dispatch must stay 100% single-cb
+    # (no host submit_and_wait, no batch_begin reopen, no cpu transpose call) ---
+    w2_body = _extract_fn(cc_src, "int DispatchMoeV6HufPairW2(")
+    check("DispatchMoeV6HufPairW2 body extracted",
+          "want_z" in w2_body and "DispatchMoeV6E8m0Scales" in w2_body,
+          f"len={len(w2_body)}")
+    if w2_body:
+        w2_flat = " ".join(w2_body.split())
+        check("v6 w2 path: no nc16_hal_batch_submit_and_wait (zero mid-token syncs)",
+              "nc16_hal_batch_submit_and_wait" not in w2_flat)
+        check("v6 w2 path: no nc16_hal_batch_begin reopen",
+              "nc16_hal_batch_begin" not in w2_flat)
+        check("v6 w2 path: no cpu V6TransposeW2Scales call site",
+              "V6TransposeW2Scales(" not in w2_flat)
+        check("v6 w2 path: cb-internal barrier before the transpose dispatch",
+              "nc16_hal_batch_barrier(hal)" in w2_flat)
+        check("v6 w2 path: transpose binding src=v5_w2_scales dst=v6_w2_xpose",
+              "ws.v5_w2_scales.off + (uint64_t)base * kV6MoeW2ScalesBytes" in w2_flat
+              and "ws.v6_w2_xpose.off + (uint64_t)base * kV6MoeW2ScalesBytes" in w2_flat)
+    check("cc guards v6_w2_xpose slice >= (base+count)*w2_scales_bytes",
+          "ws.v6_w2_xpose.len < (uint64_t)(base + count) * kV6MoeW2ScalesBytes" in flat)
+    check("cc guards v5_w2_scales slice >= (base+count)*w2_scales_bytes",
+          "ws.v5_w2_scales.len < (uint64_t)(base + count) * kV6MoeW2ScalesBytes" in flat)
+
+    # --- bit-exact index-formula proof: cpu mirror of the loom kernel's
+    # pass-1/pass-2 math vs the cpu reference transpose, every grid.x variant ---
+    rng = random.Random(0xC0FFEE)
+    n_sim_slots = 3
+    sim_raw = bytes(rng.randrange(256) for _ in range(n_sim_slots * 768 * 128))
+    sim_ref = bytearray(n_sim_slots * 768 * 128)
+    for slot in range(n_sim_slots):
+        b = slot * 768 * 128
+        for row in range(768):
+            r128 = row * 128
+            for sb in range(128):
+                sim_ref[b + sb * 768 + row] = sim_raw[b + r128 + sb]
+    for gx in (1, 2, 3, 6):
+        sim_out = _simulate_gpu_xpose(sim_raw, n_sim_slots, gx)
+        check(f"xpose kernel sim bit-exact vs cpu reference (grid_x={gx})",
+              sim_out == bytes(sim_ref))
+    del sim_raw, sim_ref, sim_out
 
     # --- workspace worst-case write extents vs production slice sizes ---
     # model_engine.py stages these slices; re-derive and compare.
@@ -520,6 +655,10 @@ def test_v6_moe_geometry() -> None:
     # v6_top_ids / v6_top_w: max_sub * 4 each
     check("model_engine v6_top_ids slice == 10*4", '("v6_top_ids", 10 * 4)' in me_src)
     check("model_engine v6_top_w slice == 10*4", '("v6_top_w", 10 * 4)' in me_src)
+    # the xpose kernel does u32 loads/stores on both bindings: every ws slice
+    # offset must be 4-aligned (model_engine aligns each slice to 256 B).
+    check("model_engine aligns every ws slice offset to 256 B (u32-safe xpose binds)",
+          "cur = align_up(cur + nbytes, 256)" in me_src)
 
     # slot_out worst case: max_sub slots * max_ksplit * 768*4 per slot.
     # the w2 dispatch guards ws.slot_out.len >= (base+count)*max_ksplit*slot_out.
@@ -593,6 +732,7 @@ def test_v6_moe_file_parity(arc: Nc16Archive, sfc, tans, idx) -> None:
         if len(picks) == 3:
             break
     check("picked 3 experts in distinct moe layers", len(picks) == 3, f"items={picks}")
+    c6 = _parse_moe_constants((REPO / "runtime" / "nc16_decode_step.cc").read_text())
 
     for i in picks:
         ed = arc.expert_toc[i]
@@ -712,6 +852,11 @@ def test_v6_moe_file_parity(arc: Nc16Archive, sfc, tans, idx) -> None:
         ok = all(xpose[sb * 768 + row] == raw[row * 128 + sb]
                  for row in (0, 1, 383, 767) for sb in (0, 1, 64, 127))
         check(f"{tag} zskip transpose formula spot-check", ok)
+        # full bit-exact proof on real decoded scales: cpu mirror of the gpu
+        # transpose kernel's pass-1/pass-2 index math vs the cpu reference.
+        sim = _simulate_gpu_xpose(bytes(raw), 1, c6["kV6MoeXposeGridX"])
+        check(f"{tag} gpu xpose kernel sim bit-exact vs cpu reference (real scales)",
+              sim == bytes(xpose))
 
         del w1_raw, w2_raw, w1s_raw, w2s_raw, pk, ht, e0, e1, e2
         gc.collect()
