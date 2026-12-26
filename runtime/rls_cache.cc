@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <thread>
 
 namespace nc16 {
@@ -1323,6 +1324,21 @@ UnifiedExpertCache::UnifiedExpertCache(const UnifiedCacheConfig& config,
   s3_s_cap_ = cap * cfg_.s3_small_frac;
   s3_m_cap_ = cap - s3_s_cap_;
   s3_g_cap_ = s3_m_cap_ * cfg_.s3_ghost_mult;
+
+  // kHoptNextUse state (Blueprint B1, opt-in)
+  if (cfg_.policy == EvictionPolicy::kHoptNextUse) {
+    if (cfg_.hopt_horizon == std::numeric_limits<uint32_t>::max()) {
+      hopt_cap_req_ = std::numeric_limits<int64_t>::max() / 4;
+    } else {
+      hopt_cap_req_ = static_cast<int64_t>(cfg_.hopt_horizon) *
+                      static_cast<int64_t>(cfg_.hopt_reqs_per_token);
+    }
+    hopt_next_req_.assign(n_items, std::numeric_limits<int64_t>::max() / 4);
+    if (cfg_.hopt_forecast != HoptForecastMode::kOracleTruncated) {
+      hopt_lut_ = HoptDistanceLut(cfg_.hopt_gamma, cfg_.hopt_rls_horizon,
+                                  cfg_.hopt_horizon);
+    }
+  }
 }
 
 UnifiedExpertCache::~UnifiedExpertCache() = default;
@@ -1438,6 +1454,78 @@ void UnifiedExpertCache::BeginToken(int32_t tok, const float* pred_scores) {
     cur_pred_ = pred_scores;
     scores_dirty_ = true;
   }
+  // Blueprint B1: refresh predicted next-use for all residents from this
+  // token's causal hazard scores (O(residents) O(1) LUT lookups). The
+  // eviction key (hopt_next_req_[y] - cur_req) then shrinks naturally as
+  // req_seq_ advances within the token, matching Belady semantics.
+  if (cfg_.policy == EvictionPolicy::kHoptNextUse &&
+      cfg_.hopt_forecast != HoptForecastMode::kOracleTruncated) {
+    const int64_t rpt = static_cast<int64_t>(cfg_.hopt_reqs_per_token);
+    for (int32_t j = 0; j < nc_; ++j) {
+      const int32_t x = clist_[j];
+      hopt_next_req_[x] =
+          req_seq_ + static_cast<int64_t>(HoptPredictDistTok(x, req_seq_)) * rpt;
+    }
+  }
+}
+
+void UnifiedExpertCache::SetHoptOracleStream(const int64_t* next_use_by_req_pos,
+                                             int64_t n_positions) {
+  hopt_oracle_stream_ = next_use_by_req_pos;
+  hopt_oracle_n_ = n_positions;
+}
+
+uint32_t UnifiedExpertCache::HoptPredictDistTok(int32_t x,
+                                                int64_t cur_req) const {
+  const uint32_t cap = hopt_lut_.CapDistance();
+  uint32_t d_rls = cap;
+  if (cur_pred_ != nullptr) {
+    d_rls = hopt_lut_.DistanceForHazard(cur_pred_[item_exp_[x]]);
+  }
+  if (cfg_.hopt_forecast == HoptForecastMode::kRlsGeometric) return d_rls;
+  // kEmaBlend: blend with an EMA recency distance proxy (tokens since last
+  // access + 1, capped), weight cfg_.hopt_ema_blend on the RLS distance.
+  const int64_t rpt = static_cast<int64_t>(cfg_.hopt_reqs_per_token);
+  uint32_t d_rec = cap;
+  const int64_t last = last_req_[x];
+  if (last >= 0 && cur_req > last) {
+    const int64_t r = (cur_req - last) / rpt + 1;
+    d_rec = static_cast<uint32_t>(
+        std::min<int64_t>(r, static_cast<int64_t>(cap)));
+  }
+  const double w = cfg_.hopt_ema_blend;
+  double d = w * static_cast<double>(d_rls) +
+             (1.0 - w) * static_cast<double>(d_rec);
+  if (d < 1.0) d = 1.0;
+  if (d > static_cast<double>(cap)) d = static_cast<double>(cap);
+  return static_cast<uint32_t>(d + 0.5);
+}
+
+double UnifiedExpertCache::HoptKeyScore(int32_t x) const {
+  // Negated next-use key: the min-heap root (min score) is the max-key
+  // eviction victim. kDistanceSize matches the repo Belady OPT baseline
+  // rule key(i) = next_use_distance(i) * size_mib(i); kDistanceOnly uses
+  // the distance alone (heap ties then break by LRU recency via HeapLess).
+  int64_t d = hopt_next_req_[x] - hopt_cur_req_;
+  if (d < 0) d = 0;
+  // Finite-horizon truncation applied at KEY time (relative to the current
+  // request), not frozen at last-access time.
+  if (cfg_.hopt_forecast == HoptForecastMode::kOracleTruncated &&
+      d > hopt_cap_req_) {
+    d = hopt_cap_req_;
+  }
+  // Cold items never accessed under a causal forecast get a fresh
+  // prediction so TopColdPrefetchCandidates ranks them meaningfully.
+  if (in_c_[x] == 0 &&
+      cfg_.hopt_forecast != HoptForecastMode::kOracleTruncated) {
+    d = static_cast<int64_t>(HoptPredictDistTok(x, hopt_cur_req_)) *
+        static_cast<int64_t>(cfg_.hopt_reqs_per_token);
+  }
+  if (cfg_.hopt_key_mode == HoptKeyMode::kDistanceOnly) {
+    return -static_cast<double>(d);
+  }
+  const double sz_mib = (item_size_[x] > 1.0) ? (item_size_[x] / 1048576.0) : 1.0;
+  return -(static_cast<double>(d) * sz_mib);
 }
 
 void UnifiedExpertCache::UpdateLayerPreds(int32_t layer,
@@ -1485,6 +1573,9 @@ bool UnifiedExpertCache::IsResident(int32_t item_id) const {
 }
 
 double UnifiedExpertCache::ComputeItemScore(int32_t x, double td) const {
+  if (cfg_.policy == EvictionPolicy::kHoptNextUse) {
+    return HoptKeyScore(x);
+  }
   const int32_t lx = item_layer_[x];
   const double ls = log_s_[x] - td * inv_h_[lx];
   const double e1 = (ls > -60.0) ? std::exp2(ls) : 0.0;
@@ -1766,6 +1857,26 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
   const int64_t req_id = req_seq_++;
   stats_.total_requests++;
 
+  // Blueprint B1 (kHoptNextUse): update the incoming item's next-use on
+  // every access (hit or miss), exactly like the repo Belady baseline sets
+  // cur_next[x] = next_use[i] before the residency check.
+  if (cfg_.policy == EvictionPolicy::kHoptNextUse) {
+    hopt_cur_req_ = req_id;
+    if (cfg_.hopt_forecast == HoptForecastMode::kOracleTruncated) {
+      int64_t nx = std::numeric_limits<int64_t>::max() / 4;
+      if (hopt_oracle_stream_ != nullptr && req_id < hopt_oracle_n_) {
+        nx = hopt_oracle_stream_[req_id];
+      }
+      // Store the TRUE next use; the horizon cap is applied in
+      // HoptKeyScore relative to the current request.
+      hopt_next_req_[x] = nx;
+    } else {
+      hopt_next_req_[x] =
+          req_id + static_cast<int64_t>(HoptPredictDistTok(x, req_id)) *
+                       static_cast<int64_t>(cfg_.hopt_reqs_per_token);
+    }
+  }
+
   log_s_[x] = LogAddExp2(log_s_[x], td * inv_h_[lx]);
   if (use_slow_) {
     log_s2_[x] = LogAddExp2(log_s2_[x], td * inv_h2_[lx]);
@@ -1806,6 +1917,7 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
            class_cnt_[x_cls] >= class_cap_[x_cls];
   };
 
+  bool hopt_skip_admit = false;  // Blueprint B1 1-hit bypass (kHoptNextUse)
   if (need_evict()) {
     if (scores_dirty_) {
       for (int32_t j = 0; j < nc_; ++j) {
@@ -1818,6 +1930,27 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
     }
     guard_hold_buf_.clear();
     while (need_evict() && nc_ > 0) {
+      // Blueprint B1 1-hit bypass: stream the incoming item through without
+      // evicting when its own next-use key >= the max-key resident victim
+      // (min-heap root = min score = max key). Oracle mode keeps the repo
+      // Belady >= rule (exact parity); forecast modes use strict < on the
+      // negated score (strict > on the key) because horizon-capped distances
+      // tie at the cap and >= would bypass almost every admission. Only
+      // applied while no guarded items are held back (default hopt config
+      // has no guards).
+      if (cfg_.policy == EvictionPolicy::kHoptNextUse &&
+          cfg_.hopt_allow_bypass && guard_hold_buf_.empty()) {
+        const double sx = HoptKeyScore(x);
+        const bool bypass_hit =
+            (cfg_.hopt_forecast == HoptForecastMode::kOracleTruncated)
+                ? (sx <= cscore_[0])
+                : (sx < cscore_[0]);
+        if (bypass_hit) {
+          stats_.hopt_bypasses++;
+          hopt_skip_admit = true;
+          break;
+        }
+      }
       const int32_t v = clist_[0];
       nc_--;
       if (nc_ > 0) {
@@ -1888,7 +2021,7 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
     guard_hold_buf_.clear();
   }
 
-  if (!need_evict()) {
+  if (!need_evict() && !hopt_skip_admit) {
     in_c_[x] = 1;
     ins_req_[x] = req_id;
     used_bytes_ += sz;
@@ -1919,6 +2052,11 @@ CacheAccessResult UnifiedExpertCache::Access(
   }
   if (cfg_.policy == EvictionPolicy::kSieveGuarded) {
     return AccessSieveGuarded(item_id, out_evicted);
+  }
+  if (cfg_.policy == EvictionPolicy::kHoptNextUse) {
+    // Blueprint B1: reuses the AccessEmaRls residency/heap machinery with
+    // the next-use key score (ComputeItemScore branch) + 1-hit bypass.
+    return AccessEmaRls(item_id, out_evicted);
   }
   return AccessEmaRls(item_id, out_evicted);
 }
