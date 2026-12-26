@@ -298,6 +298,17 @@ typedef struct nc16_ws_layout {
   nc16_buf_slice_t k1_e8_desc;
   nc16_buf_slice_t k1_w1_desc;
   nc16_buf_slice_t k1_w2_desc;
+  // v6 HUF_PAIR MoE staging (appended: all prior offsets unchanged).
+  // v6_top_ids/v6_top_w: compacted [subset] i32/f32 staged per dispatch base.
+  // v6_huf_desc: exp_desc bank indexed by GLOBAL expert id, n_experts*8 i32.
+  // v6_w2_xpose: transposed w2 scales [128][768] i8 per physical slot (zskip).
+  // v6_alive_idx: alive column indices u16 per physical slot (+pad for the
+  //               w2_rm main-loop aligned u32 over-read, <= 18 B past end).
+  nc16_buf_slice_t v6_top_ids;
+  nc16_buf_slice_t v6_top_w;
+  nc16_buf_slice_t v6_huf_desc;
+  nc16_buf_slice_t v6_w2_xpose;
+  nc16_buf_slice_t v6_alive_idx;
 } nc16_ws_layout_t;
 
 typedef struct nc16_expert_toc_entry {
@@ -560,6 +571,33 @@ int nc16_decode_v6_dense_probe(void* ctx, const nc16_dense_lin_desc_t* d,
                                const float* x_host, uint32_t n_tokens,
                                float* y_host, uint32_t y_elems,
                                int32_t combine_mode);
+
+// v6 HUF_PAIR MoE probe (tests only): create a minimal context over a
+// caller-owned slab pool buffer + dense LUT buffer + workspace, exercise the
+// production v6 MoE dispatch path (e8m0 scale decode -> huf_pair w1 ->
+// huf_pair w2 zskip/rm -> combine), then destroy. The caller stages whole
+// expert slabs (640 B header + extents) contiguously in slab_pool_buf at
+// slot_stride bytes each; eids[i] is the global expert id of probe slot i
+// (probe item id == probe slot index). n_probe_slots <= 10.
+void* nc16_decode_v6_moe_probe_ctx(void* hal, void* slab_pool_buf,
+                                   uint64_t slab_pool_bytes,
+                                   uint64_t slot_stride, void* dense_buf,
+                                   const uint64_t* lut_offsets, uint32_t n_luts,
+                                   const nc16_decode_kernels_t* kernels,
+                                   const int32_t* eids, uint32_t n_probe_slots,
+                                   uint32_t n_experts);
+void nc16_decode_v6_moe_probe_ctx_destroy(void* ctx);
+
+// v6 HUF_PAIR MoE probe (tests only): runs ONE token through the production
+// DispatchMoeExpertsW1/W2 entries for probe slots [0, count) plus the
+// deterministic combine. top_w_host[i] is the router weight of probe slot i,
+// lat_host holds 768 f32 inputs. On return h_host holds count*4096 f32 (w1
+// output, compacted physical slots) and out_host holds 768 f32 (combined
+// rw-weighted w2 output). The w2 mode (zskip/rm) and ksplit are taken from
+// the staged slab flags / W2V6 headers. Returns 0 on success.
+int nc16_decode_v6_moe_probe(void* ctx, uint32_t count,
+                             const float* top_w_host, const float* lat_host,
+                             float* h_host, float* out_host);
 #ifdef __cplusplus
 }  // extern "C"
 #endif

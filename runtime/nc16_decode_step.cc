@@ -493,6 +493,32 @@ inline uint32_t ExtractAliveColsFromBitmap(const uint64_t bitmap[64],
   return cnt;
 }
 
+// ---- v6 HUF_PAIR MoE wiring geometry (kernels/gpu/nc16_sfc_mxfp4.loom) ----
+// All values derived from the kernel ABIs and packer/pack_v6.py; the python
+// gate in tests/test_v6_file_parity.py re-derives them from the .loom sources
+// and the real v6 archive so an OOB wedge like 2ecace42 is impossible.
+// v6 slab flag bits live in their OWN namespace and overlap legacy bits;
+// every v6 branch must be gated on archive_version == NC16_VERSION_V6 first.
+static constexpr uint32_t kV6MoeMaxSubset = 10;   // <= topk; physical slot cap
+static constexpr uint32_t kV6MoeDescInts = 8;      // exp_desc row stride (i32)
+static constexpr uint32_t kV6MoeW1GridX = 16;      // sfc_mx4_huf_pair_w1 grid.x
+static constexpr uint32_t kV6MoeW2ZGridX = 4;      // sfc_mx4_huf_pair_w2_zskip grid.x
+static constexpr uint32_t kV6MoeW2RmGridX = 3;     // sfc_mx4_huf_pair_w2_rm grid.x
+static constexpr uint32_t kV6MoeW1ScalesBytes = 64 * 24 * 64;   // 98304 / expert
+static constexpr uint32_t kV6MoeW2ScalesBytes = 768 * 128;       // 98304 / expert
+static constexpr uint32_t kV6MoeW1GroupBytes = 24 * 64;         // 1536 (sc_base unit)
+static constexpr uint32_t kV6MoeW2RmScaleRowBytes = 128;        // rm sc_base unit
+static constexpr uint32_t kV6MoeW2ZScaleBlkBytes = 768;         // zskip scb_base unit
+static constexpr uint32_t kV6MoeW2V6HeaderBytes = 64;
+static constexpr uint32_t kV6MoeW2V6Magic = 0x36563257u;        // "W2V6"
+static constexpr uint32_t kV6MoeMaxKSplit = 16;
+static constexpr uint32_t kV6MoeRmMetaBytesPerKs = 768 * 2 + 12 * 4;  // 1584
+// alive_idx per-slot stride: 4096 u16 + 16 u16 pad so the w2_rm main loop's
+// aligned u32 over-read (<= 2*na+4 bytes) stays inside the per-expert bind.
+static constexpr uint32_t kV6MoeAliveStrideBytes = 4096 * 2 + 32;   // 8224
+static constexpr uint64_t kV6MoeHActBytesPerSlot = 4096ULL * 4ULL;
+static constexpr uint64_t kV6MoeSlotOutBytesPerSlot = 768ULL * 4ULL;
+
 struct DecodeContext {
   // Runtime handles
   void* hal = nullptr;
@@ -565,6 +591,16 @@ struct DecodeContext {
   bool cur_moe_is_v5 = false;
   bool cur_moe_is_k1_batched = false;
   uint32_t cur_moe_combine_slots = 320;
+  // v6 HUF_PAIR MoE: physical slot allocator for compacted staging. Each
+  // dispatch call for a subset takes the next contiguous base so hit/miss
+  // subsets never clobber each other; reset per MoE layer in
+  // RunMoeBodyAndChainTail. v6_last_* lets the W2 (and predec e8m0) call for
+  // the same subset reuse the base the W1 call assigned.
+  bool cur_moe_is_v6 = false;
+  uint32_t v6_next_slot = 0;
+  uint32_t v6_last_base = 0;
+  uint32_t v6_last_count = 0;
+  int32_t v6_last_items[kV6MoeMaxSubset] = {};
 
   // NC16-v5 GPU load-time K-split checkpoints (~16 MiB total, saturates 40 CUs)
   struct V5KsEntry {
@@ -3040,7 +3076,682 @@ struct DecodeContext {
            ws.chunk_val.len > 0 && (hdr.flags & NC16_SLAB_FLAG_W2_RAW_KM) != 0;
   }
 
-  // Decodes v5 E8M0 w1 and/or w2 scales concurrently (ZERO dep on w1 output!).
+  // ---- v6 HUF_PAIR MoE dispatch (archive_version == NC16_VERSION_V6 only) ----
+  // Kernel ABIs: kernels/gpu/nc16_sfc_mxfp4.loom (sfc_mx4_huf_pair_w1 /
+  // w2_zskip / w2_rm; all @sfc_mx4_w32 wave32, block (256,1,1), grid.z =
+  // n_tokens = 1 in decode). Slab + W2V6 extent layout: packer/pack_v6.py and
+  // include/nc16_format.h. Every buffer bind below is PER EXPERT with exact
+  // byte bounds (pool-wide desc bases would overflow i32 on multi-GiB pools),
+  // so the loom sanitizer can prove zero OOB. exp_desc is the one shared
+  // bank: the kernels index it by the GLOBAL expert id loaded from top_ids,
+  // so rows are staged at v6_huf_desc + 32*eid. Reference host staging:
+  // tests/test_shannon_fast_gpu.py (test_gpu_mxfp4_parity, F3_HUF_PAIR).
+
+  inline bool IsV6Slab(const nc16_expert_slab_hdr_t& hdr) const {
+    return archive_version == NC16_VERSION_V6 &&
+           (hdr.flags & NC16_SLAB_FLAG_V6_HUF_PAIR_W1) != 0;
+  }
+
+  // True when [off, off+len) lies inside [lo, hi) (pool byte offsets).
+  static bool V6RangeOk(uint64_t off, uint64_t len, uint64_t lo, uint64_t hi) {
+    return off >= lo && off <= hi && len <= hi - off;
+  }
+
+  // Physical slot base for one subset dispatch call. hit/miss subsets get
+  // disjoint contiguous bases so their compacted staging never clobbers each
+  // other; the W2 (and predec e8m0) call for the same subset reuses the base
+  // the first call assigned (item-id identity). Reset per MoE layer in
+  // RunMoeBodyAndChainTail. Returns UINT32_MAX on capacity overflow.
+  uint32_t V6SlotBase(const SlotDispatchInfo* subset, uint32_t count) {
+    if (count == 0) return 0;
+    if (count == v6_last_count) {
+      bool same = true;
+      for (uint32_t i = 0; i < count; ++i) {
+        if (subset[i].item_id != v6_last_items[i]) { same = false; break; }
+      }
+      if (same) return v6_last_base;
+    }
+    if (count > kV6MoeMaxSubset || v6_next_slot + count > kV6MoeMaxSubset) {
+      SetDecodeError("v6 moe subset exceeds physical slot capacity");
+      return UINT32_MAX;
+    }
+    const uint32_t base = v6_next_slot;
+    v6_next_slot += count;
+    v6_last_base = base;
+    v6_last_count = count;
+    for (uint32_t i = 0; i < count; ++i) v6_last_items[i] = subset[i].item_id;
+    return base;
+  }
+
+  // Validates a v6 split slab and reads its 64 B W2V6 extent header.
+  // Returns the w2 extent base (pool byte offset) or UINT64_MAX on error.
+  uint64_t V6W2ExtentBase(const SlotDispatchInfo& si, nc16_v6_w2_hdr_t* out,
+                          uint64_t* out_slab_bytes) const {
+    const int32_t iid = si.item_id;
+    if (iid < 0 || static_cast<size_t>(iid) >= expert_toc.size()) {
+      SetDecodeError("v6 moe bad item_id");
+      return UINT64_MAX;
+    }
+    const auto& ed = expert_toc[static_cast<size_t>(iid)];
+    if ((si.hdr.flags & NC16_SLAB_FLAG_V6_SPLIT_W1W2) == 0 ||
+        (si.hdr.flags & NC16_SLAB_FLAG_V6_W2_PAGED4K) == 0) {
+      SetDecodeError("v6 moe slab missing SPLIT_W1W2/W2_PAGED4K flags");
+      return UINT64_MAX;
+    }
+    const uint64_t s_base = SlotBaseOff(si.slab_slot);
+    const uint64_t slab_bytes = ed.slab_bytes;
+    const uint64_t w1_ext = nc16_align_up(si.hdr.payload_bytes, NC16_PAGE_ALIGN);
+    if (w1_ext > slab_bytes || s_base + slab_bytes > slab_pool_bytes) {
+      SetDecodeError("v6 moe slab extent outside slab pool");
+      return UINT64_MAX;
+    }
+    const uint64_t w2_base = s_base + w1_ext;
+    if (!V6RangeOk(w2_base, kV6MoeW2V6HeaderBytes, s_base, s_base + slab_bytes)) {
+      SetDecodeError("v6 w2 extent header outside slab extent");
+      return UINT64_MAX;
+    }
+    std::memcpy(out, slab_pool_host + w2_base, kV6MoeW2V6HeaderBytes);
+    if (out->magic != NC16_V6_W2_MAGIC) {
+      SetDecodeError("v6 w2 extent magic mismatch");
+      return UINT64_MAX;
+    }
+    if (out->n_alive != si.hdr.n_alive) {
+      SetDecodeError("v6 w2 header n_alive mismatch");
+      return UINT64_MAX;
+    }
+    *out_slab_bytes = slab_bytes;
+    return w2_base;
+  }
+
+  // Decodes v6 E8M0_SC8 w1 and/or w2 scales for one subset into the ws scale
+  // slices at the subset's physical base. w1 uses the order-1 2-ctx wave64
+  // tANS (n_blk_reset=24, base=hdr.w1_base_e8m0) whose payload decodes
+  // DIRECTLY into the huf_pair [n_grp,24,64] i8 layout the w1 kernel reads
+  // (packer/pack_v6.py pack_w1_scales_tans coalesces exactly that layout);
+  // w2 uses order-0 (n_blk_reset=0, base=255) into raw [768,128]. LUT binds
+  // rely on the merged [ctx0|ctx1|w2|zero] staging from engine/archive.py:
+  // lut_offs[ctx0] with len 2048 is exactly [ctx0|ctx1], and lut_offs[w2]
+  // with len 2048 reads [w2 lut | zero pad] (order-0 uses only 1024 B).
+  int DispatchMoeV6E8m0Scales(const SlotDispatchInfo* subset, uint32_t count,
+                              uint32_t base, bool do_w1, bool do_w2,
+                              int barrier_after) {
+    if (count == 0 || (!do_w1 && !do_w2)) return 0;
+    if (!kernels.tans_e8m0_v5_decode) {
+      SetDecodeError("missing nc16_tans_e8m0_v5_decode kernel for v6 moe");
+      return -1;
+    }
+    if ((do_w1 && ws.v5_w1_scales.len < (uint64_t)(base + count) * kV6MoeW1ScalesBytes) ||
+        (do_w2 && ws.v5_w2_scales.len < (uint64_t)(base + count) * kV6MoeW2ScalesBytes) ||
+        ws.v5_sc_desc.len < (184u + count) * 64ULL) {
+      SetDecodeError("v6 moe e8m0 workspace slices too small");
+      return -1;
+    }
+    for (uint32_t idx = 0; idx < count; ++idx) {
+      const auto& si = subset[idx];
+      const uint32_t phys = base + idx;
+      const uint64_t s_base = SlotBaseOff(si.slab_slot);
+      if (do_w1) {
+        const uint16_t tbl = si.hdr.tbl_w1_scale;
+        const uint16_t tbl1 = si.hdr.tbl_w1_scale_ctx1;
+        if (tbl >= NC16_DECODE_MAX_TABLES || !lut_valid[tbl] ||
+            tbl1 >= NC16_DECODE_MAX_TABLES || !lut_valid[tbl1] ||
+            lut_offs[tbl1] != lut_offs[tbl] + 1024ULL ||
+            lut_offs[tbl] + 2048ULL > dense_buf_bytes) {
+          SetDecodeError("invalid v6 w1 e8m0 table triple staging");
+          return -1;
+        }
+        const uint32_t na = si.hdr.n_alive;
+        const uint32_t n_grp = (na + 63u) / 64u;
+        const uint32_t out_rows = n_grp * 24u;
+        const uint64_t w1_ext = nc16_align_up(si.hdr.payload_bytes, NC16_PAGE_ALIGN);
+        if (na == 0 || na > 4096u || si.hdr.w1_scales_len < 64u ||
+            !V6RangeOk(s_base + si.hdr.w1_scales_off, si.hdr.w1_scales_len,
+                       s_base, s_base + w1_ext)) {
+          SetDecodeError("v6 w1 scales payload out of w1 extent");
+          return -1;
+        }
+        uint8_t* out_host = ws_host + ws.v5_w1_scales.off +
+                            (uint64_t)phys * kV6MoeW1ScalesBytes;
+        if ((si.hdr.flags & NC16_SLAB_FLAG_V6_SCALES_TANS) == 0) {
+          // Raw scales: payload is sorted [na,24]; expand on CPU to the
+          // [n_grp,24,64] kernel layout (mirror of pack_w1_scales_tans:
+          // base-pad rows to n_grp*64, then coal[(g*24+b)*64+l] =
+          // pad[(g*64+l)*24+b]).
+          if (si.hdr.w1_scales_len != (uint64_t)na * 24u) {
+            SetDecodeError("v6 raw w1 scales length mismatch");
+            return -1;
+          }
+          const uint8_t* sorted = slab_pool_host + s_base + si.hdr.w1_scales_off;
+          const uint8_t pad_val = static_cast<uint8_t>(si.hdr.w1_base_e8m0);
+          for (uint32_t g = 0; g < n_grp; ++g) {
+            for (uint32_t b = 0; b < 24u; ++b) {
+              for (uint32_t l = 0; l < 64u; ++l) {
+                const uint32_t row = g * 64u + l;
+                out_host[(g * 24u + b) * 64u + l] =
+                    row < na ? sorted[row * 24u + b] : pad_val;
+              }
+            }
+          }
+          continue;
+        }
+        const uint64_t init_off = s_base + si.hdr.w1_scales_off;
+        const uint64_t sc_u16_len = (si.hdr.w1_scales_len - 64u) / 2u;
+        if (sc_u16_len < 256u) {
+          SetDecodeError("v6 w1 scales stream too short for e8m0 kernel");
+          return -1;
+        }
+        const uint64_t sc_desc_off = ws.v5_sc_desc.off + (uint64_t)phys * 64ULL;
+        int32_t* sd = reinterpret_cast<int32_t*>(ws_host + sc_desc_off);
+        sd[0] = static_cast<int32_t>(out_rows);
+        sd[1] = sd[2] = sd[3] = 0;
+        sd[4] = 24;  // n_blk_reset: order-1 2-ctx (matches pack_w1_scales_tans)
+        sd[5] = static_cast<int32_t>(si.hdr.w1_base_e8m0);
+        const uint64_t sc[3] = {64ULL, sc_u16_len, static_cast<uint64_t>(out_rows)};
+        void* const bufs[5] = {ws_buf, dense_buf, slab_pool_buf, slab_pool_buf, ws_buf};
+        const uint64_t offs[5] = {sc_desc_off, lut_offs[tbl], init_off,
+                                  init_off + 64ULL,
+                                  ws.v5_w1_scales.off +
+                                      (uint64_t)phys * kV6MoeW1ScalesBytes};
+        const uint64_t lens[5] = {24ULL, 2048ULL, 64ULL,
+                                  si.hdr.w1_scales_len - 64ULL,
+                                  static_cast<uint64_t>(out_rows) * 64ULL};
+        if (Dispatch(kernels.tans_e8m0_v5_decode, 1, 1, 1, sc, 3, bufs, offs,
+                     lens, 5, /*barrier_after=*/0) != 0)
+          return -1;
+      }
+      if (do_w2) {
+        nc16_v6_w2_hdr_t w2h;
+        uint64_t slab_bytes = 0;
+        const uint64_t w2_base = V6W2ExtentBase(si, &w2h, &slab_bytes);
+        if (w2_base == UINT64_MAX) return -1;
+        const uint64_t w2_hi = s_base + slab_bytes;
+        const uint16_t tbl = si.hdr.tbl_w2_scale;
+        if (tbl >= NC16_DECODE_MAX_TABLES || !lut_valid[tbl] ||
+            lut_offs[tbl] + 2048ULL > dense_buf_bytes) {
+          SetDecodeError("invalid v6 w2 e8m0 table id");
+          return -1;
+        }
+        if (!V6RangeOk(w2_base + w2h.scales_off, w2h.scales_len, w2_base, w2_hi) ||
+            w2h.scales_off < kV6MoeW2V6HeaderBytes || w2h.scales_len < 64u) {
+          SetDecodeError("v6 w2 scales payload out of w2 extent");
+          return -1;
+        }
+        uint8_t* out_host = ws_host + ws.v5_w2_scales.off +
+                            (uint64_t)phys * kV6MoeW2ScalesBytes;
+        if (w2h.scales_codec == 0u) {
+          if (w2h.scales_len != kV6MoeW2ScalesBytes) {
+            SetDecodeError("v6 raw w2 scales length mismatch");
+            return -1;
+          }
+          std::memcpy(out_host, slab_pool_host + w2_base + w2h.scales_off,
+                      kV6MoeW2ScalesBytes);
+          continue;
+        }
+        if (w2h.scales_codec != 1u) {
+          SetDecodeError("v6 w2 scales unknown codec");
+          return -1;
+        }
+        const uint64_t init_off = w2_base + w2h.scales_off;
+        const uint64_t sc_u16_len = (w2h.scales_len - 64u) / 2u;
+        if (sc_u16_len < 256u) {
+          SetDecodeError("v6 w2 scales stream too short for e8m0 kernel");
+          return -1;
+        }
+        const uint64_t sc_desc_off =
+            ws.v5_sc_desc.off + (160u + phys) * 64ULL;
+        int32_t* sd = reinterpret_cast<int32_t*>(ws_host + sc_desc_off);
+        sd[0] = 1536;  // out_rows: 768*128 bytes / 64
+        sd[1] = sd[2] = sd[3] = 0;
+        sd[4] = 0;     // n_blk_reset: order-0
+        sd[5] = 255;   // base_e8m0 (matches pack_w2_scales_tans)
+        const uint64_t sc[3] = {64ULL, sc_u16_len, 1536ULL};
+        void* const bufs[5] = {ws_buf, dense_buf, slab_pool_buf, slab_pool_buf, ws_buf};
+        const uint64_t offs[5] = {sc_desc_off, lut_offs[tbl], init_off,
+                                  init_off + 64ULL,
+                                  ws.v5_w2_scales.off +
+                                      (uint64_t)phys * kV6MoeW2ScalesBytes};
+        const uint64_t lens[5] = {24ULL, 2048ULL, 64ULL,
+                                  w2h.scales_len - 64ULL,
+                                  static_cast<uint64_t>(kV6MoeW2ScalesBytes)};
+        if (Dispatch(kernels.tans_e8m0_v5_decode, 1, 1, 1, sc, 3, bufs, offs,
+                     lens, 5, /*barrier_after=*/0) != 0)
+          return -1;
+      }
+    }
+    if (barrier_after) {
+      if (nc16_hal_batch_barrier(hal) != 0) {
+        SetDecodeError(nc16_hal_last_error());
+        return -1;
+      }
+    }
+    return 0;
+  }
+
+  // Stages one expert's compacted top_ids/top_w entry and validates the
+  // router slot. Returns the global expert id or UINT32_MAX on error.
+  uint32_t V6StageTopEntry(const SlotDispatchInfo& si, uint32_t idx) {
+    const int32_t iid = si.item_id;
+    if (iid < 0 || static_cast<size_t>(iid) >= expert_toc.size() ||
+        si.slot_k < 0 || static_cast<uint32_t>(si.slot_k) >= topk) {
+      SetDecodeError("v6 moe bad item_id/slot_k");
+      return UINT32_MAX;
+    }
+    const uint32_t eid = expert_toc[static_cast<size_t>(iid)].expert_idx;
+    if (eid >= n_experts) {
+      SetDecodeError("v6 moe expert id out of range");
+      return UINT32_MAX;
+    }
+    *reinterpret_cast<int32_t*>(ws_host + ws.v6_top_ids.off + (uint64_t)idx * 4ULL) =
+        static_cast<int32_t>(eid);
+    *reinterpret_cast<float*>(ws_host + ws.v6_top_w.off + (uint64_t)idx * 4ULL) =
+        WsF32(ws.top_w)[si.slot_k];
+    return eid;
+  }
+
+  int DispatchMoeV6HufPairW1(const SlotDispatchInfo* subset, uint32_t count,
+                             uint32_t base, int barrier_after_last) {
+    if (count == 0) return 0;
+    if (!kernels.sfc_mx4_huf_pair_w1) {
+      SetDecodeError("missing sfc_mx4_huf_pair_w1 kernel");
+      return -1;
+    }
+    if (ws.h_lat.len < 768ULL * 4ULL ||
+        ws.h_act.len < (uint64_t)(base + count) * kV6MoeHActBytesPerSlot ||
+        ws.v6_top_ids.len < (uint64_t)count * 4ULL ||
+        ws.v6_top_w.len < (uint64_t)count * 4ULL ||
+        ws.v6_huf_desc.len < (uint64_t)n_experts * 32ULL ||
+        ws.v5_w1_scales.len < (uint64_t)(base + count) * kV6MoeW1ScalesBytes) {
+      SetDecodeError("v6 moe w1 workspace slices too small");
+      return -1;
+    }
+    // The w1 kernel stores only alive rows (row < n_alive, scattered through
+    // orig_col when desc flags bit0 is set); w2_zskip later reads ALL 4096
+    // h_in columns and tests hv != 0, so stale bytes must never look alive.
+    // Zero the compacted h_act region first (test_shannon_fast_gpu.py
+    // zero-initializes h_out for the same reason).
+    std::memset(ws_host + ws.h_act.off + (uint64_t)base * kV6MoeHActBytesPerSlot,
+                0, (uint64_t)count * kV6MoeHActBytesPerSlot);
+
+    uint16_t tbl0 = 0;
+    for (uint32_t idx = 0; idx < count; ++idx) {
+      const auto& si = subset[idx];
+      const uint32_t phys = base + idx;
+      const uint32_t eid = V6StageTopEntry(si, idx);
+      if (eid == UINT32_MAX) return -1;
+      const uint16_t tbl = si.hdr.tbl_w1_nib;
+      if (tbl >= NC16_DECODE_MAX_TABLES || !lut_valid[tbl] ||
+          lut_offs[tbl] + 4096ULL > dense_buf_bytes) {
+        SetDecodeError("invalid v6 tbl_w1_nib");
+        return -1;
+      }
+      if (idx == 0) tbl0 = tbl;
+      else if (tbl != tbl0) {
+        SetDecodeError("v6 moe w1 subset mixes huf tables");
+        return -1;
+      }
+      const uint64_t s_base = SlotBaseOff(si.slab_slot);
+      const uint64_t w1_ext = nc16_align_up(si.hdr.payload_bytes, NC16_PAGE_ALIGN);
+      const uint64_t w1_hi = s_base + w1_ext;
+      const uint32_t na = si.hdr.n_alive;
+      const uint32_t n_grp = (na + 63u) / 64u;
+      if (na == 0 || na > 4096u || w1_ext > slab_pool_bytes ||
+          s_base + w1_ext > slab_pool_bytes ||
+          !V6RangeOk(s_base + si.hdr.w1_orig_col_off, (uint64_t)na * 2ULL, s_base, w1_hi) ||
+          !V6RangeOk(s_base + si.hdr.w1_grp_base_off, (uint64_t)n_grp * 4ULL, s_base, w1_hi) ||
+          !V6RangeOk(s_base + si.hdr.w1_stream_off, si.hdr.w1_stream_len, s_base, w1_hi) ||
+          (si.hdr.w1_stream_off & 1u) || (si.hdr.w1_grp_base_off & 3u) ||
+          (si.hdr.w1_orig_col_off & 1u) || si.hdr.w1_stream_len < 512u) {
+        SetDecodeError("v6 moe w1 slab arrays out of w1 extent");
+        return -1;
+      }
+      // CPU validation of kernel index.assume contracts on immutable slab
+      // data (orig_col destinations < 4096, grp_base stream offsets within
+      // the expert stream). Cheap per expert; catches corrupt slabs loudly
+      // instead of wedging the GPU queue.
+      const uint16_t* oc = reinterpret_cast<const uint16_t*>(slab_pool_host +
+          s_base + si.hdr.w1_orig_col_off);
+      for (uint32_t r = 0; r < na; ++r) {
+        if (oc[r] >= 4096u) {
+          SetDecodeError("v6 moe w1 orig_col value out of range");
+          return -1;
+        }
+      }
+      const uint32_t* gb = reinterpret_cast<const uint32_t*>(slab_pool_host +
+          s_base + si.hdr.w1_grp_base_off);
+      const uint32_t stream_u16 = si.hdr.w1_stream_len / 2u;
+      for (uint32_t g = 0; g < n_grp; ++g) {
+        if (gb[g] >= stream_u16) {
+          SetDecodeError("v6 moe w1 grp_base offset outside stream");
+          return -1;
+        }
+      }
+      // exp_desc row indexed by GLOBAL expert id (kernel contract).
+      int32_t* dp = reinterpret_cast<int32_t*>(ws_host + ws.v6_huf_desc.off +
+                                               (uint64_t)eid * 32ULL);
+      dp[0] = static_cast<int32_t>(na);
+      dp[1] = 0;  // meta_base: per-expert orig_col bind -> i16 element 0
+      dp[2] = 0;  // gb_base: per-expert grp_base bind -> i32 element 0
+      dp[3] = 0;  // sb_i: per-expert stream bind -> u16 element 0
+      dp[4] = static_cast<int32_t>(si.hdr.w1_base_e8m0);
+      dp[5] = 0;  // sc_base: per-expert scales bind -> 1536-B group 0
+      dp[6] = (si.hdr.w1_orig_col_off != 0) ? 1 : 0;  // bit0: scatter via orig_col
+      dp[7] = 0;
+
+      const uint32_t out_rows = n_grp * 24u;
+      const uint64_t sc[4] = {static_cast<uint64_t>(n_experts),
+                              static_cast<uint64_t>(na),   // meta_rows_arg
+                              static_cast<uint64_t>(n_grp),  // total_grps_arg
+                              static_cast<uint64_t>(stream_u16)};
+      void* const bufs[9] = {ws_buf, ws_buf, ws_buf, dense_buf, slab_pool_buf,
+                             slab_pool_buf, slab_pool_buf, ws_buf, ws_buf};
+      const uint64_t offs[9] = {
+          ws.h_lat.off,
+          ws.v6_top_ids.off + (uint64_t)idx * 4ULL,
+          ws.v6_huf_desc.off,
+          lut_offs[tbl],
+          s_base + si.hdr.w1_orig_col_off,
+          s_base + si.hdr.w1_grp_base_off,
+          s_base + si.hdr.w1_stream_off,
+          ws.v5_w1_scales.off + (uint64_t)phys * kV6MoeW1ScalesBytes,
+          ws.h_act.off + (uint64_t)phys * kV6MoeHActBytesPerSlot};
+      const uint64_t lens[9] = {
+          768ULL * 4ULL,
+          4ULL,
+          (uint64_t)n_experts * 32ULL,
+          4096ULL,
+          (uint64_t)na * 2ULL,
+          (uint64_t)n_grp * 4ULL,
+          si.hdr.w1_stream_len,
+          static_cast<uint64_t>(out_rows) * 64ULL,
+          kV6MoeHActBytesPerSlot};
+      const int bar = (idx + 1 == count) ? barrier_after_last : 0;
+      if (Dispatch(kernels.sfc_mx4_huf_pair_w1, kV6MoeW1GridX, 1, 1, sc, 4,
+                   bufs, offs, lens, 9, bar) != 0)
+        return -1;
+    }
+    return 0;
+  }
+
+  // CPU transpose of one expert's raw w2 scales [768][128] i8 into the zskip
+  // kernel's transposed layout T[sb*768 + row] = raw[row*128 + sb] (matches
+  // test_shannon_fast_gpu.py w2_sc_t and the kernel address formula
+  // 768*scb_base + 768*sb + orig_row). Runs on ws_host after
+  // nc16_hal_batch_submit_and_wait so e8m0 decode writes are visible.
+  static void V6TransposeW2Scales(uint8_t* dst, const uint8_t* raw) {
+    for (uint32_t row = 0; row < 768u; ++row) {
+      for (uint32_t sb = 0; sb < 128u; ++sb) {
+        dst[sb * 768u + row] = raw[row * 128u + sb];
+      }
+    }
+  }
+
+  int DispatchMoeV6HufPairW2(const SlotDispatchInfo* subset, uint32_t count,
+                             uint32_t base, int barrier_after_last,
+                             bool scales_already_decoded) {
+    if (count == 0) return 0;
+    const bool want_z = (subset[0].hdr.flags & NC16_SLAB_FLAG_V6_HUF_PAIR_W2Z) != 0;
+    const bool want_rm = (subset[0].hdr.flags & NC16_SLAB_FLAG_V6_HUF_PAIR_W2RM) != 0;
+    if (want_z == want_rm) {
+      SetDecodeError("v6 moe w2 mode flags ambiguous");
+      return -1;
+    }
+    for (uint32_t i = 1; i < count; ++i) {
+      const bool z = (subset[i].hdr.flags & NC16_SLAB_FLAG_V6_HUF_PAIR_W2Z) != 0;
+      const bool rm = (subset[i].hdr.flags & NC16_SLAB_FLAG_V6_HUF_PAIR_W2RM) != 0;
+      if (z != want_z || rm != want_rm) {
+        SetDecodeError("v6 moe w2 subset mixes zskip/rm modes");
+        return -1;
+      }
+    }
+    if (want_z && !kernels.sfc_mx4_huf_pair_w2_zskip) {
+      SetDecodeError("missing sfc_mx4_huf_pair_w2_zskip kernel");
+      return -1;
+    }
+    if (want_rm && !kernels.sfc_mx4_huf_pair_w2_rm) {
+      SetDecodeError("missing sfc_mx4_huf_pair_w2_rm kernel");
+      return -1;
+    }
+    if (ws.h_act.len < (uint64_t)(base + count) * kV6MoeHActBytesPerSlot ||
+        ws.v6_top_ids.len < (uint64_t)count * 4ULL ||
+        ws.v6_top_w.len < (uint64_t)count * 4ULL ||
+        ws.v6_huf_desc.len < (uint64_t)n_experts * 32ULL ||
+        ws.v5_w2_scales.len < (uint64_t)(base + count) * kV6MoeW2ScalesBytes ||
+        ws.slot_out.len < (uint64_t)(base + count) * kV6MoeMaxKSplit *
+                              kV6MoeSlotOutBytesPerSlot ||
+        (want_z && ws.v6_w2_xpose.len <
+                       (uint64_t)(base + count) * kV6MoeW2ScalesBytes) ||
+        (want_rm && ws.v6_alive_idx.len <
+                        (uint64_t)(base + count) * kV6MoeAliveStrideBytes)) {
+      SetDecodeError("v6 moe w2 workspace slices too small");
+      return -1;
+    }
+    if (!scales_already_decoded) {
+      if (DispatchMoeV6E8m0Scales(subset, count, base, /*do_w1=*/false,
+                                  /*do_w2=*/true, /*barrier_after=*/0) != 0)
+        return -1;
+    }
+    if (want_z) {
+      // The zskip kernel reads TRANSPOSED scales; no gpu transpose kernel
+      // exists, so: execute everything recorded so far (e8m0 w2 decodes +
+      // w1), transpose on CPU from the host-visible workspace, then reopen
+      // the batch for the zskip dispatches. Known perf cost: one full gpu
+      // sync + 96 KiB cpu transpose per expert per token (see report).
+      if (nc16_hal_batch_submit_and_wait(hal) != 0) {
+        SetDecodeError(nc16_hal_last_error());
+        return -1;
+      }
+      for (uint32_t idx = 0; idx < count; ++idx) {
+        const uint32_t phys = base + idx;
+        V6TransposeW2Scales(
+            ws_host + ws.v6_w2_xpose.off + (uint64_t)phys * kV6MoeW2ScalesBytes,
+            ws_host + ws.v5_w2_scales.off + (uint64_t)phys * kV6MoeW2ScalesBytes);
+      }
+      if (nc16_hal_batch_begin(hal) != 0) {
+        SetDecodeError(nc16_hal_last_error());
+        return -1;
+      }
+    }
+
+    uint16_t tbl0 = 0;
+    uint32_t max_k = 1;
+    for (uint32_t idx = 0; idx < count; ++idx) {
+      const auto& si = subset[idx];
+      const uint32_t phys = base + idx;
+      const uint32_t eid = V6StageTopEntry(si, idx);
+      if (eid == UINT32_MAX) return -1;
+      const uint16_t tbl = si.hdr.tbl_w2_nib;
+      if (tbl >= NC16_DECODE_MAX_TABLES || !lut_valid[tbl] ||
+          lut_offs[tbl] + 4096ULL > dense_buf_bytes) {
+        SetDecodeError("invalid v6 tbl_w2_nib");
+        return -1;
+      }
+      if (idx == 0) tbl0 = tbl;
+      else if (tbl != tbl0) {
+        SetDecodeError("v6 moe w2 subset mixes huf tables");
+        return -1;
+      }
+      nc16_v6_w2_hdr_t w2h;
+      uint64_t slab_bytes = 0;
+      const uint64_t w2_base = V6W2ExtentBase(si, &w2h, &slab_bytes);
+      if (w2_base == UINT64_MAX) return -1;
+      const uint64_t s_base = SlotBaseOff(si.slab_slot);
+      const uint64_t w2_hi = s_base + slab_bytes;
+      const uint32_t na = si.hdr.n_alive;
+      if (na == 0 || na > 4096u || w2h.n_alive != na ||
+          w2h.stream_u16 != w2h.stream_len / 2u || w2h.stream_u16 < 256u ||
+          (w2h.stream_off & (NC16_PAGE_ALIGN - 1u)) != 0 ||
+          !V6RangeOk(w2_base + w2h.stream_off, w2h.stream_len, w2_base, w2_hi)) {
+        SetDecodeError("v6 moe w2 stream header invalid");
+        return -1;
+      }
+      int32_t* dp = reinterpret_cast<int32_t*>(ws_host + ws.v6_huf_desc.off +
+                                               (uint64_t)eid * 32ULL);
+      const int bar = (idx + 1 == count) ? barrier_after_last : 0;
+
+      if (want_z) {
+        if (w2h.col_dir_len != 4352u ||
+            !V6RangeOk(w2_base + w2h.col_dir_off, w2h.col_dir_len, w2_base, w2_hi)) {
+          SetDecodeError("v6 zskip col_dir out of w2 extent");
+          return -1;
+        }
+        const uint32_t* g64 = reinterpret_cast<const uint32_t*>(slab_pool_host +
+            w2_base + w2h.col_dir_off);
+        for (uint32_t g = 0; g < 64u; ++g) {
+          if (g64[g] >= w2h.stream_u16) {
+            SetDecodeError("v6 zskip grp64 offset outside stream");
+            return -1;
+          }
+        }
+        dp[0] = static_cast<int32_t>(na);
+        dp[1] = 0;  // cl_base: per-expert col_len bind -> byte 0
+        dp[2] = 0;
+        dp[3] = 0;
+        dp[4] = 0;  // g64_base: per-expert grp64 bind -> i32 element 0
+        dp[5] = 0;  // st_i: per-expert stream bind -> u16 element 0
+        dp[6] = 0;  // scb_base: per-expert xpose bind -> 768-B block 0
+        dp[7] = static_cast<int32_t>(w2h.base_e8m0);
+        const uint64_t sc[5] = {static_cast<uint64_t>(n_experts),
+                                0ULL,  // total_sc_blk_arg (unused by kernel)
+                                64ULL,   // total_grp64_arg
+                                4096ULL,  // total_col_len_arg (i8 = bytes)
+                                static_cast<uint64_t>(w2h.stream_u16)};
+        void* const bufs[10] = {ws_buf, ws_buf, ws_buf, ws_buf, dense_buf,
+                                ws_buf, slab_pool_buf, slab_pool_buf,
+                                slab_pool_buf, ws_buf};
+        const uint64_t offs[10] = {
+            ws.h_act.off + (uint64_t)phys * kV6MoeHActBytesPerSlot,
+            ws.v6_top_ids.off + (uint64_t)idx * 4ULL,
+            ws.v6_top_w.off + (uint64_t)idx * 4ULL,
+            ws.v6_huf_desc.off,
+            lut_offs[tbl],
+            ws.v6_w2_xpose.off + (uint64_t)phys * kV6MoeW2ScalesBytes,
+            w2_base + w2h.col_dir_off,
+            w2_base + w2h.col_dir_off + 256ULL,
+            w2_base + w2h.stream_off,
+            ws.slot_out.off + (uint64_t)phys * 4ULL * kV6MoeSlotOutBytesPerSlot};
+        const uint64_t lens[10] = {
+            kV6MoeHActBytesPerSlot,
+            4ULL,
+            4ULL,
+            (uint64_t)n_experts * 32ULL,
+            4096ULL,
+            static_cast<uint64_t>(kV6MoeW2ScalesBytes),
+            256ULL,
+            4096ULL,
+            w2h.stream_len,
+            4ULL * kV6MoeSlotOutBytesPerSlot};
+        if (Dispatch(kernels.sfc_mx4_huf_pair_w2_zskip, kV6MoeW2ZGridX, 1, 1,
+                     sc, 5, bufs, offs, lens, 10, bar) != 0)
+          return -1;
+        continue;
+      }
+
+      // ---- w2_rm ----
+      if (w2h.col_dir_len % kV6MoeRmMetaBytesPerKs != 0u) {
+        SetDecodeError("v6 rm col_dir_len not a multiple of 1584");
+        return -1;
+      }
+      const uint32_t ksplit = w2h.col_dir_len / kV6MoeRmMetaBytesPerKs;
+      if (ksplit == 0u || ksplit > kV6MoeMaxKSplit ||
+          (ksplit & (ksplit - 1u)) != 0u) {
+        SetDecodeError("v6 rm ksplit not a power of two in 1..16");
+        return -1;
+      }
+      if (idx == 0) max_k = ksplit;
+      else if (ksplit != max_k) {
+        SetDecodeError("v6 moe rm subset mixes ksplit values");
+        return -1;
+      }
+      if (!V6RangeOk(w2_base + w2h.col_dir_off, w2h.col_dir_len, w2_base, w2_hi)) {
+        SetDecodeError("v6 rm col_dir out of w2 extent");
+        return -1;
+      }
+      // orig_row[ksplit*768] u16 must be a permutation of 0..767 per ks
+      // (the kernel stores slot_out[., sk, orig_row] with no zero-init;
+      // duplicates would leave stale floats for the combine).
+      const uint16_t* orow = reinterpret_cast<const uint16_t*>(slab_pool_host +
+          w2_base + w2h.col_dir_off);
+      for (uint32_t ks = 0; ks < ksplit; ++ks) {
+        uint8_t seen[768] = {};
+        for (uint32_t r = 0; r < 768u; ++r) {
+          const uint16_t v = orow[ks * 768u + r];
+          if (v >= 768u || seen[v]) {
+            SetDecodeError("v6 rm orig_row not a permutation of 0..767");
+            return -1;
+          }
+          seen[v] = 1u;
+        }
+      }
+      const uint32_t* gb2 = reinterpret_cast<const uint32_t*>(slab_pool_host +
+          w2_base + w2h.col_dir_off + (uint64_t)ksplit * 768u * 2u);
+      for (uint32_t g = 0; g < ksplit * 12u; ++g) {
+        if (gb2[g] >= w2h.stream_u16) {
+          SetDecodeError("v6 rm grp_base offset outside stream");
+          return -1;
+        }
+      }
+      // alive column indices from the slab header bitmap (u16, values < 4096
+      // by construction) into the per-slot padded staging stride.
+      uint16_t* aidx = reinterpret_cast<uint16_t*>(ws_host +
+          ws.v6_alive_idx.off + (uint64_t)phys * kV6MoeAliveStrideBytes);
+      ExtractAliveColsFromBitmap(si.hdr.alive_bitmap, aidx, na);
+      dp[0] = static_cast<int32_t>(na);
+      dp[1] = 0;  // row_base: per-expert orig_row bind -> i16 element 0
+      dp[2] = 0;  // gb_base: per-expert grp_base bind -> i32 element 0
+      dp[3] = 0;  // st_i: per-expert stream bind -> u16 element 0
+      dp[4] = static_cast<int32_t>(w2h.base_e8m0);
+      dp[5] = 0;  // sc_base: per-expert raw scales bind -> 128-B row 0
+      dp[6] = 0;  // aidx_base: per-expert alive_idx bind -> u16 element 0
+      dp[7] = 0;
+      const uint32_t total_alive = na + 16u;  // covers the main-loop over-read
+      const uint64_t sc[7] = {static_cast<uint64_t>(n_experts),
+                              static_cast<uint64_t>(ksplit),
+                              static_cast<uint64_t>(ksplit) * 768ULL,  // meta_rows
+                              static_cast<uint64_t>(ksplit) * 12ULL,   // total_grps
+                              static_cast<uint64_t>(w2h.stream_u16),
+                              0ULL,  // total_sc_rows_arg (unused by kernel)
+                              static_cast<uint64_t>(total_alive)};
+      void* const bufs[11] = {ws_buf, ws_buf, ws_buf, ws_buf, dense_buf,
+                              slab_pool_buf, slab_pool_buf, slab_pool_buf,
+                              ws_buf, ws_buf, ws_buf};
+      const uint64_t offs[11] = {
+          ws.h_act.off + (uint64_t)phys * kV6MoeHActBytesPerSlot,
+          ws.v6_top_ids.off + (uint64_t)idx * 4ULL,
+          ws.v6_top_w.off + (uint64_t)idx * 4ULL,
+          ws.v6_huf_desc.off,
+          lut_offs[tbl],
+          w2_base + w2h.col_dir_off,
+          w2_base + w2h.col_dir_off + (uint64_t)ksplit * 768ULL * 2ULL,
+          w2_base + w2h.stream_off,
+          ws.v5_w2_scales.off + (uint64_t)phys * kV6MoeW2ScalesBytes,
+          ws.v6_alive_idx.off + (uint64_t)phys * kV6MoeAliveStrideBytes,
+          ws.slot_out.off + (uint64_t)phys * ksplit * kV6MoeSlotOutBytesPerSlot};
+      const uint64_t lens[11] = {
+          kV6MoeHActBytesPerSlot,
+          4ULL,
+          4ULL,
+          (uint64_t)n_experts * 32ULL,
+          4096ULL,
+          (uint64_t)ksplit * 768ULL * 2ULL,
+          (uint64_t)ksplit * 12ULL * 4ULL,
+          w2h.stream_len,
+          static_cast<uint64_t>(kV6MoeW2ScalesBytes),
+          (uint64_t)total_alive * 2ULL,
+          (uint64_t)ksplit * kV6MoeSlotOutBytesPerSlot};
+      if (Dispatch(kernels.sfc_mx4_huf_pair_w2_rm, kV6MoeW2RmGridX, ksplit, 1,
+                   sc, 7, bufs, offs, lens, 11, bar) != 0)
+        return -1;
+    }
+    // Combine slot count for RecordMoeMergeAndWrite: every physical slot
+    // used this layer is written by these dispatches (compacted bases are
+    // contiguous from 0), so the deterministic combine can sum [0, n_comb).
+    cur_moe_is_v6 = true;
+    cur_moe_combine_slots =
+        (want_z ? 4u : max_k) * v6_next_slot;
+    return 0;
+  }
+
+  // Decodes v5 E8M0 w1 and/or w2 scales concurrently (ZERO dep on w1 output!).)
   // Uses 1-dispatch batched kernel when all experts in `subset` share the same
   // E8M0 LUT (100% true in v5 layers -> cuts 560 1-WG dispatches/tok to 56!).
   // `desc_bank`: 0 for hit_slots, 16 for miss_slots (strictly disjoint slots!).
@@ -3048,6 +3759,20 @@ struct DecodeContext {
                               bool do_w1, bool do_w2, int barrier_after,
                               uint32_t desc_bank = 0u) {
     if (count == 0 || (!do_w1 && !do_w2)) return 0;
+    // v6 HUF_PAIR slabs route to the v6 e8m0 decode (merged-LUT staging);
+    // gated on archive_version first because v6 flag bits overlap legacy ones.
+    if (archive_version == NC16_VERSION_V6 && IsV6Slab(subset[0].hdr)) {
+      for (uint32_t i = 1; i < count; ++i) {
+        if (!IsV6Slab(subset[i].hdr)) {
+          SetDecodeError("v6 moe e8m0 subset mixes slab versions");
+          return -1;
+        }
+      }
+      const uint32_t base = V6SlotBase(subset, count);
+      if (base == UINT32_MAX) return -1;
+      return DispatchMoeV6E8m0Scales(subset, count, base, do_w1, do_w2,
+                                     barrier_after);
+    }
     bool any_v5 = false;
     if (do_w1) {
       if (ProfSyncFlush(nullptr) != 0) return -1;
@@ -3268,6 +3993,24 @@ struct DecodeContext {
                            bool scales_already_decoded = false,
                            uint32_t desc_bank = 0u) {
     if (count == 0) return 0;
+    // v6 HUF_PAIR slabs route to the v6 w1 dispatch (v5/v3 untouched: the
+    // gate is false for them because IsV6Slab requires version 6).
+    if (archive_version == NC16_VERSION_V6 && IsV6Slab(subset[0].hdr)) {
+      for (uint32_t i = 1; i < count; ++i) {
+        if (!IsV6Slab(subset[i].hdr)) {
+          SetDecodeError("v6 moe w1 subset mixes slab versions");
+          return -1;
+        }
+      }
+      const uint32_t base = V6SlotBase(subset, count);
+      if (base == UINT32_MAX) return -1;
+      if (!scales_already_decoded) {
+        if (DispatchMoeV6E8m0Scales(subset, count, base, /*do_w1=*/true,
+                                    /*do_w2=*/false, /*barrier_after=*/1) != 0)
+          return -1;
+      }
+      return DispatchMoeV6HufPairW1(subset, count, base, barrier_after_last);
+    }
     const uint64_t desc_stride = (ws.w1_desc.len >= 10ULL * 64ULL) ? 64ULL : 32ULL;
 
     if (!scales_already_decoded) {
@@ -3513,6 +4256,19 @@ struct DecodeContext {
                            bool scales_already_decoded = false,
                            uint32_t desc_bank = 0u) {
     if (count == 0) return 0;
+    // v6 HUF_PAIR slabs route to the v6 w2 dispatch (zskip or rm).
+    if (archive_version == NC16_VERSION_V6 && IsV6Slab(subset[0].hdr)) {
+      for (uint32_t i = 1; i < count; ++i) {
+        if (!IsV6Slab(subset[i].hdr)) {
+          SetDecodeError("v6 moe w2 subset mixes slab versions");
+          return -1;
+        }
+      }
+      const uint32_t base = V6SlotBase(subset, count);
+      if (base == UINT32_MAX) return -1;
+      return DispatchMoeV6HufPairW2(subset, count, base, barrier_after_last,
+                                    scales_already_decoded);
+    }
     const uint64_t desc_stride = (ws.w2_desc.len >= 10ULL * 64ULL) ? 64ULL : 32ULL;
 
     if (!scales_already_decoded) {
@@ -4223,7 +4979,9 @@ struct DecodeContext {
     }
 
     // 1+2. Fused 1-WG(256) combine + BF16-rounded RMSNorm(768) when available!
-    const uint64_t n_comb = cur_moe_is_v5
+    // v6 HUF_PAIR uses the same deterministic slot_out sum with its own
+    // compacted slot count (cur_moe_is_v6); v5 keeps the fused rmsnorm path.
+    const uint64_t n_comb = (cur_moe_is_v5 || cur_moe_is_v6)
                                 ? static_cast<uint64_t>(cur_moe_combine_slots)
                                 : static_cast<uint64_t>(topk * 32u);
     if (cur_moe_is_v5 && kernels.tans_mxfp4_v5_w2_combine_rmsnorm &&
@@ -4745,6 +5503,11 @@ struct DecodeContext {
     if (out_next_ms_prelaunched) *out_next_ms_prelaunched = false;
     if (ready_first_moe) rf_tracker.Reset();
     const auto& b = blocks[b_idx];
+    // v6 HUF_PAIR MoE: reset the compacted physical-slot allocator per layer so
+    // hit/miss subsets of this token get fresh disjoint staging regions.
+    cur_moe_is_v6 = false;
+    v6_next_slot = 0;
+    v6_last_count = 0;
     const uint64_t t_route0 = NowUs();
 
     // 1. Round h_lat[768] to exact BF16 & compute exact router top-10 in L1-cached
@@ -11433,6 +12196,184 @@ int nc16_decode_v6_dense_probe(void* ctx, const nc16_dense_lin_desc_t* d,
   }
   std::memcpy(y_host, c->ws_host + kV6ProbeYOff, y_bytes);
   nc16_hal_free_buffer(c->hal, xb);
+  return 0;
+}
+
+namespace {
+// v6 MoE probe workspace geometry. Slice sizes mirror the production
+// workspace (engine/model_engine.py _alloc_workspace) so the production
+// dispatch functions see the same bounds they see in a real decode context.
+constexpr uint64_t kV6MoeProbeSlots = kV6MoeMaxSubset;
+}  // namespace
+
+// v6 HUF_PAIR MoE probe context (tests only): minimal DecodeContext over the
+// caller's slab pool + dense LUT buffer + one scratch workspace, so the
+// production DispatchMoeExpertsW1/W2 v6 branches can be exercised without the
+// full 72-layer init. Probe item id == probe slot index; eids[i] is the
+// global expert id staged into top_ids for slot i.
+void* nc16_decode_v6_moe_probe_ctx(void* hal, void* slab_pool_buf,
+                                   uint64_t slab_pool_bytes,
+                                   uint64_t slot_stride, void* dense_buf,
+                                   const uint64_t* lut_offsets, uint32_t n_luts,
+                                   const nc16_decode_kernels_t* kernels,
+                                   const int32_t* eids, uint32_t n_probe_slots,
+                                   uint32_t n_experts) {
+  if (!hal || !slab_pool_buf || !dense_buf || !lut_offsets || !kernels ||
+      !eids || n_probe_slots == 0 || n_probe_slots > kV6MoeMaxSubset ||
+      n_experts == 0 || n_luts > NC16_DECODE_MAX_TABLES ||
+      slot_stride < NC16_PAGE_ALIGN ||
+      slab_pool_bytes < (uint64_t)n_probe_slots * slot_stride) {
+    return nullptr;
+  }
+  for (uint32_t i = 0; i < n_probe_slots; ++i) {
+    if (eids[i] < 0 || (uint32_t)eids[i] >= n_experts) return nullptr;
+  }
+  DecodeContext* c = new DecodeContext();
+  c->hal = hal;
+  c->archive_version = NC16_VERSION_V6;
+  c->slab_pool_buf = slab_pool_buf;
+  c->slab_pool_bytes = slab_pool_bytes;
+  c->slab_pool_host =
+      static_cast<uint8_t*>(nc16_hal_buffer_host_ptr(slab_pool_buf));
+  c->dense_buf = dense_buf;
+  c->dense_buf_bytes = nc16_hal_buffer_size(dense_buf);
+  c->dense_host = static_cast<uint8_t*>(nc16_hal_buffer_host_ptr(dense_buf));
+  c->kernels = *kernels;
+  c->n_experts = n_experts;
+  c->topk = kV6MoeMaxSubset;  // slot_k < topk for every probe slot
+  c->expert_latent_dim = 768;
+  if (!c->slab_pool_host || !c->dense_host) {
+    delete c;
+    return nullptr;
+  }
+  for (uint32_t i = 0; i < n_luts; ++i) {
+    c->lut_offs[i] = lut_offsets[i];
+    c->lut_valid[i] = 1u;
+  }
+  for (uint32_t i = 0; i < n_probe_slots; ++i) {
+    c->slot_byte_off.push_back((uint64_t)i * slot_stride);
+    nc16_expert_toc_entry_t e;
+    e.file_offset = 0;
+    e.slab_bytes = static_cast<uint32_t>(slot_stride);  // probe: slot == slab span
+    e.moe_idx = 0;
+    e.expert_idx = static_cast<uint16_t>(eids[i]);
+    c->expert_toc.push_back(e);
+  }
+  c->slab_num_slots = n_probe_slots;
+
+  // scratch workspace with production-sized slices
+  uint64_t off = 0;
+  auto next = [&off](uint64_t n) {
+    const uint64_t o = off;
+    off = nc16_align_up(off + n, 256ULL);
+    return o;
+  };
+  const uint64_t o_h_lat = next(768ULL * 4ULL);
+  const uint64_t o_h_act = next(kV6MoeProbeSlots * kV6MoeHActBytesPerSlot);
+  const uint64_t o_top_w = next(kV6MoeProbeSlots * 4ULL);
+  const uint64_t o_sc_desc = next(320ULL * 64ULL);
+  const uint64_t o_w1_sc = next(kV6MoeProbeSlots * kV6MoeW1ScalesBytes);
+  const uint64_t o_w2_sc = next(kV6MoeProbeSlots * kV6MoeW2ScalesBytes);
+  const uint64_t o_slot_out =
+      next(kV6MoeProbeSlots * kV6MoeMaxKSplit * kV6MoeSlotOutBytesPerSlot);
+  const uint64_t o_routed_sum = next(768ULL * 4ULL);
+  const uint64_t o_top_ids = next(kV6MoeProbeSlots * 4ULL);
+  const uint64_t o_top_w6 = next(kV6MoeProbeSlots * 4ULL);
+  const uint64_t o_desc = next((uint64_t)n_experts * 32ULL);
+  const uint64_t o_xpose = next(kV6MoeProbeSlots * kV6MoeW2ScalesBytes);
+  const uint64_t o_alive = next(kV6MoeProbeSlots * kV6MoeAliveStrideBytes);
+  const uint64_t ws_bytes = nc16_align_up(off, NC16_PAGE_ALIGN);
+  void* ws_host = nullptr;
+  c->ws_buf = nc16_hal_alloc_buffer(hal, ws_bytes, NC16_PAGE_ALIGN, &ws_host);
+  if (!c->ws_buf || !ws_host) {
+    delete c;
+    return nullptr;
+  }
+  c->ws_host = static_cast<uint8_t*>(ws_host);
+  std::memset(c->ws_host, 0, ws_bytes);
+  c->ws.h_lat = nc16_buf_slice_t{o_h_lat, 768ULL * 4ULL};
+  c->ws.h_act = nc16_buf_slice_t{o_h_act, kV6MoeProbeSlots * kV6MoeHActBytesPerSlot};
+  c->ws.top_w = nc16_buf_slice_t{o_top_w, kV6MoeProbeSlots * 4ULL};
+  c->ws.v5_sc_desc = nc16_buf_slice_t{o_sc_desc, 320ULL * 64ULL};
+  c->ws.v5_w1_scales = nc16_buf_slice_t{o_w1_sc, kV6MoeProbeSlots * kV6MoeW1ScalesBytes};
+  c->ws.v5_w2_scales = nc16_buf_slice_t{o_w2_sc, kV6MoeProbeSlots * kV6MoeW2ScalesBytes};
+  c->ws.slot_out = nc16_buf_slice_t{o_slot_out,
+      kV6MoeProbeSlots * kV6MoeMaxKSplit * kV6MoeSlotOutBytesPerSlot};
+  c->ws.routed_sum = nc16_buf_slice_t{o_routed_sum, 768ULL * 4ULL};
+  c->ws.v6_top_ids = nc16_buf_slice_t{o_top_ids, kV6MoeProbeSlots * 4ULL};
+  c->ws.v6_top_w = nc16_buf_slice_t{o_top_w6, kV6MoeProbeSlots * 4ULL};
+  c->ws.v6_huf_desc = nc16_buf_slice_t{o_desc, (uint64_t)n_experts * 32ULL};
+  c->ws.v6_w2_xpose = nc16_buf_slice_t{o_xpose, kV6MoeProbeSlots * kV6MoeW2ScalesBytes};
+  c->ws.v6_alive_idx = nc16_buf_slice_t{o_alive, kV6MoeProbeSlots * kV6MoeAliveStrideBytes};
+  return c;
+}
+
+void nc16_decode_v6_moe_probe_ctx_destroy(void* ctx) {
+  if (!ctx) return;
+  DecodeContext* c = static_cast<DecodeContext*>(ctx);
+  if (c->ws_buf) nc16_hal_free_buffer(c->hal, c->ws_buf);
+  delete c;
+}
+
+// v6 HUF_PAIR MoE probe: runs ONE token through the production
+// DispatchMoeExpertsW1/W2 entries for probe slots [0, count) plus the
+// deterministic combine kernel, then copies h_act (w1 output) and routed_sum
+// (combined w2 output) back to the caller.
+int nc16_decode_v6_moe_probe(void* ctx, uint32_t count,
+                             const float* top_w_host, const float* lat_host,
+                             float* h_host, float* out_host) {
+  if (!ctx || !top_w_host || !lat_host || !h_host || !out_host) return -1;
+  DecodeContext* c = static_cast<DecodeContext*>(ctx);
+  if (count == 0 || count > c->slab_num_slots || count > kV6MoeMaxSubset) {
+    SetDecodeError("v6 moe probe bad count");
+    return -1;
+  }
+  SlotDispatchInfo subset[kV6MoeMaxSubset];
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint64_t s_base = c->SlotBaseOff(static_cast<int32_t>(i));
+    nc16_expert_slab_hdr_t sh;
+    std::memcpy(&sh, c->slab_pool_host + s_base, sizeof(sh));
+    if (sh.magic != NC16_SLAB_MAGIC) {
+      SetDecodeError("v6 moe probe slab magic mismatch");
+      return -1;
+    }
+    subset[i] = SlotDispatchInfo{static_cast<int32_t>(i), static_cast<int32_t>(i),
+                                 static_cast<int32_t>(i), sh};
+    c->WsF32(c->ws.top_w)[i] = top_w_host[i];
+  }
+  std::memcpy(c->ws_host + c->ws.h_lat.off, lat_host, 768ULL * 4ULL);
+  c->cur_moe_is_v6 = false;
+  c->v6_next_slot = 0;
+  c->v6_last_count = 0;
+  if (nc16_hal_batch_begin(c->hal) != 0) {
+    SetDecodeError(nc16_hal_last_error());
+    return -1;
+  }
+  if (c->DispatchMoeExpertsW1(subset, count, /*barrier_after_last=*/1,
+                              /*scales_already_decoded=*/false) != 0)
+    return -1;
+  if (c->DispatchMoeExpertsW2(subset, count, /*barrier_after_last=*/1,
+                              /*scales_already_decoded=*/false) != 0)
+    return -1;
+  const uint64_t n_comb = c->cur_moe_combine_slots;
+  if (!c->cur_moe_is_v6 || n_comb == 0 || !c->kernels.tans_mxfp4_w2_combine) {
+    SetDecodeError("v6 moe probe combine state invalid");
+    return -1;
+  }
+  const uint64_t c_sc[1] = {n_comb};
+  void* const c_bufs[2] = {c->ws_buf, c->ws_buf};
+  const uint64_t c_offs[2] = {c->ws.slot_out.off, c->ws.routed_sum.off};
+  const uint64_t c_lens[2] = {n_comb * 768ULL * 4ULL, c->ws.routed_sum.len};
+  if (c->Dispatch(c->kernels.tans_mxfp4_w2_combine, 3, 1, 1, c_sc, 1, c_bufs,
+                  c_offs, c_lens, 2, /*barrier_after=*/1) != 0)
+    return -1;
+  if (nc16_hal_batch_submit_and_wait(c->hal) != 0) {
+    SetDecodeError(nc16_hal_last_error());
+    return -1;
+  }
+  std::memcpy(h_host, c->ws_host + c->ws.h_act.off,
+              (uint64_t)count * kV6MoeHActBytesPerSlot);
+  std::memcpy(out_host, c->ws_host + c->ws.routed_sum.off, 768ULL * 4ULL);
   return 0;
 }
 

@@ -1,5 +1,5 @@
-=== loom compile gate (v6 static audit) 2026-12-26T06:33:08+01:00 ===
-wt=/home/q/.local/share/seimei/worktrees/21b6fa77-nemochonk-v6-audit-static
+=== loom compile gate (v6 static audit) 2026-12-26T07:29:57+01:00 ===
+wt=/home/q/.local/share/seimei/worktrees/9bae8fff-nemochonk-v6-hufpair-wire
 loomc=/home/q/Development/Scratch/loom-0.3/venv/bin/loom-compile
 --- nc16_abliterate
 RESULT nc16_abliterate rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=2 hsaco_bytes=25856 PASS

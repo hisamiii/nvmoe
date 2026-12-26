@@ -1546,6 +1546,13 @@ class Nc16WsLayout(ctypes.Structure):
         ("k1_e8_desc", Nc16BufSlice),
         ("k1_w1_desc", Nc16BufSlice),
         ("k1_w2_desc", Nc16BufSlice),
+        # v6 HUF_PAIR MoE staging (appended: all prior offsets unchanged;
+        # mirrors runtime/nc16_decode_step.h nc16_ws_layout_t)
+        ("v6_top_ids", Nc16BufSlice),
+        ("v6_top_w", Nc16BufSlice),
+        ("v6_huf_desc", Nc16BufSlice),
+        ("v6_w2_xpose", Nc16BufSlice),
+        ("v6_alive_idx", Nc16BufSlice),
     ]
 
 
@@ -1821,6 +1828,31 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
         ctypes.c_int32,
     ]
     lib.nc16_decode_v6_dense_probe.restype = ctypes.c_int
+    lib.nc16_decode_v6_moe_probe_ctx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_uint32,
+        ctypes.POINTER(Nc16DecodeKernels),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.nc16_decode_v6_moe_probe_ctx.restype = ctypes.c_void_p
+    lib.nc16_decode_v6_moe_probe_ctx_destroy.argtypes = [ctypes.c_void_p]
+    lib.nc16_decode_v6_moe_probe_ctx_destroy.restype = None
+    lib.nc16_decode_v6_moe_probe.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.nc16_decode_v6_moe_probe.restype = ctypes.c_int
 
     if so_path == DECODE_SO:
         _DECODE_LIB = lib

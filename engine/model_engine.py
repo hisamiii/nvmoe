@@ -437,11 +437,43 @@ class NemoChonkEngine:
         self._slab_class_cache_caps: Tuple[int, int, int] = (0, 0, 0)
         self._slab_class_slot_bytes: Tuple[int, int, int] = (0, 0, 0)
         self._slab_total_slots: int = 0
+        # v6 external lm_head: output.weight is NOT stored in the .nc16 (the
+        # dense TOC keeps a NC16_CODEC_PENUMBRA_LMHEAD marker descriptor with
+        # file_offset == 0); the v6 extension block names the Penumbra sidecar
+        # that serves it bit-exactly. Exclude the marker from the dense pool
+        # and validate+size the existing sidecar through the ensure fast path.
+        # expected_crc32=0 because the v6 marker stores CRC32C (Castagnoli)
+        # while the penumbra .crc32 sidecar stores IEEE crc32 - different
+        # algorithms, so the crc cross-check does not apply; the fast path
+        # still validates magic/version/exact file size.
+        if (
+            self.backend == "loom_gpu"
+            and self.archive is not None
+            and self.archive.is_v6
+            and self.archive.v6_lmhead_external
+            and "output.weight" in self.archive.dense_toc
+        ):
+            self._exclude_output_weight_from_dense = True
+            if (
+                self.enable_penumbra_lm_head
+                and (self.hsaco_dir / "nc16_penumbra_lmhead.hsaco").is_file()
+            ):
+                side_p = self.archive.v6_lmhead_sidecar_path()
+                if side_p is None or not side_p.is_file():
+                    raise FileNotFoundError(
+                        f"v6 lm_head penumbra sidecar missing: {side_p}"
+                    )
+                self._penumbra_hal_bytes = penumbra_ensure_file_from_nc16(
+                    self.archive.path, side_p, expected_crc32=0
+                )
+                self._penumbra_path = side_p
+
         if (
             self.backend == "loom_gpu"
             and self.archive is not None
             and self.enable_penumbra_lm_head
             and "output.weight" in self.archive.dense_toc
+            and not (self.archive.is_v6 and self.archive.v6_lmhead_external)
             and (self.hsaco_dir / "nc16_penumbra_lmhead.hsaco").is_file()
         ):
             pen_p = self.penumbra_index_path
@@ -958,7 +990,9 @@ class NemoChonkEngine:
                     "nc16_tans_mxfp4_v5_w2_combine",
                     "nc16_tans_mxfp4_v5_w2_combine_rmsnorm",
                 ],
-                self.archive.is_v5,
+                # v6 MoE reuses the v5 wave64 e8m0 scale decode kernels
+                # (nc16_tans_e8m0_v5_decode) for its E8M0_SC8 scale payloads.
+                self.archive.is_v5 or self.archive.is_v6,
             ),
             "penumbra": (
                 "nc16_penumbra_lmhead.hsaco",
@@ -1042,6 +1076,24 @@ class NemoChonkEngine:
                     "sfc_bf16_shk2_gemv",
                 ],
                 self._exclude_shk2_from_dense,
+            ),
+            # v6 native HUF_PAIR MoE expert kernels (wave32, gfx1151)
+            "sfc_mxfp4": (
+                "nc16_sfc_mxfp4.hsaco",
+                [
+                    "sfc_mx4_huf_pair_w1",
+                    "sfc_mx4_huf_pair_w2_zskip",
+                    "sfc_mx4_huf_pair_w2_rm",
+                ],
+                self.archive.is_v6,
+            ),
+            # v6 DWZ-48 dense/shared w2 kernel (optional; dense v6 path)
+            "dwz48": (
+                "nc16_dense_w2_zskip.hsaco",
+                [
+                    "nc16_dwz48_w2_zskip",
+                ],
+                False,
             ),
         }
         for tag, (fname, exports, required) in hsacos.items():
@@ -1434,6 +1486,14 @@ class NemoChonkEngine:
             ("k1_e8_desc", 2048),
             ("k1_w1_desc", 2048),
             ("k1_w2_desc", 2048),
+            # v6 HUF_PAIR MoE staging (mirrors kV6Moe* in nc16_decode_step.cc;
+            # appended so all prior slice offsets are unchanged). Sizes use the
+            # c++ physical-slot cap kV6MoeMaxSubset = 10.
+            ("v6_top_ids", 10 * 4),
+            ("v6_top_w", 10 * 4),
+            ("v6_huf_desc", self.cfg.n_experts * 8 * 4),
+            ("v6_w2_xpose", 10 * 768 * 128),
+            ("v6_alive_idx", 10 * (4096 * 2 + 32)),
         ]
         cur = 0
         self._ws = {}
@@ -1792,6 +1852,10 @@ class NemoChonkEngine:
             dsa_kv_append_bf16_dyn=k.get("nc16_dsa_kv_append_bf16_dyn", 0),
             k1_dsa_decode_coop_dyn=k.get("nc16_k1_dsa_decode_coop_dyn", 0),
             sfc_bf16_shk2_gemv=k.get("sfc_bf16_shk2_gemv", 0),
+            sfc_mx4_huf_pair_w1=k.get("sfc_mx4_huf_pair_w1", 0),
+            sfc_mx4_huf_pair_w2_zskip=k.get("sfc_mx4_huf_pair_w2_zskip", 0),
+            sfc_mx4_huf_pair_w2_rm=k.get("sfc_mx4_huf_pair_w2_rm", 0),
+            nc16_dwz48_w2_zskip=k.get("nc16_dwz48_w2_zskip", 0),
         )
 
         init.ws = Nc16WsLayout(
@@ -1864,6 +1928,11 @@ class NemoChonkEngine:
             k1_e8_desc=_ws_sl("k1_e8_desc"),
             k1_w1_desc=_ws_sl("k1_w1_desc"),
             k1_w2_desc=_ws_sl("k1_w2_desc"),
+            v6_top_ids=_ws_sl("v6_top_ids"),
+            v6_top_w=_ws_sl("v6_top_w"),
+            v6_huf_desc=_ws_sl("v6_huf_desc"),
+            v6_w2_xpose=_ws_sl("v6_w2_xpose"),
+            v6_alive_idx=_ws_sl("v6_alive_idx"),
         )
 
         init.blocks = blocks_arr

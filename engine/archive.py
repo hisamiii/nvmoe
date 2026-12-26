@@ -554,6 +554,57 @@ class Nc16Archive:
             return int(self.table_lut_bytes.get(tid, 4096))
         return 4096
 
+    def v6_e8m0_triples(self) -> List[Tuple[int, int, int]]:
+        """Group v6 E8M0_SC8 table ids into (ctx0, ctx1, w2) triples.
+
+        The v6 packer appends three consecutive codec-3 records per MoE layer
+        (packer/pack_v6.py: t_sc0 = w1 ctx0, t_sc1 = w1 ctx1, t_sc2 = w2
+        order-0), so their table ids form maximal runs of consecutive integers
+        of length exactly 3. nc16_tans_e8m0_v5_decode reads ONE contiguous
+        2048 B LUT ([0..255] = ctx0, [256..511] = ctx1); load_dense_into_hal
+        stages each triple as a single 4096 B slot laid out
+        [ctx0 | ctx1 | w2 | zero], so binding lut_offs[ctx0] with len 2048 is
+        exactly [ctx0|ctx1] and binding lut_offs[w2] with len 2048 stays
+        in-bounds (order-0 indexes only the first 1024 B).
+        """
+        if self.version != NC16_VERSION_V6:
+            return []
+        e8 = sorted(
+            tid for tid, c in self.table_codec.items() if c == NC16_V6_TBL_CODEC_E8M0_SC8
+        )
+        triples: List[Tuple[int, int, int]] = []
+        i = 0
+        while i < len(e8):
+            j = i
+            while j + 1 < len(e8) and e8[j + 1] == e8[j] + 1:
+                j += 1
+            run = e8[i : j + 1]
+            if len(run) != 3:
+                raise ValueError(
+                    f"v6 E8M0_SC8 table ids form a run of {len(run)} (expected 3): {run}"
+                )
+            triples.append((run[0], run[1], run[2]))
+            i = j + 1
+        return triples
+
+    def _lut_slot_plan(self) -> List[Tuple[Tuple[int, ...], int, Dict[int, int]]]:
+        """Staged LUT slot plan: list of (tids, slot_bytes, {tid: offset in slot}).
+
+        v6 E8M0_SC8 triples share one 4096 B slot staged as
+        [ctx0@0 | ctx1@1024 | w2@2048 | zero@3072] (see v6_e8m0_triples);
+        every other table keeps its own page-aligned slot exactly as before.
+        """
+        plan: List[Tuple[Tuple[int, ...], int, Dict[int, int]]] = []
+        grouped: Set[int] = set()
+        for t0, t1, t2 in self.v6_e8m0_triples():
+            plan.append(((t0, t1, t2), NC16_PAGE_ALIGN, {t0: 0, t1: 1024, t2: 2048}))
+            grouped.update((t0, t1, t2))
+        for tid in sorted(self.luts.keys()):
+            if tid in grouped:
+                continue
+            plan.append(((tid,), align_up(self._lut_bytes(tid), NC16_PAGE_ALIGN), {tid: 0}))
+        return plan
+
     @property
     def is_v5(self) -> bool:
         return self.version == NC16_VERSION_V5
@@ -623,8 +674,7 @@ class Nc16Archive:
 
     def estimate_dense_pool_bytes(self, exclude_tensors: Optional[Set[str]] = None) -> int:
         """Exact byte size of the unified dense+LUTs HAL pool (accounting for excluded tensors)."""
-        lut_ids = sorted(self.luts.keys())
-        lut_bytes = sum(align_up(self._lut_bytes(tid), NC16_PAGE_ALIGN) for tid in lut_ids)
+        lut_bytes = sum(slot_bytes for _tids, slot_bytes, _rel in self._lut_slot_plan())
         if not exclude_tensors:
             return align_up(align_up(int(self.hdr.dense_data_bytes), NC16_PAGE_ALIGN) + lut_bytes, NC16_PAGE_ALIGN)
         cur = 0
@@ -663,13 +713,13 @@ class Nc16Archive:
         When `exclude_tensors` is provided (e.g. {'output.weight'} with Penumbra lm_head),
         excluded tensors are completely skipped so zero duplicate RAM is allocated."""
         excl = set(exclude_tensors) if exclude_tensors else set()
-        lut_ids = sorted(self.luts.keys())
-        # per-table LUT slots, each page-aligned (v6 LUTs are 4 or 8 KiB)
-        lut_slot_offs: Dict[int, int] = {}
+        # per-group LUT slots, each page-aligned; v6 E8M0_SC8 triples share one
+        # slot staged as [ctx0|ctx1|w2|zero] so the 2048 B kernel LUT bind is exact
+        lut_groups: List[Tuple[int, Tuple[int, ...], int, Dict[int, int]]] = []
         lut_cur = 0
-        for tid in lut_ids:
-            lut_slot_offs[tid] = lut_cur
-            lut_cur += align_up(self._lut_bytes(tid), NC16_PAGE_ALIGN)
+        for tids, slot_bytes, rel in self._lut_slot_plan():
+            lut_groups.append((lut_cur, tids, slot_bytes, rel))
+            lut_cur += slot_bytes
         lut_bytes = lut_cur
         src_base = int(self.hdr.dense_data_offset)
         chunk_sz = 16 * 1024 * 1024
@@ -742,17 +792,23 @@ class Nc16Archive:
                     )
                     done += n
 
-        # Copy LUTs at luts_base (per-table page-aligned slots; v6 LUTs 4 or 8 KiB)
+        # Copy LUTs at luts_base (per-group page-aligned slots; v6 E8M0_SC8
+        # triples are staged merged as [ctx0|ctx1|w2|zero] in one 4096 B slot)
         lut_views: Dict[int, Tuple[HalBuffer, int]] = {}
-        for tid in lut_ids:
-            off = luts_base + lut_slot_offs[tid]
-            nb = self._lut_bytes(tid)
-            lut_arr = self.luts[tid]
-            if lut_arr.dtype == np.uint8:
-                dense_buf.u8(off, nb)[:] = lut_arr[:nb]
-            else:
-                dense_buf.i32(off, nb // 4)[:] = lut_arr.reshape(-1)[: nb // 4]
-            lut_views[tid] = (dense_buf, off)
+        for base_off, tids, slot_bytes, rel in lut_groups:
+            for tid in tids:
+                off = luts_base + base_off + rel[tid]
+                nb = self._lut_bytes(tid)
+                lut_arr = self.luts[tid]
+                if lut_arr.dtype == np.uint8:
+                    dense_buf.u8(off, nb)[:] = lut_arr[:nb]
+                else:
+                    dense_buf.i32(off, nb // 4)[:] = lut_arr.reshape(-1)[: nb // 4]
+                lut_views[tid] = (dense_buf, off)
+            if len(tids) == 3:
+                # zero the 1024 B tail pad so the w2 order-0 2048 B LUT bind
+                # reads [w2 lut | zeros] deterministically
+                dense_buf.u8(luts_base + base_off + 3072, 1024)[:] = 0
 
         # Build exact relative views for every loaded dense tensor
         views: Dict[str, DenseTensorView] = {}
