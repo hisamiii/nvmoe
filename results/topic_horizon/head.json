@@ -1,0 +1,23 @@
+{
+ "hid": 64,
+ "in_dim": 1536,
+ "n_experts": 512,
+ "n_layers": 28,
+ "horizon_lo": 17,
+ "horizon_hi": 256,
+ "soft_gamma": 0.0,
+ "ema_half_life_tok": 48.0,
+ "early_band": 6,
+ "early_weight": 2.0,
+ "blob_bytes": 191008,
+ "runtime_ram_bytes": 443392,
+ "slots_charged": 1,
+ "mean_slab_mib": 2.8222,
+ "trained_from": "results/topic_horizon/taps",
+ "train_split": "train",
+ "epochs": 12,
+ "lr": 0.002,
+ "seed": 0,
+ "val_auroc_4l": 0.8191,
+ "blob_sha256": "e405636f8fef102674c7491d60d329b68886682710875852ea2c681e6de1a633"
+}

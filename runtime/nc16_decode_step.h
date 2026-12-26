@@ -556,6 +556,16 @@ int nc16_decode_attach_gdp_spec_ring(void* ctx, void* gdp_spec_ring);
 int nc16_decode_read_taps(void* ctx, float* out_xnorm, int32_t* out_router,
                           int32_t* out_meta);
 
+// 0-FLOP latent readback (NC16_TAP_CAPTURE=1 only): copies the last token's
+// per-MoE-layer bf16-rounded h_lat out of the host-side mirror written at
+// routing time.
+//   out_h_lat : [28][768] float32 (MoE layer latent, the exact vector the
+//               router selected from and OnlineGeometricRls::PredictLayer saw)
+// Valid only when meta[4] == 0 (normal pipelined path) for that token; warm
+// 1-CB tokens log latents GPU-side instead.
+// Returns 0 on success, -1 when capture is disabled or args are invalid.
+int nc16_decode_read_taps_h(void* ctx, float* out_h_lat);
+
 // Returns the exact extra k1_aux_buf bytes required when tap capture is
 // enabled (capture area appended at the aux tail): [5][3072] f32 + [8] i32
 // meta + [28][16] i32 host router mirror, 256-byte aligned.

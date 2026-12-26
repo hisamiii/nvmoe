@@ -1,0 +1,17 @@
+train split: 25 docs, 20000 tokens, 380800 masked-in (t,l) rows (6.6s load)
+val split: 8 docs, 6400 tokens
+epoch 0: loss=0.58784 valAUROC(4l)=0.7427 (11s)
+epoch 1: loss=0.49066 valAUROC(4l)=0.7925 (13s)
+epoch 2: loss=0.45942 valAUROC(4l)=0.8111 (15s)
+epoch 3: loss=0.43875 valAUROC(4l)=0.8128 (17s)
+epoch 4: loss=0.42726 valAUROC(4l)=0.8146 (19s)
+epoch 5: loss=0.41862 valAUROC(4l)=0.8191 (21s)
+epoch 6: loss=0.41130 valAUROC(4l)=0.8189 (23s)
+epoch 7: loss=0.40609 valAUROC(4l)=0.8161 (25s)
+epoch 8: loss=0.40260 valAUROC(4l)=0.8174 (28s)
+epoch 9: loss=0.39853 valAUROC(4l)=0.8175 (30s)
+epoch 10: loss=0.39596 valAUROC(4l)=0.8161 (32s)
+epoch 11: loss=0.39323 valAUROC(4l)=0.8115 (34s)
+int8 blob results/topic_horizon/head.bin 191008 B; runtime RAM 443392 B = 0.423 MiB -> charges 1 slot(s)
+saved results/topic_horizon/head.npz (best val AUROC 0.8191)
+EXIT=0

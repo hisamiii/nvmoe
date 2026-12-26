@@ -34,6 +34,7 @@
 #include "nc16_format.h"
 #include "rls_cache.h"
 #include "swarm_batch_sched.h"
+#include "topic_horizon.h"
 
 namespace {
 
@@ -42,6 +43,17 @@ constexpr uint32_t kE = 512;
 constexpr uint32_t kK = 10;
 constexpr uint32_t kTok = 4096;
 constexpr uint32_t kReqPerTok = kL * kK;  // 280
+constexpr uint32_t kLatentDim = 768;
+
+// Directory holding H_28L_<trace>.npy (bf16 [28][4096][768] MoE latents).
+// Set from --h-dir; defaults to the probe tree the published traces live in.
+std::string g_h_dir = "/home/q/Development/Scratch/mxfp4-entropy-probe";
+
+double NowUsMain() {
+  return std::chrono::duration<double, std::micro>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 
 bool ReadFull(int fd, void* dst, size_t n, uint64_t off) {
   uint8_t* p = static_cast<uint8_t*>(dst);
@@ -207,8 +219,7 @@ bool LoadTrace(const std::string& trace, const std::string& model_path,
     std::fprintf(stderr, "cannot load trace bins %s / %s\n", idx_path.c_str(), inp_path.c_str());
     return false;
   }
-  const std::string h_path =
-      "/home/q/Development/Scratch/mxfp4-entropy-probe/H_28L_" + trace + ".npy";
+  const std::string h_path = g_h_dir + "/H_28L_" + trace + ".npy";
   if (!LoadNpyRaw(h_path, &tr->h_raw)) {
     std::fprintf(stderr, "cannot load %s\n", h_path.c_str());
     return false;
@@ -1438,6 +1449,198 @@ void RunFinal(const TraceData& tr, const std::vector<int32_t>& items,
   RunPollutionSim("final winner + zero-admit", lm, tr, slots, 0.40, 42u, true);
 }
 
+
+// ---------------------------------------------------------------------------
+// Topic-horizon head (board #984): causal medium-horizon occupancy prediction
+// blended into the wired eviction score. Strictly causal: the head only ever
+// sees token t-1's latents before token t's evictions, and its own EMA state is
+// advanced in stream order. RAM is charged honestly: the head's exact resident
+// bytes are converted to expert slots and removed from the cache budget.
+// ---------------------------------------------------------------------------
+
+// bf16 [l][t][768] -> [t][l][768] float32 (per-token contiguous for ObserveToken)
+std::vector<float> BuildLatentsPerToken(const TraceData& tr) {
+  std::vector<float> out(static_cast<size_t>(kTok) * kL * kLatentDim);
+  const uint16_t* hb = reinterpret_cast<const uint16_t*>(tr.h_raw.data());
+  for (uint32_t t = 0; t < kTok; ++t) {
+    for (uint32_t l = 0; l < kL; ++l) {
+      const uint16_t* src = hb + (static_cast<size_t>(l) * kTok + t) * kLatentDim;
+      float* dst = out.data() + (static_cast<size_t>(t) * kL + l) * kLatentDim;
+      for (uint32_t j = 0; j < kLatentDim; ++j) {
+        const uint32_t u = static_cast<uint32_t>(src[j]) << 16;
+        std::memcpy(&dst[j], &u, 4);
+      }
+    }
+  }
+  return out;
+}
+
+// Hit rate restricted to the tokens right after a phase switch: for each
+// segment boundary k*seg, count requests in tokens [k*seg + 17, (k+1)*seg).
+// This isolates the medium-horizon regime the head is built for.
+double PostSwitchHit(const std::vector<uint8_t>& miss,
+                     const std::vector<int32_t>& items, uint32_t seg,
+                     uint64_t* n_req) {
+  if (seg == 0) {
+    *n_req = 0;
+    return 0.0;
+  }
+  uint64_t reqs = 0, hits = 0;
+  for (uint32_t t0 = 0; t0 + 17 < kTok; t0 += seg) {
+    const uint32_t ta = t0 + 17;
+    const uint32_t tb = std::min<uint32_t>(t0 + seg, kTok);
+    for (uint32_t t = ta; t < tb; ++t) {
+      for (uint32_t r = 0; r < kReqPerTok; ++r) {
+        const size_t i = static_cast<size_t>(t) * kReqPerTok + r;
+        reqs++;
+        if (!miss[i]) hits++;
+      }
+    }
+  }
+  (void)items;
+  *n_req = reqs;
+  return reqs ? 100.0 * static_cast<double>(hits) / static_cast<double>(reqs) : 0.0;
+}
+
+// Replay the wired policy with an optional topic-horizon head attached.
+// head == nullptr reproduces RunWired exactly (used for the timing baseline).
+void RunTopicWired(const char* name, const TraceData& tr,
+                   const std::vector<int32_t>& items, double cap_bytes,
+                   nc16::UnifiedCacheConfig cfg, const float* pred_base,
+                   const std::vector<float>& lat, nc16::TopicHorizonHead* head,
+                   std::vector<uint8_t>* miss, double* us_per_tok) {
+  cfg.capacity_bytes = static_cast<uint64_t>(cap_bytes);
+  nc16::UnifiedExpertCache cache(cfg, tr.item_sizes, tr.item_exp, tr.item_layer);
+  miss->assign(items.size(), 0);
+  const double t0 = NowUsMain();
+  for (size_t i = 0; i < items.size(); ++i) {
+    const uint32_t t = static_cast<uint32_t>(i / kReqPerTok);
+    if (i % kReqPerTok == 0) {
+      if (head != nullptr && t > 0) {
+        head->ObserveToken(static_cast<int64_t>(t) - 1,
+                           lat.data() + static_cast<size_t>(t - 1) * kL * kLatentDim);
+        if (head->has_scores()) cache.SetTopicScores(head->scores());
+      }
+      cache.BeginToken(static_cast<int32_t>(t + 1),
+                       pred_base + static_cast<size_t>(t) * kL * kE);
+    }
+    const nc16::CacheAccessResult r = cache.Access(items[i], nullptr);
+    (*miss)[i] = r.hit ? 0 : 1;
+  }
+  const double dt = NowUsMain() - t0;
+  if (us_per_tok != nullptr) *us_per_tok = dt / static_cast<double>(kTok);
+  PrintWin(name, *miss, items, tr.item_sizes);
+}
+
+void RunTopic(const TraceData& tr, const std::vector<int32_t>& items,
+              const std::vector<int64_t>& next_use, uint32_t slots,
+              const std::string& head_path, const std::vector<double>& weights,
+              const std::vector<uint32_t>& strides, uint32_t seg,
+              const std::string& mode, const std::string& rescue) {
+  const float* pf = tr.pred_flat.data();
+  std::vector<uint8_t> miss;
+  std::printf("\n=== [part 8: topic-horizon head trace slots=%u] ===\n", slots);
+
+  // RAM accounting: the head's resident bytes cost expert slots.
+  nc16::TopicHorizonConfig tcfg;
+  tcfg.stride_tok = 8;
+  nc16::TopicHorizonHead probe(tcfg);
+  if (!probe.LoadWeights(head_path)) {
+    std::printf("  [error] cannot load head weights %s; part skipped\n",
+                head_path.c_str());
+    return;
+  }
+  const double mean_sz = tr.mean_sz;
+  const double head_mib = static_cast<double>(probe.RamBytes()) / 1048576.0;
+  const uint32_t charged = static_cast<uint32_t>(
+      std::ceil(static_cast<double>(probe.RamBytes()) / mean_sz));
+  const uint32_t slots_net = (slots > charged) ? slots - charged : 1u;
+  std::printf("  head: weights %.1f KiB, total RAM %.3f MiB (%.0f B) -> charges "
+              "%u slot(s) of %.4f MiB; %u -> %u net slots (%.2f GiB)\n",
+              static_cast<double>(probe.WeightBytes()) / 1024.0, head_mib,
+              static_cast<double>(probe.RamBytes()), charged, mean_sz / 1048576.0,
+              slots, slots_net, slots_net * mean_sz / 1073741824.0);
+  const double cap_net = slots_net * mean_sz;
+
+  char name[192];
+  // 1. reference points at the same budget the head has to live in.
+  nc16::HoptConfig ocfg;
+  ocfg.forecast = nc16::HoptForecastMode::kOracleTruncated;
+  ocfg.horizon = UINT32_MAX;
+  ocfg.allow_bypass = true;
+  ocfg.lru_tie_break = false;
+  std::snprintf(name, sizeof(name), "belady opt (oracle ub, net %us)", slots_net);
+  RunHoptStandalone(name, tr, items, next_use, cap_net, ocfg, pf, &miss);
+  if (seg != 0) {
+    uint64_t nq = 0;
+    const double ps = PostSwitchHit(miss, items, seg, &nq);
+    std::printf("      post-switch[%u] hit %.2f%% over %llu reqs\n", seg, ps,
+                static_cast<unsigned long long>(nq));
+  }
+
+  auto base = nc16::UnifiedCacheConfig::V5DualEmaRls(
+      static_cast<uint64_t>(cap_net), 1120);
+  std::snprintf(name, sizeof(name), "Dual-EMA+RLS baseline (net %us)", slots_net);
+  RunWired(name, tr, items, next_use, cap_net, base, pf, &miss);
+  if (seg != 0) {
+    uint64_t nq = 0;
+    const double ps = PostSwitchHit(miss, items, seg, &nq);
+    std::printf("      post-switch[%u] hit %.2f%% over %llu reqs\n", seg, ps,
+                static_cast<unsigned long long>(nq));
+  }
+
+  const std::vector<float> lat = BuildLatentsPerToken(tr);
+  std::vector<double> cuts;
+  {
+    size_t pos = 0;
+    while (pos <= rescue.size()) {
+      const size_t comma = rescue.find(',', pos);
+      cuts.push_back(std::stod(rescue.substr(pos, comma - pos)));
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+  }
+  for (double cut : cuts)
+  for (double w : weights) {
+    for (uint32_t stride : strides) {
+      nc16::TopicHorizonConfig cfg;
+      cfg.stride_tok = stride;
+      nc16::TopicHorizonHead head(cfg);
+      if (!head.LoadWeights(head_path)) return;
+      auto cfg_cache = base;
+      cfg_cache.topic_horizon_weight = w;
+      cfg_cache.topic_horizon_replace = (mode == "replace");
+      cfg_cache.topic_horizon_rescue_cut = cut;
+      cfg_cache.capacity_bytes = static_cast<uint64_t>(cap_net);
+      double us_tok = 0.0;
+      // Back-to-back timing reference: the identical loop with head == nullptr,
+      // so the delta is the head's marginal CPU cost (MLP + blend rescore), not
+      // a fixed harness cost.
+      double us_ref = 0.0;
+      std::vector<uint8_t> miss_ref;
+      RunTopicWired("(timing ref, same loop)", tr, items, cap_net, base, pf, lat,
+                    nullptr, &miss_ref, &us_ref);
+      std::snprintf(name, sizeof(name),
+                    "  +topic-horizon %s cut=%.2f w=%.2f S=%u net %us",
+                    mode.c_str(), cut, w, stride, slots_net);
+      RunTopicWired(name, tr, items, cap_net, cfg_cache, pf, lat, &head, &miss,
+                    &us_tok);
+      if (seg != 0) {
+        uint64_t nq = 0;
+        const double ps = PostSwitchHit(miss, items, seg, &nq);
+        std::printf("      post-switch[%u] hit %.2f%% over %llu reqs\n", seg, ps,
+                    static_cast<unsigned long long>(nq));
+      }
+      std::printf("      (head scored_tokens=%llu, marginal CPU %+.1f us/tok "
+                  "on a %.0f us/tok replay; head-only %.1f us/scored token)\n",
+                  static_cast<unsigned long long>(head.ScoredTokens()),
+                  us_tok - us_ref, us_ref,
+                  (us_tok - us_ref) * kTok /
+                      static_cast<double>(std::max<uint64_t>(head.ScoredTokens(), 1)));
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1449,6 +1652,12 @@ int main(int argc, char** argv) {
   std::string pred_dir = "/tmp/hopt_replay";
   std::string model_path =
       "/home/q/Development/Projects/nemochonk-16g/models/nemochonk-nano-95b-mxfp4-v5.nc16";
+  std::string head_path = "results/topic_horizon/head.bin";
+  std::string topic_weight_arg = "16";
+  std::string topic_mode_arg = "add";
+  std::string topic_rescue_arg = "-1";
+  std::string topic_stride_arg = "8";
+  std::string segment_arg = "0";
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--trace" && i + 1 < argc) trace = argv[++i];
@@ -1458,6 +1667,13 @@ int main(int argc, char** argv) {
     else if (a == "--bin-dir" && i + 1 < argc) bin_dir = argv[++i];
     else if (a == "--pred-dir" && i + 1 < argc) pred_dir = argv[++i];
     else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+    else if (a == "--h-dir" && i + 1 < argc) g_h_dir = argv[++i];
+    else if (a == "--head" && i + 1 < argc) head_path = argv[++i];
+    else if (a == "--topic-weight" && i + 1 < argc) topic_weight_arg = argv[++i];
+    else if (a == "--topic-mode" && i + 1 < argc) topic_mode_arg = argv[++i];
+    else if (a == "--topic-rescue-cut" && i + 1 < argc) topic_rescue_arg = argv[++i];
+    else if (a == "--topic-stride" && i + 1 < argc) topic_stride_arg = argv[++i];
+    else if (a == "--segment" && i + 1 < argc) segment_arg = argv[++i];
   }
   std::vector<uint32_t> slots_list;
   {
@@ -1490,6 +1706,7 @@ int main(int argc, char** argv) {
   const bool do_forensics = (part == "all" || part == "forensics");
   const bool do_hacks = (part == "all" || part == "hacks");
   const bool do_final = (part == "all" || part == "final");
+  const bool do_topic = (part == "all" || part == "topic");
 
   TraceData tr2;
   bool have_tr2 = false;
@@ -1633,6 +1850,35 @@ int main(int argc, char** argv) {
   if (do_hacks) {
     for (uint32_t slots : slots_list) {
       RunHacks(tr, items, next_use, slots);
+    }
+  }
+
+  if (do_topic) {
+    std::vector<double> weights;
+    {
+      size_t pos = 0;
+      while (pos <= topic_weight_arg.size()) {
+        const size_t comma = topic_weight_arg.find(',', pos);
+        weights.push_back(std::stod(topic_weight_arg.substr(pos, comma - pos)));
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+      }
+    }
+    std::vector<uint32_t> strides;
+    {
+      size_t pos = 0;
+      while (pos <= topic_stride_arg.size()) {
+        const size_t comma = topic_stride_arg.find(',', pos);
+        strides.push_back(static_cast<uint32_t>(
+            std::stoul(topic_stride_arg.substr(pos, comma - pos))));
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+      }
+    }
+    for (uint32_t slots : slots_list) {
+      RunTopic(tr, items, next_use, slots, head_path, weights, strides,
+               static_cast<uint32_t>(std::stoul(segment_arg)), topic_mode_arg,
+               topic_rescue_arg);
     }
   }
 

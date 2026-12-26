@@ -625,6 +625,9 @@ struct DecodeContext {
   uint64_t gpu_tap_meta_off = 0;       // [8] int32 (32 B)
   uint64_t gpu_tap_router_off = 0;      // [28][16] int32 (1,792 B, host mirror)
   int32_t tap_router_host[28][16] = {};  // normal-path top-k mirror (host RAM)
+  // Normal-path MoE latent mirror: the exact bf16-rounded h_lat[768] that the
+  // router and the RLS predictor see, copied host-side (0 GPU dispatches).
+  float tap_h_lat_host[28][768] = {};
   int32_t any_valid_v5_slot = -1;
   uint64_t chained_1cb_tokens = 0;
   uint64_t chained_1cb_aborts = 0;
@@ -4736,6 +4739,12 @@ struct DecodeContext {
       for (uint32_t k = 0; k < topk && k < 16u; ++k) {
         tap_router_host[moe_idx][k] = top10[k];
       }
+      // 0-FLOP latent mirror for the offline topic-horizon head: this is the
+      // exact bf16-rounded h_lat the router just consumed and that PredictLayer
+      // is about to receive, so a dump here is bit-identical to the latency the
+      // bench's RLS preds are computed from.
+      std::memcpy(tap_h_lat_host[moe_idx], h_lat_loc,
+                  static_cast<size_t>(expert_latent_dim) * sizeof(float));
     }
     float* top_w = WsF32(ws.top_w);
     const float inv_sum = (sum_s > 0.0f) ? (route_scale / sum_s) : 0.0f;
@@ -10228,6 +10237,7 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
     meta[6] = 0;
     meta[7] = 0;
     std::memset(c->tap_router_host, 0, sizeof(c->tap_router_host));
+    std::memset(c->tap_h_lat_host, 0, sizeof(c->tap_h_lat_host));
   }
 
   // 1. Cached / O_DIRECT embedding lookup -> broadcast BF16->FP32 to 3 streams
@@ -11335,6 +11345,21 @@ int nc16_decode_read_taps(void* ctx, float* out_xnorm, int32_t* out_router,
   out_meta[5] = meta[5];
   out_meta[6] = meta[6];
   out_meta[7] = meta[7];
+  return 0;
+}
+
+int nc16_decode_read_taps_h(void* ctx, float* out_h_lat) {
+  if (!ctx || !out_h_lat) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  if (!c->tap_capture_enabled) {
+    SetDecodeError("nc16_decode_read_taps_h: tap capture not enabled");
+    return -1;
+  }
+  // Normal-path MoE latent mirror: the exact bf16-rounded h_lat[768] per MoE
+  // layer that the router consumed and PredictLayer received this token.
+  // Warm 1-CB tokens log latents GPU-side instead (meta[4] == 1) and are not
+  // mirrored here, so callers must check meta[4] == 0 before trusting a row.
+  std::memcpy(out_h_lat, c->tap_h_lat_host, sizeof(c->tap_h_lat_host));
   return 0;
 }
 

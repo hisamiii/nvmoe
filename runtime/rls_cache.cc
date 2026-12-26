@@ -1486,6 +1486,12 @@ void UnifiedExpertCache::BeginToken(int32_t tok, const float* pred_scores) {
   }
 }
 
+void UnifiedExpertCache::SetTopicScores(const float* topic_scores) {
+  if (topic_scores == topic_) return;
+  topic_ = topic_scores;
+  scores_dirty_ = true;
+}
+
 void UnifiedExpertCache::SetHoptOracleStream(const int64_t* next_use_by_req_pos,
                                              int64_t n_positions) {
   hopt_oracle_stream_ = next_use_by_req_pos;
@@ -1620,7 +1626,20 @@ double UnifiedExpertCache::ComputeItemScore(int32_t x, double td) const {
   const int32_t mode = static_cast<int32_t>(cfg_.blend_mode);
   if (mode == 0) {
     const double pv = (p > 0.0) ? p : 0.0;
-    return (e_eff + a * pv) * inv_sz_pow_[x];
+    double th = 0.0;
+    if (topic_ != nullptr && cfg_.topic_horizon_weight != 0.0) {
+      th = cfg_.topic_horizon_weight * static_cast<double>(topic_[item_exp_[x]]);
+    }
+    if (cfg_.topic_horizon_replace && topic_ != nullptr) {
+      return (e_eff + a * th) * inv_sz_pow_[x];
+    }
+    if (topic_ != nullptr && cfg_.topic_horizon_rescue_cut >= 0.0 &&
+        pv <= cfg_.topic_horizon_rescue_cut) {
+      const double ph = static_cast<double>(topic_[item_exp_[x]]);
+      const double bonus = ph - cfg_.topic_horizon_pcut;
+      if (bonus > 0.0) th += cfg_.topic_horizon_weight * bonus;
+    }
+    return (e_eff + a * pv + th) * inv_sz_pow_[x];
   } else if (mode == 1) {
     return ls_eff + a * p - log_sz_pen_[x];
   } else if (mode == 4) {

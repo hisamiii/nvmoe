@@ -18,6 +18,7 @@ add_library(nc16_runtime STATIC
   uring_provider.cc
   rls_cache.cc
   hopt_cache.cc
+  topic_horizon.cc
   swarm_batch_sched.cc
   dsa_exact_prune.cc
   ssd_kv_pager.cc
@@ -58,6 +59,7 @@ add_library(nc16_runtime_c SHARED
   uring_provider.cc
   rls_cache.cc
   hopt_cache.cc
+  topic_horizon.cc
   dsa_exact_prune.cc
   ssd_kv_pager.cc
   prefix_ckpt.cc
@@ -107,6 +109,7 @@ add_library(nc16_warm_prefill SHARED
   npu_prefill_stream.cc
   rls_cache.cc
   hopt_cache.cc
+  topic_horizon.cc
 )
 target_include_directories(nc16_warm_prefill PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -295,6 +298,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_belady_hacks.cc")
   )
   target_compile_options(test_belady_hacks PRIVATE -O3 -march=native -Wall -Wextra)
   target_link_libraries(test_belady_hacks PRIVATE nc16_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_topic_horizon.cc")
+  add_executable(test_topic_horizon
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_topic_horizon.cc
+  )
+  target_compile_options(test_topic_horizon PRIVATE -O3 -march=native -Wall -Wextra)
+  target_link_libraries(test_topic_horizon PRIVATE nc16_runtime)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_hopt_replay.cc")

@@ -181,6 +181,23 @@ struct UnifiedCacheConfig {
   double protect_due_tok = 0.0;
   double protect_alpha = 0.30;       // reuse-distance EMA weight for the overlay
 
+  // Topic-horizon head blend (board #984; opt-in, 0 = exact current behavior):
+  // eviction score gains +topic_horizon_weight * phat[l][e], where phat is the
+  // head's predicted probability that (l,e) is used in [t+17 .. t+256].
+  // Higher score = kept, so the head protects medium-horizon residents that
+  // the RLS hazard (horizon 16) and the dual EMA (HL 4/24) cannot see.
+  double topic_horizon_weight = 0.0;
+  // replace = the head's phat substitutes for the RLS next-use probability at
+  // the calibrated alpha_l scale (score = (e_eff + a*th) * inv_sz) instead of
+  // being added on top of it (score = (e_eff + a*p + th) * inv_sz).
+  bool topic_horizon_replace = false;
+  // rescue = the head only touches items the finite-horizon hazard calls dead
+  // (p <= topic_horizon_rescue_cut): those get +w*(phat - pcut) when phat is
+  // above pcut. Hot items keep their exact baseline ordering, so the overlay
+  // cannot dilute the short-horizon signal the hit rate mostly depends on.
+  double topic_horizon_rescue_cut = -1.0;
+  double topic_horizon_pcut = 0.5;
+
   // Opt-in preset: finite-horizon next-use eviction driven by the same
   // causal OnlineGeometricRls hazard scores as V5DualEmaRls.
   static UnifiedCacheConfig V5HoptNextUse(uint64_t cap_bytes,
@@ -401,6 +418,14 @@ class UnifiedExpertCache {
   // (length = n_layers * n_experts, or nullptr to disable predictor).
   void BeginToken(int32_t tok, const float* pred_scores);
 
+  // Topic-horizon head scores (board #984): per-(layer,expert) predicted
+  // probability of use in the medium future window [t+17 .. t+256], length
+  // n_layers * n_experts in the item_exp_ layout. Blended into the eviction
+  // score with cfg.topic_horizon_weight (0 = exact current behavior). The
+  // caller owns the buffer and must pass strictly causal scores (computed
+  // from tokens <= t-1); pass nullptr to disable.
+  void SetTopicScores(const float* topic_scores);
+
   // kHoptNextUse oracle mode only (trace replay): per-request-position
   // absolute next-use request indices over the flat request stream (large
   // sentinel = never again). The cache truncates visible distances at the
@@ -503,6 +528,7 @@ class UnifiedExpertCache {
   int64_t req_seq_ = 0;
   int32_t cur_tok_ = -1;
   const float* cur_pred_ = nullptr;
+  const float* topic_ = nullptr;   // topic-horizon occupancy probabilities
   bool scores_dirty_ = true;
   bool use_slow_ = false;
 

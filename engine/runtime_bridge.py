@@ -2145,3 +2145,20 @@ class DecodeStepBridge:
         if rc != 0:
             raise RuntimeError(f"nc16_decode_read_taps failed: {self.last_error()}")
         return xnorm, router, meta
+
+    def read_taps_h(self) -> np.ndarray:
+        """0-FLOP latent readback (NC16_TAP_CAPTURE=1 only).
+
+        Returns [28, 768] float32: the per-MoE-layer bf16-rounded h_lat that
+        the router selected from and the RLS predictor consumed this token.
+        Only valid when read_taps()[2][4] == 0 (normal pipelined path).
+        """
+        h = np.zeros((28, 768), dtype=np.float32)
+        rc = int(
+            self._lib.nc16_decode_read_taps_h(
+                self._handle, h.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_read_taps_h failed: {self.last_error()}")
+        return h

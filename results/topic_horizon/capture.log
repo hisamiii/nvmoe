@@ -1,0 +1,52 @@
+nohup: ignoring input
+dpm: auto
+engine up: slots=3591 live=15.87 GiB peak=15.87 GiB tap_capture=True
+[1/45] tool_log  val   tool_log_00    M= 800 tok   42.8s  53.44 ms/tok p50=51.44 tapslot-norms=[35.1, 35.8, 34.4, 37.1, 131.6] topk=10 h_live=1.000 model-agree=468/799 rss=10.45GiB swap=0KiB OK
+[2/45] tool_log  train tool_log_01    M= 800 tok   43.3s  54.08 ms/tok p50=51.61 tapslot-norms=[35.2, 35.8, 34.7, 36.7, 127.4] topk=10 h_live=1.000 model-agree=630/799 rss=10.45GiB swap=0KiB OK
+[3/45] tool_log  test  tool_log_02    M= 800 tok   42.0s  52.55 ms/tok p50=50.76 tapslot-norms=[35.3, 35.8, 34.2, 36.4, 134.2] topk=10 h_live=1.000 model-agree=458/799 rss=10.45GiB swap=0KiB OK
+[4/45] tool_log  val   tool_log_03    M= 800 tok   52.1s  65.18 ms/tok p50=56.82 tapslot-norms=[34.9, 35.8, 34.6, 37.1, 114.3] topk=10 h_live=1.000 model-agree=522/799 rss=10.45GiB swap=0KiB OK
+[5/45] tool_log  test  tool_log_04    M= 800 tok   45.6s  56.97 ms/tok p50=52.50 tapslot-norms=[34.8, 35.5, 34.6, 37.1, 106.2] topk=10 h_live=1.000 model-agree=561/799 rss=10.45GiB swap=0KiB OK
+[6/45] tool_log  val   tool_log_05    M= 800 tok   46.1s  57.57 ms/tok p50=55.17 tapslot-norms=[35.0, 35.8, 34.4, 37.2, 114.9] topk=10 h_live=1.000 model-agree=606/799 rss=10.45GiB swap=0KiB OK
+[7/45] tool_log  val   tool_log_06    M= 800 tok   45.8s  57.21 ms/tok p50=54.08 tapslot-norms=[34.8, 36.0, 34.7, 37.4, 111.6] topk=10 h_live=1.000 model-agree=666/799 rss=10.45GiB swap=0KiB OK
+[8/45] code      train code_00        M= 800 tok   44.6s  55.80 ms/tok p50=53.98 tapslot-norms=[35.1, 35.6, 34.5, 36.9, 125.4] topk=10 h_live=1.000 model-agree=686/799 rss=10.45GiB swap=0KiB OK
+[9/45] code      train code_01        M= 800 tok   44.2s  55.25 ms/tok p50=53.01 tapslot-norms=[35.0, 35.6, 34.8, 37.5, 122.2] topk=10 h_live=1.000 model-agree=626/799 rss=10.45GiB swap=0KiB OK
+[10/45] code      train code_02        M= 800 tok   43.8s  54.71 ms/tok p50=52.71 tapslot-norms=[35.1, 35.5, 34.6, 37.2, 124.1] topk=10 h_live=1.000 model-agree=626/799 rss=10.45GiB swap=0KiB OK
+[11/45] code      test  code_03        M= 800 tok   43.5s  54.34 ms/tok p50=51.92 tapslot-norms=[35.1, 35.8, 35.1, 37.7, 124.6] topk=10 h_live=1.000 model-agree=622/799 rss=10.45GiB swap=0KiB OK
+[12/45] code      train code_04        M= 800 tok   45.5s  56.83 ms/tok p50=54.30 tapslot-norms=[35.0, 35.5, 34.6, 37.3, 125.8] topk=10 h_live=1.000 model-agree=603/799 rss=10.45GiB swap=0KiB OK
+[13/45] code      train code_05        M= 800 tok   41.3s  51.68 ms/tok p50=50.10 tapslot-norms=[35.0, 35.9, 35.6, 37.8, 116.2] topk=10 h_live=1.000 model-agree=641/799 rss=10.45GiB swap=0KiB OK
+[14/45] code      train code_06        M= 800 tok   44.4s  55.52 ms/tok p50=51.89 tapslot-norms=[35.0, 35.6, 34.6, 37.0, 126.2] topk=10 h_live=1.000 model-agree=663/799 rss=10.45GiB swap=0KiB OK
+[15/45] code      train code_07        M= 800 tok   43.6s  54.44 ms/tok p50=50.97 tapslot-norms=[35.1, 35.5, 34.5, 37.1, 125.2] topk=10 h_live=1.000 model-agree=631/799 rss=10.45GiB swap=0KiB OK
+[16/45] code      train code_08        M= 800 tok   43.1s  53.84 ms/tok p50=52.03 tapslot-norms=[35.1, 35.4, 34.3, 37.1, 123.6] topk=10 h_live=1.000 model-agree=674/799 rss=10.45GiB swap=0KiB OK
+[17/45] code      train code_09        M= 800 tok   45.4s  56.81 ms/tok p50=53.95 tapslot-norms=[35.1, 35.8, 34.6, 37.3, 129.9] topk=10 h_live=1.000 model-agree=515/799 rss=10.45GiB swap=0KiB OK
+[18/45] code      test  code_10        M= 800 tok   43.9s  54.83 ms/tok p50=52.27 tapslot-norms=[34.9, 35.4, 34.5, 37.1, 121.2] topk=10 h_live=1.000 model-agree=664/799 rss=10.45GiB swap=0KiB OK
+[19/45] code      train code_11        M= 800 tok   45.0s  56.26 ms/tok p50=55.32 tapslot-norms=[35.2, 35.6, 34.6, 37.2, 127.0] topk=10 h_live=1.000 model-agree=664/799 rss=10.45GiB swap=0KiB OK
+[20/45] code      test  code_12        M= 800 tok   52.0s  64.98 ms/tok p50=61.37 tapslot-norms=[35.0, 35.8, 35.1, 37.4, 121.1] topk=10 h_live=1.000 model-agree=578/799 rss=10.45GiB swap=0KiB OK
+[21/45] code      train code_13        M= 800 tok   52.3s  65.41 ms/tok p50=61.80 tapslot-norms=[34.6, 35.8, 35.0, 37.3, 103.5] topk=10 h_live=1.000 model-agree=598/799 rss=10.45GiB swap=0KiB OK
+[22/45] reasoning train reasoning_00   M= 800 tok   47.6s  59.54 ms/tok p50=56.64 tapslot-norms=[34.7, 35.8, 34.5, 37.6, 125.3] topk=10 h_live=1.000 model-agree=419/799 rss=10.45GiB swap=0KiB OK
+[23/45] reasoning val   reasoning_01   M= 800 tok   47.6s  59.55 ms/tok p50=56.71 tapslot-norms=[34.9, 35.9, 34.7, 37.5, 126.0] topk=10 h_live=1.000 model-agree=435/799 rss=10.45GiB swap=0KiB OK
+[24/45] reasoning train reasoning_02   M= 800 tok   43.7s  54.65 ms/tok p50=51.83 tapslot-norms=[34.8, 36.1, 35.2, 37.8, 111.8] topk=10 h_live=1.000 model-agree=643/799 rss=10.45GiB swap=0KiB OK
+[25/45] reasoning val   reasoning_03   M= 800 tok   49.4s  61.76 ms/tok p50=59.29 tapslot-norms=[34.7, 35.7, 34.0, 37.3, 132.7] topk=10 h_live=1.000 model-agree=349/799 rss=10.45GiB swap=0KiB OK
+[26/45] reasoning train reasoning_04   M= 800 tok   48.1s  60.08 ms/tok p50=57.77 tapslot-norms=[34.7, 35.7, 34.1, 37.2, 130.4] topk=10 h_live=1.000 model-agree=411/799 rss=10.45GiB swap=0KiB OK
+[27/45] reasoning test  reasoning_05   M= 800 tok   47.6s  59.54 ms/tok p50=57.49 tapslot-norms=[34.8, 35.7, 33.8, 37.2, 131.9] topk=10 h_live=1.000 model-agree=375/799 rss=10.45GiB swap=0KiB OK
+[28/45] reasoning train reasoning_06   M= 800 tok   46.2s  57.71 ms/tok p50=55.92 tapslot-norms=[34.9, 35.6, 33.7, 37.1, 133.3] topk=10 h_live=1.000 model-agree=362/799 rss=10.45GiB swap=0KiB OK
+[29/45] reasoning test  reasoning_07   M= 800 tok   48.6s  60.75 ms/tok p50=58.39 tapslot-norms=[34.8, 35.7, 34.4, 37.4, 124.3] topk=10 h_live=1.000 model-agree=412/799 rss=10.45GiB swap=0KiB OK
+[30/45] reasoning test  reasoning_08   M= 800 tok   47.9s  59.86 ms/tok p50=57.38 tapslot-norms=[34.7, 35.5, 33.7, 37.1, 130.5] topk=10 h_live=1.000 model-agree=368/799 rss=10.45GiB swap=0KiB OK
+[31/45] reasoning train reasoning_09   M= 800 tok   48.3s  60.38 ms/tok p50=58.19 tapslot-norms=[34.7, 35.5, 34.2, 37.3, 127.2] topk=10 h_live=1.000 model-agree=395/799 rss=10.45GiB swap=0KiB OK
+[32/45] prose     train prose_00       M= 800 tok   48.1s  60.11 ms/tok p50=57.60 tapslot-norms=[34.9, 35.7, 34.0, 37.2, 127.9] topk=10 h_live=1.000 model-agree=398/799 rss=10.45GiB swap=0KiB OK
+[33/45] prose     train prose_01       M= 800 tok   46.5s  58.08 ms/tok p50=55.50 tapslot-norms=[34.9, 35.8, 33.9, 37.2, 129.2] topk=10 h_live=1.000 model-agree=393/799 rss=10.45GiB swap=0KiB OK
+[34/45] prose     train prose_02       M= 800 tok   47.0s  58.73 ms/tok p50=56.56 tapslot-norms=[34.9, 35.9, 34.5, 37.7, 121.7] topk=10 h_live=1.000 model-agree=476/799 rss=10.45GiB swap=0KiB OK
+[35/45] prose     val   prose_03       M= 800 tok   47.9s  59.91 ms/tok p50=56.83 tapslot-norms=[34.9, 35.7, 34.6, 37.6, 115.8] topk=10 h_live=1.000 model-agree=480/799 rss=10.45GiB swap=0KiB OK
+[36/45] prose     train prose_04       M= 800 tok   48.0s  59.94 ms/tok p50=58.00 tapslot-norms=[34.8, 35.7, 34.0, 37.3, 128.7] topk=10 h_live=1.000 model-agree=407/799 rss=10.45GiB swap=0KiB OK
+[37/45] prose     test  prose_05       M= 800 tok   46.4s  58.04 ms/tok p50=55.70 tapslot-norms=[34.9, 35.6, 34.4, 37.2, 119.3] topk=10 h_live=1.000 model-agree=507/799 rss=10.45GiB swap=0KiB OK
+[38/45] prose     train prose_06       M= 800 tok   46.7s  58.37 ms/tok p50=55.64 tapslot-norms=[34.9, 36.0, 34.9, 38.0, 124.9] topk=10 h_live=1.000 model-agree=450/799 rss=10.45GiB swap=0KiB OK
+[39/45] prose     train prose_07       M= 800 tok   42.5s  53.15 ms/tok p50=51.43 tapslot-norms=[35.0, 36.1, 35.6, 37.8, 102.0] topk=10 h_live=1.000 model-agree=653/799 rss=10.45GiB swap=0KiB OK
+[40/45] prose     test  prose_08       M= 800 tok   50.0s  62.49 ms/tok p50=60.30 tapslot-norms=[34.7, 35.5, 33.9, 37.0, 131.3] topk=10 h_live=1.000 model-agree=405/799 rss=10.45GiB swap=0KiB OK
+[41/45] prose     train prose_09       M= 800 tok   48.9s  61.14 ms/tok p50=58.76 tapslot-norms=[34.9, 35.7, 34.2, 37.4, 130.6] topk=10 h_live=1.000 model-agree=362/799 rss=10.45GiB swap=0KiB OK
+[42/45] prose     test  prose_10       M= 800 tok   50.5s  63.11 ms/tok p50=60.51 tapslot-norms=[34.9, 35.7, 34.2, 37.4, 130.7] topk=10 h_live=1.000 model-agree=392/799 rss=10.45GiB swap=0KiB OK
+[43/45] prose     train prose_11       M= 800 tok   48.4s  60.45 ms/tok p50=57.87 tapslot-norms=[34.9, 35.7, 34.2, 37.5, 130.5] topk=10 h_live=1.000 model-agree=371/799 rss=10.45GiB swap=0KiB OK
+[44/45] prose     val   prose_12       M= 800 tok   47.5s  59.40 ms/tok p50=56.36 tapslot-norms=[34.7, 35.7, 34.5, 37.6, 123.6] topk=10 h_live=1.000 model-agree=480/799 rss=10.45GiB swap=0KiB OK
+[45/45] prose     test  prose_13       M= 800 tok   48.4s  60.44 ms/tok p50=58.14 tapslot-norms=[34.7, 35.7, 34.6, 37.4, 124.0] topk=10 h_live=1.000 model-agree=455/799 rss=10.45GiB swap=0KiB OK
+
+captured 45 docs / 36000 tokens in 2097s (58.25 ms/tok) -> results/topic_horizon/taps
+peak VmHWM=10.56 GiB (cap 16.0) swap=0 KiB
+EXIT=0
