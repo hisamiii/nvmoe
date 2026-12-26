@@ -152,6 +152,42 @@ def _emit_fast24_low_ops(L: list[str], core_sym: str) -> None:
     e("}")
     e("")
 
+    # Interleaved 2-way 64-lane FP32 sum (computes %ones ONCE and hides mmul+vconv latency across both lanes!)
+    e(
+        f"low.func.def inline target<amd.xdna.aie2p.core>(@{core_sym}) @vsum64_pair_f32_low("
+        "%sq0: reg<aie2p.mbms x4>, %sq1: reg<aie2p.mbms x4>, %init: reg<aie2p.er>, %ones_f: reg<aie2p.mbms x4>) -> (reg<aie2p.er>, reg<aie2p.er>) asm {"
+    )
+    e("  %m60 = mova.i32 60")
+    e("  %ctrl = mova.i32 781")
+    e("  %ones = vconv.bfp16ebs8.fp32 %ones_f")
+    e("  %sq0_b = vconv.bfp16ebs8.fp32 %sq0")
+    e("  %sq1_b = vconv.bfp16ebs8.fp32 %sq1")
+    e("  %rsum0 = mmul.bfp16ebs8.m8n8k8 %ones, %sq0_b, %ctrl")
+    e("  %rsum1 = mmul.bfp16ebs8.m8n8k8 %ones, %sq1_b, %ctrl")
+    e("  %rsum0_b = vconv.bfp16ebs8.fp32 %rsum0")
+    e("  %rsum1_b = vconv.bfp16ebs8.fp32 %rsum1")
+    e("  %tot0 = mmul.bfp16ebs8.m8n8k8 %rsum0_b, %ones, %ctrl")
+    e("  %tot1 = mmul.bfp16ebs8.m8n8k8 %rsum1_b, %ones, %ctrl")
+    e("  %vi = vbcst.32 %init")
+    e("  %ai = vmov.vector512.to.accumulator512.low %vi")
+    e("  %tq0 = slice %tot0[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>")
+    e("  %tq1 = slice %tot1[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>")
+    e("  %tv0 = vmov.accumulator512.to.vector512 %tq0")
+    e("  %tv1 = vmov.accumulator512.to.vector512 %tq1")
+    e("  %ta0 = vmov.vector512.to.accumulator512.low %tv0")
+    e("  %ta1 = vmov.vector512.to.accumulator512.low %tv1")
+    e("  %sfw0 = vadd.f32x16 %ta0, %ai, %m60")
+    e("  %sfw1 = vadd.f32x16 %ta1, %ai, %m60")
+    e("  %sfq0 = slice %sfw0[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>")
+    e("  %sfq1 = slice %sfw1[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>")
+    e("  %vf0 = vmov.accumulator512.to.vector512 %sfq0")
+    e("  %vf1 = vmov.accumulator512.to.vector512 %sfq1")
+    e("  %res0 = vextract.32.imm %vf0, 0")
+    e("  %res1 = vextract.32.imm %vf1, 0")
+    e("  return %res0, %res1")
+    e("}")
+    e("")
+
     # 5-instruction scalar f32 -> vector<64xbf16> splat (replaces 19-op scalar.fptrunc + vector.splat!)
     e(
         f"low.func.def inline target<amd.xdna.aie2p.core>(@{core_sym}) @f32_to_splat64_bf16("
@@ -200,14 +236,14 @@ def _emit_fast24_low_ops(L: list[str], core_sym: str) -> None:
     e("  %cw_p0 = copy %cp : reg<aie2p.ep> -> reg<aie2p.ep>")
     for t in range(4):
         e(f"  %w{t}l = vlda.512.bf16x32 %cw_p{t}, 0")
-        e(f"  %w{t}h = vlda.512.bf16x32 %cw_p{t}, 64")
+        e(f"  %w{t}h = vldb.512.bf16x32 %cw_p{t}, 64")
         e(f"  %w{t} = concat(%w{t}l, %w{t}h) : (reg<aie2p.vec256 x2>, reg<aie2p.vec256 x2>) -> reg<aie2p.vec256 x4>")
         if t < 3:
             e(f"  %cw_p{t+1} = padda.modifier %cw_p{t}, %m1408")
     e("  %hi_p0 = copy %hp : reg<aie2p.ep> -> reg<aie2p.ep>")
     for t in range(3):
         e(f"  %h{t}l = vlda.512.bf16x32 %hi_p{t}, 0")
-        e(f"  %h{t}h = vlda.512.bf16x32 %hi_p{t}, 64")
+        e(f"  %h{t}h = vldb.512.bf16x32 %hi_p{t}, 64")
         e(f"  %h{t}_0 = concat(%h{t}l, %h{t}h) : (reg<aie2p.vec256 x2>, reg<aie2p.vec256 x2>) -> reg<aie2p.vec256 x4>")
         if t < 2:
             e(f"  %hi_p{t+1} = padda.modifier %hi_p{t}, %m1408")
@@ -216,7 +252,7 @@ def _emit_fast24_low_ops(L: list[str], core_sym: str) -> None:
     h0, h1, h2 = "%h0_0", "%h1_0", "%h2_0"
     for sl in range(4):
         e(f"  %x{sl}l = vlda.512.bf16x32 %in_p{sl}, 0")
-        e(f"  %x{sl}h = vlda.512.bf16x32 %in_p{sl}, 64")
+        e(f"  %x{sl}h = vldb.512.bf16x32 %in_p{sl}, 64")
         e(f"  %x{sl} = concat(%x{sl}l, %x{sl}h) : (reg<aie2p.vec256 x2>, reg<aie2p.vec256 x2>) -> reg<aie2p.vec256 x4>")
         e(f"  %a{sl}_0 = mmul.bf16bf16.m8n8k1 {h0}, %w0, %ctrl")
         e(f"  %a{sl}_1 = mma.bf16bf16.m8n8k1 %a{sl}_0, {h1}, %w1, %ctrl")
@@ -329,10 +365,10 @@ def _emit_fast24_low_ops(L: list[str], core_sym: str) -> None:
     e("  %m12 = mova.i32 12")
     e("  %m13 = mova.i32 13")
     e("  %a0 = vlda.512.bf16x32 %p0, 0")
-    e("  %b0 = vlda.512.bf16x32 %p0, 256")
+    e("  %b0 = vldb.512.bf16x32 %p0, 256")
     e("  %p1 = padda.modifier %p0, %m512")
     e("  %a1 = vlda.512.bf16x32 %p1, 0")
-    e("  %b1 = vlda.512.bf16x32 %p1, 256")
+    e("  %b1 = vldb.512.bf16x32 %p1, 256")
     e("  %x0 = vshuffle %a0, %b0, %m12")
     e("  %y0 = vshuffle %a0, %b0, %m13")
     e("  %x1 = vshuffle %a1, %b1, %m12")
@@ -355,10 +391,10 @@ def _emit_fast24_low_ops(L: list[str], core_sym: str) -> None:
     e("  vst.512.bf16x32 %t3l, %dp, 384")
     e("  %p2 = padda.modifier %p1, %m512")
     e("  %a2 = vlda.512.bf16x32 %p2, 0")
-    e("  %b2 = vlda.512.bf16x32 %p2, 256")
+    e("  %b2 = vldb.512.bf16x32 %p2, 256")
     e("  %p3 = padda.modifier %p2, %m512")
     e("  %a3 = vlda.512.bf16x32 %p3, 0")
-    e("  %b3 = vlda.512.bf16x32 %p3, 256")
+    e("  %b3 = vldb.512.bf16x32 %p3, 256")
     e("  %x2 = vshuffle %a2, %b2, %m12")
     e("  %y2 = vshuffle %a2, %b2, %m13")
     e("  %x3 = vshuffle %a3, %b3, %m12")
@@ -848,8 +884,7 @@ def _emit_fast24_low_ops(L: list[str], core_sym: str) -> None:
     e("}")
     e("")
 
-    # Single-call zero-init K=128 (4 iters x 4 steps in registers -> BF16 output [00, 01, 10, 11] = 512 B!)
-    # Eliminates 4x mma_2x2_k32 calls, 0 zero_1024b, 0 intermediate FP32 c_flat SRAM round-trips!
+    # Single-call zero-init K=128 (16-step continuous-FIFO s+2-pipelined with mmul on s=0!)
     e(
         f"low.func.def noinline target<amd.xdna.aie2p.core>(@{core_sym}) @mma_2x2_k128_bf16("
         "%a_base: reg<aie2p.ep>, %a_off: reg<aie2p.er>, "
@@ -864,58 +899,50 @@ def _emit_fast24_low_ops(L: list[str], core_sym: str) -> None:
     e("  %aptr0 = padda.modifier %a_base, %am")
     e("  %bptr0 = padda.modifier %b_base, %bm")
     e("  %cptr = padda.modifier %c_base, %cm")
-    e("  %r576 = mov.i32 576")
-    e("  %m576 = mov.modifier %r576")
     e("  %ctrl = mova.i32 780")
-    e("  %one = mova.i32 1")
-    e("  %cnt0 = mova.i32 4")
-    e("  %z00 = copy %z64f : reg<aie2p.mbms x4> -> reg<aie2p.mbms x4>")
-    e("  %z01 = copy %z64f : reg<aie2p.mbms x4> -> reg<aie2p.mbms x4>")
-    e("  %z10 = copy %z64f : reg<aie2p.mbms x4> -> reg<aie2p.mbms x4>")
-    e("  %z11 = copy %z64f : reg<aie2p.mbms x4> -> reg<aie2p.mbms x4>")
-    e(
-        "  low.br ^k128(%aptr0: reg<aie2p.ep>, %bptr0: reg<aie2p.ep>, "
-        "%z00: reg<aie2p.mbms x4>, %z01: reg<aie2p.mbms x4>, %z10: reg<aie2p.mbms x4>, %z11: reg<aie2p.mbms x4>, %cnt0: reg<aie2p.er>)"
-    )
-    e(
-        "^k128(%lap: reg<aie2p.ep>, %lbp: reg<aie2p.ep>, "
-        "%lc00: reg<aie2p.mbms x4>, %lc01: reg<aie2p.mbms x4>, %lc10: reg<aie2p.mbms x4>, %lc11: reg<aie2p.mbms x4>, %rem: reg<aie2p.er>):"
-    )
-    e("  %lap_c = copy %lap : reg<aie2p.ep> -> reg<aie2p.ep>")
-    e("  %lbp_c = copy %lbp : reg<aie2p.ep> -> reg<aie2p.ep>")
-    e("  %lapi = mov.load-fifo.pointer %lap_c")
+    e("  %lapi = mov.load-fifo.pointer %aptr0")
     e("  %laposi = mova.fifo.position 0")
     e("  %apf, %aff, %aposf = vlda.fill.512.empty %lapi, %laposi")
-    e("  %lbpi = mov.load-fifo.pointer %lbp_c")
+    e("  %lbpi = mov.load-fifo.pointer %bptr0")
     e("  %lbposi = mova.fifo.position 0")
     e("  %bpf, %bff, %bposf = vldb.fill.512.empty %lbpi, %lbposi")
     cap, caf, capos = "%apf", "%aff", "%aposf"
     cbp, cbf, cbpos = "%bpf", "%bff", "%bposf"
-    c00, c01, c10, c11 = "%lc00", "%lc01", "%lc10", "%lc11"
-    for s in range(4):
-        aop0 = "vlda.pop.bfp16ebs8.buffered64" if (s == 0) else "vlda.pop.bfp16ebs8"
-        bop0 = "vldb.pop.bfp16ebs8.buffered64" if (s == 0) else "vldb.pop.bfp16ebs8"
+
+    def _pop_p128(s: int):
+        nonlocal cap, caf, capos, cbp, cbf, cbpos
+        aop0 = "vlda.pop.bfp16ebs8.buffered64" if (s % 4 == 0) else "vlda.pop.bfp16ebs8"
+        bop0 = "vldb.pop.bfp16ebs8.buffered64" if (s % 4 == 0) else "vldb.pop.bfp16ebs8"
         e(f"  %la0_{s}, %lap0_{s}, %laf0_{s}, %lapos0_{s} = {aop0} {cap}, {caf}, {capos}")
-        e(f"  %la1_{s}, %lap1_{s}, %laf1_{s}, %lapos1_{s} = vlda.pop.bfp16ebs8 %lap0_{s}, %laf0_{s}, %lapos0_{s}")
         e(f"  %lb0_{s}, %lbp0_{s}, %lbf0_{s}, %lbpos0_{s} = {bop0} {cbp}, {cbf}, {cbpos}")
+        e(f"  %la1_{s}, %lap1_{s}, %laf1_{s}, %lapos1_{s} = vlda.pop.bfp16ebs8 %lap0_{s}, %laf0_{s}, %lapos0_{s}")
         e(f"  %lb1_{s}, %lbp1_{s}, %lbf1_{s}, %lbpos1_{s} = vldb.pop.bfp16ebs8 %lbp0_{s}, %lbf0_{s}, %lbpos0_{s}")
         cap, caf, capos = f"%lap1_{s}", f"%laf1_{s}", f"%lapos1_{s}"
         cbp, cbf, cbpos = f"%lbp1_{s}", f"%lbf1_{s}", f"%lbpos1_{s}"
-        e(f"  %nc00_{s} = mma.bfp16ebs8.m8n8k8 {c00}, %la0_{s}, %lb0_{s}, %ctrl")
-        e(f"  %nc01_{s} = mma.bfp16ebs8.m8n8k8 {c01}, %la0_{s}, %lb1_{s}, %ctrl")
-        e(f"  %nc10_{s} = mma.bfp16ebs8.m8n8k8 {c10}, %la1_{s}, %lb0_{s}, %ctrl")
-        e(f"  %nc11_{s} = mma.bfp16ebs8.m8n8k8 {c11}, %la1_{s}, %lb1_{s}, %ctrl")
+        if s % 4 == 3 and s + 1 < 16:
+            e(f"  %afp_{s}, %aff_{s}, %afpos_{s} = vlda.fill.512 {cap}, {caf}, {capos}")
+            e(f"  %bfp_{s}, %bff_{s}, %bfpos_{s} = vldb.fill.512 {cbp}, {cbf}, {cbpos}")
+            cap, caf, capos = f"%afp_{s}", f"%aff_{s}", f"%afpos_{s}"
+            cbp, cbf, cbpos = f"%bfp_{s}", f"%bff_{s}", f"%bfpos_{s}"
+        return f"%la0_{s}", f"%la1_{s}", f"%lb0_{s}", f"%lb1_{s}"
+
+    pbuf = {0: _pop_p128(0), 1: _pop_p128(1)}
+    c00 = c01 = c10 = c11 = ""
+    for s in range(16):
+        if s + 2 < 16:
+            pbuf[s + 2] = _pop_p128(s + 2)
+        la0, la1, lb0, lb1 = pbuf.pop(s)
+        if s == 0:
+            e(f"  %nc00_{s} = mmul.bfp16ebs8.m8n8k8 {la0}, {lb0}, %ctrl")
+            e(f"  %nc01_{s} = mmul.bfp16ebs8.m8n8k8 {la0}, {lb1}, %ctrl")
+            e(f"  %nc10_{s} = mmul.bfp16ebs8.m8n8k8 {la1}, {lb0}, %ctrl")
+            e(f"  %nc11_{s} = mmul.bfp16ebs8.m8n8k8 {la1}, {lb1}, %ctrl")
+        else:
+            e(f"  %nc00_{s} = mma.bfp16ebs8.m8n8k8 {c00}, {la0}, {lb0}, %ctrl")
+            e(f"  %nc01_{s} = mma.bfp16ebs8.m8n8k8 {c01}, {la0}, {lb1}, %ctrl")
+            e(f"  %nc10_{s} = mma.bfp16ebs8.m8n8k8 {c10}, {la1}, {lb0}, %ctrl")
+            e(f"  %nc11_{s} = mma.bfp16ebs8.m8n8k8 {c11}, {la1}, {lb1}, %ctrl")
         c00, c01, c10, c11 = f"%nc00_{s}", f"%nc01_{s}", f"%nc10_{s}", f"%nc11_{s}"
-    e("  %lapn = padda.modifier %lap, %m576")
-    e("  %lbpn = padda.modifier %lbp, %m576")
-    e("  %remn = sub %rem, %one")
-    e("  low.cond_br %remn, ^k128_c, ^k128_d : reg<aie2p.er>")
-    e("^k128_c:")
-    e(
-        f"  low.br ^k128(%lapn: reg<aie2p.ep>, %lbpn: reg<aie2p.ep>, "
-        f"{c00}: reg<aie2p.mbms x4>, {c01}: reg<aie2p.mbms x4>, {c10}: reg<aie2p.mbms x4>, {c11}: reg<aie2p.mbms x4>, %remn: reg<aie2p.er>)"
-    )
-    e("^k128_d:")
     # Store BF16 in [00, 01, 10, 11] (sr*2 + sc) order directly!
     for nm, val, boff in [("00", c00, 0), ("01", c01, 128), ("10", c10, 256), ("11", c11, 384)]:
         e(f"  %qlo_{nm} = slice {val}[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms x2>")
@@ -956,7 +983,7 @@ def _emit_fast24_low_ops(L: list[str], core_sym: str) -> None:
     e("^ld_s:")
     for nm, boff in [("00", 0), ("10", 128), ("01", 256), ("11", 384)]:
         e(f"  %sl_{nm} = vlda.512.bf16x32 %sp, {boff}")
-        e(f"  %sh_{nm} = vlda.512.bf16x32 %sp, {boff + 64}")
+        e(f"  %sh_{nm} = vldb.512.bf16x32 %sp, {boff + 64}")
         e(f"  %sfl_{nm} = vconv.fp32.bf16 %sl_{nm}")
         e(f"  %sfh_{nm} = vconv.fp32.bf16 %sh_{nm}")
         e(f"  %d{nm}_init = concat(%sfl_{nm}, %sfh_{nm}) : (reg<aie2p.mbms x2>, reg<aie2p.mbms x2>) -> reg<aie2p.mbms x4>")
@@ -983,8 +1010,8 @@ def _emit_fast24_low_ops(L: list[str], core_sym: str) -> None:
         aop0 = "vlda.pop.bfp16ebs8.buffered64" if (s == 0) else "vlda.pop.bfp16ebs8"
         bop0 = "vldb.pop.bfp16ebs8.buffered64" if (s == 0) else "vldb.pop.bfp16ebs8"
         e(f"  %a0_{s}, %ap0_{s}, %af0_{s}, %apos0_{s} = {aop0} {cap}, {caf}, {capos}")
-        e(f"  %a1_{s}, %ap1_{s}, %af1_{s}, %apos1_{s} = vlda.pop.bfp16ebs8 %ap0_{s}, %af0_{s}, %apos0_{s}")
         e(f"  %b0_{s}, %bp0_{s}, %bf0_{s}, %bpos0_{s} = {bop0} {cbp}, {cbf}, {cbpos}")
+        e(f"  %a1_{s}, %ap1_{s}, %af1_{s}, %apos1_{s} = vlda.pop.bfp16ebs8 %ap0_{s}, %af0_{s}, %apos0_{s}")
         e(f"  %b1_{s}, %bp1_{s}, %bf1_{s}, %bpos1_{s} = vldb.pop.bfp16ebs8 %bp0_{s}, %bf0_{s}, %bpos0_{s}")
         cap, caf, capos = f"%ap1_{s}", f"%af1_{s}", f"%apos1_{s}"
         cbp, cbf, cbpos = f"%bp1_{s}", f"%bf1_{s}", f"%bpos1_{s}"
@@ -1069,8 +1096,8 @@ def _emit_fast24_low_ops(L: list[str], core_sym: str) -> None:
         aop0 = "vlda.pop.bfp16ebs8.buffered64" if (s == 0) else "vlda.pop.bfp16ebs8"
         bop0 = "vldb.pop.bfp16ebs8.buffered64" if (s == 0) else "vldb.pop.bfp16ebs8"
         e(f"  %ea0_{s}, %eap0_{s}, %eaf0_{s}, %eapos0_{s} = {aop0} {cap}, {caf}, {capos}")
-        e(f"  %ea1_{s}, %eap1_{s}, %eaf1_{s}, %eapos1_{s} = vlda.pop.bfp16ebs8 %eap0_{s}, %eaf0_{s}, %eapos0_{s}")
         e(f"  %eb0_{s}, %ebp0_{s}, %ebf0_{s}, %ebpos0_{s} = {bop0} {cbp}, {cbf}, {cbpos}")
+        e(f"  %ea1_{s}, %eap1_{s}, %eaf1_{s}, %eapos1_{s} = vlda.pop.bfp16ebs8 %eap0_{s}, %eaf0_{s}, %eapos0_{s}")
         e(f"  %eb1_{s}, %ebp1_{s}, %ebf1_{s}, %ebpos1_{s} = vldb.pop.bfp16ebs8 %ebp0_{s}, %ebf0_{s}, %ebpos0_{s}")
         cap, caf, capos = f"%eap1_{s}", f"%eaf1_{s}", f"%eapos1_{s}"
         cbp, cbf, cbpos = f"%ebp1_{s}", f"%ebf1_{s}", f"%ebpos1_{s}"
@@ -1108,8 +1135,8 @@ def _emit_fast24_low_ops(L: list[str], core_sym: str) -> None:
         aop0 = "vlda.pop.bfp16ebs8.buffered64" if (s == 0) else "vlda.pop.bfp16ebs8"
         bop0 = "vldb.pop.bfp16ebs8.buffered64" if (s == 0) else "vldb.pop.bfp16ebs8"
         e(f"  %oa0_{s}, %oap0_{s}, %oaf0_{s}, %oapos0_{s} = {aop0} {cap}, {caf}, {capos}")
-        e(f"  %oa1_{s}, %oap1_{s}, %oaf1_{s}, %oapos1_{s} = vlda.pop.bfp16ebs8 %oap0_{s}, %oaf0_{s}, %oapos0_{s}")
         e(f"  %ob0_{s}, %obp0_{s}, %obf0_{s}, %obpos0_{s} = {bop0} {cbp}, {cbf}, {cbpos}")
+        e(f"  %oa1_{s}, %oap1_{s}, %oaf1_{s}, %oapos1_{s} = vlda.pop.bfp16ebs8 %oap0_{s}, %oaf0_{s}, %oapos0_{s}")
         e(f"  %ob1_{s}, %obp1_{s}, %obf1_{s}, %obpos1_{s} = vldb.pop.bfp16ebs8 %obp0_{s}, %obf0_{s}, %obpos0_{s}")
         cap, caf, capos = f"%oap1_{s}", f"%oaf1_{s}", f"%oapos1_{s}"
         cbp, cbf, cbpos = f"%obp1_{s}", f"%obf1_{s}", f"%obpos1_{s}"
@@ -1474,8 +1501,7 @@ def _emit_fast24_chunk_helpers(L: list[str]) -> None:
     e("    %sq1a = low.invoke @vmul_bf16x64_f32(%v2, %v2) : (vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
     e("    %sq0 = low.invoke @vmac_bf16x64_f32(%sq0a, %v1, %v1) : (vector<64xf32>, vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
     e("    %sq1 = low.invoke @vmac_bf16x64_f32(%sq1a, %v3, %v3) : (vector<64xf32>, vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
-    e("    %den0 = low.invoke @vsum64_f32_low(%sq0, %l2eps, %ones64f) : (vector<64xf32>, f32, vector<64xf32>) -> (f32)")
-    e("    %den1 = low.invoke @vsum64_f32_low(%sq1, %l2eps, %ones64f) : (vector<64xf32>, f32, vector<64xf32>) -> (f32)")
+    e("    %den0, %den1 = low.invoke @vsum64_pair_f32_low(%sq0, %sq1, %l2eps, %ones64f) : (vector<64xf32>, vector<64xf32>, f32, vector<64xf32>) -> (f32, f32)")
     e("    %inv0 = scalar.rsqrtf<afn> %den0 : f32")
     e("    %inv1 = scalar.rsqrtf<afn> %den1 : f32")
     e("    %vinv0 = low.invoke @f32_to_splat64_bf16(%inv0) : (f32) -> (vector<64xbf16>)")

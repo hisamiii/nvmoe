@@ -536,8 +536,8 @@ def generate_4k_w2_2pass_fast(
             row, tid = 2 + r, col * 4 + r
             e(f"  %pool_{tid} = pipeline.memory<workgroup>[{col}, {row}] : pool")
             e(f"  %al_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %sz_ca : buffer")
-            e(f"  %bl_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %sz_cb : buffer")
             e(f"  %cl_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %sz_cc : buffer")
+            e(f"  %bl_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(4096) %sz_cb : buffer")
             if p2_save_bytes > 0:
                 e(f"  %p2l_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %sz_p2s : buffer")
             e(f"  %sr_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %sz_s : buffer")
@@ -642,43 +642,44 @@ def generate_4k_w2_2pass_fast(
                 e(f"{ind}%ws_{tag}, %wsv_{tag} = channel.reserve %srch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
                 e(f"{ind}channel.publish %ws_{tag} : write<tile<1xi32>>")
                 e(f"{ind}%rs_{tag}, %rsv_{tag} = channel.acquire %srch_{peer_tid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-                e(f"{ind}%bcg_{tag} = scf.for %gi_{tag} = [%c0 to %nh step %c1](%bci_{tag} = {bc_in} : index) -> (index) {{")
-                e(f"{ind}  %br_{tag}, %bv_{tag} = channel.acquire %bch_{tid} : channel<{tb}> -> (read<{tb}>, view<{b_i32}xi32>)")
-                if b_core_cap == 2:
-                    e(f"{ind}  %bsl_{tag} = index.rem %bci_{tag}, %c2 : index")
-                    e(f"{ind}  %bsli_{tag} = index.cast %bsl_{tag} : index to i32")
-                    e(f"{ind}  %boff_{tag} = scalar.muli %bsli_{tag}, %i_bpkt : i32")
-                else:
-                    e(f"{ind}  %boff_{tag} = scalar.constant 0 : i32")
-                e(f"{ind}  %gii_{tag} = index.cast %gi_{tag} : index to i32")
-                e(f"{ind}  %cm0_{tag} = scalar.muli %gii_{tag}, %i_512 : i32")
-                e(f"{ind}  %cm1_{tag} = scalar.addi %cm0_{tag}, %i_cmh : i32")
-                if is_first_k and p2_mode == "p_sub":
-                    if is_ev:
-                        e(f"{ind}  low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
-                        e(f"{ind}  low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
+                bc_cur = bc_in
+                for gi in range(half_strips):
+                    gt = f"{tag}_g{gi}"
+                    e(f"{ind}%br_{gt}, %bv_{gt} = channel.acquire %bch_{tid} : channel<{tb}> -> (read<{tb}>, view<{b_i32}xi32>)")
+                    if b_core_cap == 2:
+                        e(f"{ind}%bsl_{gt} = index.rem {bc_cur}, %c2 : index")
+                        e(f"{ind}%bsli_{gt} = index.cast %bsl_{gt} : index to i32")
+                        e(f"{ind}%boff_{gt} = scalar.muli %bsli_{gt}, %i_bpkt : i32")
                     else:
-                        e(f"{ind}  low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
-                        e(f"{ind}  low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
-                else:
-                    uk1 = "@v3_uk_mmul" if is_first_k else "@v3_uk_acc"
-                    if is_ev:
-                        e(f"{ind}  low.invoke {uk1}(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %aoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                        e(f"{ind}  low.invoke {uk1}(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %aoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                    else:
-                        e(f"{ind}  low.invoke {uk1}(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %aoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                        e(f"{ind}  low.invoke {uk1}(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %aoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                    if p2_mode == "p_full":
+                        e(f"{ind}%boff_{gt} = scalar.constant 0 : i32")
+                    e(f"{ind}%cm0_{gt} = scalar.constant {gi * 512} : i32")
+                    e(f"{ind}%cm1_{gt} = scalar.constant {gi * 512 + c_mhalf_off} : i32")
+                    if is_first_k and p2_mode == "p_sub":
                         if is_ev:
-                            e(f"{ind}  low.invoke @v3_uk_acc(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                            e(f"{ind}  low.invoke @v3_uk_acc(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
                         else:
-                            e(f"{ind}  low.invoke @v3_uk_acc(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                            e(f"{ind}  low.invoke @v3_uk_acc(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                e(f"{ind}  channel.release %br_{tag} : read<{tb}>")
-                e(f"{ind}  %bcin_{tag} = index.add %bci_{tag}, %c1 : index")
-                e(f"{ind}  scf.yield %bcin_{tag} : index")
-                e(f"{ind}}}")
+                            e(f"{ind}low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
+                    else:
+                        uk1 = "@v3_uk_mmul" if is_first_k else "@v3_uk_acc"
+                        if is_ev:
+                            e(f"{ind}low.invoke {uk1}(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %aoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke {uk1}(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %aoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        else:
+                            e(f"{ind}low.invoke {uk1}(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %aoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke {uk1}(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %aoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        if p2_mode == "p_full":
+                            if is_ev:
+                                e(f"{ind}low.invoke @v3_uk_acc(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                                e(f"{ind}low.invoke @v3_uk_acc(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            else:
+                                e(f"{ind}low.invoke @v3_uk_acc(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                                e(f"{ind}low.invoke @v3_uk_acc(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                    e(f"{ind}channel.release %br_{gt} : read<{tb}>")
+                    e(f"{ind}%bcn_{gt} = index.add {bc_cur}, %c1 : index")
+                    bc_cur = f"%bcn_{gt}"
+                bc_fin = bc_cur
                 e(f"{ind}channel.release %rs_{tag} : read<tile<1xi32>>")
                 e(f"{ind}%wd_{tag}, %wdv_{tag} = channel.reserve %sdch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
                 e(f"{ind}channel.publish %wd_{tag} : write<tile<1xi32>>")
@@ -689,8 +690,8 @@ def generate_4k_w2_2pass_fast(
                 e(f"{ind}channel.release %ar_{tag} : read<{ta}>")
                 if p2_mode in ("p_full", "p_sub"):
                     e(f"{ind}%ac2_{tag} = index.add %ac1_{tag}, %c1 : index")
-                    return f"%ac2_{tag}", f"%bcg_{tag}"
-                return f"%ac1_{tag}", f"%bcg_{tag}"
+                    return f"%ac2_{tag}", bc_fin
+                return f"%ac1_{tag}", bc_fin
 
             def emit_c_publish(ind: str, tag: str) -> None:
                 if is_ev:

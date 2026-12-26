@@ -81,8 +81,9 @@ def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
     e("  %one = mova.i32 1")
     e("  low.br ^cloop4(%sp0: reg<aie2p.ep>, %dp0: reg<aie2p.ep>, %cnt: reg<aie2p.er>)")
     e("^cloop4(%sp4: reg<aie2p.ep>, %dp4: reg<aie2p.ep>, %r4: reg<aie2p.er>):")
-    for k in range(8):
+    for k in range(0, 8, 2):
         e(f"  %u{k} = vlda.512.bf16x32 %sp4, {k * 64}")
+        e(f"  %u{k+1} = vldb.512.bf16x32 %sp4, {(k + 1) * 64}")
     for k in range(8):
         e(f"  vst.512.bf16x32 %u{k}, %dp4, {k * 64}")
     e("  %sp4n = padda.modifier %sp4, %m512")
@@ -96,8 +97,8 @@ def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
     e("}")
     e("")
 
-    # Fused Row-5 K=128 Looped MMA + Epilogue (U = Y - W@S or Q@S * veg) in registers!
-    # Keeps compact 4-iter K-loop (optimal Loom scheduling) while eliminating 24 calls/chunk + 12 KB/chunk SRAM round-trips!
+    # Fused Row-5 K=128 Pipelined MMA + Epilogue (U = Y - W@S or Q@S * veg) in registers!
+    # 16-step continuous-FIFO s+2-pipelined K=128 with mmul on s=0 and split vlda/vldb Y loads!
     e(
         f"low.func.def noinline target<amd.xdna.aie2p.core>(@{core_sym}) @c5_mma128_fused_low("
         "%a_base: reg<aie2p.ep>, %a_off: reg<aie2p.er>, "
@@ -112,59 +113,51 @@ def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
     e("  %ba = copy %a_base : reg<aie2p.ep> -> reg<aie2p.ep>")
     e("  %aptr0 = padda.modifier %ba, %am")
     e("  %bptr0 = padda.modifier %b_base, %bm")
-    e("  %r576 = mov.i32 576")
-    e("  %m576 = mov.modifier %r576")
     e("  %ctrl = mova.i32 780")
     e("  %m60 = mova.i32 60")
-    e("  %one = mova.i32 1")
-    e("  %cnt0 = mova.i32 4")
-    e("  %z00 = copy %z64f : reg<aie2p.mbms x4> -> reg<aie2p.mbms x4>")
-    e("  %z01 = copy %z64f : reg<aie2p.mbms x4> -> reg<aie2p.mbms x4>")
-    e("  %z10 = copy %z64f : reg<aie2p.mbms x4> -> reg<aie2p.mbms x4>")
-    e("  %z11 = copy %z64f : reg<aie2p.mbms x4> -> reg<aie2p.mbms x4>")
-    e(
-        "  low.br ^k128(%aptr0: reg<aie2p.ep>, %bptr0: reg<aie2p.ep>, "
-        "%z00: reg<aie2p.mbms x4>, %z01: reg<aie2p.mbms x4>, %z10: reg<aie2p.mbms x4>, %z11: reg<aie2p.mbms x4>, %cnt0: reg<aie2p.er>)"
-    )
-    e(
-        "^k128(%lap: reg<aie2p.ep>, %lbp: reg<aie2p.ep>, "
-        "%lc00: reg<aie2p.mbms x4>, %lc01: reg<aie2p.mbms x4>, %lc10: reg<aie2p.mbms x4>, %lc11: reg<aie2p.mbms x4>, %rem: reg<aie2p.er>):"
-    )
-    e("  %lap_c = copy %lap : reg<aie2p.ep> -> reg<aie2p.ep>")
-    e("  %lbp_c = copy %lbp : reg<aie2p.ep> -> reg<aie2p.ep>")
-    e("  %lapi = mov.load-fifo.pointer %lap_c")
+    e("  %lapi = mov.load-fifo.pointer %aptr0")
     e("  %laposi = mova.fifo.position 0")
     e("  %apf, %aff, %aposf = vlda.fill.512.empty %lapi, %laposi")
-    e("  %lbpi = mov.load-fifo.pointer %lbp_c")
+    e("  %lbpi = mov.load-fifo.pointer %bptr0")
     e("  %lbposi = mova.fifo.position 0")
     e("  %bpf, %bff, %bposf = vldb.fill.512.empty %lbpi, %lbposi")
     cap, caf, capos = "%apf", "%aff", "%aposf"
     cbp, cbf, cbpos = "%bpf", "%bff", "%bposf"
-    c00, c01, c10, c11 = "%lc00", "%lc01", "%lc10", "%lc11"
-    for s in range(4):
-        aop0 = "vlda.pop.bfp16ebs8.buffered64" if (s == 0) else "vlda.pop.bfp16ebs8"
-        bop0 = "vldb.pop.bfp16ebs8.buffered64" if (s == 0) else "vldb.pop.bfp16ebs8"
+
+    def _pop_k128(s: int):
+        nonlocal cap, caf, capos, cbp, cbf, cbpos
+        aop0 = "vlda.pop.bfp16ebs8.buffered64" if (s % 4 == 0) else "vlda.pop.bfp16ebs8"
+        bop0 = "vldb.pop.bfp16ebs8.buffered64" if (s % 4 == 0) else "vldb.pop.bfp16ebs8"
         e(f"  %la0_{s}, %lap0_{s}, %laf0_{s}, %lapos0_{s} = {aop0} {cap}, {caf}, {capos}")
-        e(f"  %la1_{s}, %lap1_{s}, %laf1_{s}, %lapos1_{s} = vlda.pop.bfp16ebs8 %lap0_{s}, %laf0_{s}, %lapos0_{s}")
         e(f"  %lb0_{s}, %lbp0_{s}, %lbf0_{s}, %lbpos0_{s} = {bop0} {cbp}, {cbf}, {cbpos}")
+        e(f"  %la1_{s}, %lap1_{s}, %laf1_{s}, %lapos1_{s} = vlda.pop.bfp16ebs8 %lap0_{s}, %laf0_{s}, %lapos0_{s}")
         e(f"  %lb1_{s}, %lbp1_{s}, %lbf1_{s}, %lbpos1_{s} = vldb.pop.bfp16ebs8 %lbp0_{s}, %lbf0_{s}, %lbpos0_{s}")
         cap, caf, capos = f"%lap1_{s}", f"%laf1_{s}", f"%lapos1_{s}"
         cbp, cbf, cbpos = f"%lbp1_{s}", f"%lbf1_{s}", f"%lbpos1_{s}"
-        e(f"  %nc00_{s} = mma.bfp16ebs8.m8n8k8 {c00}, %la0_{s}, %lb0_{s}, %ctrl")
-        e(f"  %nc01_{s} = mma.bfp16ebs8.m8n8k8 {c01}, %la0_{s}, %lb1_{s}, %ctrl")
-        e(f"  %nc10_{s} = mma.bfp16ebs8.m8n8k8 {c10}, %la1_{s}, %lb0_{s}, %ctrl")
-        e(f"  %nc11_{s} = mma.bfp16ebs8.m8n8k8 {c11}, %la1_{s}, %lb1_{s}, %ctrl")
+        if s % 4 == 3 and s + 1 < 16:
+            e(f"  %afp_{s}, %aff_{s}, %afpos_{s} = vlda.fill.512 {cap}, {caf}, {capos}")
+            e(f"  %bfp_{s}, %bff_{s}, %bfpos_{s} = vldb.fill.512 {cbp}, {cbf}, {cbpos}")
+            cap, caf, capos = f"%afp_{s}", f"%aff_{s}", f"%afpos_{s}"
+            cbp, cbf, cbpos = f"%bfp_{s}", f"%bff_{s}", f"%bfpos_{s}"
+        return f"%la0_{s}", f"%la1_{s}", f"%lb0_{s}", f"%lb1_{s}"
+
+    kbuf = {0: _pop_k128(0), 1: _pop_k128(1)}
+    c00 = c01 = c10 = c11 = ""
+    for s in range(16):
+        if s + 2 < 16:
+            kbuf[s + 2] = _pop_k128(s + 2)
+        la0, la1, lb0, lb1 = kbuf.pop(s)
+        if s == 0:
+            e(f"  %nc00_{s} = mmul.bfp16ebs8.m8n8k8 {la0}, {lb0}, %ctrl")
+            e(f"  %nc01_{s} = mmul.bfp16ebs8.m8n8k8 {la0}, {lb1}, %ctrl")
+            e(f"  %nc10_{s} = mmul.bfp16ebs8.m8n8k8 {la1}, {lb0}, %ctrl")
+            e(f"  %nc11_{s} = mmul.bfp16ebs8.m8n8k8 {la1}, {lb1}, %ctrl")
+        else:
+            e(f"  %nc00_{s} = mma.bfp16ebs8.m8n8k8 {c00}, {la0}, {lb0}, %ctrl")
+            e(f"  %nc01_{s} = mma.bfp16ebs8.m8n8k8 {c01}, {la0}, {lb1}, %ctrl")
+            e(f"  %nc10_{s} = mma.bfp16ebs8.m8n8k8 {c10}, {la1}, {lb0}, %ctrl")
+            e(f"  %nc11_{s} = mma.bfp16ebs8.m8n8k8 {c11}, {la1}, {lb1}, %ctrl")
         c00, c01, c10, c11 = f"%nc00_{s}", f"%nc01_{s}", f"%nc10_{s}", f"%nc11_{s}"
-    e("  %lapn = padda.modifier %lap, %m576")
-    e("  %lbpn = padda.modifier %lbp, %m576")
-    e("  %remn = sub %rem, %one")
-    e("  low.cond_br %remn, ^k128_c, ^k128_d : reg<aie2p.er>")
-    e("^k128_c:")
-    e(
-        f"  low.br ^k128(%lapn: reg<aie2p.ep>, %lbpn: reg<aie2p.ep>, "
-        f"{c00}: reg<aie2p.mbms x4>, {c01}: reg<aie2p.mbms x4>, {c10}: reg<aie2p.mbms x4>, {c11}: reg<aie2p.mbms x4>, %remn: reg<aie2p.er>)"
-    )
-    e("^k128_d:")
     # Convert 4 accumulators to BF16 in registers (NO scr+2048 store/load round-trip!)
     for nm, val in [("00", c00), ("01", c01), ("10", c10), ("11", c11)]:
         e(f"  %qlo_{nm} = slice {val}[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms x2>")
@@ -183,7 +176,7 @@ def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
     for b, nm in enumerate(["00", "01", "10", "11"]):
         off = b * 128
         e(f"  %yl_{b} = vlda.512.bf16x32 %yp0, {off}")
-        e(f"  %yh_{b} = vlda.512.bf16x32 %yp0, {off + 64}")
+        e(f"  %yh_{b} = vldb.512.bf16x32 %yp0, {off + 64}")
         e(f"  %yfl_{b} = vconv.fp32.bf16 %yl_{b}")
         e(f"  %yfh_{b} = vconv.fp32.bf16 %yh_{b}")
         e(f"  %yf_{b} = concat(%yfl_{b}, %yfh_{b}) : (reg<aie2p.mbms x2>, reg<aie2p.mbms x2>) -> reg<aie2p.mbms x4>")
@@ -203,7 +196,7 @@ def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
     for b, nm in enumerate(["00", "01"]):
         off = b * 128
         e(f"  %yl1_{b} = vlda.512.bf16x32 %yp1, {off}")
-        e(f"  %yh1_{b} = vlda.512.bf16x32 %yp1, {off + 64}")
+        e(f"  %yh1_{b} = vldb.512.bf16x32 %yp1, {off + 64}")
         e(f"  %yfl1_{b} = vconv.fp32.bf16 %yl1_{b}")
         e(f"  %yfh1_{b} = vconv.fp32.bf16 %yh1_{b}")
         e(f"  %yf1_{b} = concat(%yfl1_{b}, %yfh1_{b}) : (reg<aie2p.mbms x2>, reg<aie2p.mbms x2>) -> reg<aie2p.mbms x4>")
@@ -255,11 +248,11 @@ def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
     e("  %ctrl_mma = mova.i32 780")
     e("  %m52 = mova.i32 52")
     e("  %m53 = mova.i32 53")
-    # Load O_00 (op+0) and O_01 (op+256) into FP32 accumulators
+    # Load O_00 (op+0) and O_01 (op+256) into FP32 accumulators (split vlda/vldb!)
     e("  %o0l = vlda.512.bf16x32 %op, 0")
-    e("  %o0h = vlda.512.bf16x32 %op, 64")
+    e("  %o0h = vldb.512.bf16x32 %op, 64")
     e("  %o1l = vlda.512.bf16x32 %op, 256")
-    e("  %o1h = vlda.512.bf16x32 %op, 320")
+    e("  %o1h = vldb.512.bf16x32 %op, 320")
     e("  %o0fl = vconv.fp32.bf16 %o0l")
     e("  %o0fh = vconv.fp32.bf16 %o0h")
     e("  %o1fl = vconv.fp32.bf16 %o1l")
@@ -275,10 +268,10 @@ def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
     e("  %qk1, %qp2, %qf2, %qpos2 = vlda.pop.bfp16ebs8 %qp1, %qf1, %qpos1")
     e("  %qkd1, %qp3, %qf3, %qpos3 = vlda.pop.bfp16ebs8 %qp2, %qf2, %qpos2")
     e("  %qk2, %qp4, %qf4, %qpos4 = vlda.pop.bfp16ebs8 %qp3, %qf3, %qpos3")
-    # Load dec_m_blks[0..2]
+    # Load dec_m_blks[0..2] (split vlda/vldb!)
     for mb in range(3):
         e(f"  %dl_{mb} = vlda.512.bf16x32 %dp, {mb * 128}")
-        e(f"  %dh_{mb} = vlda.512.bf16x32 %dp, {mb * 128 + 64}")
+        e(f"  %dh_{mb} = vldb.512.bf16x32 %dp, {mb * 128 + 64}")
         e(f"  %dv_{mb} = concat(%dl_{mb}, %dh_{mb}) : (reg<aie2p.vec256 x2>, reg<aie2p.vec256 x2>) -> reg<aie2p.vec256 x4>")
     e("  %pst0 = mov.store-fifo.pointer %dstp")
     e("  %pos0 = mova.fifo.store.position 0")
@@ -290,7 +283,7 @@ def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
             tag = f"m{mb}_{sv}"
             off = sv * 128
             e(f"  %ul_{tag} = vlda.512.bf16x32 {yptr}, {off}")
-            e(f"  %uh_{tag} = vlda.512.bf16x32 {yptr}, {off + 64}")
+            e(f"  %uh_{tag} = vldb.512.bf16x32 {yptr}, {off + 64}")
             # 1) Raw U transpose -> BFP8 -> accumulate into O (c00 for sv=0, c01 for sv=1)
             e(f"  %rtl_{tag} = vshuffle %ul_{tag}, %uh_{tag}, %m52")
             e(f"  %rth_{tag} = vshuffle %ul_{tag}, %uh_{tag}, %m53")
@@ -434,7 +427,7 @@ def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
     e("  %ctrl = mova.i32 781")
     # Load L once
     e("  %ll = vlda.512.bf16x32 %lp, 0")
-    e("  %lh = vlda.512.bf16x32 %lp, 64")
+    e("  %lh = vldb.512.bf16x32 %lp, 64")
     e("  %lv = concat(%ll, %lh) : (reg<aie2p.vec256 x2>, reg<aie2p.vec256 x2>) -> reg<aie2p.vec256 x4>")
     # L2 = L @ L
     _emit_bf16_to_bfp8_t("la", "%ll", "%lh", False)
@@ -510,7 +503,7 @@ def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
     e("  %ctrl_a = mova.i32 780")
     def _ld_bfp8(tag, ptr, off, transpose):
         e(f"  %ld_{tag}l = vlda.512.bf16x32 {ptr}, {off}")
-        e(f"  %ld_{tag}h = vlda.512.bf16x32 {ptr}, {off + 64}")
+        e(f"  %ld_{tag}h = vldb.512.bf16x32 {ptr}, {off + 64}")
         _emit_bf16_to_bfp8_t(tag, f"%ld_{tag}l", f"%ld_{tag}h", transpose)
     def _acc_to_bfp8_t(tag, acc):
         e(f"  %lo_{tag} = slice {acc}[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms x2>")
@@ -562,13 +555,12 @@ def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
 
 def _emit_pack_handoff_helpers(L: list[str]) -> None:
     e = L.append
-    # Half 0: W_Q_bfp8 (4,608 B) + Y_bf16 (3,072 B) + meta_128B (128 B) = 7,808 B
-    # Ends with a view store to %hv_dst[1936] so channel.publish cannot hoist above copy_128b_n!
+    # Half 0: W_Q_bfp8 (4,608 B) + Y_bf16 (3,072 B) + meta_128B (128 B) = 7,808 B (always slot 1 -> +7808 B in cap=2 hob!)
     e(f"func.def inline @gdp_pack_ho_half0(%scratch: buffer, %ho_buf: buffer, %hv_dst: view<{HO_HALF_I32}xi32>) {{")
     e("  %o_aux = index.constant 20480 : offset")
     e("  %o_sc_beta = index.constant 26624 : offset")
     e("  %o_sc_ieg = index.constant 26880 : offset")
-    e("  %o_meta = index.constant 7680 : offset")
+    e(f"  %o_meta = index.constant {HO_HALF_BYTES + 7680} : offset")
     e("  %aux_f32 = buffer.view %scratch[%o_aux] : buffer -> view<512xf32>")
     e("  %sc_beta = buffer.view %scratch[%o_sc_beta] : buffer -> view<64xbf16>")
     e("  %sc_ieg = buffer.view %scratch[%o_sc_ieg] : buffer -> view<64xbf16>")
@@ -579,11 +571,11 @@ def _emit_pack_handoff_helpers(L: list[str]) -> None:
     e("  %c231 = index.constant 231 : index")
     e("  %c1936 = index.constant 1936 : index")
     e("  %i_sbfp = scalar.constant 11264 : i32")
-    e("  %i0 = scalar.constant 0 : i32")
+    e(f"  %i_ho0 = scalar.constant {HO_HALF_BYTES} : i32")
     e("  %i9 = scalar.constant 9 : i32")
-    e("  low.invoke @copy_512b_n(%scratch, %i_sbfp, %ho_buf, %i0, %i9) : (buffer, i32, buffer, i32, i32)")
+    e("  low.invoke @copy_512b_n(%scratch, %i_sbfp, %ho_buf, %i_ho0, %i9) : (buffer, i32, buffer, i32, i32)")
     e("  %i8192 = scalar.constant 8192 : i32")
-    e("  %i4608 = scalar.constant 4608 : i32")
+    e(f"  %i4608 = scalar.constant {HO_HALF_BYTES + 4608} : i32")
     e("  %i6 = scalar.constant 6 : i32")
     e("  low.invoke @copy_512b_n(%scratch, %i8192, %ho_buf, %i4608, %i6) : (buffer, i32, buffer, i32, i32)")
     e("  %vieg = vector.load %sc_ieg[%c0] : view<64xbf16> -> vector<64xbf16>")
@@ -611,17 +603,15 @@ def _emit_pack_handoff_helpers(L: list[str]) -> None:
     e("  %i4608 = scalar.constant 4608 : i32")
     e("  %i2 = scalar.constant 2 : i32")
     e("  low.invoke @copy_512b_n(%scratch, %i4096, %ho_buf, %i4608, %i2) : (buffer, i32, buffer, i32, i32)")
+    e("  %i_gate = scalar.constant 21504 : i32")
+    e("  %i5184 = scalar.constant 5184 : i32")
+    e("  low.invoke @copy_512b_n(%scratch, %i_gate, %ho_buf, %i5184, %i2) : (buffer, i32, buffer, i32, i32)")
     e("  %o_gate = index.constant 21504 : offset")
     e("  %gate_i32 = buffer.view %scratch[%o_gate] : buffer -> view<256xi32>")
     e("  %c0 = index.constant 0 : index")
-    e("  %c16 = index.constant 16 : index")
-    e("  %c256 = index.constant 256 : index")
-    e("  %c1296 = index.constant 1296 : index")  # 5184 / 4 = 1296
-    e("  scf.for %gi = [%c0 to %c256 step %c16] {")
-    e("    %gv = vector.load %gate_i32[%gi] : view<256xi32> -> vector<16xi32>")
-    e("    %dg = index.add %c1296, %gi : index")
-    e(f"    vector.store %gv, %hv_dst[%dg] : vector<16xi32>, view<{HO_HALF_I32}xi32>")
-    e("  }")
+    e("  %c1296 = index.constant 1296 : index")
+    e("  %g0 = view.load %gate_i32[%c0] : view<256xi32> -> i32")
+    e(f"  view.store %g0, %hv_dst[%c1296] : i32, view<{HO_HALF_I32}xi32>")
     e("  func.return")
     e("}")
     e("")
@@ -633,7 +623,7 @@ def _emit_c5_wy_part2_helpers(L: list[str]) -> None:
     # then read exp_end from %v0_src[1936] AFTER vb2 loop so channel.release cannot hoist above mma/wy2sub!
     e(
         "func.def inline @c5_wy2_half0("
-        f"%s_buf: buffer, %ho_buf: buffer, %v0_src: view<{HO_HALF_I32}xi32>, %u_buf: buffer, %scr: buffer) -> (f32) {{"
+        f"%s_buf: buffer, %ho_buf: buffer, %ho_base_off: i32, %v0_src: view<{HO_HALF_I32}xi32>, %u_buf: buffer, %scr: buffer) -> (f32) {{"
     )
     e("  %c0 = index.constant 0 : index")
     e("  %c1 = index.constant 1 : index")
@@ -662,7 +652,8 @@ def _emit_c5_wy_part2_helpers(L: list[str]) -> None:
     e("    %mb_hi = scalar.shrui %mb_i, %i1 : i32")
     e("    %mb_lo = scalar.andi %mb_i, %i1 : i32")
     e("    %s_o0 = scalar.muli %mb_hi, %i32 : i32")
-    e("    %s_off = scalar.addi %i7680, %s_o0 : i32")
+    e("    %s_o1 = scalar.addi %i7680, %s_o0 : i32")
+    e("    %s_off = scalar.addi %ho_base_off, %s_o1 : i32")
     e("    %d_o0 = scalar.muli %mb_i, %i128 : i32")
     e("    %d_off = scalar.addi %i2624, %d_o0 : i32")
     e("    %smode = scalar.addi %i8, %mb_lo : i32")
@@ -674,11 +665,13 @@ def _emit_c5_wy_part2_helpers(L: list[str]) -> None:
     e("    %vb2_i = index.cast %vb2 : index to i32")
     e("    %sb0 = scalar.muli %vb2_i, %i2304 : i32")
     e("    %u_off = scalar.muli %vb2_i, %i768 : i32")
-    e("    %y_off = scalar.addi %i4608, %u_off : i32")
+    e("    %y_o0 = scalar.addi %i4608, %u_off : i32")
+    e("    %y_off = scalar.addi %ho_base_off, %y_o0 : i32")
     e("    %o_boff = scalar.muli %vb2_i, %i512 : i32")
     e("    scf.for %wp = [%c0 to %c2 step %c1] {")
     e("      %wp_i = index.cast %wp : index to i32")
-    e("      %ao1 = scalar.muli %wp_i, %i2304 : i32")
+    e("      %ao0 = scalar.muli %wp_i, %i2304 : i32")
+    e("      %ao1 = scalar.addi %ho_base_off, %ao0 : i32")
     e("      low.invoke @c5_mma128_fused_low(%ho_buf, %ao1, %s_buf, %sb0, %y_off, %u_buf, %u_off, %scr, %o_boff, %veg_8x8, %neg1_64b, %z64f, %wp_i) : (buffer, i32, buffer, i32, i32, buffer, i32, buffer, i32, vector<64xbf16>, vector<64xbf16>, vector<64xf32>, i32)")
     e("    }")
     e("  }")
@@ -762,8 +755,7 @@ def _emit_c5_wy_part2_helpers(L: list[str]) -> None:
     e("    %gated_b1 = low.invoke @vtrunc_f32x64_bf16(%gated1) : (vector<64xf32>) -> (vector<64xbf16>)")
     e("    %gsq0 = low.invoke @vmul_bf16x64_f32(%gated_b0, %gated_b0) : (vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
     e("    %gsq1 = low.invoke @vmul_bf16x64_f32(%gated_b1, %gated_b1) : (vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
-    e("    %gvar0 = low.invoke @vsum64_f32_low(%gsq0, %gn_eps64, %ones64f) : (vector<64xf32>, f32, vector<64xf32>) -> (f32)")
-    e("    %gvar1 = low.invoke @vsum64_f32_low(%gsq1, %gn_eps64, %ones64f) : (vector<64xf32>, f32, vector<64xf32>) -> (f32)")
+    e("    %gvar0, %gvar1 = low.invoke @vsum64_pair_f32_low(%gsq0, %gsq1, %gn_eps64, %ones64f) : (vector<64xf32>, vector<64xf32>, f32, vector<64xf32>) -> (f32, f32)")
     e("    %grs0 = scalar.rsqrtf<afn> %gvar0 : f32")
     e("    %grs1 = scalar.rsqrtf<afn> %gvar1 : f32")
     e("    %vgrs0 = low.invoke @f32_to_splat64_bf16(%grs0) : (f32) -> (vector<64xbf16>)")
@@ -915,6 +907,7 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str) -> None:
     e(f"  %sz_out2 = index.constant {2 * OUT_PKT_BYTES} : offset")
     e(f"  %sz_pout = index.constant {pair_out_bytes} : offset")
     e(f"  %sz_ho = index.constant {HO_HALF_BYTES} : offset")
+    e(f"  %sz_ho2 = index.constant {2 * HO_HALF_BYTES} : offset")
     e("  %sz_s = index.constant 9216 : offset")
     e("  %sz_scratch = index.constant 36992 : offset")
     e(f"  %sz_c5_scr = index.constant {C5_SCRATCH_BYTES} : offset")
@@ -949,7 +942,7 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str) -> None:
         e(f"  %c5_outv_{col} = buffer.view %c5_outb_{col}[%o] : buffer -> view<1x{pair_out_i32}xi32>")
         e(f"  %c5_och_{col} = channel.bind<fifo> %c5_outv_{col}, %cap1 : view<1x{pair_out_i32}xi32>, index -> channel<{tpout}>")
 
-        # Rows 2, 3, 4 Producer cores: scr (36,992) + 2x in (12,800) + 1x ho (7,808) = 57,600 B / 65,536 B!
+        # Rows 2, 3, 4 Producer cores: scr (36,992) + 2x in (12,800) + 2x ho (15,616) = 65,408 B / 65,536 B!
         for r in range(3):
             row, h = 2 + r, col * 3 + r
             e(f"  %pool_{h} = pipeline.memory<workgroup>[{col}, {row}] : pool")
@@ -957,9 +950,9 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str) -> None:
             e(f"  %inb_{h} = buffer.alloca<workgroup> pool(%pool_{h}) align(64) %sz_in2 : buffer")
             e(f"  %inv_{h} = buffer.view %inb_{h}[%o] : buffer -> view<2x{in_i32}xi32>")
             e(f"  %ich_{h} = channel.bind<fifo> %inv_{h}, %cap2 : view<2x{in_i32}xi32>, index -> channel<{tin}>")
-            e(f"  %hob_{h} = buffer.alloca<workgroup> pool(%pool_{h}) align(64) %sz_ho : buffer")
-            e(f"  %hov_{h} = buffer.view %hob_{h}[%o] : buffer -> view<1x{HO_HALF_I32}xi32>")
-            e(f"  %hoch_{h} = channel.bind<fifo> %hov_{h}, %cap1 : view<1x{HO_HALF_I32}xi32>, index -> channel<{tho}>")
+            e(f"  %hob_{h} = buffer.alloca<workgroup> pool(%pool_{h}) align(64) %sz_ho2 : buffer")
+            e(f"  %hov_{h} = buffer.view %hob_{h}[%o] : buffer -> view<2x{HO_HALF_I32}xi32>")
+            e(f"  %hoch_{h} = channel.bind<fifo> %hov_{h}, %cap2 : view<2x{HO_HALF_I32}xi32>, index -> channel<{tho}>")
 
     # Data movement strands (all 1-to-1!)
     for col in range(8):
@@ -1108,8 +1101,10 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str) -> None:
         def emit_h0(r: int, sl: int) -> None:
             ho_ch = f"%c5_hoch_{col}_{r}" if r < 2 else f"%hoch_{col * 3 + 2}"
             ho_buf = f"%c5_hob_{col}_{r}" if r < 2 else f"%hob_{col * 3 + 2}"
+            ho_off_c = "0" if r < 2 else str(HO_HALF_BYTES)
+            e(f"        %ho_off0_{r} = scalar.constant {ho_off_c} : i32")
             e(f"        %a0_{r}, %v0_{r} = channel.acquire {ho_ch} : channel<{tho}> -> (read<{tho}>, view<{HO_HALF_I32}xi32>)")
-            e(f"        %ee_{r} = func.call @c5_wy2_half0(%c5_s_{col}_{r}, {ho_buf}, %v0_{r}, %c5_ub_{col}_{sl}, %c5_scr_{col}_{sl}) : (buffer, buffer, view<{HO_HALF_I32}xi32>, buffer, buffer) -> (f32)")
+            e(f"        %ee_{r} = func.call @c5_wy2_half0(%c5_s_{col}_{r}, {ho_buf}, %ho_off0_{r}, %v0_{r}, %c5_ub_{col}_{sl}, %c5_scr_{col}_{sl}) : (buffer, buffer, i32, view<{HO_HALF_I32}xi32>, buffer, buffer) -> (f32)")
             e(f"        channel.release %a0_{r} : read<{tho}>")
 
         def emit_h1(r: int, sl: int) -> None:
