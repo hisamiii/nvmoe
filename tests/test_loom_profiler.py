@@ -12,6 +12,7 @@ Optional live integration (compiles real v6 kernels on CPU, env-scrubbed):
     NEMOCHONK_LOOM_INTEGRATION=1 python3 -m unittest tests.test_loom_profiler
 """
 
+import argparse
 import json
 import os
 import sys
@@ -721,6 +722,693 @@ class TestLiveIntegration(unittest.TestCase):
             self.assertTrue(v["gates"]["static_base"]["gate_ok"])
             self.assertTrue(v["gates"]["sanitizer_cand"]["gate_ok"])
             self.assertEqual(v["gates"]["asan_1wg"]["status"], "skipped")
+
+
+# ---------------------------------------------------------------------------
+# gap attribution + anti-bs verdict (follow-up upgrade)
+# ---------------------------------------------------------------------------
+
+def _ns(**kw):
+    return argparse.Namespace(**kw)
+
+
+def _gap_card():
+    """Mini card with the new gap-attribution fields populated."""
+    card = _mini_card(119, 12, spills=0)
+    ce = card["entries"][0]
+    ce["occupancy"].update({
+        "workgroup_size": {"x": 128, "y": 1, "z": 1, "flat": 128},
+        "subgroup_size": 32,
+        "max_subgroups_per_simd": 16,
+        "vgpr_scheduled_pressure": 119,
+        "sgpr_scheduled_pressure": 30,
+        "tier_mismatches": [],
+        "resources": [{
+            "name": "amdgpu.vgpr", "kind": "pooled_resource", "units": 119,
+            "rounded_units": 120, "pool_units": 1536,
+            "allocation_granularity": 24, "independent_tier_report": 12,
+            "limiting_report": True, "tier_calc": 12, "capped": False,
+            "cut": {"units": 23, "new_tier": 16}, "cut_note": None,
+            "add": {"units": 2, "cliff_units": 121, "new_tier": 10}}]})
+    ce["economics"].update({
+        "global_load_byte_count": 640, "global_store_byte_count": 64,
+        "scalar_alu_count": 10, "wmma_count": 0, "swmmac_count": 0,
+        "allocation_spill_plan_count": 0, "materialized_reload_bytes": 0,
+        "wait_plan": None})
+    ce["waste"] = {
+        "waits_per_vmem_load": 2.5, "delay_alu_per_100_valu": 40.0,
+        "predication_branch_share": 0.1, "narrow_load_ratio": 0.8,
+        "wide_loads_b128_plus": 2, "total_vector_loads": 10,
+        "flags": ["UNVECTORIZED LOADS (80% of vector loads are <b128, 8/10)",
+                  "WAIT-STATE HEAVY (2.50 s_waitcnt per vmem load)"]}
+    ce["hotspot"] = {
+        "function": "k", "peak_live_units": 62, "peak_live_values": 50,
+        "peak_point": 202, "peak_block": "<anonymous>",
+        "peak_operation": "<block-boundary>",
+        "top_origins": [{"origin_operation": "low.op",
+                         "semantic_tag": "memory.load.u128",
+                         "sample_value": "x0", "live_units": 16}],
+        "band": {"block": "<anonymous>", "block_index": 0,
+                 "first_packet_index": 200, "band_count": 3}}
+    card["byte_amp"] = {
+        "low_dynamic_issued_bytes": 560, "source_unique_bytes": 322,
+        "source_unique_basis": "sum(roots.interval_envelope.unique_byte_count)",
+        "ratio": 1.7391, "packet_count": 224, "exact_dynamic_packet_count": 44,
+        "unknown_dynamic_packet_count": 180, "dynamic_coverage": 0.1964,
+        "caveat": "lower bound: only 44/224 packets have exact dynamic counts (180 unknown)"}
+    card["source"] = "mini.loom"
+    card["status"] = {"name": "OK", "code": 0}
+    card["target_family"] = "amdgpu"
+    card["target_key"] = "gfx1151"
+    return card
+
+
+class TestSiliconCeilings(unittest.TestCase):
+    def test_gfx_defaults(self):
+        c = lk.silicon_ceilings(_ns(target="amdgpu:gfx1151"))
+        self.assertEqual(c["family"], "gfx1151")
+        self.assertEqual(c["cus"], 40)
+        self.assertEqual(c["simds_total"], 160)
+        self.assertEqual(c["dram_floor_gbps"], 240.5)
+        self.assertIn("unverified", c["provenance"])
+
+    def test_npu_defaults(self):
+        c = lk.silicon_ceilings(_ns(
+            target="amd.xdna.aie2p:amd.xdna.strix_halo.17f0_11"))
+        self.assertEqual(c["family"], "xdna2")
+        self.assertEqual(c["tiles"], 32)
+        self.assertEqual(c["dense_tflops"], 58.98)
+        self.assertEqual(c["sparse_tflops"], 117.96)
+        self.assertEqual(c["dram_floor_gbps"], 71.38)
+
+    def test_overrides(self):
+        c = lk.silicon_ceilings(_ns(target="amdgpu:gfx1151", cus=20,
+                                    simds_per_cu=2, dram_floor_gbps=200.0,
+                                    compute_tflops=90.0))
+        self.assertEqual(c["simds_total"], 40)
+        self.assertEqual(c["dram_floor_gbps"], 200.0)
+        self.assertEqual(c["compute_tflops"], 90.0)
+
+
+class TestGridAnalysis(unittest.TestCase):
+    def test_starved(self):
+        g = lk.grid_analysis(20, 2, 40, 4, 16)
+        self.assertTrue(g["grid_starved"])
+        self.assertEqual(g["grid_starved_text"], "GRID-STARVED (20/40 CUs)")
+        self.assertEqual(g["capacity_wgs"], 1280)   # 40 * (64 // 2)
+        self.assertEqual(g["passes"], 1)
+        self.assertIsNone(g["tail_waste_pct"])
+        self.assertAlmostEqual(g["grid_utilization"], 20 / 1280.0, places=4)
+
+    def test_tail_wave_multi_pass(self):
+        g = lk.grid_analysis(3000, 2, 40, 4, 16)
+        self.assertEqual(g["passes"], 3)
+        self.assertFalse(g["grid_starved"])
+        self.assertAlmostEqual(g["tail_waste_pct"], 21.9, places=1)
+        self.assertIn("TAIL-WAVE WASTE", g["tail_waste_text"])
+
+    def test_exact_multiple_no_tail(self):
+        g = lk.grid_analysis(2560, 2, 40, 4, 16)
+        self.assertEqual(g["passes"], 2)
+        self.assertEqual(g["tail_waste_pct"], 0.0)
+        self.assertIsNone(g["tail_waste_text"])
+
+    def test_single_pass_under_capacity(self):
+        g = lk.grid_analysis(100, 2, 40, 4, 16)
+        self.assertEqual(g["passes"], 1)
+        self.assertIsNone(g["tail_waste_pct"])
+        self.assertFalse(g["grid_starved"])
+
+    def test_huge_workgroup(self):
+        g = lk.grid_analysis(50, 128, 40, 4, 16)
+        self.assertEqual(g["resident_wgs_per_cu"], 1)
+        self.assertEqual(g["capacity_wgs"], 40)
+
+    def test_bad_inputs(self):
+        self.assertIsNone(lk.grid_analysis(0, 2, 40, 4))
+        self.assertIsNone(lk.grid_analysis(10, 0, 40, 4))
+        self.assertIsNone(lk.grid_analysis(10, 2, 0, 4))
+
+
+class TestByteAmplification(unittest.TestCase):
+    def _report(self, **kw):
+        mem = {"dynamic_issued_read_byte_count": 304,
+               "dynamic_issued_write_byte_count": 256,
+               "packet_count": 224, "exact_dynamic_packet_count": 44,
+               "unknown_dynamic_packet_count": 180,
+               "roots": [{"interval_envelope": {"unique_byte_count": 200}},
+                         {"interval_envelope": {"unique_byte_count": 122}}]}
+        mem.update(kw)
+        return {"source_low": {"memory": mem}}
+
+    def test_ratio_and_caveat(self):
+        ba = lk.byte_amplification(self._report())
+        self.assertEqual(ba["low_dynamic_issued_bytes"], 560)
+        self.assertEqual(ba["source_unique_bytes"], 322)
+        self.assertAlmostEqual(ba["ratio"], 560 / 322.0, places=3)
+        self.assertIn("lower bound", ba["caveat"])
+        self.assertAlmostEqual(ba["dynamic_coverage"], 44 / 224.0, places=3)
+
+    def test_full_coverage_no_caveat(self):
+        ba = lk.byte_amplification(self._report(
+            packet_count=44, exact_dynamic_packet_count=44,
+            unknown_dynamic_packet_count=0))
+        self.assertIsNone(ba["caveat"])
+
+    def test_fallback_source_byte_count(self):
+        r = self._report(roots=[])
+        r["source_low"]["memory"]["source_byte_count"] = 1523
+        ba = lk.byte_amplification(r)
+        self.assertEqual(ba["source_unique_bytes"], 1523)
+        self.assertIn("NOT unique", ba["source_unique_basis"])
+
+    def test_economics_fallback(self):
+        r = {"economics": {"memory": {"source_low": {
+            "dynamic_issued_read_byte_count": 10,
+            "dynamic_issued_write_byte_count": 5,
+            "roots": [{"interval_envelope": {"unique_byte_count": 10}}]}}}}
+        ba = lk.byte_amplification(r)
+        self.assertEqual(ba["low_dynamic_issued_bytes"], 15)
+        self.assertAlmostEqual(ba["ratio"], 1.5, places=3)
+
+    def test_empty(self):
+        self.assertIsNone(lk.byte_amplification({})["ratio"])
+
+
+class TestIsaWaste(unittest.TestCase):
+    def test_unvectorized_flag(self):
+        isa = {"vmem_load": 10, "s_waitcnt": 3, "valu": 100, "s_delay_alu": 5,
+               "instruction_count": 200, "v_cndmask": 4, "s_cbranch": 6,
+               "load_w32": 8, "load_w128": 2}
+        w = lk.isa_waste_metrics(isa)
+        self.assertAlmostEqual(w["narrow_load_ratio"], 0.8, places=3)
+        self.assertTrue(any("UNVECTORIZED LOADS" in f for f in w["flags"]))
+
+    def test_wait_and_delay_flags(self):
+        isa = {"vmem_load": 4, "s_waitcnt": 10, "valu": 100, "s_delay_alu": 40,
+               "instruction_count": 100, "v_cndmask": 0, "s_cbranch": 0,
+               "load_w128": 4}
+        w = lk.isa_waste_metrics(isa)
+        self.assertEqual(w["waits_per_vmem_load"], 2.5)
+        self.assertEqual(w["delay_alu_per_100_valu"], 40.0)
+        self.assertTrue(any("WAIT-STATE HEAVY" in f for f in w["flags"]))
+        self.assertTrue(any("VALU DEPENDENCY STALLS" in f for f in w["flags"]))
+        self.assertFalse(any("UNVECTORIZED" in f for f in w["flags"]))
+
+    def test_clean(self):
+        isa = {"vmem_load": 10, "s_waitcnt": 5, "valu": 1000, "s_delay_alu": 10,
+               "instruction_count": 500, "v_cndmask": 1, "s_cbranch": 1,
+               "load_w128": 10}
+        w = lk.isa_waste_metrics(isa)
+        self.assertEqual(w["flags"], [])
+        self.assertEqual(w["narrow_load_ratio"], 0.0)
+
+    def test_thresholds_overridable(self):
+        isa = {"vmem_load": 10, "s_waitcnt": 3, "valu": 100, "s_delay_alu": 5,
+               "instruction_count": 200, "v_cndmask": 0, "s_cbranch": 0,
+               "load_w32": 8, "load_w128": 2}
+        w = lk.isa_waste_metrics(isa, narrow_flag=0.9)
+        self.assertEqual(w["flags"], [])
+
+    def test_none(self):
+        self.assertIsNone(lk.isa_waste_metrics(None))
+
+
+class TestVgprHotspot(unittest.TestCase):
+    def _report(self):
+        return {
+            "pressure_rows": {"rows": [
+                {"function": "k", "register_class": "amdgpu.vgpr",
+                 "peak_live_units": 62, "peak_live_values": 50,
+                 "peak_point": 202, "peak_block": "<anonymous>",
+                 "peak_operation": "<block-boundary>"},
+                {"function": "k", "register_class": "amdgpu.sgpr",
+                 "peak_live_units": 99, "peak_point": 100, "peak_block": "b",
+                 "peak_operation": "op"},
+                {"function": "other", "register_class": "amdgpu.vgpr",
+                 "peak_live_units": 10, "peak_point": 5, "peak_block": "b",
+                 "peak_operation": "op"}]},
+            "pressure_origin_rows": {"rows": [
+                {"function": "k", "register_class": "amdgpu.vgpr",
+                 "peak_point": 202, "origin_operation": "low.op",
+                 "semantic_tag": "memory.load.u128", "sample_value": "x0",
+                 "live_units": 16},
+                {"function": "k", "register_class": "amdgpu.vgpr",
+                 "peak_point": 202, "origin_operation": "<block-argument>",
+                 "semantic_tag": None, "sample_value": "j", "live_units": 17},
+                {"function": "k", "register_class": "amdgpu.vgpr",
+                 "peak_point": 999, "origin_operation": "low.op",
+                 "semantic_tag": None, "sample_value": "zz", "live_units": 99}]},
+            "schedule_band_summary_rows": {"rows": [
+                {"function": "k", "block": "b0", "block_index": 0,
+                 "first_packet_index": 0, "band_count": 2,
+                 "origin_operation": "low.live_in", "semantic_tag": None,
+                 "sample_value": "kernarg"},
+                {"function": "k", "block": "b1", "block_index": 1,
+                 "first_packet_index": 200, "band_count": 3,
+                 "origin_operation": "low.op",
+                 "semantic_tag": "memory.load.u128", "sample_value": "x0"},
+                {"function": "k", "block": "b2", "block_index": 2,
+                 "first_packet_index": 300, "band_count": 1,
+                 "origin_operation": "low.op", "semantic_tag": None,
+                 "sample_value": "y"}]},
+        }
+
+    def test_hotspot_localization(self):
+        hs = lk.vgpr_hotspot(self._report(), "k")
+        self.assertEqual(hs["peak_live_units"], 62)
+        self.assertEqual(hs["peak_point"], 202)
+        # origins at the same peak point only, sorted by live_units desc
+        self.assertEqual([o["live_units"] for o in hs["top_origins"]], [17, 16])
+        self.assertEqual(hs["top_origins"][0]["sample_value"], "j")
+        # containing band: first_packet_index 200 <= 202 < 300
+        self.assertEqual(hs["band"]["block"], "b1")
+        self.assertEqual(hs["band"]["first_packet_index"], 200)
+
+    def test_no_vgpr_rows(self):
+        r = self._report()
+        r["pressure_rows"]["rows"] = [
+            p for p in r["pressure_rows"]["rows"]
+            if p["register_class"] != "amdgpu.vgpr"]
+        self.assertIsNone(lk.vgpr_hotspot(r, "k"))
+        self.assertIsNone(lk.vgpr_hotspot(self._report(), "missing"))
+
+
+class TestEvaluateCeiling(unittest.TestCase):
+    def _m(self, **kw):
+        m = {"bound": "dram", "achieved_gbps": 220.0,
+             "dram_floor_gbps": 240.5, "byte_amp": 1.05,
+             "grid_utilization": 0.95, "spills": 0, "hazards": 0}
+        m.update(kw)
+        return m
+
+    def test_all_pass_ceiling_proven(self):
+        v = lk.evaluate_ceiling(self._m())
+        self.assertEqual(v["verdict"], "CEILING_PROVEN")
+        self.assertEqual(v["failed"], [])
+        self.assertEqual(v["unknown"], [])
+
+    def test_gate_a_fail(self):
+        v = lk.evaluate_ceiling(self._m(achieved_gbps=200.0))
+        self.assertEqual(v["verdict"], "PROVEN_HEADROOM")
+        self.assertEqual(v["failed"], ["a"])
+
+    def test_gate_a_boundary(self):
+        req = 88.0 / 100.0 * 240.5
+        v = lk.evaluate_ceiling(self._m(achieved_gbps=req))
+        self.assertEqual(v["verdict"], "CEILING_PROVEN")
+
+    def test_gate_b_fail(self):
+        v = lk.evaluate_ceiling(self._m(byte_amp=1.2))
+        self.assertEqual(v["failed"], ["b"])
+
+    def test_gate_c_fail(self):
+        v = lk.evaluate_ceiling(self._m(grid_utilization=0.5))
+        self.assertEqual(v["failed"], ["c"])
+
+    def test_gate_d_fail(self):
+        self.assertEqual(lk.evaluate_ceiling(self._m(spills=3))["failed"], ["d"])
+        self.assertEqual(lk.evaluate_ceiling(self._m(hazards=1))["failed"], ["d"])
+
+    def test_unknown_data_not_a_proof(self):
+        v = lk.evaluate_ceiling(self._m(achieved_gbps=None, byte_amp=None,
+                                        grid_utilization=None, spills=None,
+                                        hazards=None))
+        self.assertEqual(v["verdict"], "UNPROVEN_INSUFFICIENT_DATA")
+        self.assertEqual(v["unknown"], ["a", "b", "c", "d"])
+
+    def test_false_beats_unknown(self):
+        v = lk.evaluate_ceiling(self._m(achieved_gbps=None, byte_amp=5.0))
+        self.assertEqual(v["verdict"], "PROVEN_HEADROOM")
+        self.assertEqual(v["failed"], ["b"])
+        self.assertIn("a", v["unknown"])
+
+    def test_achieved_above_floor_invalidates(self):
+        v = lk.evaluate_ceiling(self._m(achieved_gbps=300.0))
+        self.assertEqual(v["verdict"], "UNPROVEN_INSUFFICIENT_DATA")
+        self.assertIsNone(v["gates"]["a"]["pass"])
+        self.assertIn("EXCEEDS", v["gates"]["a"]["detail"])
+
+    def test_compute_bound_gate(self):
+        m = self._m(bound="compute", achieved_gbps=None, achieved_tflops=55.0,
+                    compute_tflops=58.98)
+        v = lk.evaluate_ceiling(m)
+        self.assertEqual(v["gates"]["a"]["kind"], "compute")
+        self.assertEqual(v["verdict"], "CEILING_PROVEN")  # 55 >= 0.85*58.98
+        m["achieved_tflops"] = 40.0
+        self.assertEqual(lk.evaluate_ceiling(m)["failed"], ["a"])
+
+    def test_compute_tflops_derived_from_flops_and_ms(self):
+        m = self._m(bound="compute", achieved_gbps=None, achieved_tflops=None,
+                    compute_tflops=58.98, flops_per_tok=1e12, ms_tok=18.18)
+        v = lk.evaluate_ceiling(m)
+        self.assertEqual(v["gates"]["a"]["kind"], "compute")
+        self.assertTrue(v["gates"]["a"]["pass"])   # ~55 TF >= 50.13 TF
+
+
+class TestDetermineBound(unittest.TestCase):
+    def test_intensity_vs_balance(self):
+        # balance = 100e12 / 240.5e9 = 415.8 flop/B
+        self.assertEqual(lk.determine_bound(1000.0, 10.0, 100.0, 240.5), "dram")
+        self.assertEqual(lk.determine_bound(10000.0, 10.0, 100.0, 240.5),
+                         "compute")
+
+    def test_partial_data(self):
+        self.assertEqual(lk.determine_bound(None, 100.0, None, 240.5), "dram")
+        self.assertEqual(lk.determine_bound(100.0, None, 50.0, 240.5), "compute")
+        self.assertEqual(lk.determine_bound(None, None, None, None), "unknown")
+
+
+class TestFalsificationRecipe(unittest.TestCase):
+    def test_dram(self):
+        m = {"bound": "dram", "bytes_per_tok": 1e9, "dram_floor_gbps": 240.5}
+        r = lk.falsification_recipe(m, {"dram_floor_gbps": 240.5})
+        self.assertIn("NOT dram-bound", r)
+        self.assertIn("4.158", r)          # 1e9 B / 240.5 GB/s = 4.158 ms
+        self.assertIn("stub the decode ALU", r)
+
+    def test_compute(self):
+        m = {"bound": "compute", "flops_per_tok": 1e12, "compute_tflops": 58.98}
+        r = lk.falsification_recipe(m, {"dense_tflops": 58.98})
+        self.assertIn("NOT compute-bound", r)
+        self.assertIn("16.95", r)          # 1e12 / 58.98e12 = 16.96 ms
+
+    def test_no_data(self):
+        r = lk.falsification_recipe({"bound": "unknown"}, {})
+        self.assertIn("CEILING_PROVEN is refused", r)
+
+
+class TestAttackVectors(unittest.TestCase):
+    def _ctx(self):
+        return {
+            "ceilings": {"dram_floor_gbps": 240.5, "cus": 40},
+            "thresholds": {"byte_amp_max": 1.10, "grid_util_min": 0.90},
+            "rows": [{"kernel": "k", "achieved_gbps": 100.0,
+                      "pct_ceiling": 41.6, "recoverable_ms_tok": 0.5}],
+            "byte_amp": {"ratio": 1.74, "low_dynamic_issued_bytes": 560,
+                         "source_unique_bytes": 322, "caveat": "lower bound: x"},
+            "grids": {"k": {"total_wg": 20, "grid_starved": True,
+                            "grid_starved_text": "GRID-STARVED (20/40 CUs)",
+                            "grid_utilization": 0.0156, "capacity_wgs": 1280,
+                            "passes": 1, "tail_waste_text": None}},
+        }
+
+    def test_ranking_and_limit(self):
+        atks = lk.attack_vectors(_gap_card(), self._ctx(), limit=3)
+        self.assertEqual(len(atks), 3)
+        self.assertEqual([a["rank"] for a in atks], [1, 2, 3])
+        self.assertIn("recovers 0.500 ms/tok", atks[0]["text"])   # class 0
+        self.assertIn("byte amplification 1.74x", atks[1]["text"])  # class 1
+        self.assertIn("GRID-STARVED", atks[2]["text"])
+
+    def test_advisory_leaks_when_no_gate_failures(self):
+        ctx = self._ctx()
+        ctx["rows"] = []
+        ctx["byte_amp"] = {"ratio": 1.0}
+        ctx["grids"] = {}
+        atks = lk.attack_vectors(_gap_card(), ctx, limit=3)
+        texts = " ".join(a["text"] for a in atks)
+        self.assertIn("cut 23 vgpr", texts)
+        self.assertIn("UNVECTORIZED LOADS", texts)
+
+    def test_empty(self):
+        self.assertEqual(lk.attack_vectors({"entries": []}, {"rows": []}), [])
+
+
+class TestAnalyzeGaps(unittest.TestCase):
+    def test_static_only(self):
+        card = _gap_card()
+        ctx = lk.analyze_gaps(card, _ns(target="amdgpu:gfx1151",
+                                        grid=["k=100x1"]))
+        self.assertTrue(ctx.get("static_only"))
+        self.assertEqual(len(ctx["rows"]), 1)
+        self.assertEqual(ctx["rows"][0]["kernel"], "(module)")
+        g = ctx["grids"]["k"]
+        self.assertEqual(g["total_wg"], 100)
+        self.assertEqual(g["waves_per_wg"], 4)     # 128 // 32
+        self.assertEqual(g["source"], "--grid")
+        # byte-amp flag written back to the card
+        self.assertTrue(card["byte_amp"]["flag"])
+        self.assertIn("RE-FETCH", card["byte_amp"]["flag_text"])
+        # gate b (1.74 > 1.10) and gate c (0.156 < 0.90) fail
+        self.assertEqual(ctx["overall_verdict"], "PROVEN_HEADROOM")
+        self.assertIn("b", ctx["failed_gates"])
+        self.assertIn("c", ctx["failed_gates"])
+        self.assertEqual(len(ctx["attacks"]), 3)
+        self.assertIn("falsification", ctx)
+
+    def test_profile_rows_join(self):
+        card = _gap_card()
+        prof = {"rows": [{"kernel": "k", "grid_x": 291, "grid_y": 1}]}
+        roof = [{"kernel": "k", "ms_tok": 10.0, "bytes_per_tok": 1e9,
+                 "achieved_gbps": 100.0, "pct_ceiling": 41.6,
+                 "recoverable_ms_tok": 5.85}]
+        ctx = lk.analyze_gaps(card, _ns(target="amdgpu:gfx1151"),
+                              profile=prof, roof_rows=roof)
+        self.assertFalse(ctx.get("static_only", False))
+        row = ctx["rows"][0]
+        self.assertEqual(row["kernel"], "k")
+        self.assertEqual(row["bound"], "dram")
+        self.assertEqual(row["verdict"]["verdict"], "PROVEN_HEADROOM")
+        self.assertIn("a", row["verdict"]["failed"])
+        g = ctx["grids"]["k"]
+        self.assertEqual(g["total_wg"], 291)
+        self.assertEqual(g["source"], "profile-log")
+        self.assertIn("4.158", ctx["falsification"])
+
+    def test_grid_spec_overrides_profile(self):
+        card = _gap_card()
+        prof = {"rows": [{"kernel": "k", "grid_x": 291, "grid_y": 1}]}
+        roof = [{"kernel": "k", "ms_tok": 1.0, "bytes_per_tok": 1e9,
+                 "achieved_gbps": 1000.0, "pct_ceiling": 415.8,
+                 "recoverable_ms_tok": 0.0}]
+        ctx = lk.analyze_gaps(card, _ns(target="amdgpu:gfx1151",
+                                        grid=["k=50x2"]),
+                              profile=prof, roof_rows=roof)
+        self.assertEqual(ctx["grids"]["k"]["total_wg"], 100)
+        self.assertEqual(ctx["grids"]["k"]["source"], "--grid")
+
+    def test_ceiling_proven_overall(self):
+        card = _gap_card()
+        card["byte_amp"]["ratio"] = 1.0
+        roof = [{"kernel": "k", "ms_tok": 4.35, "bytes_per_tok": 1e9,
+                 "achieved_gbps": 230.0, "pct_ceiling": 95.6,
+                 "recoverable_ms_tok": 0.0}]
+        ctx = lk.analyze_gaps(card, _ns(target="amdgpu:gfx1151",
+                                        grid=["k=2000x1"]), roof_rows=roof)
+        self.assertEqual(ctx["overall_verdict"], "CEILING_PROVEN")
+        self.assertEqual(ctx["failed_gates"], [])
+        self.assertEqual(ctx["unknown_gates"], [])
+
+
+    def test_npu_zero_spills_gate_d_passes(self):
+        card = {"is_npu": True, "source": "n.loom", "status": {},
+                "target_family": "amd.xdna.aie2p", "target_key": "t",
+                "npu": {"entries": [{"allocation_spill_count": 0,
+                                     "schedule_hazard_gap_count": 0}]},
+                "byte_amp": None}
+        ctx = lk.analyze_gaps(card, _ns(target="amd.xdna.aie2p:x"))
+        row = ctx["rows"][0]
+        self.assertEqual(row["spills"], 0)
+        self.assertTrue(row["verdict"]["gates"]["d"]["pass"])
+        self.assertEqual(ctx["overall_verdict"], "UNPROVEN_INSUFFICIENT_DATA")
+
+
+class TestGridSpecAndFlopsMap(unittest.TestCase):
+    def test_parse_grid_spec(self):
+        self.assertEqual(lk.parse_grid_spec("k=291x1"), ("k", 291))
+        self.assertEqual(lk.parse_grid_spec("4x8"), (None, 32))
+        self.assertEqual(lk.parse_grid_spec("k=100"), ("k", 100))
+        self.assertEqual(lk.parse_grid_spec("2x2x4"), (None, 16))
+
+    def test_flops_map(self):
+        self.assertEqual(lk.load_flops_map(None), {})
+        self.assertEqual(lk.load_flops_map("123.5"), {"*": 123.5})
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "f.json")
+            with open(p, "w") as f:
+                json.dump({"k": 1000.0, "j": {"flops_per_tok": 5.0}}, f)
+            self.assertEqual(lk.load_flops_map(p), {"k": 1000.0, "j": 5.0})
+
+
+class TestAgentBlock(unittest.TestCase):
+    def _ctx(self):
+        card = _gap_card()
+        ctx = lk.analyze_gaps(card, _ns(target="amdgpu:gfx1151",
+                                        grid=["k=100x1"]))
+        return card, ctx
+
+    def test_agent_block_shape(self):
+        card, ctx = self._ctx()
+        block = lk.render_agent_block(card, ctx)
+        lines = block.splitlines()
+        self.assertGreaterEqual(len(lines), 10)
+        self.assertLessEqual(len(lines), 45)
+        self.assertIn("verdict: PROVEN_HEADROOM", block)
+        self.assertIn("top-3 attack vectors:", block)
+        self.assertIn("falsification:", block)
+        self.assertIn("CEILING_PROVEN", block)     # the rule line
+        self.assertIn("byte-amp: 1.74x", block)
+
+    def test_verdict_text(self):
+        card, ctx = self._ctx()
+        text = lk.render_verdict_text(card, ctx)
+        self.assertIn("overall verdict: PROVEN_HEADROOM", text)
+        self.assertIn("gates per row", text)
+        self.assertIn("LEAK FLAG", text)
+        self.assertIn("rule: never claim", text)
+
+
+class TestRenderTextGapFields(unittest.TestCase):
+    def test_waste_hotspot_byteamp_lines(self):
+        text = lk.render_text(_gap_card(), _ns())
+        self.assertIn("waste: waits/vmem-load=2.5", text)
+        self.assertIn("LEAK FLAG: UNVECTORIZED LOADS", text)
+        self.assertIn("vgpr hotspot: peak 62 units", text)
+        self.assertIn("byte amplification: 1.74x unique", text)
+        self.assertIn("RE-FETCH / COALESCING LEAK", text)
+
+
+class TestDiffGapFields(unittest.TestCase):
+    def test_leak_flags_and_byte_amp_delta(self):
+        base = _gap_card()
+        cand = _gap_card()
+        cand["entries"][0]["waste"]["flags"] = []   # candidate fixed the leaks
+        cand["byte_amp"] = dict(cand["byte_amp"], ratio=1.02)
+        d = lk.diff_cards(base, cand)
+        e = d["entries"][0]
+        self.assertIn("leak_flags", e)
+        self.assertEqual(len(e["leak_flags"]["removed"]), 2)
+        self.assertEqual(e["leak_flags"]["added"], [])
+        self.assertIn("byte_amp_ratio", d["module"])
+        self.assertAlmostEqual(d["module"]["byte_amp_ratio"]["delta"],
+                               1.02 - 1.7391, places=3)
+        text = lk.render_diff_text(d, "b.loom", "c.loom")
+        self.assertIn("leak flags: added=-", text)
+
+
+class TestLedger(unittest.TestCase):
+    def test_append_load_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "led.jsonl")
+            self.assertEqual(lj.load_ledger(p), [])
+            lj.append_ledger(p, {"id": "a", "verdict": "ACCEPT"})
+            lj.append_ledger(p, {"id": "b", "verdict": "REJECT"})
+            self.assertEqual([e["id"] for e in lj.load_ledger(p)], ["a", "b"])
+            with open(p, "a") as f:
+                f.write("not json\n")
+            self.assertEqual(len(lj.load_ledger(p)), 2)   # bad lines skipped
+
+    def test_candidate_id_content_hash(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "c.loom")
+            with open(p, "w") as f:
+                f.write("kernel A")
+            id1 = lj.candidate_id(p)
+            self.assertEqual(len(id1), 12)
+            with open(p, "w") as f:
+                f.write("kernel B")
+            self.assertNotEqual(lj.candidate_id(p), id1)
+            missing = os.path.join(td, "missing")
+            self.assertEqual(lj.candidate_id(missing), lj.candidate_id(missing))
+
+    def test_already_tried_summary(self):
+        self.assertIsNone(lj.format_already_tried([]))
+        entries = [{"id": "abc", "verdict": "REJECT", "speedup_p50": 1.01,
+                    "spread_ppm": 9000, "vgpr_delta": -5, "insn_delta": 3,
+                    "hypothesis": "cut vgprs"}]
+        s = lj.format_already_tried(entries)
+        self.assertIn("do not repeat", s)
+        self.assertIn("verdict=REJECT", s)
+        self.assertIn("WARNING: hypothesis already tried",
+                      lj.format_already_tried(entries, "cut vgprs"))
+        self.assertNotIn("WARNING",
+                         lj.format_already_tried(entries, "new idea"))
+
+    def test_ledger_deltas(self):
+        diff = {"entries": [{"function": "k",
+                             "vgpr": {"base": 119, "cand": 78, "delta": -41},
+                             "instrs": {"base": 10, "cand": 17, "delta": 7}}]}
+        self.assertEqual(lj.ledger_deltas(diff), (-41, 7))
+        self.assertEqual(lj.ledger_deltas({"error": "x"}), (None, None))
+        self.assertEqual(lj.ledger_deltas(None), (None, None))
+        diff2 = {"entries": [
+            {"function": "a", "vgpr": {"base": 1, "cand": 2, "delta": 1}},
+            {"function": "b", "vgpr": {"base": 1, "cand": 9, "delta": 8}}]}
+        self.assertEqual(lj.ledger_deltas(diff2), (8, None))
+
+
+@unittest.skipUnless(os.environ.get("NEMOCHONK_LOOM_INTEGRATION") == "1",
+                     "set NEMOCHONK_LOOM_INTEGRATION=1 to run live compiles")
+class TestLiveIntegrationGap(unittest.TestCase):
+    def test_card_gap_fields_on_real_kernel(self):
+        kernel = os.path.join(REPO, "kernels", "gpu",
+                              "nc16_dense_w2_zskip.loom")
+        if not os.path.exists(kernel):
+            self.skipTest("kernel not present")
+        with tempfile.TemporaryDirectory() as td:
+            comp = lk.compile_loom(kernel, lk.GPU_TARGET_DEFAULT, td,
+                                   lk.LOOM_BIN_DEFAULT)
+            self.assertEqual(comp["rc"], 0, comp["stderr"][-500:])
+            report, skipped = lk.load_report(comp["report"])
+            side = {"path": kernel, "report": report, "notes": None,
+                    "isa": None, "skipped": skipped, "compile": comp}
+            card = lk.build_card(side, _ns(target=lk.GPU_TARGET_DEFAULT))
+            self.assertIn("byte_amp", card)
+            self.assertTrue(card["entries"])
+            for ce in card["entries"]:
+                self.assertIn("waste", ce)
+                self.assertIn("hotspot", ce)
+            ctx = lk.analyze_gaps(card, _ns(target=lk.GPU_TARGET_DEFAULT,
+                                            grid=["64x1"]))
+            self.assertTrue(ctx["grids"])
+            self.assertIn(ctx["overall_verdict"],
+                          ("PROVEN_HEADROOM", "UNPROVEN_INSUFFICIENT_DATA",
+                           "CEILING_PROVEN"))
+            block = lk.render_agent_block(card, ctx)
+            self.assertIn("verdict:", block)
+            self.assertIn("falsification:", block)
+            text = lk.render_verdict_text(card, ctx)
+            self.assertIn("overall verdict:", text)
+            # byte amplification on a real report is a real number or None
+            ba = card["byte_amp"]
+            self.assertTrue(ba["ratio"] is None or ba["ratio"] > 0)
+
+    def test_judge_ledger_end_to_end(self):
+        base = os.path.join(REPO, "kernels", "gpu",
+                            "nc16_dense_w2_zskip.loom")
+        if not os.path.exists(base):
+            self.skipTest("kernel not present")
+        with tempfile.TemporaryDirectory() as td:
+            lock = os.path.join(td, "judge.lock")
+            ledger = os.path.join(td, "ledger.jsonl")
+            out = os.path.join(td, "verdict.json")
+            argv = ["--base", base, "--cand", base, "--dry-run",
+                    "--mock-speedup", "1.10", "--lock", lock,
+                    "--workdir", os.path.join(td, "w"),
+                    "--ledger", ledger, "--hypothesis", "identity cand",
+                    "--json", out]
+            rc = lj.main(argv)
+            self.assertEqual(rc, 0)
+            entries = lj.load_ledger(ledger)
+            self.assertEqual(len(entries), 1)
+            e = entries[0]
+            self.assertEqual(e["verdict"], "ACCEPT")
+            self.assertEqual(e["hypothesis"], "identity cand")
+            self.assertIsNotNone(e["speedup_p50"])
+            self.assertEqual(len(e["id"]), 12)
+            with open(out) as f:
+                v = json.load(f)
+            self.assertEqual(v["ledger"]["prior_attempts"], 0)
+            self.assertFalse(v["ledger"]["duplicate_hypothesis"])
+            # second run: prior attempt recorded, duplicate hypothesis flagged
+            rc = lj.main(argv)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(lj.load_ledger(ledger)), 2)
+            with open(out) as f:
+                v = json.load(f)
+            self.assertEqual(v["ledger"]["prior_attempts"], 1)
+            self.assertTrue(v["ledger"]["duplicate_hypothesis"])
 
 
 if __name__ == "__main__":

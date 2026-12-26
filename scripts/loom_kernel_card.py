@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""loom_kernel_card.py — one-screen bottleneck card for loom .loom kernels.
+"""loom_kernel_card.py - one-screen bottleneck card for loom .loom kernels.
 
 Stdlib-only. CPU-only by construction: every subprocess runs with
 HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" CUDA_VISIBLE_DEVICES="" and this
@@ -20,6 +20,12 @@ Sections:
   4. roofline + pareto join vs a measured DRAM ceiling (--profile-log)
   5. AIE2P NPU support (spills/hazards, VLIW mix, 4x16 KiB bank warnings)
   6. --diff base cand concise candidate-vs-baseline delta
+  7. gap attribution + anti-impossible-bs verdict: grid starvation/tail-wave
+     flags, byte-amplification leak flag, ISA waste metrics, peak-live VGPR
+     hotspot localization, and the mandatory CEILING_PROVEN / PROVEN_HEADROOM /
+     UNPROVEN_INSUFFICIENT_DATA gate verdict with top-3 attack vectors and a
+     falsification ablation recipe (--agent-block prints the compact prompt
+     block). ceiling numbers are user-supplied/unverified and flag-overridable.
 
 All parsers are grounded in real loom 0.3 output schemas captured from
 loom-compile --compile-report=details on the v6 kernels; no guessed fields.
@@ -45,6 +51,31 @@ BIG_SPAN_SKIP_MB = 16.0        # auto-skip top-level report spans larger than th
 LDS_DOMAIN_SIMDS = 4           # gfx1151 occupancy domain = 4 SIMDs (validated
                                # against 11 report cliff data points, see
                                # resource_tier(); cross-checked per entry)
+
+# --- datasheet silicon ceilings (provenance-labeled; all overridable) ------
+# gfx1151 / XDNA2 numbers below are USER-SUPPLIED (flowz13 task brief); they
+# are NOT verified against amd datasheets from this cpu-only sandbox. treat
+# them as configurable hypotheses, not ground truth. override any of them with
+# the matching --cus/--simds-per-cu/--dram-floor-gbps/--compute-tflops/... flag
+# once you have a primary source.
+GFX1151_CUS_DEFAULT = 40                 # 40 CUs (user-supplied, unverified)
+GFX1151_SIMDS_PER_CU_DEFAULT = 4        # 40 CUs = 160 SIMDs (user-supplied)
+GFX1151_DRAM_FLOOR_GBPS_DEFAULT = 240.5  # measured lpddr5x read floor (flowz13)
+GFX1151_DRAM_NOMINAL_GBPS_DEFAULT = 256.0  # datasheet nominal (unverified)
+XDNA2_TILES_DEFAULT = 32                 # user-supplied, unverified
+XDNA2_CLOCK_GHZ_DEFAULT = 1.80           # user-supplied, unverified
+XDNA2_DENSE_TFLOPS_DEFAULT = 58.98       # user-supplied, unverified
+XDNA2_SPARSE_TFLOPS_DEFAULT = 117.96     # 2:4 sparse (user-supplied)
+XDNA2_DRAM_FLOOR_GBPS_DEFAULT = 71.38    # user-supplied, unverified
+# anti-bs gate thresholds (see evaluate_ceiling)
+CEILING_DRAM_PCT_DEFAULT = 88.0      # gate (a): >= 88% of dram floor
+CEILING_COMPUTE_PCT_DEFAULT = 85.0   # gate (a): >= 85% of compute peak
+CEILING_BYTE_AMP_MAX_DEFAULT = 1.10  # gate (b): byte amplification <= 1.10
+CEILING_GRID_UTIL_MIN_DEFAULT = 0.90  # gate (c): grid utilization >= 0.90
+BYTE_AMP_FLAG_DEFAULT = 1.15         # leak flag threshold (advisory)
+NARROW_LOAD_FLAG_DEFAULT = 0.50      # UNVECTORIZED LOADS threshold
+WAITS_PER_VMEM_FLAG_DEFAULT = 1.5    # wait-state heaviness flag
+DELAY_ALU_PER_100_VALU_FLAG_DEFAULT = 30.0
 
 
 def scrub_env(extra=None):
@@ -861,6 +892,787 @@ def objdump_dis(hsaco_path, objdump, mcpu="gfx1151"):
 
 
 # ---------------------------------------------------------------------------
+# gap attribution + anti-impossible-bs analysis
+# ---------------------------------------------------------------------------
+# every ceiling number is USER-SUPPLIED (task brief) and UNVERIFIED against
+# primary amd datasheets from this cpu-only sandbox; all are overridable via
+# cli flags. the anti-bs verdict logic lives in evaluate_ceiling():
+# CEILING_PROVEN is refused unless all four gates pass with real data.
+
+
+def silicon_ceilings(args):
+    """Datasheet ceiling config for the target family (provenance-labeled)."""
+    target = getattr(args, "target", "") or ""
+    if "aie2p" in target or "xdna" in target:
+        return {
+            "family": "xdna2",
+            "tiles": XDNA2_TILES_DEFAULT,
+            "clock_ghz": XDNA2_CLOCK_GHZ_DEFAULT,
+            "dense_tflops": XDNA2_DENSE_TFLOPS_DEFAULT,
+            "sparse_tflops": XDNA2_SPARSE_TFLOPS_DEFAULT,
+            "compute_tflops": (getattr(args, "compute_tflops", None)
+                               or XDNA2_DENSE_TFLOPS_DEFAULT),
+            "dram_floor_gbps": (getattr(args, "dram_floor_gbps", None)
+                                or XDNA2_DRAM_FLOOR_GBPS_DEFAULT),
+            "provenance": "user-supplied, unverified; override via flags",
+        }
+    cus = getattr(args, "cus", None) or GFX1151_CUS_DEFAULT
+    simds = (getattr(args, "simds_per_cu", None)
+             or GFX1151_SIMDS_PER_CU_DEFAULT)
+    return {
+        "family": "gfx1151",
+        "cus": cus,
+        "simds_per_cu": simds,
+        "simds_total": cus * simds,
+        "dram_floor_gbps": (getattr(args, "dram_floor_gbps", None)
+                            or GFX1151_DRAM_FLOOR_GBPS_DEFAULT),
+        "dram_nominal_gbps": GFX1151_DRAM_NOMINAL_GBPS_DEFAULT,
+        "compute_tflops": getattr(args, "compute_tflops", None),
+        "provenance": "user-supplied, unverified; override via flags",
+    }
+
+
+def parse_grid_spec(spec):
+    """'FUNC=291x1' / '291x1' / 'FUNC=291' / '291' -> (func_or_None, total)."""
+    if "=" in spec:
+        func, rest = spec.split("=", 1)
+        func = func.strip() or None
+    else:
+        func, rest = None, spec
+    rest = rest.strip().lower().replace(" ", "")
+    total = 1
+    for part in rest.split("x"):
+        total *= int(part)
+    return func, total
+
+
+def load_flops_map(value):
+    """--flops-per-tok accepts a float (all kernels) or a json map path."""
+    if value is None:
+        return {}
+    try:
+        return {"*": float(value)}
+    except (TypeError, ValueError):
+        pass
+    with open(value) as f:
+        data = json.load(f)
+    out = {}
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if isinstance(v, (int, float)):
+                out[k] = float(v)
+            elif isinstance(v, dict) and "flops_per_tok" in v:
+                out[k] = float(v["flops_per_tok"])
+    return out
+
+
+def grid_analysis(total_wg, waves_per_wg, num_cus, simds_per_cu,
+                  max_subgroups=16):
+    """Grid starvation / tail-wave imbalance vs machine wave slots.
+
+    wave_slots_per_cu   = simds_per_cu * max_subgroups (e.g. 4*16 = 64)
+    resident_wgs_per_cu = wave_slots_per_cu // waves_per_wg
+    capacity_wgs        = num_cus * resident_wgs_per_cu
+    grid_utilization    = min(1, total_wg / capacity_wgs)  (resident fill)
+    GRID-STARVED        = total_wg < num_cus (fewer wgs than CUs)
+    TAIL-WAVE WASTE     = multi-pass only: final-pass underfill fraction
+    """
+    if not total_wg or not waves_per_wg or waves_per_wg <= 0 or not num_cus:
+        return None
+    wave_slots_per_cu = simds_per_cu * max_subgroups
+    resident_wgs_per_cu = max(1, wave_slots_per_cu // waves_per_wg)
+    capacity_wgs = num_cus * resident_wgs_per_cu
+    passes = max(1, -(-total_wg // capacity_wgs))
+    grid_utilization = min(1.0, total_wg / float(capacity_wgs))
+    wave_utilization = min(1.0, (total_wg * waves_per_wg)
+                           / float(num_cus * wave_slots_per_cu))
+    starved = total_wg < num_cus
+    tail_waste = None
+    if passes > 1:
+        tail_waste = ((passes * capacity_wgs - total_wg)
+                      / float(passes * capacity_wgs))
+    return {
+        "total_wg": total_wg,
+        "waves_per_wg": waves_per_wg,
+        "wave_slots_per_cu": wave_slots_per_cu,
+        "resident_wgs_per_cu": resident_wgs_per_cu,
+        "capacity_wgs": capacity_wgs,
+        "passes": passes,
+        "grid_utilization": round(grid_utilization, 4),
+        "wave_utilization": round(wave_utilization, 4),
+        "grid_starved": starved,
+        "grid_starved_text": ("GRID-STARVED (%d/%d CUs)" % (total_wg, num_cus))
+        if starved else None,
+        "tail_waste_pct": (round(100.0 * tail_waste, 1)
+                           if tail_waste is not None else None),
+        "tail_waste_text": ("TAIL-WAVE WASTE (%.1f%%)" % (100.0 * tail_waste))
+        if (tail_waste is not None and tail_waste > 0.05) else None,
+    }
+
+
+def byte_amplification(report):
+    """Byte amplification: low-dynamic issued bytes vs unique source bytes.
+
+    ratio > 1 means the kernel moves more bytes than the unique bytes it
+    touches (re-fetch / coalescing leak). coverage caveat: dynamic issued
+    counts only exact-dynamic packets, so the ratio is a LOWER BOUND when
+    unknown_dynamic_packet_count > 0.
+    """
+    slm = (report.get("source_low") or {}).get("memory") or {}
+    if not slm:
+        slm = (((report.get("economics") or {}).get("memory") or {})
+               .get("source_low") or {})
+    dyn_r = slm.get("dynamic_issued_read_byte_count") or 0
+    dyn_w = slm.get("dynamic_issued_write_byte_count") or 0
+    low_dyn = dyn_r + dyn_w
+    unique = 0
+    for r in slm.get("roots") or []:
+        unique += (r.get("interval_envelope") or {}).get("unique_byte_count") or 0
+    unique_src = "sum(roots.interval_envelope.unique_byte_count)"
+    if not unique:
+        unique = slm.get("source_byte_count") or 0
+        unique_src = "source_byte_count (NOT unique; denominator may overcount)"
+    packet_count = slm.get("packet_count") or 0
+    exact = slm.get("exact_dynamic_packet_count") or 0
+    unknown = slm.get("unknown_dynamic_packet_count") or 0
+    coverage = (exact / float(packet_count)) if packet_count else None
+    ratio = (low_dyn / float(unique)) if unique else None
+    caveat = None
+    if packet_count and exact < packet_count:
+        caveat = ("lower bound: only %d/%d packets have exact dynamic counts "
+                  "(%d unknown)" % (exact, packet_count, unknown))
+    return {
+        "low_dynamic_issued_bytes": low_dyn,
+        "source_unique_bytes": unique,
+        "source_unique_basis": unique_src,
+        "ratio": round(ratio, 4) if ratio is not None else None,
+        "packet_count": packet_count,
+        "exact_dynamic_packet_count": exact,
+        "unknown_dynamic_packet_count": unknown,
+        "dynamic_coverage": (round(coverage, 4)
+                             if coverage is not None else None),
+        "caveat": caveat,
+    }
+
+
+def isa_waste_metrics(isa, narrow_flag=NARROW_LOAD_FLAG_DEFAULT,
+                      waits_flag=WAITS_PER_VMEM_FLAG_DEFAULT,
+                      delay_flag=DELAY_ALU_PER_100_VALU_FLAG_DEFAULT):
+    """Wait-state / predication / vectorization waste from the ISA anatomy."""
+    if not isa:
+        return None
+    vmem_loads = isa.get("vmem_load") or 0
+    waits = isa.get("s_waitcnt") or 0
+    valu = isa.get("valu") or 0
+    delay = isa.get("s_delay_alu") or 0
+    instrs = isa.get("instruction_count") or 0
+    cndmask = isa.get("v_cndmask") or 0
+    branch = isa.get("s_cbranch") or 0
+    loads = {k: (isa.get(k) or 0) for k in isa if k.startswith("load_w")}
+    total_loads = sum(loads.values())
+    wide = loads.get("load_w128", 0) + loads.get("load_w256", 0)
+    narrow = total_loads - wide
+    narrow_ratio = (narrow / float(total_loads)) if total_loads else None
+    waits_per_load = (waits / float(vmem_loads)) if vmem_loads else None
+    delay_per_100 = (100.0 * delay / valu) if valu else None
+    pred_share = ((cndmask + branch) / float(instrs)) if instrs else None
+    flags = []
+    if narrow_ratio is not None and narrow_ratio > narrow_flag:
+        flags.append("UNVECTORIZED LOADS (%.0f%% of vector loads are <b128, "
+                     "%d/%d)" % (100 * narrow_ratio, narrow, total_loads))
+    if waits_per_load is not None and waits_per_load > waits_flag:
+        flags.append("WAIT-STATE HEAVY (%.2f s_waitcnt per vmem load)"
+                     % waits_per_load)
+    if delay_per_100 is not None and delay_per_100 > delay_flag:
+        flags.append("VALU DEPENDENCY STALLS (%.1f s_delay_alu per 100 VALU)"
+                     % delay_per_100)
+    return {
+        "waits_per_vmem_load": (round(waits_per_load, 3)
+                                if waits_per_load is not None else None),
+        "delay_alu_per_100_valu": (round(delay_per_100, 2)
+                                   if delay_per_100 is not None else None),
+        "predication_branch_share": (round(pred_share, 4)
+                                     if pred_share is not None else None),
+        "narrow_load_ratio": (round(narrow_ratio, 4)
+                              if narrow_ratio is not None else None),
+        "wide_loads_b128_plus": wide,
+        "total_vector_loads": total_loads,
+        "flags": flags,
+    }
+
+
+def vgpr_hotspot(report, function):
+    """Localize peak scheduled vgpr pressure: function/block/band/origins.
+
+    Answers 'which loop do i edit to cross the occupancy cliff': the top
+    pressure row for the function, the top live-range origins at that exact
+    peak_point, and the containing schedule band (by first_packet_index).
+    """
+    pr = (report.get("pressure_rows") or {}).get("rows") or []
+    rows = [p for p in pr if p.get("function") == function
+            and p.get("register_class") == "amdgpu.vgpr"]
+    if not rows:
+        return None
+    top = max(rows, key=lambda p: p.get("peak_live_units") or 0)
+    peak_point = top.get("peak_point")
+    origins = [p for p in ((report.get("pressure_origin_rows") or {})
+                           .get("rows") or [])
+               if p.get("function") == function
+               and p.get("register_class") == "amdgpu.vgpr"
+               and (peak_point is None or p.get("peak_point") == peak_point)]
+    origins.sort(key=lambda p: -(p.get("live_units") or 0))
+    bands = [b for b in ((report.get("schedule_band_summary_rows") or {})
+                         .get("rows") or []) if b.get("function") == function]
+    bands.sort(key=lambda b: b.get("first_packet_index") or 0)
+    band = None
+    if peak_point is not None:
+        for i, b in enumerate(bands):
+            start = b.get("first_packet_index") or 0
+            end = (bands[i + 1].get("first_packet_index")
+                   if i + 1 < len(bands) else None)
+            if start <= peak_point and (end is None or peak_point < end):
+                band = b
+                break
+    return {
+        "function": function,
+        "peak_live_units": top.get("peak_live_units"),
+        "peak_live_values": top.get("peak_live_values"),
+        "peak_point": peak_point,
+        "peak_block": top.get("peak_block"),
+        "peak_operation": top.get("peak_operation"),
+        "top_origins": [{k: o.get(k) for k in (
+            "origin_operation", "semantic_tag", "sample_value", "live_units")}
+            for o in origins[:3]],
+        "band": ({"block": band.get("block"),
+                  "block_index": band.get("block_index"),
+                  "first_packet_index": band.get("first_packet_index"),
+                  "band_count": band.get("band_count"),
+                  "origin_operation": band.get("origin_operation"),
+                  "semantic_tag": band.get("semantic_tag"),
+                  "sample_value": band.get("sample_value")} if band else None),
+    }
+
+
+def determine_bound(flops_per_tok, bytes_per_tok, compute_tflops,
+                    dram_floor_gbps):
+    """Bound hypothesis: machine balance = compute_tf*1e12/(floor*1e9) flop/B."""
+    if (flops_per_tok and bytes_per_tok and compute_tflops
+            and dram_floor_gbps):
+        intensity = flops_per_tok / float(bytes_per_tok)
+        balance = compute_tflops * 1e12 / (dram_floor_gbps * 1e9)
+        return "compute" if intensity > balance else "dram"
+    if bytes_per_tok and not flops_per_tok:
+        return "dram"
+    if flops_per_tok and not bytes_per_tok:
+        return "compute"
+    return "unknown"
+
+
+def evaluate_ceiling(m, dram_pct=CEILING_DRAM_PCT_DEFAULT,
+                     compute_pct=CEILING_COMPUTE_PCT_DEFAULT,
+                     byte_amp_max=CEILING_BYTE_AMP_MAX_DEFAULT,
+                     grid_util_min=CEILING_GRID_UTIL_MIN_DEFAULT):
+    """The mandatory no-BS ceiling verdict.
+
+    CEILING_PROVEN is emitted only when ALL gates hold with real data:
+      (a) achieved >= dram_pct% of the DRAM floor (or >= compute_pct% of
+          compute peak when compute-bound),
+      (b) byte amplification <= byte_amp_max,
+      (c) grid utilization >= grid_util_min,
+      (d) spills == 0 and hazards == 0.
+    Any gate False  -> PROVEN_HEADROOM (a concrete, fixable leak exists).
+    No gate False but some unknown -> UNPROVEN_INSUFFICIENT_DATA (honest
+    third state: missing data must never be read as a ceiling proof).
+    """
+    gates = {}
+    ach_tf = m.get("achieved_tflops")
+    if ach_tf is None and m.get("flops_per_tok") and m.get("ms_tok"):
+        ach_tf = m["flops_per_tok"] / (m["ms_tok"] * 1e-3) / 1e12
+    if (m.get("bound") == "compute" and ach_tf is not None
+            and m.get("compute_tflops")):
+        req = compute_pct / 100.0 * m["compute_tflops"]
+        ok = ach_tf >= req
+        gates["a"] = {"kind": "compute", "pass": ok,
+                      "detail": "%.2f/%.2f TF (%.1f%% of peak)"
+                                % (ach_tf, req, 100.0 * ach_tf
+                                   / m["compute_tflops"])}
+    elif m.get("achieved_gbps") is not None and m.get("dram_floor_gbps"):
+        ach = m["achieved_gbps"]
+        fl = m["dram_floor_gbps"]
+        if ach > fl * 1.02:
+            gates["a"] = {"kind": "dram", "pass": None,
+                          "detail": "achieved %.1f GB/s EXCEEDS the %.1f "
+                                    "GB/s floor; bytes map likely overcounts, "
+                                    "ceiling claim invalid" % (ach, fl)}
+        else:
+            req = dram_pct / 100.0 * fl
+            gates["a"] = {"kind": "dram", "pass": ach >= req,
+                          "detail": "%.1f/%.1f GB/s (%.1f%% of floor)"
+                                    % (ach, req, 100.0 * ach / fl)}
+    else:
+        gates["a"] = {"kind": m.get("bound") or "unknown", "pass": None,
+                      "detail": "no achieved metric (need --profile-log + "
+                                "--bytes-json, or --flops-per-tok)"}
+    if m.get("byte_amp") is not None:
+        gates["b"] = {"pass": m["byte_amp"] <= byte_amp_max,
+                      "detail": "%.2f vs max %.2f" % (m["byte_amp"],
+                                                     byte_amp_max)}
+    else:
+        gates["b"] = {"pass": None,
+                      "detail": "no byte-amplification data (need compile "
+                                "report source_low)"}
+    if m.get("grid_utilization") is not None:
+        gates["c"] = {"pass": m["grid_utilization"] >= grid_util_min,
+                      "detail": "%.2f vs min %.2f" % (m["grid_utilization"],
+                                                     grid_util_min)}
+    else:
+        gates["c"] = {"pass": None,
+                      "detail": "no grid data (need --grid or --profile-log)"}
+    if m.get("spills") is not None and m.get("hazards") is not None:
+        gates["d"] = {"pass": (m["spills"] == 0 and m["hazards"] == 0),
+                      "detail": "spills=%s hazards=%s"
+                                % (m["spills"], m["hazards"])}
+    else:
+        gates["d"] = {"pass": None,
+                      "detail": "no spill/hazard data (need compile report)"}
+    failed = sorted(k for k, v in gates.items() if v["pass"] is False)
+    unknown = sorted(k for k, v in gates.items() if v["pass"] is None)
+    if failed:
+        verdict = "PROVEN_HEADROOM"
+    elif unknown:
+        verdict = "UNPROVEN_INSUFFICIENT_DATA"
+    else:
+        verdict = "CEILING_PROVEN"
+    return {"verdict": verdict, "gates": gates, "failed": failed,
+            "unknown": unknown, "bound": m.get("bound") or "unknown"}
+
+
+def falsification_recipe(m, ceil):
+    """Concrete ablation that would falsify the current bound hypothesis."""
+    bound = m.get("bound") or "unknown"
+    floor = m.get("dram_floor_gbps") or ceil.get("dram_floor_gbps")
+    b = m.get("bytes_per_tok")
+    if bound == "dram" and b and floor:
+        floor_ms = b / (floor * 1e6)
+        return ("(dram-bound hypothesis) keep the exact same byte stream but "
+                "stub the decode ALU (alias weight/state pointers to one "
+                "tile, or nop the VALU chain). if wall ms/tok does not drop "
+                "to <= %.3f ms (the %.1f GB/s floor time for %s B/tok), the "
+                "kernel is NOT dram-bound; if it drops far below, compute "
+                "was co-limiting." % (floor_ms, floor, b))
+    if bound == "compute":
+        fl = m.get("flops_per_tok")
+        peak = m.get("compute_tflops") or ceil.get("dense_tflops")
+        if fl and peak:
+            peak_ms = fl / (peak * 1e12) * 1e3
+            return ("(compute-bound hypothesis) alias all weight pointers to "
+                    "a single cacheline to kill dram traffic. if ms/tok does "
+                    "not drop to <= %.3f ms (the %.2f TF peak time for %s "
+                    "flops/tok), the kernel is NOT compute-bound."
+                    % (peak_ms, peak, fl))
+    return ("no bytes/flops data yet - capture --bytes-json (physical "
+            "bytes/tok) and optionally --flops-per-tok first; until then no "
+            "bound claim is falsifiable and CEILING_PROVEN is refused.")
+
+
+def attack_vectors(card, ctx, limit=3):
+    """Top-N concrete attack vectors, ranked by class then impact:
+    class 0 = recoverable ms/tok (roofline), class 1 = gate failures,
+    class 2 = advisory ISA/occupancy leaks. Each references the exact
+    resource/block/ISA leak."""
+    thr = ctx.get("thresholds") or {}
+    ceil = ctx.get("ceilings") or {}
+    floor = ceil.get("dram_floor_gbps")
+    cands = []
+    for r in ctx.get("rows") or []:
+        rec = r.get("recoverable_ms_tok")
+        if rec:
+            cands.append({"cls": 0, "score": rec, "text":
+                          "%s: %.1f GB/s (%.1f%% of %.1f GB/s floor); closing "
+                          "the gap recovers %.3f ms/tok"
+                          % (r.get("kernel"), r.get("achieved_gbps") or 0.0,
+                             r.get("pct_ceiling") or 0.0, floor or 0.0, rec)})
+    ba = ctx.get("byte_amp") or {}
+    ratio = ba.get("ratio")
+    if ratio is not None and ratio > thr.get("byte_amp_max",
+                                             CEILING_BYTE_AMP_MAX_DEFAULT):
+        caveat = (" [%s]" % ba["caveat"]) if ba.get("caveat") else ""
+        cands.append({"cls": 1, "score": ratio, "text":
+                      "byte amplification %.2fx unique bytes (%d B low-dynamic "
+                      "issued vs %d B unique)%s: RE-FETCH/COALESCING LEAK - "
+                      "not at the memory floor; attack data reuse and "
+                      "coalescing first"
+                      % (ratio, ba.get("low_dynamic_issued_bytes") or 0,
+                         ba.get("source_unique_bytes") or 0, caveat)})
+    for func, ga in (ctx.get("grids") or {}).items():
+        if ga.get("grid_starved"):
+            cands.append({"cls": 1, "score": 1.0, "text":
+                          "%s: GRID-STARVED (%d/%d CUs) - raise workgroups "
+                          "per dispatch or fuse dispatches"
+                          % (func, ga["total_wg"], ceil.get("cus") or 0)})
+        elif (ga.get("grid_utilization") is not None
+              and ga["grid_utilization"] < thr.get("grid_util_min", 0.90)):
+            cands.append({"cls": 1, "score": 1.0 - ga["grid_utilization"],
+                          "text":
+                          "%s: grid utilization %.1f%% (below %.0f%% gate): "
+                          "%d wgs vs %d resident-wg capacity (%d pass(es)); "
+                          "enlarge the grid or shrink the workgroup"
+                          % (func, 100 * ga["grid_utilization"],
+                             100 * thr.get("grid_util_min", 0.90),
+                             ga["total_wg"], ga["capacity_wgs"],
+                             ga["passes"])})
+        if ga.get("tail_waste_text"):
+            cands.append({"cls": 1,
+                          "score": (ga.get("tail_waste_pct") or 0) / 100.0,
+                          "text": "%s: %s - pad the grid to a multiple of %d "
+                                  "wgs" % (func, ga["tail_waste_text"],
+                                           ga["capacity_wgs"])})
+    for ce in card.get("entries") or []:
+        occ = ce.get("occupancy") or {}
+        eco = ce.get("economics") or {}
+        func = occ.get("function")
+        hs = ce.get("hotspot") or {}
+        spot = ""
+        if hs:
+            origins = hs.get("top_origins") or []
+            o0 = origins[0] if origins else {}
+            spot = (" (peak vgpr at block %s point %s: %s '%s' %s units)"
+                    % (hs.get("peak_block"), hs.get("peak_point"),
+                       o0.get("origin_operation"), o0.get("sample_value"),
+                       o0.get("live_units")))
+        if eco.get("allocation_spill_count"):
+            cands.append({"cls": 1,
+                          "score": float(eco["allocation_spill_count"]),
+                          "text": "%s: %d spills (%s materialized)%s - cut "
+                                  "live ranges at the hotspot"
+                                  % (func, eco["allocation_spill_count"],
+                                     _fmt_bytes(eco.get(
+                                         "materialized_spill_bytes")), spot)})
+        if eco.get("schedule_hazard_gap_count"):
+            cands.append({"cls": 1,
+                          "score": float(eco["schedule_hazard_gap_count"]),
+                          "text": "%s: %d schedule hazards - rework the "
+                                  "dependency chain%s"
+                                  % (func, eco["schedule_hazard_gap_count"],
+                                     spot)})
+        for r in occ.get("resources") or []:
+            cut = r.get("cut")
+            if cut and not r.get("capped"):
+                cands.append({"cls": 2, "score": float(cut["units"]), "text":
+                              "%s: cut %d %s -> %d waves/simd (from %d)%s"
+                              % (func, cut["units"], r["name"].split(".")[-1],
+                                 cut["new_tier"],
+                                 occ.get("resident_subgroups_per_simd"), spot)})
+        waste = ce.get("waste") or {}
+        for fl in waste.get("flags") or []:
+            score = (waste.get("narrow_load_ratio")
+                     or waste.get("waits_per_vmem_load") or 0.0)
+            cands.append({"cls": 2, "score": float(score),
+                          "text": "%s: %s" % (func, fl)})
+    cands.sort(key=lambda c: (c["cls"], -c["score"]))
+    return [{"rank": i, "cls": c["cls"], "text": c["text"]}
+            for i, c in enumerate(cands[:limit], 1)]
+
+
+def analyze_gaps(card, args, profile=None, roof_rows=None):
+    """Join card + profile + grid specs into the gap-attribution context.
+
+    Attaches per-row ceiling verdicts, the overall verdict, top attack
+    vectors and the falsification recipe. Also writes the byte-amp leak flag
+    back into card['byte_amp'] so text rendering sees it.
+    """
+    g = lambda name, default: getattr(args, name, default)
+    ceil = silicon_ceilings(args)
+    thr = {
+        "dram_pct": g("ceiling_dram_pct", CEILING_DRAM_PCT_DEFAULT),
+        "compute_pct": g("ceiling_compute_pct", CEILING_COMPUTE_PCT_DEFAULT),
+        "byte_amp_max": g("max_byte_amp", CEILING_BYTE_AMP_MAX_DEFAULT),
+        "byte_amp_flag": g("byte_amp_flag", BYTE_AMP_FLAG_DEFAULT),
+        "grid_util_min": g("min_grid_util", CEILING_GRID_UTIL_MIN_DEFAULT),
+        "narrow_flag": g("narrow_load_flag", NARROW_LOAD_FLAG_DEFAULT),
+    }
+    ctx = {"ceilings": ceil, "thresholds": thr, "grids": {}, "rows": [],
+           "byte_amp": card.get("byte_amp"),
+           "is_npu": bool(card.get("is_npu"))}
+    ba = ctx.get("byte_amp")
+    if ba and ba.get("ratio") is not None:
+        ba = dict(ba)
+        ba["flag"] = ba["ratio"] > thr["byte_amp_flag"]
+        ba["flag_text"] = ("RE-FETCH / COALESCING LEAK (%.2fx unique bytes) - "
+                           "NOT at memory floor!" % ba["ratio"]) if ba["flag"] \
+            else None
+        ctx["byte_amp"] = ba
+        card["byte_amp"] = ba
+    grid_specs = {}
+    for spec in (g("grid", None) or []):
+        func, total = parse_grid_spec(spec)
+        grid_specs[func] = total
+    prof_grid = {}
+    if profile:
+        for r in profile.get("rows") or []:
+            prof_grid.setdefault(r["kernel"], r["grid_x"] * r["grid_y"])
+    entries = card.get("entries") or []
+    if not card.get("is_npu"):
+        for ce in entries:
+            occ = ce.get("occupancy") or {}
+            func = occ.get("function")
+            wg = occ.get("workgroup_size") or {}
+            flat = wg.get("flat")
+            sub = occ.get("subgroup_size")
+            waves_per_wg = (flat // sub) if (flat and sub) else None
+            total = grid_specs.get(func)
+            if total is None and None in grid_specs:
+                total = grid_specs[None]
+            source = "--grid"
+            if total is None:
+                total = prof_grid.get(func)
+                source = "profile-log"
+            if total is None:
+                continue
+            ga = grid_analysis(total, waves_per_wg,
+                               ceil.get("cus") or GFX1151_CUS_DEFAULT,
+                               ceil.get("simds_per_cu")
+                               or GFX1151_SIMDS_PER_CU_DEFAULT,
+                               occ.get("max_subgroups_per_simd") or 16)
+            if ga:
+                ga["function"] = func
+                ga["source"] = source
+                ctx["grids"][func] = ga
+    flops_map = load_flops_map(g("flops_per_tok", None))
+    entry_by_name = {(ce.get("occupancy") or {}).get("function"): ce
+                     for ce in entries}
+    for r in (roof_rows or []):
+        name = r["kernel"]
+        ce = entry_by_name.get(name)
+        eco = (ce or {}).get("economics") or {}
+        m = {
+            "kernel": name,
+            "ms_tok": r.get("ms_tok"),
+            "bytes_per_tok": r.get("bytes_per_tok"),
+            "achieved_gbps": r.get("achieved_gbps"),
+            "pct_ceiling": r.get("pct_ceiling"),
+            "recoverable_ms_tok": r.get("recoverable_ms_tok"),
+            "dram_floor_gbps": ceil.get("dram_floor_gbps"),
+            "flops_per_tok": flops_map.get(name, flops_map.get("*")),
+            "compute_tflops": ceil.get("compute_tflops"),
+            "byte_amp": (ctx.get("byte_amp") or {}).get("ratio"),
+            "grid_utilization": (ctx["grids"].get(name) or {}).get(
+                "grid_utilization"),
+            "spills": eco.get("allocation_spill_count"),
+            "hazards": eco.get("schedule_hazard_gap_count"),
+        }
+        m["bound"] = determine_bound(m["flops_per_tok"], m["bytes_per_tok"],
+                                     m["compute_tflops"],
+                                     m["dram_floor_gbps"])
+        m["verdict"] = evaluate_ceiling(
+            m, thr["dram_pct"], thr["compute_pct"], thr["byte_amp_max"],
+            thr["grid_util_min"])
+        m["grid"] = ctx["grids"].get(name)
+        ctx["rows"].append(m)
+    if not ctx["rows"]:
+        # static-only context: no achieved metric; gates b/c/d from report+grid
+        if card.get("is_npu"):
+            npu_entries = (card.get("npu") or {}).get("entries") or []
+            spills = (sum(e.get("allocation_spill_count") or 0
+                          for e in npu_entries) if npu_entries else None)
+            hazards = (sum(e.get("schedule_hazard_gap_count") or 0
+                           for e in npu_entries) if npu_entries else None)
+        elif entries:
+            spills = sum((ce.get("economics") or {}).get(
+                "allocation_spill_count") or 0 for ce in entries)
+            hazards = sum((ce.get("economics") or {}).get(
+                "schedule_hazard_gap_count") or 0 for ce in entries)
+        else:
+            spills = hazards = None
+        utils = [x["grid_utilization"] for x in ctx["grids"].values()]
+        m = {
+            "kernel": "(module)",
+            "ms_tok": None, "bytes_per_tok": None, "achieved_gbps": None,
+            "dram_floor_gbps": ceil.get("dram_floor_gbps"),
+            "flops_per_tok": flops_map.get("*"),
+            "compute_tflops": ceil.get("compute_tflops"),
+            "byte_amp": (ctx.get("byte_amp") or {}).get("ratio"),
+            "grid_utilization": min(utils) if utils else None,
+            "spills": spills, "hazards": hazards,
+        }
+        m["bound"] = determine_bound(m["flops_per_tok"], m["bytes_per_tok"],
+                                     m["compute_tflops"],
+                                     m["dram_floor_gbps"])
+        m["verdict"] = evaluate_ceiling(
+            m, thr["dram_pct"], thr["compute_pct"], thr["byte_amp_max"],
+            thr["grid_util_min"])
+        ctx["rows"].append(m)
+        ctx["static_only"] = True
+    vs = [r["verdict"]["verdict"] for r in ctx["rows"]]
+    if any(v == "PROVEN_HEADROOM" for v in vs):
+        overall = "PROVEN_HEADROOM"
+    elif vs and all(v == "CEILING_PROVEN" for v in vs):
+        overall = "CEILING_PROVEN"
+    else:
+        overall = "UNPROVEN_INSUFFICIENT_DATA"
+    ctx["overall_verdict"] = overall
+    ctx["failed_gates"] = sorted({k for r in ctx["rows"]
+                                  for k, v in r["verdict"]["gates"].items()
+                                  if v["pass"] is False})
+    ctx["unknown_gates"] = sorted({k for r in ctx["rows"]
+                                   for k, v in r["verdict"]["gates"].items()
+                                   if v["pass"] is None})
+    primary = max(ctx["rows"], key=lambda r: r.get("recoverable_ms_tok") or 0)
+    ctx["primary"] = primary
+    ctx["falsification"] = falsification_recipe(primary, ceil)
+    ctx["attacks"] = attack_vectors(card, ctx, limit=3)
+    return ctx
+
+
+def _ceilings_line(ceil):
+    if ceil.get("family") == "xdna2":
+        return ("%d tiles @ %.2f GHz = %.2f TF dense / %.2f TF 2:4 sparse | "
+                "npu dram floor %.2f GB/s"
+                % (ceil.get("tiles"), ceil.get("clock_ghz"),
+                   ceil.get("dense_tflops"), ceil.get("sparse_tflops"),
+                   ceil.get("dram_floor_gbps")))
+    return ("dram floor %.1f GB/s (nominal %.0f) | %d CUs = %d SIMDs | "
+            "compute peak %s TF"
+            % (ceil.get("dram_floor_gbps"), ceil.get("dram_nominal_gbps") or 0,
+               ceil.get("cus") or 0, ceil.get("simds_total") or 0,
+               ceil.get("compute_tflops") or "n/a"))
+
+
+def render_verdict_text(card, ctx):
+    """Full anti-bs verdict section for the normal card output."""
+    L = []
+    a = L.append
+    ceil = ctx.get("ceilings") or {}
+    a("=== anti-bs ceiling verdict (gap attribution) ===")
+    a("ceilings [%s]: %s" % (ceil.get("provenance"), _ceilings_line(ceil)))
+    ba = ctx.get("byte_amp") or {}
+    if ba.get("ratio") is not None:
+        line = ("byte amplification: %.2fx unique (%d B low-dynamic issued vs "
+                "%d B unique, basis: %s)" % (ba["ratio"],
+                                             ba.get("low_dynamic_issued_bytes")
+                                             or 0, ba.get("source_unique_bytes")
+                                             or 0, ba.get("source_unique_basis")))
+        if ba.get("caveat"):
+            line += " [%s]" % ba["caveat"]
+        a(line)
+        if ba.get("flag_text"):
+            a("  LEAK FLAG: %s" % ba["flag_text"])
+    for func, ga in (ctx.get("grids") or {}).items():
+        flags = " ".join(x for x in (ga.get("grid_starved_text"),
+                                     ga.get("tail_waste_text")) if x)
+        a("grid %s: util=%.1f%% (%d/%d resident wgs, %d pass(es), source %s)%s"
+          % (func, 100 * ga["grid_utilization"], ga["total_wg"],
+             ga["capacity_wgs"], ga["passes"], ga.get("source"),
+             (" | " + flags) if flags else ""))
+    a("gates per row (a=achieved-vs-ceiling b=byte-amp c=grid-util "
+      "d=spills/hazards):")
+    for r in ctx.get("rows") or []:
+        v = r.get("verdict") or {}
+        gs = []
+        for k in ("a", "b", "c", "d"):
+            g2 = (v.get("gates") or {}).get(k) or {}
+            p = g2.get("pass")
+            tag = "PASS" if p is True else ("FAIL" if p is False else "?")
+            gs.append("%s=%s(%s)" % (k, tag, g2.get("detail")))
+        a("  %s: %s | %s" % (r.get("kernel"), v.get("verdict"),
+                             " ".join(gs)))
+    a("overall verdict: %s (failed gates: %s; unknown gates: %s)"
+      % (ctx.get("overall_verdict"),
+         ",".join(ctx.get("failed_gates") or []) or "-",
+         ",".join(ctx.get("unknown_gates") or []) or "-"))
+    a("top-3 attack vectors (ranked by recoverable ms, then gate failures, "
+      "then advisory leaks):")
+    for atk in ctx.get("attacks") or []:
+        a("  %d. %s" % (atk["rank"], atk["text"]))
+    if not ctx.get("attacks"):
+        a("  (none: no recoverable ms, gate failures or advisory leaks found)")
+    a("falsification: %s" % (ctx.get("falsification") or ""))
+    a("rule: never claim 'at roofline / impossible' unless the overall "
+      "verdict is CEILING_PROVEN or the falsification ablation above was "
+      "executed live.")
+    return "\n".join(L)
+
+
+def render_agent_block(card, ctx):
+    """Compact ~25-line markdown block optimized for pasting into an LLM
+    prompt: verdict, cliffs, top-3 leaks, falsification test, gate summary.
+    Per-entry ISA leak dumps and hotspot detail live in the full card; the
+    attack-vector texts reference the exact block/point/origin."""
+    L = []
+    a = L.append
+    ceil = ctx.get("ceilings") or {}
+    a("## loom kernel agent block (anti-impossible-bs)")
+    a("source: %s | target: %s/%s"
+      % (os.path.basename(card.get("source") or "?"),
+         card.get("target_family"), card.get("target_key")))
+    a("verdict: %s | failed gates: %s | unknown gates: %s"
+      % (ctx.get("overall_verdict"),
+         ",".join(ctx.get("failed_gates") or []) or "-",
+         ",".join(ctx.get("unknown_gates") or []) or "-"))
+    a("ceilings (user-supplied, unverified): %s" % _ceilings_line(ceil))
+    entries = card.get("entries") or []
+
+    def _sev(ce):
+        occ = ce.get("occupancy") or {}
+        has_cut = any(r.get("cut") and not r.get("capped")
+                      for r in occ.get("resources") or [])
+        return (0 if has_cut else 1,
+                occ.get("resident_subgroups_per_simd") or 0)
+
+    shown = 0
+    for ce in sorted(entries, key=_sev)[:5]:
+        occ = ce.get("occupancy") or {}
+        cut = next((r["cut"] for r in occ.get("resources") or []
+                    if r.get("cut") and not r.get("capped")), None)
+        a("occ %s: vgpr=%s sgpr=%s lds=%s waves/simd=%s (%s%%) limiting=%s%s"
+          % (occ.get("function"), occ.get("vgpr_final"),
+             occ.get("sgpr_final"), _fmt_bytes(occ.get("lds_bytes")),
+             occ.get("resident_subgroups_per_simd"),
+             occ.get("occupancy_percent"), occ.get("limiting_resource"),
+             (" | cliff: cut %d -> %d waves/simd" % (cut["units"],
+                                                     cut["new_tier"]))
+             if cut else ""))
+        shown += 1
+    if len(entries) > shown:
+        a("... %d more entries (full card has all, incl. per-entry ISA "
+          "leaks and vgpr hotspots)" % (len(entries) - shown))
+    ba = ctx.get("byte_amp") or {}
+    if ba.get("ratio") is not None:
+        line = ("byte-amp: %.2fx unique (%d B issued vs %d B unique)"
+                % (ba["ratio"], ba.get("low_dynamic_issued_bytes") or 0,
+                   ba.get("source_unique_bytes") or 0))
+        if ba.get("caveat"):
+            line += " [%s]" % ba["caveat"]
+        if ba.get("flag_text"):
+            line += " -> " + ba["flag_text"]
+        a(line)
+    for func, ga in list((ctx.get("grids") or {}).items())[:3]:
+        flags = " ".join(x for x in (ga.get("grid_starved_text"),
+                                     ga.get("tail_waste_text")) if x)
+        a("grid %s: util=%.1f%% (%d/%d wgs, %d pass(es))%s"
+          % (func, 100 * ga["grid_utilization"], ga["total_wg"],
+             ga["capacity_wgs"], ga["passes"],
+             (" | " + flags) if flags else ""))
+    rows = ctx.get("rows") or []
+    for r in rows[:5]:
+        v = r.get("verdict") or {}
+        ach = ("achieved=%s GB/s, " % r.get("achieved_gbps")
+               if r.get("achieved_gbps") is not None else "")
+        a("row %s: %s (bound=%s, %sfailed=%s)"
+          % (r.get("kernel"), v.get("verdict"), v.get("bound"), ach,
+             ",".join(v.get("failed") or []) or "-"))
+    if len(rows) > 5:
+        a("... %d more rows (full card has all)" % (len(rows) - 5))
+    a("top-3 attack vectors:")
+    for atk in ctx.get("attacks") or []:
+        a("%d. %s" % (atk["rank"], atk["text"]))
+    a("falsification: %s" % (ctx.get("falsification") or ""))
+    a("rule: never claim 'at roofline / impossible' unless verdict is "
+      "CEILING_PROVEN or the falsification ablation above was executed live.")
+    return "\n".join(L)
+
+
+# ---------------------------------------------------------------------------
 # card assembly
 # ---------------------------------------------------------------------------
 
@@ -940,6 +1752,7 @@ def build_card(side, args):
 
     if is_npu:
         card["npu"] = npu_card(report)
+        card["byte_amp"] = byte_amplification(report)
         return card
 
     card_entries = []
@@ -950,6 +1763,15 @@ def build_card(side, args):
             "economics": entry_economics(e, report),
             "notes": notes.get(fname),
             "isa": isa.get(fname),
+            "waste": isa_waste_metrics(
+                isa.get(fname),
+                narrow_flag=getattr(args, "narrow_load_flag",
+                                    NARROW_LOAD_FLAG_DEFAULT),
+                waits_flag=getattr(args, "waits_per_vmem_flag",
+                                   WAITS_PER_VMEM_FLAG_DEFAULT),
+                delay_flag=getattr(args, "delay_alu_flag",
+                                   DELAY_ALU_PER_100_VALU_FLAG_DEFAULT)),
+            "hotspot": vgpr_hotspot(report, fname),
         }
         n = notes.get(fname) or {}
         tr = e.get("target_resources") or {}
@@ -979,6 +1801,7 @@ def build_card(side, args):
                 ce["isa"]["code_bytes"] == e.get("code_byte_count"))
         card_entries.append(ce)
     card["entries"] = card_entries
+    card["byte_amp"] = byte_amplification(report)
 
     bands = (report.get("schedule_band_summary_rows") or {}).get("rows") or []
     card["schedule_band_summary_row_count"] = len(bands)
@@ -1122,6 +1945,37 @@ def render_text(card, args):
             if xc:
                 a("isa xcheck: objdump code bytes %d vs report %d -> %s" % (
                     xc[0], xc[1], "agree" if xc[2] else "MISMATCH"))
+        waste = ce.get("waste")
+        if waste:
+            a("waste: waits/vmem-load=%s s_delay_alu/100valu=%s "
+              "pred+branch-share=%s narrow-load=%s (%d/%d loads <b128)" % (
+                  waste.get("waits_per_vmem_load"),
+                  waste.get("delay_alu_per_100_valu"),
+                  waste.get("predication_branch_share"),
+                  waste.get("narrow_load_ratio"),
+                  (waste.get("total_vector_loads") or 0)
+                  - (waste.get("wide_loads_b128_plus") or 0),
+                  waste.get("total_vector_loads") or 0))
+            for fl in waste.get("flags") or []:
+                a("  LEAK FLAG: %s" % fl)
+        hs = ce.get("hotspot")
+        if hs:
+            a("vgpr hotspot: peak %s units (%s values) at block %s point %s "
+              "op %s" % (hs.get("peak_live_units"), hs.get("peak_live_values"),
+                         hs.get("peak_block"), hs.get("peak_point"),
+                         hs.get("peak_operation")))
+            for o in hs.get("top_origins") or []:
+                a("  origin: %s tag=%s sample=%r live=%s units" % (
+                    o.get("origin_operation"), o.get("semantic_tag"),
+                    o.get("sample_value"), o.get("live_units")))
+            bd = hs.get("band")
+            if bd:
+                a("  in schedule band: block %s idx=%s first_packet=%s "
+                  "bands=%s origin=%s tag=%s sample=%r" % (
+                      bd.get("block"), bd.get("block_index"),
+                      bd.get("first_packet_index"), bd.get("band_count"),
+                      bd.get("origin_operation"), bd.get("semantic_tag"),
+                      bd.get("sample_value")))
         a("")
     e0 = (card.get("entries") or [{}])[0].get("economics") or {}
     if e0:
@@ -1135,6 +1989,23 @@ def render_text(card, args):
               e0.get("module_packet_count")))
         a("schedule band summary rows: %s" % card.get(
             "schedule_band_summary_row_count"))
+    ba = card.get("byte_amp")
+    if ba and ba.get("ratio") is not None:
+        line = ("byte amplification: %.2fx unique (%d B low-dynamic issued "
+                "vs %d B unique, basis: %s)"
+                % (ba["ratio"], ba.get("low_dynamic_issued_bytes") or 0,
+                   ba.get("source_unique_bytes") or 0,
+                   ba.get("source_unique_basis")))
+        if ba.get("caveat"):
+            line += " [%s]" % ba["caveat"]
+        a(line)
+        flag = ba.get("flag_text")
+        if not flag and ba["ratio"] > getattr(args, "byte_amp_flag",
+                                              BYTE_AMP_FLAG_DEFAULT):
+            flag = ("RE-FETCH / COALESCING LEAK (%.2fx unique bytes) - NOT "
+                    "at memory floor!" % ba["ratio"])
+        if flag:
+            a("  LEAK FLAG: %s" % flag)
     return "\n".join(L)
 
 
@@ -1263,6 +2134,15 @@ def diff_cards(base, cand):
                                   "delta": ci.get(key) - bi.get(key)}
             if isa_d:
                 d["isa"] = isa_d
+        def _cats(flags):
+            return {f.split(" (")[0] for f in flags}
+        bw = _cats((b.get("waste") or {}).get("flags") or [])
+        cw = _cats((c.get("waste") or {}).get("flags") or [])
+        if bw != cw:
+            d["leak_flags"] = {
+                "base": sorted((b.get("waste") or {}).get("flags") or []),
+                "cand": sorted((c.get("waste") or {}).get("flags") or []),
+                "added": sorted(cw - bw), "removed": sorted(bw - cw)}
         d["cliff"] = {"base": _cliff_summary(bo), "cand": _cliff_summary(co)}
         out["entries"].append(d)
     b0 = (base.get("entries") or [{}])[0].get("economics") or {}
@@ -1277,6 +2157,13 @@ def diff_cards(base, cand):
                 "base": bv, "cand": cv,
                 "delta": (cv - bv) if (bv is not None and cv is not None)
                 else None}
+    bba = (base.get("byte_amp") or {}).get("ratio")
+    cba = (cand.get("byte_amp") or {}).get("ratio")
+    if bba != cba:
+        out["module"]["byte_amp_ratio"] = {
+            "base": bba, "cand": cba,
+            "delta": (cba - bba) if (bba is not None and cba is not None)
+            else None}
     return out
 
 
@@ -1300,6 +2187,10 @@ def render_diff_text(diff, base_name, cand_name):
             ip = ["%s %s->%s (%+d)" % (k, v["base"], v["cand"], v["delta"])
                   for k, v in e["isa"].items()]
             a("  isa: " + "; ".join(ip))
+        if "leak_flags" in e:
+            lf = e["leak_flags"]
+            a("  leak flags: added=%s removed=%s"
+              % (lf["added"] or "-", lf["removed"] or "-"))
         cb, cc = e["cliff"]["base"], e["cliff"]["cand"]
         if cb != cc:
             for tag, cs in (("base", cb), ("cand", cc)):
@@ -1312,7 +2203,10 @@ def render_diff_text(diff, base_name, cand_name):
                         r["add"]["units"] if r["add"] else "-",
                         " capped" if r["capped"] else ""))
     for k, v in diff["module"].items():
-        a("module %s: %s -> %s (%+s)" % (k, v["base"], v["cand"], v["delta"]))
+        d = v.get("delta")
+        a("module %s: %s -> %s (%s)" % (
+            k, v["base"], v["cand"],
+            ("%+g" % d) if isinstance(d, (int, float)) else "n/a"))
     return "\n".join(L)
 
 
@@ -1368,8 +2262,11 @@ def main(argv=None):
                    help="diff two inputs (any supported extension)")
     p.add_argument("--profile-log", help="NC16_HAL_PROFILE=1 log for roofline")
     p.add_argument("--bytes-json", help="optional physical bytes/tok map")
-    p.add_argument("--ceiling-gbps", type=float, default=CEILING_GBPS_DEFAULT)
-    p.add_argument("--target-gbps", type=float, default=TARGET_GBPS_DEFAULT)
+    p.add_argument("--ceiling-gbps", type=float, default=None,
+                   help="roofline reference GB/s (default: family dram floor)")
+    p.add_argument("--target-gbps", type=float, default=None,
+                   help="recoverable-ms reference GB/s (default: 220 gfx, "
+                        "floor npu)")
     p.add_argument("--suggest", action="store_true",
                    help="append loom-compile-report suggest findings")
     p.add_argument("--no-isa", dest="isa", action="store_false",
@@ -1384,6 +2281,42 @@ def main(argv=None):
     p.add_argument("--keep-temps", action="store_true")
     p.add_argument("--workdir", default=None,
                    help="dir for compile artifacts (default: tempdir)")
+    p.add_argument("--grid", action="append", default=None,
+                   help="grid dims: FUNC=GxGY, GxGY, FUNC=N or N (repeatable; "
+                        "bare applies to all entries)")
+    p.add_argument("--cus", type=int, default=None,
+                   help="CU count for grid analysis (default 40 gfx1151, "
+                        "user-supplied/unverified)")
+    p.add_argument("--simds-per-cu", type=int, default=None,
+                   help="SIMDs per CU (default 4, user-supplied/unverified)")
+    p.add_argument("--dram-floor-gbps", type=float, default=None,
+                   help="measured DRAM floor GB/s for gate (a) (default "
+                        "240.5 gfx / 71.38 npu, user-supplied/unverified)")
+    p.add_argument("--compute-tflops", type=float, default=None,
+                   help="compute peak TFLOPS for the compute-bound gate "
+                        "(default: none for gfx, XDNA2 dense for npu)")
+    p.add_argument("--flops-per-tok", default=None,
+                   help="flops/tok: a float (all kernels) or a json map path "
+                        "{kernel: flops}")
+    p.add_argument("--min-grid-util", type=float,
+                   default=CEILING_GRID_UTIL_MIN_DEFAULT,
+                   help="gate (c): minimum grid utilization (default 0.90)")
+    p.add_argument("--max-byte-amp", type=float,
+                   default=CEILING_BYTE_AMP_MAX_DEFAULT,
+                   help="gate (b): maximum byte amplification (default 1.10)")
+    p.add_argument("--byte-amp-flag", type=float, default=BYTE_AMP_FLAG_DEFAULT,
+                   help="advisory RE-FETCH leak flag threshold (default 1.15)")
+    p.add_argument("--narrow-load-flag", type=float,
+                   default=NARROW_LOAD_FLAG_DEFAULT,
+                   help="UNVECTORIZED LOADS flag threshold (default 0.50)")
+    p.add_argument("--ceiling-dram-pct", type=float,
+                   default=CEILING_DRAM_PCT_DEFAULT,
+                   help="gate (a): required %% of DRAM floor (default 88)")
+    p.add_argument("--ceiling-compute-pct", type=float,
+                   default=CEILING_COMPUTE_PCT_DEFAULT,
+                   help="gate (a): required %% of compute peak (default 85)")
+    p.add_argument("--agent-block", action="store_true",
+                   help="print only the compact ~25-line agent prompt block")
     args = p.parse_args(argv)
 
     import shutil
@@ -1430,21 +2363,31 @@ def main(argv=None):
         temps.append(side.get("_workdir"))
         card = build_card(side, args)
 
+        ceil0 = silicon_ceilings(args)
+        ceiling_gbps = (args.ceiling_gbps
+                        or ceil0.get("dram_floor_gbps")
+                        or CEILING_GBPS_DEFAULT)
+        target_gbps = (args.target_gbps
+                       or (ceiling_gbps if ceil0.get("family") == "xdna2"
+                           else TARGET_GBPS_DEFAULT))
         roof_rows = None
+        prof = None
         if args.profile_log:
             with open(args.profile_log) as f:
                 prof = parse_hal_profile(f.read())
             bytes_map = (load_bytes_json(args.bytes_json)
                          if args.bytes_json else {})
-            roof_rows = roofline_join(prof, bytes_map, args.ceiling_gbps,
-                                      args.target_gbps)
+            roof_rows = roofline_join(prof, bytes_map, ceiling_gbps,
+                                      target_gbps)
             card["roofline"] = {
-                "ceiling_gbps": args.ceiling_gbps,
-                "target_gbps": args.target_gbps,
+                "ceiling_gbps": ceiling_gbps,
+                "target_gbps": target_gbps,
                 "span": prof.get("span"),
                 "header": prof.get("header"),
                 "rows": roof_rows,
             }
+        ctx = analyze_gaps(card, args, profile=prof, roof_rows=roof_rows)
+        card["gap_analysis"] = ctx
 
         suggest = None
         if args.suggest:
@@ -1458,13 +2401,17 @@ def main(argv=None):
 
         if args.json:
             print(json.dumps(card, indent=1, default=str))
+        elif args.agent_block:
+            print(render_agent_block(card, ctx))
         else:
             print(render_text(card, args))
             if roof_rows is not None:
                 print("")
-                print(render_roofline(roof_rows, args.ceiling_gbps,
-                                      args.target_gbps,
+                print(render_roofline(roof_rows, ceiling_gbps,
+                                      target_gbps,
                                       card["roofline"]["span"]))
+            print("")
+            print(render_verdict_text(card, ctx))
             if suggest and suggest.get("text"):
                 print("")
                 print("=== loom-compile-report suggest (top findings) ===")

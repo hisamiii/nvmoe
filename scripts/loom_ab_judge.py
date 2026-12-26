@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""loom_ab_judge.py — serialized 5s A/B judge for loom .loom kernel candidates.
+"""loom_ab_judge.py - serialized 5s A/B judge for loom .loom kernel candidates.
 
 File-locked single-writer evaluator so parallel CPU swarm workers can submit
 candidate .loom files with zero /dev/kfd races. Pipeline:
@@ -16,6 +16,10 @@ candidate .loom files with zero /dev/kfd races. Pipeline:
   7. card diff     loom_kernel_card occupancy/ISA/economics delta
   8. verdict       ACCEPT only if speedup_p50 - 1 > max(min_speedup,
                    spread_ppm/1e6); anything inside the noise floor is REJECT
+  9. ledger        optional --ledger JSONL attempt appended under the lock
+                   ({id, hypothesis, verdict, speedup_p50, spread, vgpr_delta,
+                   insn_delta}); an "already tried (do not repeat)" summary is
+                   printed to stderr before the run
 
 Hard redlines enforced in code:
   - every subprocess runs with HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES=""
@@ -31,6 +35,7 @@ GPU/NPU device file.
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import random
@@ -94,6 +99,85 @@ def check_hook_cmd(cmd, what):
 # ---------------------------------------------------------------------------
 # file lock
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# attempt ledger (JSONL): do-not-repeat memory for swarm agents
+# ---------------------------------------------------------------------------
+
+def load_ledger(path):
+    """Load a JSONL attempt ledger; returns list of entries (bad lines skipped)."""
+    entries = []
+    if not path or not os.path.exists(path):
+        return entries
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entries.append(json.loads(line))
+            except ValueError:
+                continue
+    return entries
+
+
+def append_ledger(path, entry):
+    """Append one JSONL entry. Caller must hold the judge lock (single writer)."""
+    with open(path, "a") as f:
+        f.write(json.dumps(entry, default=str) + "\n")
+
+
+def candidate_id(path):
+    """Content-hash id for a candidate file (do-not-repeat identity)."""
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha1(f.read()).hexdigest()[:12]
+    except OSError:
+        return hashlib.sha1(path.encode()).hexdigest()[:12]
+
+
+def format_already_tried(entries, current_hypothesis=None, limit=12):
+    """Concise 'already tried (do not repeat)' summary (printed to stderr)."""
+    if not entries:
+        return None
+    lines = ["already tried (do not repeat) - %d prior attempt(s):"
+             % len(entries)]
+    for e in entries[-limit:]:
+        lines.append(
+            "  id=%s verdict=%s speedup_p50=%s spread_ppm=%s vgpr_delta=%s "
+            "insn_delta=%s hyp=%s"
+            % (e.get("id"), e.get("verdict"), e.get("speedup_p50"),
+               e.get("spread_ppm"), e.get("vgpr_delta"), e.get("insn_delta"),
+               (e.get("hypothesis") or "-")[:80]))
+    if current_hypothesis:
+        h = current_hypothesis.strip().lower()
+        dup = [e for e in entries
+               if (e.get("hypothesis") or "").strip().lower() == h]
+        if dup:
+            lines.append("WARNING: hypothesis already tried %d time(s): %r"
+                         % (len(dup), current_hypothesis))
+    return "\n".join(lines)
+
+
+def ledger_deltas(card_diff):
+    """Max-abs vgpr/insn deltas from a card diff, for the ledger entry."""
+    vgpr = insn = None
+    if not card_diff or "error" in card_diff:
+        return None, None
+    for e in card_diff.get("entries") or []:
+        if "status" in e:
+            continue
+        for key, is_vgpr in (("vgpr", True), ("instrs", False)):
+            v = e.get(key)
+            if isinstance(v, dict) and isinstance(v.get("delta"), (int, float)):
+                if is_vgpr:
+                    if vgpr is None or abs(v["delta"]) > abs(vgpr):
+                        vgpr = v["delta"]
+                else:
+                    if insn is None or abs(v["delta"]) > abs(insn):
+                        insn = v["delta"]
+    return vgpr, insn
+
 
 class JudgeLock:
     """Exclusive flock single-writer lock with holder observability."""
@@ -402,6 +486,12 @@ def main(argv=None):
                         "(real mode only)")
     p.add_argument("--json", default=None, help="write verdict JSON here")
     p.add_argument("--window-budget-ms", type=int, default=5000)
+    p.add_argument("--ledger", default=None,
+                   help="JSONL attempt ledger path (one entry appended per "
+                        "judged candidate; printed as do-not-repeat summary)")
+    p.add_argument("--hypothesis", default=None,
+                   help="one-line hypothesis being tested (recorded in the "
+                        "ledger; duplicates are flagged)")
     args = p.parse_args(argv)
 
     mock = args.dry_run or args.mock_bench or not args.real_bench
@@ -417,6 +507,19 @@ def main(argv=None):
         cmd = getattr(args, name)
         if cmd:
             check_hook_cmd(cmd, name)
+
+    prior = []
+    duplicate_hypothesis = False
+    if args.ledger:
+        prior = load_ledger(args.ledger)
+        summary = format_already_tried(prior, args.hypothesis)
+        if summary:
+            sys.stderr.write(summary + "\n")
+        if args.hypothesis:
+            h = args.hypothesis.strip().lower()
+            duplicate_hypothesis = any(
+                (e.get("hypothesis") or "").strip().lower() == h
+                for e in prior)
 
     import tempfile
     workdir = args.workdir or tempfile.mkdtemp(prefix="loomjudge_")
@@ -595,6 +698,30 @@ def main(argv=None):
         verdict["spread_ppm"] = (stats or {}).get("spread_ppm")
         verdict["noise_floor"] = noise_floor
         verdict["min_speedup"] = args.min_speedup
+
+        # ---- stage 9: attempt ledger (single writer: we hold the lock) ----
+        if args.ledger:
+            vgpr_delta, insn_delta = ledger_deltas(card_diff)
+            entry = {
+                "id": candidate_id(args.cand),
+                "ts": round(time.time(), 3),
+                "base": args.base, "cand": args.cand,
+                "hypothesis": args.hypothesis,
+                "verdict": v,
+                "speedup_p50": verdict.get("speedup_p50"),
+                "spread_ppm": verdict.get("spread_ppm"),
+                "noise_floor": noise_floor,
+                "vgpr_delta": vgpr_delta,
+                "insn_delta": insn_delta,
+                "gates_ok": gates_ok,
+                "mode": verdict.get("mode"),
+            }
+            append_ledger(args.ledger, entry)
+            verdict["ledger"] = {
+                "path": args.ledger, "appended_id": entry["id"],
+                "prior_attempts": len(prior),
+                "duplicate_hypothesis": duplicate_hypothesis,
+            }
 
     out = json.dumps(verdict, indent=1, default=str)
     if args.json:

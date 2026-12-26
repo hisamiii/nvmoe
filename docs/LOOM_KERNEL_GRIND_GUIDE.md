@@ -89,5 +89,58 @@ NEMOCHONK_JUDGE_ALLOW_GPU=1 python3 scripts/loom_ab_judge.py \
   allocator already spilled or rematerialized; check spills before celebrating.
 - a suggestion is a hypothesis: recompile, re-card, re-judge. never accept on
   static evidence alone.
-- tests: `python3 -m unittest tests.test_loom_profiler` (50 tests, cpu-only);
+- tests: `python3 -m unittest tests.test_loom_profiler` (106 tests, cpu-only);
   `NEMOCHONK_LOOM_INTEGRATION=1` adds live cpu compiles of real v6 kernels.
+
+## anti-impossible protocol (no-bs ceiling claims)
+
+you are FORBIDDEN from declaring a kernel "at roofline", "at the silicon
+ceiling", or "physically impossible to improve" unless BOTH hold:
+  1. `python3 scripts/loom_kernel_card.py <input> ...` reports
+     `overall verdict: CEILING_PROVEN`, AND
+  2. you executed the printed falsification ablation live and it confirmed
+     the bound.
+anything else is hand-waving and will be rejected in review.
+
+the card refuses to emit CEILING_PROVEN unless all four gates pass with
+real data:
+  (a) achieved >= 88% of the DRAM floor (or >= 85% of compute peak when
+      compute-bound), from --profile-log + --bytes-json (or --flops-per-tok)
+  (b) byte amplification <= 1.10 (low-dynamic issued bytes / unique bytes)
+  (c) grid utilization >= 0.90 (--grid FUNC=GxGY or profile-log grid dims)
+  (d) spills == 0 and hazards == 0
+any gate FAIL -> PROVEN_HEADROOM (a concrete, fixable leak exists); any gate
+unknown (missing data) -> UNPROVEN_INSUFFICIENT_DATA. missing data is never
+a ceiling proof.
+
+when the verdict is PROVEN_HEADROOM the card auto-prints the top-3 ranked
+attack vectors (each referencing the exact resource/block/ISA leak) plus a
+falsification ablation recipe, e.g.:
+  "stub the decode ALU keeping the same byte stream (alias weight/state
+   ptrs to one tile): if wall ms/tok does not drop to <= X ms, you are NOT
+   DRAM-bound"
+run that ablation before claiming anything.
+
+hidden-leak flags the card raises (advisory, all fixable):
+  GRID-STARVED (X/40 CUs)          fewer workgroups than CUs
+  TAIL-WAVE WASTE (Y%)              multi-pass final-pass underfill
+  RE-FETCH / COALESCING LEAK (Nx)  byte amplification > 1.15x unique bytes
+  UNVECTORIZED LOADS               >50% of vector loads narrower than b128
+  WAIT-STATE HEAVY / VALU STALLS   s_waitcnt per vmem load, s_delay_alu/100
+  vgpr hotspot                     exact block/point/origin of peak pressure
+
+agent workflow additions:
+  --agent-block      card flag: prints a compact ~25-line markdown block
+                     (verdict, cliffs, top-3 leaks, falsification test,
+                     gates) built for pasting into an llm prompt.
+  --ledger PATH      judge flag: appends {id, hypothesis, verdict,
+  --hypothesis TXT    speedup_p50, spread, vgpr_delta, insn_delta} to a JSONL
+                     attempt ledger and prints an "already tried (do not
+                     repeat)" summary to stderr. check it before re-trying
+                     a dead idea; duplicate hypotheses are flagged.
+
+ceiling numbers (240.5 GB/s floor, 40 CUs = 160 SIMDs, XDNA2 58.98/117.96 TF,
+71.38 GB/s) are USER-SUPPLIED and UNVERIFIED against primary datasheets from
+this cpu-only sandbox; override them with --dram-floor-gbps/--cus/
+--simds-per-cu/--compute-tflops when you have a primary source, and say so
+in your report.
