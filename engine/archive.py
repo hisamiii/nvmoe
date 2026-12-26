@@ -1,6 +1,12 @@
-"""Bit-exact .nc16 v2 + v3 + v5 archive loader over C++ O_DIRECT io_uring.
+"""Bit-exact .nc16 v2 + v3 + v5 + v6 archive loader over C++ O_DIRECT io_uring.
 
 Auto-detects format version from the 4096-byte global header and supports:
+  - v6 (NC16_VERSION_V6): BF16-SHK2-4W dense (NC16_CODEC_BF16_SHK2_4W, table_log=11
+    8 KiB LUT) + NC16-DWZ-48 dense/shared w2 (NC16_CODEC_BF16_DWZ48) + routed MXFP4
+    HUF_PAIR w1/w2 (slab flags 0xcb: SPLIT_W1W2 + SCALES_TANS + W2_PAGED4K) with
+    split 4 KiB-aligned w1/w2 extents, compressed E8M0 scales, and external
+    output.weight served from a .penumbra sidecar (NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL).
+    Codec tables are NCV6 records (32 B hdr + meta + lut, 4 KiB-padded).
   - v5 (NC16_VERSION_V5): Shift+K2 dense BF16 (NC16_CODEC_BF16_SHIFT_K2) +
     table_log=8 4-bucket MXFP4 w1/w2 (W1_V5_QUAD8, W2_V5_ZSKIP_1L / W2_V5_ROWMAJOR,
     order-1/order-0 E8M0 scale streams).
@@ -33,10 +39,12 @@ NC16_MAGIC = b"NC16\x00\x00\x00\x01"
 NC16_VERSION_V3 = 3
 NC16_VERSION_V4 = 4
 NC16_VERSION_V5 = 5
+NC16_VERSION_V6 = 6
 NC16_SLAB_MAGIC = 0x3253434E  # "NCS2"
 NC16_PAGE_ALIGN = 4096
 NC16_STREAM_ALIGN = 64
 NC16_TABLE_LOG = 10
+NC16_TABLE_LOG_V6 = 11
 NC16_TABLE_SIZE = 1024
 NC16_MAX_ALPHA = 256
 NC16_MAX_TABLES = 192
@@ -51,6 +59,12 @@ NC16_CODEC_BF16_TANS_W64 = 1
 NC16_CODEC_BF16_W2_ZSKIP = 2
 NC16_CODEC_BF16_TANS_V4 = 3
 NC16_CODEC_BF16_SHIFT_K2 = 4
+NC16_CODEC_BF16_SHK2_4W = 5       # v6: BF16-SHK2-4W 4-way tANS11 + 8 KiB LUT + sm6
+NC16_CODEC_MXFP4_HUF_PAIR_W1 = 6   # v6: routed MXFP4 w1 paired-magnitude canonical Huffman
+NC16_CODEC_MXFP4_HUF_PAIR_W2Z = 7  # v6: routed MXFP4 w2 column-contiguous zskip HUF-PAIR
+NC16_CODEC_MXFP4_HUF_PAIR_W2RM = 8 # v6: routed MXFP4 w2 row-major ksplit HUF-PAIR
+NC16_CODEC_PENUMBRA_LMHEAD = 9     # v6: Penumbra progressive bitplane lm_head
+NC16_CODEC_BF16_DWZ48 = 10         # v6: NC16-DWZ-48 column-wise zero-skip BF16 dense/shared w2
 
 NC16_BFK2_SHIFT_MASK = 3
 NC16_BFK2_SHIFT_CONST = 0
@@ -81,6 +95,36 @@ NC16_SLAB_FLAG_W2_V5_ZSKIP_1L = 1024
 NC16_SLAB_FLAG_W2_V5_ROWMAJOR = 2048
 NC16_SLAB_FLAG_W2_SCALES_V5 = 4096
 NC16_TBL_NONE = 0xFFFF
+
+# v6 slab flags (include/nc16_format.h NC16_SLAB_FLAG_V6_*)
+NC16_SLAB_FLAG_V6_HUF_PAIR_W1 = 0x0001
+NC16_SLAB_FLAG_V6_HUF_PAIR_W2Z = 0x0002
+NC16_SLAB_FLAG_V6_HUF_PAIR_W2RM = 0x0004
+NC16_SLAB_FLAG_V6_SPLIT_W1W2 = 0x0008
+NC16_SLAB_FLAG_V6_W2_CHUNKED = 0x0010
+NC16_SLAB_FLAG_V6_SCALES_RAW = 0x0020
+NC16_SLAB_FLAG_V6_SCALES_TANS = 0x0040
+NC16_SLAB_FLAG_V6_W2_PAGED4K = 0x0080
+
+# v6 global header flags (NC16_HDR_FLAG_V6_*)
+NC16_HDR_FLAG_V6_PENUMBRA_INTEGRATED = 0x00010000
+NC16_HDR_FLAG_V6_ORDER_TABLE = 0x00020000
+NC16_HDR_FLAG_V6_CRC32C = 0x00040000
+NC16_HDR_FLAG_V6_SPLIT_W1W2 = 0x00080000
+NC16_HDR_FLAG_V6_W2_CHUNKED = 0x00100000
+NC16_HDR_FLAG_V6_W2_PAGED4K = 0x00200000
+NC16_HDR_FLAG_V6_SCALES_TANS = 0x00400000
+NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL = 0x00800000
+
+# v6 codec table record (NCV6) constants
+NC16_V6_TABLE_MAGIC = 0x3656434E  # "NCV6"
+NC16_V6_W2_MAGIC = 0x36563257     # "W2V6"
+NC16_V6_TBL_CODEC_SHK2 = 1
+NC16_V6_TBL_CODEC_HUF_PAIR = 2
+NC16_V6_TBL_CODEC_E8M0_SC8 = 3
+NC16_V6_TBL_CODEC_BFK2_V5 = 4
+NC16_V6_EXT_OFFSET = 304          # v6 extension block offset in the 4096 B header
+NC16_TD_FLAG_V6_LMHEAD_EXTERNAL = 0x0001
 
 
 def align_up(x: int, a: int) -> int:
@@ -227,10 +271,71 @@ class Nc16TensorDesc(ctypes.Structure):
     ]
 
 
+class Nc16V6Extension(ctypes.Structure):
+    """v6 extension block carved from the global header pad (offset 304, 256 B)."""
+
+    _fields_ = [
+        ("penumbra_offset", ctypes.c_uint64),
+        ("penumbra_bytes", ctypes.c_uint64),
+        ("order_table_offset", ctypes.c_uint64),
+        ("order_table_bytes", ctypes.c_uint64),
+        ("order_table_count", ctypes.c_uint32),
+        ("v6_flags", ctypes.c_uint32),
+        ("w2_chunk_bytes", ctypes.c_uint32),
+        ("w1_split_align", ctypes.c_uint32),
+        ("header_crc32c", ctypes.c_uint32),
+        ("lmhead_sidecar", ctypes.c_char * 64),
+        ("reserved_v6", ctypes.c_uint32 * 35),
+    ]
+
+
+class Nc16V6TableHdr(ctypes.Structure):
+    """v6 codec table record header (32 B), followed by meta[lut] payload,
+    the whole record padded to 4 KiB (packer append_table_record)."""
+
+    _fields_ = [
+        ("magic", ctypes.c_uint32),
+        ("codec", ctypes.c_uint16),
+        ("table_id", ctypes.c_uint16),
+        ("meta_bytes", ctypes.c_uint32),
+        ("lut_bytes", ctypes.c_uint32),
+        ("crc32c", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+    ]
+
+
+class Nc16V6W2Hdr(ctypes.Structure):
+    """'W2V6' w2 extent header (64 B) at offset 0 of every w2 extent when
+    NC16_SLAB_FLAG_V6_W2_PAGED4K is set. All offsets relative to extent start."""
+
+    _fields_ = [
+        ("magic", ctypes.c_uint32),
+        ("n_alive", ctypes.c_uint16),
+        ("n_4k_pages", ctypes.c_uint16),
+        ("scales_off", ctypes.c_uint32),
+        ("scales_len", ctypes.c_uint32),
+        ("col_dir_off", ctypes.c_uint32),
+        ("col_dir_len", ctypes.c_uint32),
+        ("pg_col_off", ctypes.c_uint32),
+        ("pg_col_len", ctypes.c_uint32),
+        ("stream_off", ctypes.c_uint32),
+        ("stream_len", ctypes.c_uint32),
+        ("stream_u16", ctypes.c_uint32),
+        ("perm_mode", ctypes.c_uint8),
+        ("scales_codec", ctypes.c_uint8),
+        ("base_e8m0", ctypes.c_uint16),
+        ("crc32c", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+    ]
+
+
 assert ctypes.sizeof(Nc16GlobalHeader) == 4096
 assert ctypes.sizeof(Nc16ExpertDesc) == 64
 assert ctypes.sizeof(Nc16ExpertSlabHdr) == 640
 assert ctypes.sizeof(Nc16TensorDesc) == 128
+assert ctypes.sizeof(Nc16V6Extension) == 256
+assert ctypes.sizeof(Nc16V6TableHdr) == 32
+assert ctypes.sizeof(Nc16V6W2Hdr) == 64
 
 
 def tensor_stream2_off(td: Nc16TensorDesc) -> int:
@@ -241,6 +346,20 @@ def tensor_total_packed_bytes(td: Nc16TensorDesc) -> int:
     if td.codec == NC16_CODEC_RAW:
         return int(td.stream0_bytes)
     return tensor_stream2_off(td) + int(td.stream2_bytes)
+
+
+# v6 codec-table LUT byte sizes (packer/pack_v6.py *_LUT_BYTES constants)
+_V6_TBL_LUT_BYTES = {
+    NC16_V6_TBL_CODEC_SHK2: 8192,     # 2048 u32 tlog=11 LUT
+    NC16_V6_TBL_CODEC_HUF_PAIR: 4096,  # 2048 u16
+    NC16_V6_TBL_CODEC_E8M0_SC8: 1024,  # 256 u32 (tans_v5 table_log=8 lut)
+    NC16_V6_TBL_CODEC_BFK2_V5: 4096,   # 1024 u32 (tans_bf16_v5_table_t lut)
+}
+
+
+def v6_table_lut_bytes(codec: int, lut_bytes_field: int) -> int:
+    """Exact LUT byte size for a v6 table record; falls back to the record field."""
+    return _V6_TBL_LUT_BYTES.get(codec, lut_bytes_field)
 
 
 @dataclasses.dataclass
@@ -317,14 +436,21 @@ class Nc16Archive:
         self.hdr = Nc16GlobalHeader.from_buffer_copy(hdr_bytes)
         if hdr_bytes[:8] != NC16_MAGIC:
             raise ValueError(f"bad .nc16 magic: {hdr_bytes[:8]!r}")
-        if int(self.hdr.version) not in (2, 3, 5):
-            raise ValueError(f"unsupported .nc16 version: {self.hdr.version} (expected 2, 3, or 5)")
-        if int(self.hdr.table_log) != NC16_TABLE_LOG:
-            raise ValueError(f"unsupported table_log={self.hdr.table_log} (expected 10)")
-
+        if int(self.hdr.version) not in (2, 3, 5, 6):
+            raise ValueError(f"unsupported .nc16 version: {self.hdr.version} (expected 2, 3, 5, or 6)")
         self.version = int(self.hdr.version)
+        expected_tlog = NC16_TABLE_LOG_V6 if self.version == NC16_VERSION_V6 else NC16_TABLE_LOG
+        if int(self.hdr.table_log) != expected_tlog:
+            raise ValueError(
+                f"unsupported table_log={self.hdr.table_log} (expected {expected_tlog} for v{self.version})"
+            )
+
         self.luts: Dict[int, np.ndarray] = {}
         self.table_flags: Dict[int, int] = {}
+        self.table_codec: Dict[int, int] = {}  # v6: NC16_V6_TBL_CODEC_* per table_id
+        self.table_meta: Dict[int, bytes] = {}  # v6: raw meta bytes per table_id
+        self.table_lut_bytes: Dict[int, int] = {}  # v6: exact LUT bytes per table_id
+        self.v6_ext: Optional[Nc16V6Extension] = None
         self.dense_toc: Dict[str, Nc16TensorDesc] = {}
         self.expert_toc: List[Nc16ExpertDesc] = []
         self.expert_map: Dict[Tuple[int, int], int] = {}  # (moe_idx, expert_idx) -> item_id
@@ -340,8 +466,21 @@ class Nc16Archive:
         self.close()
 
     def _load_tables_and_tocs(self) -> None:
-        # 1. Shared 4 KiB tANS LUTs
-        if self.hdr.tans_tables_count > 0 and self.hdr.tans_tables_bytes > 0:
+        # 0. v6 extension block (offset 304 in the 4096 B global header)
+        if self.version == NC16_VERSION_V6:
+            hdr_bytes = self.uring.read_bytes(0, 4096)
+            self.v6_ext = Nc16V6Extension.from_buffer_copy(
+                hdr_bytes[NC16_V6_EXT_OFFSET : NC16_V6_EXT_OFFSET + 256]
+            )
+            if int(self.v6_ext.v6_flags) != int(self.hdr.flags):
+                raise ValueError(
+                    f"v6 ext flags 0x{int(self.v6_ext.v6_flags):08x} != hdr flags 0x{int(self.hdr.flags):08x}"
+                )
+
+        # 1. Shared codec tables
+        if self.version == NC16_VERSION_V6:
+            self._load_v6_tables()
+        elif self.hdr.tans_tables_count > 0 and self.hdr.tans_tables_bytes > 0:
             tbl_blob = self.uring.read_bytes(
                 int(self.hdr.tans_tables_offset), int(self.hdr.tans_tables_bytes)
             )
@@ -376,9 +515,89 @@ class Nc16Archive:
                 self.expert_toc.append(ed)
                 self.expert_map[(int(ed.moe_idx), int(ed.expert_idx))] = i
 
+    def _load_v6_tables(self) -> None:
+        """Parse v6 NCV6 codec table records (32 B hdr + meta + lut, 4 KiB-padded)."""
+        count = int(self.hdr.tans_tables_count)
+        total = int(self.hdr.tans_tables_bytes)
+        if count <= 0 or total <= 0:
+            return
+        blob = self.uring.read_bytes(int(self.hdr.tans_tables_offset), total)
+        pos = 0
+        th_sz = ctypes.sizeof(Nc16V6TableHdr)
+        for _ in range(count):
+            if pos + th_sz > len(blob):
+                raise ValueError("v6 table records overrun tans_tables_bytes")
+            th = Nc16V6TableHdr.from_buffer_copy(blob[pos : pos + th_sz])
+            if int(th.magic) != NC16_V6_TABLE_MAGIC:
+                raise ValueError(f"bad v6 table magic at record offset {pos}: 0x{int(th.magic):08x}")
+            tid = int(th.table_id)
+            meta_bytes = int(th.meta_bytes)
+            lut_bytes = int(th.lut_bytes)
+            payload_off = pos + th_sz
+            payload_end = payload_off + meta_bytes + lut_bytes
+            if payload_end > len(blob):
+                raise ValueError(f"v6 table {tid} payload overruns tables section")
+            meta = bytes(blob[payload_off : payload_off + meta_bytes])
+            lut_raw = blob[payload_off + meta_bytes : payload_end]
+            self.table_codec[tid] = int(th.codec)
+            self.table_meta[tid] = meta
+            # LUT stored raw; keep as uint8 view (consumers reinterpret per codec:
+            # SHK2 -> 2048 u32, HUF_PAIR -> 2048 u16, E8M0_SC8/BFK2_V5 -> 1024 u32)
+            self.luts[tid] = np.frombuffer(lut_raw, dtype=np.uint8).copy()
+            self.table_flags[tid] = int(th.codec)
+            self.table_lut_bytes[tid] = v6_table_lut_bytes(int(th.codec), lut_bytes)
+            pos = align_up(payload_end, NC16_PAGE_ALIGN)
+
+    def _lut_bytes(self, tid: int) -> int:
+        """Byte size of one table LUT as stored/copied into the dense HAL pool."""
+        if self.version == NC16_VERSION_V6:
+            return int(self.table_lut_bytes.get(tid, 4096))
+        return 4096
+
     @property
     def is_v5(self) -> bool:
         return self.version == NC16_VERSION_V5
+
+    @property
+    def is_v6(self) -> bool:
+        return self.version == NC16_VERSION_V6
+
+    @property
+    def v6_lmhead_external(self) -> bool:
+        return bool(
+            self.version == NC16_VERSION_V6
+            and int(self.hdr.flags) & NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL
+        )
+
+    def v6_lmhead_sidecar_path(self) -> Optional[Path]:
+        """Absolute path of the external Penumbra lm_head sidecar named by the v6
+        extension block, or None when lm_head is integrated/not external."""
+        if not self.v6_lmhead_external or self.v6_ext is None:
+            return None
+        raw = bytes(self.v6_ext.lmhead_sidecar).split(b"\x00")[0].decode("utf-8")
+        if not raw:
+            return None
+        p = Path(raw)
+        if not p.is_absolute():
+            p = self.path.parent / p
+        return p
+
+    def v6_expert_extents(self, item_id: int) -> Tuple[int, int, int, int]:
+        """(w1_extent_off, w1_extent_bytes, w2_extent_off, w2_extent_bytes) for one
+        expert TOC entry. For split slabs the w2 extent follows the 4 KiB-aligned
+        w1 payload; w1 extent bytes are derived from the slab header payload_bytes
+        (read on demand by the caller) - here we return the TOC-derived span and
+        let the caller refine with the slab header."""
+        ed = self.expert_toc[item_id]
+        off = int(ed.file_offset)
+        total = int(ed.slab_bytes)
+        flags = int(ed.flags)
+        if flags & NC16_SLAB_FLAG_V6_SPLIT_W1W2:
+            # w2 extent offset requires the w1 slab header payload_bytes; the
+            # runtime reads the 640 B header first, then issues the w2 read.
+            # here we only know the combined span.
+            return off, 0, 0, total
+        return off, total, off, 0
 
     @property
     def uses_raw_w2(self) -> bool:
@@ -404,7 +623,8 @@ class Nc16Archive:
 
     def estimate_dense_pool_bytes(self, exclude_tensors: Optional[Set[str]] = None) -> int:
         """Exact byte size of the unified dense+LUTs HAL pool (accounting for excluded tensors)."""
-        lut_bytes = len(self.luts) * 4096
+        lut_ids = sorted(self.luts.keys())
+        lut_bytes = sum(align_up(self._lut_bytes(tid), NC16_PAGE_ALIGN) for tid in lut_ids)
         if not exclude_tensors:
             return align_up(align_up(int(self.hdr.dense_data_bytes), NC16_PAGE_ALIGN) + lut_bytes, NC16_PAGE_ALIGN)
         cur = 0
@@ -444,6 +664,13 @@ class Nc16Archive:
         excluded tensors are completely skipped so zero duplicate RAM is allocated."""
         excl = set(exclude_tensors) if exclude_tensors else set()
         lut_ids = sorted(self.luts.keys())
+        # per-table LUT slots, each page-aligned (v6 LUTs are 4 or 8 KiB)
+        lut_slot_offs: Dict[int, int] = {}
+        lut_cur = 0
+        for tid in lut_ids:
+            lut_slot_offs[tid] = lut_cur
+            lut_cur += align_up(self._lut_bytes(tid), NC16_PAGE_ALIGN)
+        lut_bytes = lut_cur
         src_base = int(self.hdr.dense_data_offset)
         chunk_sz = 16 * 1024 * 1024
 
@@ -454,7 +681,7 @@ class Nc16Archive:
                     f"dense section {dense_bytes / (1024.0**3):.3f} GiB exceeds {max_dense_gib:.2f} GiB cap"
                 )
             luts_base = align_up(dense_bytes, NC16_PAGE_ALIGN)
-            total_alloc = align_up(luts_base + len(lut_ids) * 4096, NC16_PAGE_ALIGN)
+            total_alloc = align_up(luts_base + lut_bytes, NC16_PAGE_ALIGN)
             if total_alloc / (1024.0**3) > max_dense_gib:
                 raise MemoryError(
                     f"dense+LUTs {total_alloc / (1024.0**3):.3f} GiB exceeds {max_dense_gib:.2f} GiB cap"
@@ -500,7 +727,7 @@ class Nc16Archive:
                 cur = dst_off + tot
 
             luts_base = align_up(cur, NC16_PAGE_ALIGN)
-            total_alloc = align_up(luts_base + len(lut_ids) * 4096, NC16_PAGE_ALIGN)
+            total_alloc = align_up(luts_base + lut_bytes, NC16_PAGE_ALIGN)
             if total_alloc / (1024.0**3) > max_dense_gib:
                 raise MemoryError(
                     f"dense+LUTs {total_alloc / (1024.0**3):.3f} GiB exceeds {max_dense_gib:.2f} GiB cap"
@@ -515,11 +742,16 @@ class Nc16Archive:
                     )
                     done += n
 
-        # Copy 4 KiB LUTs at luts_base
+        # Copy LUTs at luts_base (per-table page-aligned slots; v6 LUTs 4 or 8 KiB)
         lut_views: Dict[int, Tuple[HalBuffer, int]] = {}
-        for idx, tid in enumerate(lut_ids):
-            off = luts_base + idx * 4096
-            dense_buf.i32(off, 1024)[:] = self.luts[tid]
+        for tid in lut_ids:
+            off = luts_base + lut_slot_offs[tid]
+            nb = self._lut_bytes(tid)
+            lut_arr = self.luts[tid]
+            if lut_arr.dtype == np.uint8:
+                dense_buf.u8(off, nb)[:] = lut_arr[:nb]
+            else:
+                dense_buf.i32(off, nb // 4)[:] = lut_arr.reshape(-1)[: nb // 4]
             lut_views[tid] = (dense_buf, off)
 
         # Build exact relative views for every loaded dense tensor
@@ -558,7 +790,11 @@ class Nc16Archive:
         return sh
 
     def summary(self) -> dict:
-        if self.uses_v5_zskip:
+        if self.version == NC16_VERSION_V6:
+            w2_fmt = "v6_huf_pair_w2z" if (int(self.expert_toc[0].flags) & NC16_SLAB_FLAG_V6_HUF_PAIR_W2Z) else (
+                "v6_huf_pair_w2rm" if self.expert_toc and (int(self.expert_toc[0].flags) & NC16_SLAB_FLAG_V6_HUF_PAIR_W2RM) else "v6_huf_pair"
+            ) if self.expert_toc else "v6_huf_pair"
+        elif self.uses_v5_zskip:
             w2_fmt = "v5_zskip_1l"
         elif self.uses_v5_rowmajor:
             w2_fmt = "v5_rowmajor"
