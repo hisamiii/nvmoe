@@ -72,23 +72,23 @@ low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_k1_w64) @k1_bfe_sym6
 // Non-temporal {slc=1} stream1 loads (zero MALL thrashing, zero over-fetch with w_pend!)
 low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_k1_w64) @k1_ld_u32_raw(
     %voff: reg<amdgpu.vgpr>, %ptr: reg<amdgpu.sgpr x2>) -> (reg<amdgpu.vgpr>) asm {
-  %r = global_load_b32_saddr %voff, %ptr
+  %r = global_load_b32_saddr %voff, %ptr {slc = 1}
   return %r
 }
 
 low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_k1_w64) @k1_ld_u32_pair_raw(
     %voff: reg<amdgpu.vgpr>, %ptr: reg<amdgpu.sgpr x2>)
     -> (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) asm {
-  %r0 = global_load_b32_saddr %voff, %ptr {offset = 0}
-  %r1 = global_load_b32_saddr %voff, %ptr {offset = 256}
+  %r0 = global_load_b32_saddr %voff, %ptr {offset = 0, slc = 1}
+  %r1 = global_load_b32_saddr %voff, %ptr {offset = 256, slc = 1}
   return %r0, %r1
 }
 
 low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_k1_w64) @k1_ld_u32_3_raw(
     %voff: reg<amdgpu.vgpr>, %ptr: reg<amdgpu.sgpr x2>)
     -> (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) asm {
-  %r0 = global_load_b32_saddr %voff, %ptr {offset = 0}
-  %r1 = global_load_b32_saddr %voff, %ptr {offset = 256}
+  %r0 = global_load_b32_saddr %voff, %ptr {offset = 0, slc = 1}
+  %r1 = global_load_b32_saddr %voff, %ptr {offset = 256, slc = 1}
   %r2 = global_load_b32_saddr %voff, %ptr {offset = 512}
   return %r0, %r1, %r2
 }
@@ -104,9 +104,9 @@ low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_k1_w64) @k1_ld_sm6_1
   %b0, %cc = s_add_co_u32 %p0, %slo
   %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
   %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
-  %a0 = global_load_b32_saddr %voff, %base {offset = 0, slc = 1, dlc = 1}
-  %a1 = global_load_b32_saddr %voff, %base {offset = 256, slc = 1, dlc = 1}
-  %a2 = global_load_b32_saddr %voff, %base {offset = 512, slc = 1, dlc = 1}
+  %a0 = global_load_b32_saddr %voff, %base {offset = 0, slc = 1}
+  %a1 = global_load_b32_saddr %voff, %base {offset = 256, slc = 1}
+  %a2 = global_load_b32_saddr %voff, %base {offset = 512, slc = 1}
   return %a0, %a1, %a2
 }
 
@@ -1563,15 +1563,16 @@ func.def inline @k1_dwz_tile16_fast(
         i32, i32, i32, i32, i32, i32, i32, i32, i32, i32
 }
 
-// Contiguous-chunk DWZ-48 W2 zero-skip kernel (0.0 ULP bit-exact order + mid-tile sm6 prefetch).
+// Contiguous-chunk DWZ-48 W2 zero-skip kernel with in-WG LDS reduction (spw=4, slc=1).
 kernel.def target(@nc16_k1_w64) export("nc16_dwz48_w2_zskip") @nc16_dwz48_w2_zskip(
     %k_split: index) {
   %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
-  %c128 = index.constant 128 : index
-  %kp1 = index.add %k_split, %c1 : index
-  %wg_x = index.div %kp1, %c2 : index
-  kernel.launch.config workgroups(%wg_x, %c1, %c1) workgroup_size(%c128, %c1, %c1) : index
+  %cspw = index.constant 4 : index
+  %cspwm1 = index.constant 3 : index
+  %cwg = index.constant 256 : index
+  %kp = index.add %k_split, %cspwm1 : index
+  %wg_x = index.div %kp, %cspw : index
+  kernel.launch.config workgroups(%wg_x, %c1, %c1) workgroup_size(%cwg, %c1, %c1) : index
 } launch(
     %k_arg: index, %stream_len_arg: index, %k_split_arg: index,
     %x_arg: buffer, %lut_arg: buffer, %col_off_arg: buffer, %base_col_arg: buffer,
@@ -1582,42 +1583,46 @@ kernel.def target(@nc16_k1_w64) export("nc16_dwz48_w2_zskip") @nc16_dwz48_w2_zsk
 
   %wg_x = kernel.workgroup.id<x> : index
   %tid_raw = kernel.workitem.id<x> : index
-  %tid = index.assume %tid_raw [range(%tid_raw, 0, 127)] : index
+  %tid = index.assume %tid_raw [range(%tid_raw, 0, 255)] : index
 
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   %c64 = index.constant 64 : index
   %c128 = index.constant 128 : index
   %o0 = index.constant 0 : offset
-  %o4096 = index.constant 4096 : offset
+  %olds = index.constant 12288 : offset
 
-  // stage the 4 KiB tANS LUT into workgroup LDS (production pattern)
-  %lds_buf = buffer.alloca<workgroup> align(16) %o4096 : buffer
+  %lds_buf = buffer.alloca<workgroup> align(16) %olds : buffer
   %lds_lut = buffer.view %lds_buf[%o0] : buffer -> view<1024xi32>
   %lds_lut4 = buffer.view %lds_buf[%o0] : buffer -> view<256x4xi32>
   %g_lut4 = buffer.view %lut_b[%o0] : buffer -> view<256x4xi32>
-  scf.for %i = [%c0 to %c2 step %c1] unroll schedule(linear) {
-    %idx_r = index.madd %i, %c128, %tid : index
-    %idx = index.assume %idx_r [range(%idx_r, 0, 255)] : index
-    %v4 = vector.load %g_lut4[%idx, %c0] : view<256x4xi32> -> vector<4xi32>
-    vector.store %v4, %lds_lut4[%idx, %c0] : vector<4xi32>, view<256x4xi32>
-  }
+  %lut_v4 = vector.load %g_lut4[%tid, %c0] : view<256x4xi32> -> vector<4xi32>
+  vector.store %lut_v4, %lds_lut4[%tid, %c0] : vector<4xi32>, view<256x4xi32>
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
-  %wave_r = index.div %tid, %c64 : index
+  %wave_r_raw = index.div %tid, %c64 : index
+  %wave_r = index.assume %wave_r_raw [range(%wave_r_raw, 0, 3)] : index
   %lane_r = index.rem %tid, %c64 : index
   %lane = index.assume %lane_r [range(%lane_r, 0, 63)] : index
   %lane_i = index.cast %lane : index to i32
-  %k_split = index.assume %k_split_arg [range(%k_split_arg, 1, 256)] : index
-  %ks_raw = index.madd %wg_x, %c2, %wave_r : index
+  %k_split = index.assume %k_split_arg [range(%k_split_arg, 1, 512)] : index
+  %cspw_b = index.constant 4 : index
+  %ks_raw = index.madd %wg_x, %cspw_b, %wave_r : index
   %ks_ok = index.cmp ult, %ks_raw, %k_split : index
 
-  scf.if %ks_ok {
+  %z0_f = scalar.constant 0.0 : f32
+  %z4 = vector.from_elements %z0_f, %z0_f, %z0_f, %z0_f : vector<4xf32>
+
+  %v0, %v1, %v2, %v3, %v4, %v5, %v6, %v7, %v8, %v9, %v10, %v11 = scf.if %ks_ok -> (
+      vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>,
+      vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>,
+      vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
     %ks = index.assume %ks_raw [ge(%ks_raw, 0), lt(%ks_raw, %k_split)] : index
-    %k_dim = index.assume %k_arg [range(%k_arg, 16, 32768)] : index
-    %slen = index.assume %stream_len_arg [range(%stream_len_arg, 128, 268435455)] : index
+    %k_dim = index.assume %k_arg [range(%k_arg, 1, 32768)] : index
+    %slen = index.assume %stream_len_arg [range(%stream_len_arg, 1, 268435455)] : index
     %slen_i = index.cast %slen : index to i32
     %z0_i = scalar.constant 0 : i32
     %c1_i = scalar.constant 1 : i32
@@ -1649,17 +1654,16 @@ kernel.def target(@nc16_k1_w64) export("nc16_dwz48_w2_zskip") @nc16_dwz48_w2_zsk
     %c768_64 = scalar.constant 768 : i64
     %c1536_64 = scalar.constant 1536 : i64
     %c2304_64 = scalar.constant 2304 : i64
-    %z0_f = scalar.constant 0.0 : f32
-    %z4 = vector.from_elements %z0_f, %z0_f, %z0_f, %z0_f : vector<4xf32>
     %t_true = scalar.cmpi eq, %z0_i, %z0_i : i32
     %f_false = scalar.cmpi ne, %z0_i, %z0_i : i32
 
-    %v0, %v1, %v2, %v3, %v4, %v5, %v6, %v7, %v8, %v9, %v10, %v11 = scf.for %k = [%k_s to %k_e step %c1](
+    %r0, %r1, %r2, %r3, %r4, %r5, %r6, %r7, %r8, %r9, %r10, %r11 = scf.for %k = [%k_s to %k_e step %c1](
         %a0 = %z4 : vector<4xf32>, %a1 = %z4 : vector<4xf32>, %a2 = %z4 : vector<4xf32>, %a3 = %z4 : vector<4xf32>, %a4 = %z4 : vector<4xf32>, %a5 = %z4 : vector<4xf32>, %a6 = %z4 : vector<4xf32>, %a7 = %z4 : vector<4xf32>, %a8 = %z4 : vector<4xf32>, %a9 = %z4 : vector<4xf32>, %a10 = %z4 : vector<4xf32>, %a11 = %z4 : vector<4xf32>)
         -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
       %k_ok = index.assume %k [ge(%k, 0), lt(%k, %k_dim)] : index
       %xk = view.load %xv[%k_ok] : view<[%k_dim]xf32> -> f32
-      %is_nz = scalar.cmpf one, %xk, %z0_f : f32
+      %is_nz_r = scalar.cmpf one, %xk, %z0_f : f32
+      %is_nz = kernel.subgroup.vote.any %is_nz_r : i1
       %n0, %n1, %n2, %n3, %n4, %n5, %n6, %n7, %n8, %n9, %n10, %n11 = scf.if %is_nz -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
         %coff_i = view.load %cov[%k_ok] : view<[%k_dim]xi32> -> i32
         %bc_i8 = view.load %bcv[%k_ok] : view<[%k_dim]xi8> -> i8
@@ -1740,116 +1744,539 @@ kernel.def target(@nc16_k1_w64) export("nc16_dwz48_w2_zskip") @nc16_dwz48_w2_zsk
       }
       scf.yield %n0, %n1, %n2, %n3, %n4, %n5, %n6, %n7, %n8, %n9, %n10, %n11 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
     }
+    scf.yield %r0, %r1, %r2, %r3, %r4, %r5, %r6, %r7, %r8, %r9, %r10, %r11 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+  } else {
+    scf.yield %z4, %z4, %z4, %z4, %z4, %z4, %z4, %z4, %z4, %z4, %z4, %z4 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+  }
 
-    %pv = buffer.view %part_b[%o0] : buffer -> view<[%k_split]x12x4x64xf32>
-    %cq0 = index.constant 0 : index
-    %cq1 = index.constant 1 : index
-    %cq2 = index.constant 2 : index
-    %cq3 = index.constant 3 : index
-    %cq4 = index.constant 4 : index
-    %cq5 = index.constant 5 : index
-    %cq6 = index.constant 6 : index
-    %cq7 = index.constant 7 : index
-    %cq8 = index.constant 8 : index
-    %cq9 = index.constant 9 : index
-    %cq10 = index.constant 10 : index
-    %cq11 = index.constant 11 : index
-    %e0_0 = vector.extract %v0[%c0] : vector<4xf32> -> f32
-    view.store %e0_0, %pv[%ks, %cq0, %c0, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e0_1 = vector.extract %v0[%c1] : vector<4xf32> -> f32
-    view.store %e0_1, %pv[%ks, %cq0, %c1, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e0_2 = vector.extract %v0[%c2] : vector<4xf32> -> f32
-    view.store %e0_2, %pv[%ks, %cq0, %c2, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e0_3 = vector.extract %v0[%c3] : vector<4xf32> -> f32
-    view.store %e0_3, %pv[%ks, %cq0, %c3, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e1_0 = vector.extract %v1[%c0] : vector<4xf32> -> f32
-    view.store %e1_0, %pv[%ks, %cq1, %c0, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e1_1 = vector.extract %v1[%c1] : vector<4xf32> -> f32
-    view.store %e1_1, %pv[%ks, %cq1, %c1, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e1_2 = vector.extract %v1[%c2] : vector<4xf32> -> f32
-    view.store %e1_2, %pv[%ks, %cq1, %c2, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e1_3 = vector.extract %v1[%c3] : vector<4xf32> -> f32
-    view.store %e1_3, %pv[%ks, %cq1, %c3, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e2_0 = vector.extract %v2[%c0] : vector<4xf32> -> f32
-    view.store %e2_0, %pv[%ks, %cq2, %c0, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e2_1 = vector.extract %v2[%c1] : vector<4xf32> -> f32
-    view.store %e2_1, %pv[%ks, %cq2, %c1, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e2_2 = vector.extract %v2[%c2] : vector<4xf32> -> f32
-    view.store %e2_2, %pv[%ks, %cq2, %c2, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e2_3 = vector.extract %v2[%c3] : vector<4xf32> -> f32
-    view.store %e2_3, %pv[%ks, %cq2, %c3, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e3_0 = vector.extract %v3[%c0] : vector<4xf32> -> f32
-    view.store %e3_0, %pv[%ks, %cq3, %c0, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e3_1 = vector.extract %v3[%c1] : vector<4xf32> -> f32
-    view.store %e3_1, %pv[%ks, %cq3, %c1, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e3_2 = vector.extract %v3[%c2] : vector<4xf32> -> f32
-    view.store %e3_2, %pv[%ks, %cq3, %c2, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e3_3 = vector.extract %v3[%c3] : vector<4xf32> -> f32
-    view.store %e3_3, %pv[%ks, %cq3, %c3, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e4_0 = vector.extract %v4[%c0] : vector<4xf32> -> f32
-    view.store %e4_0, %pv[%ks, %cq4, %c0, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e4_1 = vector.extract %v4[%c1] : vector<4xf32> -> f32
-    view.store %e4_1, %pv[%ks, %cq4, %c1, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e4_2 = vector.extract %v4[%c2] : vector<4xf32> -> f32
-    view.store %e4_2, %pv[%ks, %cq4, %c2, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e4_3 = vector.extract %v4[%c3] : vector<4xf32> -> f32
-    view.store %e4_3, %pv[%ks, %cq4, %c3, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e5_0 = vector.extract %v5[%c0] : vector<4xf32> -> f32
-    view.store %e5_0, %pv[%ks, %cq5, %c0, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e5_1 = vector.extract %v5[%c1] : vector<4xf32> -> f32
-    view.store %e5_1, %pv[%ks, %cq5, %c1, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e5_2 = vector.extract %v5[%c2] : vector<4xf32> -> f32
-    view.store %e5_2, %pv[%ks, %cq5, %c2, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e5_3 = vector.extract %v5[%c3] : vector<4xf32> -> f32
-    view.store %e5_3, %pv[%ks, %cq5, %c3, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e6_0 = vector.extract %v6[%c0] : vector<4xf32> -> f32
-    view.store %e6_0, %pv[%ks, %cq6, %c0, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e6_1 = vector.extract %v6[%c1] : vector<4xf32> -> f32
-    view.store %e6_1, %pv[%ks, %cq6, %c1, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e6_2 = vector.extract %v6[%c2] : vector<4xf32> -> f32
-    view.store %e6_2, %pv[%ks, %cq6, %c2, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e6_3 = vector.extract %v6[%c3] : vector<4xf32> -> f32
-    view.store %e6_3, %pv[%ks, %cq6, %c3, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e7_0 = vector.extract %v7[%c0] : vector<4xf32> -> f32
-    view.store %e7_0, %pv[%ks, %cq7, %c0, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e7_1 = vector.extract %v7[%c1] : vector<4xf32> -> f32
-    view.store %e7_1, %pv[%ks, %cq7, %c1, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e7_2 = vector.extract %v7[%c2] : vector<4xf32> -> f32
-    view.store %e7_2, %pv[%ks, %cq7, %c2, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e7_3 = vector.extract %v7[%c3] : vector<4xf32> -> f32
-    view.store %e7_3, %pv[%ks, %cq7, %c3, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e8_0 = vector.extract %v8[%c0] : vector<4xf32> -> f32
-    view.store %e8_0, %pv[%ks, %cq8, %c0, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e8_1 = vector.extract %v8[%c1] : vector<4xf32> -> f32
-    view.store %e8_1, %pv[%ks, %cq8, %c1, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e8_2 = vector.extract %v8[%c2] : vector<4xf32> -> f32
-    view.store %e8_2, %pv[%ks, %cq8, %c2, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e8_3 = vector.extract %v8[%c3] : vector<4xf32> -> f32
-    view.store %e8_3, %pv[%ks, %cq8, %c3, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e9_0 = vector.extract %v9[%c0] : vector<4xf32> -> f32
-    view.store %e9_0, %pv[%ks, %cq9, %c0, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e9_1 = vector.extract %v9[%c1] : vector<4xf32> -> f32
-    view.store %e9_1, %pv[%ks, %cq9, %c1, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e9_2 = vector.extract %v9[%c2] : vector<4xf32> -> f32
-    view.store %e9_2, %pv[%ks, %cq9, %c2, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e9_3 = vector.extract %v9[%c3] : vector<4xf32> -> f32
-    view.store %e9_3, %pv[%ks, %cq9, %c3, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e10_0 = vector.extract %v10[%c0] : vector<4xf32> -> f32
-    view.store %e10_0, %pv[%ks, %cq10, %c0, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e10_1 = vector.extract %v10[%c1] : vector<4xf32> -> f32
-    view.store %e10_1, %pv[%ks, %cq10, %c1, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e10_2 = vector.extract %v10[%c2] : vector<4xf32> -> f32
-    view.store %e10_2, %pv[%ks, %cq10, %c2, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e10_3 = vector.extract %v10[%c3] : vector<4xf32> -> f32
-    view.store %e10_3, %pv[%ks, %cq10, %c3, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e11_0 = vector.extract %v11[%c0] : vector<4xf32> -> f32
-    view.store %e11_0, %pv[%ks, %cq11, %c0, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e11_1 = vector.extract %v11[%c1] : vector<4xf32> -> f32
-    view.store %e11_1, %pv[%ks, %cq11, %c1, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e11_2 = vector.extract %v11[%c2] : vector<4xf32> -> f32
-    view.store %e11_2, %pv[%ks, %cq11, %c2, %lane] : f32, view<[%k_split]x12x4x64xf32>
-    %e11_3 = vector.extract %v11[%c3] : vector<4xf32> -> f32
-    view.store %e11_3, %pv[%ks, %cq11, %c3, %lane] : f32, view<[%k_split]x12x4x64xf32>
+  %lds_r = buffer.view %lds_buf[%o0] : buffer -> view<3x4x4x64xf32>
+  %is_w0 = index.cmp eq, %wave_r, %c0 : index
+  %is_wgt0 = index.cmp ugt, %wave_r, %c0 : index
+  %n_part_r = index.add %k_split, %c3 : index
+  %n_part = index.div %n_part_r, %c4 : index
+  %wg_ok = index.cmp ult, %wg_x, %n_part : index
+  %wg_safe_r = scf.select %wg_ok, %wg_x, %c0 : index
+  %wg_safe = index.assume %wg_safe_r [ge(%wg_safe_r, 0), lt(%wg_safe_r, %n_part)] : index
+  %do_store = scalar.andi %is_w0, %wg_ok : i1
+  %pv = buffer.view %part_b[%o0] : buffer -> view<[%n_part]x12x4x64xf32>
+  %cq0 = index.constant 0 : index
+  %cq1 = index.constant 1 : index
+  %cq2 = index.constant 2 : index
+  %cq3 = index.constant 3 : index
+  %cq4 = index.constant 4 : index
+  %cq5 = index.constant 5 : index
+  %cq6 = index.constant 6 : index
+  %cq7 = index.constant 7 : index
+  %cq8 = index.constant 8 : index
+  %cq9 = index.constant 9 : index
+  %cq10 = index.constant 10 : index
+  %cq11 = index.constant 11 : index
+  // Pass 0: reduce quads 0..3
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.if %is_wgt0 {
+    %ws0_r = index.sub %wave_r, %c1 : index
+    %ws0 = index.assume %ws0_r [range(%ws0_r, 0, 2)] : index
+    %s0_0_0 = vector.extract %v0[%c0] : vector<4xf32> -> f32
+    view.store %s0_0_0, %lds_r[%ws0, %c0, %c0, %lane] : f32, view<3x4x4x64xf32>
+    %s0_0_1 = vector.extract %v0[%c1] : vector<4xf32> -> f32
+    view.store %s0_0_1, %lds_r[%ws0, %c0, %c1, %lane] : f32, view<3x4x4x64xf32>
+    %s0_0_2 = vector.extract %v0[%c2] : vector<4xf32> -> f32
+    view.store %s0_0_2, %lds_r[%ws0, %c0, %c2, %lane] : f32, view<3x4x4x64xf32>
+    %s0_0_3 = vector.extract %v0[%c3] : vector<4xf32> -> f32
+    view.store %s0_0_3, %lds_r[%ws0, %c0, %c3, %lane] : f32, view<3x4x4x64xf32>
+    %s0_1_0 = vector.extract %v1[%c0] : vector<4xf32> -> f32
+    view.store %s0_1_0, %lds_r[%ws0, %c1, %c0, %lane] : f32, view<3x4x4x64xf32>
+    %s0_1_1 = vector.extract %v1[%c1] : vector<4xf32> -> f32
+    view.store %s0_1_1, %lds_r[%ws0, %c1, %c1, %lane] : f32, view<3x4x4x64xf32>
+    %s0_1_2 = vector.extract %v1[%c2] : vector<4xf32> -> f32
+    view.store %s0_1_2, %lds_r[%ws0, %c1, %c2, %lane] : f32, view<3x4x4x64xf32>
+    %s0_1_3 = vector.extract %v1[%c3] : vector<4xf32> -> f32
+    view.store %s0_1_3, %lds_r[%ws0, %c1, %c3, %lane] : f32, view<3x4x4x64xf32>
+    %s0_2_0 = vector.extract %v2[%c0] : vector<4xf32> -> f32
+    view.store %s0_2_0, %lds_r[%ws0, %c2, %c0, %lane] : f32, view<3x4x4x64xf32>
+    %s0_2_1 = vector.extract %v2[%c1] : vector<4xf32> -> f32
+    view.store %s0_2_1, %lds_r[%ws0, %c2, %c1, %lane] : f32, view<3x4x4x64xf32>
+    %s0_2_2 = vector.extract %v2[%c2] : vector<4xf32> -> f32
+    view.store %s0_2_2, %lds_r[%ws0, %c2, %c2, %lane] : f32, view<3x4x4x64xf32>
+    %s0_2_3 = vector.extract %v2[%c3] : vector<4xf32> -> f32
+    view.store %s0_2_3, %lds_r[%ws0, %c2, %c3, %lane] : f32, view<3x4x4x64xf32>
+    %s0_3_0 = vector.extract %v3[%c0] : vector<4xf32> -> f32
+    view.store %s0_3_0, %lds_r[%ws0, %c3, %c0, %lane] : f32, view<3x4x4x64xf32>
+    %s0_3_1 = vector.extract %v3[%c1] : vector<4xf32> -> f32
+    view.store %s0_3_1, %lds_r[%ws0, %c3, %c1, %lane] : f32, view<3x4x4x64xf32>
+    %s0_3_2 = vector.extract %v3[%c2] : vector<4xf32> -> f32
+    view.store %s0_3_2, %lds_r[%ws0, %c3, %c2, %lane] : f32, view<3x4x4x64xf32>
+    %s0_3_3 = vector.extract %v3[%c3] : vector<4xf32> -> f32
+    view.store %s0_3_3, %lds_r[%ws0, %c3, %c3, %lane] : f32, view<3x4x4x64xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.if %do_store {
+    %a0_0_0 = vector.extract %v0[%c0] : vector<4xf32> -> f32
+    %b1_0_0_0 = view.load %lds_r[%c0, %c0, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_0_0 = view.load %lds_r[%c1, %c0, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_0_0 = view.load %lds_r[%c2, %c0, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_0_0 = scalar.addf %a0_0_0, %b1_0_0_0 : f32
+    %t2_0_0_0 = scalar.addf %b2_0_0_0, %b3_0_0_0 : f32
+    %o0_0_0 = scalar.addf %t1_0_0_0, %t2_0_0_0 : f32
+    view.store %o0_0_0, %pv[%wg_safe, %cq0, %c0, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_0_1 = vector.extract %v0[%c1] : vector<4xf32> -> f32
+    %b1_0_0_1 = view.load %lds_r[%c0, %c0, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_0_1 = view.load %lds_r[%c1, %c0, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_0_1 = view.load %lds_r[%c2, %c0, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_0_1 = scalar.addf %a0_0_1, %b1_0_0_1 : f32
+    %t2_0_0_1 = scalar.addf %b2_0_0_1, %b3_0_0_1 : f32
+    %o0_0_1 = scalar.addf %t1_0_0_1, %t2_0_0_1 : f32
+    view.store %o0_0_1, %pv[%wg_safe, %cq0, %c1, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_0_2 = vector.extract %v0[%c2] : vector<4xf32> -> f32
+    %b1_0_0_2 = view.load %lds_r[%c0, %c0, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_0_2 = view.load %lds_r[%c1, %c0, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_0_2 = view.load %lds_r[%c2, %c0, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_0_2 = scalar.addf %a0_0_2, %b1_0_0_2 : f32
+    %t2_0_0_2 = scalar.addf %b2_0_0_2, %b3_0_0_2 : f32
+    %o0_0_2 = scalar.addf %t1_0_0_2, %t2_0_0_2 : f32
+    view.store %o0_0_2, %pv[%wg_safe, %cq0, %c2, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_0_3 = vector.extract %v0[%c3] : vector<4xf32> -> f32
+    %b1_0_0_3 = view.load %lds_r[%c0, %c0, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_0_3 = view.load %lds_r[%c1, %c0, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_0_3 = view.load %lds_r[%c2, %c0, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_0_3 = scalar.addf %a0_0_3, %b1_0_0_3 : f32
+    %t2_0_0_3 = scalar.addf %b2_0_0_3, %b3_0_0_3 : f32
+    %o0_0_3 = scalar.addf %t1_0_0_3, %t2_0_0_3 : f32
+    view.store %o0_0_3, %pv[%wg_safe, %cq0, %c3, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_1_0 = vector.extract %v1[%c0] : vector<4xf32> -> f32
+    %b1_0_1_0 = view.load %lds_r[%c0, %c1, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_1_0 = view.load %lds_r[%c1, %c1, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_1_0 = view.load %lds_r[%c2, %c1, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_1_0 = scalar.addf %a0_1_0, %b1_0_1_0 : f32
+    %t2_0_1_0 = scalar.addf %b2_0_1_0, %b3_0_1_0 : f32
+    %o0_1_0 = scalar.addf %t1_0_1_0, %t2_0_1_0 : f32
+    view.store %o0_1_0, %pv[%wg_safe, %cq1, %c0, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_1_1 = vector.extract %v1[%c1] : vector<4xf32> -> f32
+    %b1_0_1_1 = view.load %lds_r[%c0, %c1, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_1_1 = view.load %lds_r[%c1, %c1, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_1_1 = view.load %lds_r[%c2, %c1, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_1_1 = scalar.addf %a0_1_1, %b1_0_1_1 : f32
+    %t2_0_1_1 = scalar.addf %b2_0_1_1, %b3_0_1_1 : f32
+    %o0_1_1 = scalar.addf %t1_0_1_1, %t2_0_1_1 : f32
+    view.store %o0_1_1, %pv[%wg_safe, %cq1, %c1, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_1_2 = vector.extract %v1[%c2] : vector<4xf32> -> f32
+    %b1_0_1_2 = view.load %lds_r[%c0, %c1, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_1_2 = view.load %lds_r[%c1, %c1, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_1_2 = view.load %lds_r[%c2, %c1, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_1_2 = scalar.addf %a0_1_2, %b1_0_1_2 : f32
+    %t2_0_1_2 = scalar.addf %b2_0_1_2, %b3_0_1_2 : f32
+    %o0_1_2 = scalar.addf %t1_0_1_2, %t2_0_1_2 : f32
+    view.store %o0_1_2, %pv[%wg_safe, %cq1, %c2, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_1_3 = vector.extract %v1[%c3] : vector<4xf32> -> f32
+    %b1_0_1_3 = view.load %lds_r[%c0, %c1, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_1_3 = view.load %lds_r[%c1, %c1, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_1_3 = view.load %lds_r[%c2, %c1, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_1_3 = scalar.addf %a0_1_3, %b1_0_1_3 : f32
+    %t2_0_1_3 = scalar.addf %b2_0_1_3, %b3_0_1_3 : f32
+    %o0_1_3 = scalar.addf %t1_0_1_3, %t2_0_1_3 : f32
+    view.store %o0_1_3, %pv[%wg_safe, %cq1, %c3, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_2_0 = vector.extract %v2[%c0] : vector<4xf32> -> f32
+    %b1_0_2_0 = view.load %lds_r[%c0, %c2, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_2_0 = view.load %lds_r[%c1, %c2, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_2_0 = view.load %lds_r[%c2, %c2, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_2_0 = scalar.addf %a0_2_0, %b1_0_2_0 : f32
+    %t2_0_2_0 = scalar.addf %b2_0_2_0, %b3_0_2_0 : f32
+    %o0_2_0 = scalar.addf %t1_0_2_0, %t2_0_2_0 : f32
+    view.store %o0_2_0, %pv[%wg_safe, %cq2, %c0, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_2_1 = vector.extract %v2[%c1] : vector<4xf32> -> f32
+    %b1_0_2_1 = view.load %lds_r[%c0, %c2, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_2_1 = view.load %lds_r[%c1, %c2, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_2_1 = view.load %lds_r[%c2, %c2, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_2_1 = scalar.addf %a0_2_1, %b1_0_2_1 : f32
+    %t2_0_2_1 = scalar.addf %b2_0_2_1, %b3_0_2_1 : f32
+    %o0_2_1 = scalar.addf %t1_0_2_1, %t2_0_2_1 : f32
+    view.store %o0_2_1, %pv[%wg_safe, %cq2, %c1, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_2_2 = vector.extract %v2[%c2] : vector<4xf32> -> f32
+    %b1_0_2_2 = view.load %lds_r[%c0, %c2, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_2_2 = view.load %lds_r[%c1, %c2, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_2_2 = view.load %lds_r[%c2, %c2, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_2_2 = scalar.addf %a0_2_2, %b1_0_2_2 : f32
+    %t2_0_2_2 = scalar.addf %b2_0_2_2, %b3_0_2_2 : f32
+    %o0_2_2 = scalar.addf %t1_0_2_2, %t2_0_2_2 : f32
+    view.store %o0_2_2, %pv[%wg_safe, %cq2, %c2, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_2_3 = vector.extract %v2[%c3] : vector<4xf32> -> f32
+    %b1_0_2_3 = view.load %lds_r[%c0, %c2, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_2_3 = view.load %lds_r[%c1, %c2, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_2_3 = view.load %lds_r[%c2, %c2, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_2_3 = scalar.addf %a0_2_3, %b1_0_2_3 : f32
+    %t2_0_2_3 = scalar.addf %b2_0_2_3, %b3_0_2_3 : f32
+    %o0_2_3 = scalar.addf %t1_0_2_3, %t2_0_2_3 : f32
+    view.store %o0_2_3, %pv[%wg_safe, %cq2, %c3, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_3_0 = vector.extract %v3[%c0] : vector<4xf32> -> f32
+    %b1_0_3_0 = view.load %lds_r[%c0, %c3, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_3_0 = view.load %lds_r[%c1, %c3, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_3_0 = view.load %lds_r[%c2, %c3, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_3_0 = scalar.addf %a0_3_0, %b1_0_3_0 : f32
+    %t2_0_3_0 = scalar.addf %b2_0_3_0, %b3_0_3_0 : f32
+    %o0_3_0 = scalar.addf %t1_0_3_0, %t2_0_3_0 : f32
+    view.store %o0_3_0, %pv[%wg_safe, %cq3, %c0, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_3_1 = vector.extract %v3[%c1] : vector<4xf32> -> f32
+    %b1_0_3_1 = view.load %lds_r[%c0, %c3, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_3_1 = view.load %lds_r[%c1, %c3, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_3_1 = view.load %lds_r[%c2, %c3, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_3_1 = scalar.addf %a0_3_1, %b1_0_3_1 : f32
+    %t2_0_3_1 = scalar.addf %b2_0_3_1, %b3_0_3_1 : f32
+    %o0_3_1 = scalar.addf %t1_0_3_1, %t2_0_3_1 : f32
+    view.store %o0_3_1, %pv[%wg_safe, %cq3, %c1, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_3_2 = vector.extract %v3[%c2] : vector<4xf32> -> f32
+    %b1_0_3_2 = view.load %lds_r[%c0, %c3, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_3_2 = view.load %lds_r[%c1, %c3, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_3_2 = view.load %lds_r[%c2, %c3, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_3_2 = scalar.addf %a0_3_2, %b1_0_3_2 : f32
+    %t2_0_3_2 = scalar.addf %b2_0_3_2, %b3_0_3_2 : f32
+    %o0_3_2 = scalar.addf %t1_0_3_2, %t2_0_3_2 : f32
+    view.store %o0_3_2, %pv[%wg_safe, %cq3, %c2, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a0_3_3 = vector.extract %v3[%c3] : vector<4xf32> -> f32
+    %b1_0_3_3 = view.load %lds_r[%c0, %c3, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_0_3_3 = view.load %lds_r[%c1, %c3, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_0_3_3 = view.load %lds_r[%c2, %c3, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_0_3_3 = scalar.addf %a0_3_3, %b1_0_3_3 : f32
+    %t2_0_3_3 = scalar.addf %b2_0_3_3, %b3_0_3_3 : f32
+    %o0_3_3 = scalar.addf %t1_0_3_3, %t2_0_3_3 : f32
+    view.store %o0_3_3, %pv[%wg_safe, %cq3, %c3, %lane] : f32, view<[%n_part]x12x4x64xf32>
+  }
+  // Pass 1: reduce quads 4..7
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.if %is_wgt0 {
+    %ws1_r = index.sub %wave_r, %c1 : index
+    %ws1 = index.assume %ws1_r [range(%ws1_r, 0, 2)] : index
+    %s1_0_0 = vector.extract %v4[%c0] : vector<4xf32> -> f32
+    view.store %s1_0_0, %lds_r[%ws1, %c0, %c0, %lane] : f32, view<3x4x4x64xf32>
+    %s1_0_1 = vector.extract %v4[%c1] : vector<4xf32> -> f32
+    view.store %s1_0_1, %lds_r[%ws1, %c0, %c1, %lane] : f32, view<3x4x4x64xf32>
+    %s1_0_2 = vector.extract %v4[%c2] : vector<4xf32> -> f32
+    view.store %s1_0_2, %lds_r[%ws1, %c0, %c2, %lane] : f32, view<3x4x4x64xf32>
+    %s1_0_3 = vector.extract %v4[%c3] : vector<4xf32> -> f32
+    view.store %s1_0_3, %lds_r[%ws1, %c0, %c3, %lane] : f32, view<3x4x4x64xf32>
+    %s1_1_0 = vector.extract %v5[%c0] : vector<4xf32> -> f32
+    view.store %s1_1_0, %lds_r[%ws1, %c1, %c0, %lane] : f32, view<3x4x4x64xf32>
+    %s1_1_1 = vector.extract %v5[%c1] : vector<4xf32> -> f32
+    view.store %s1_1_1, %lds_r[%ws1, %c1, %c1, %lane] : f32, view<3x4x4x64xf32>
+    %s1_1_2 = vector.extract %v5[%c2] : vector<4xf32> -> f32
+    view.store %s1_1_2, %lds_r[%ws1, %c1, %c2, %lane] : f32, view<3x4x4x64xf32>
+    %s1_1_3 = vector.extract %v5[%c3] : vector<4xf32> -> f32
+    view.store %s1_1_3, %lds_r[%ws1, %c1, %c3, %lane] : f32, view<3x4x4x64xf32>
+    %s1_2_0 = vector.extract %v6[%c0] : vector<4xf32> -> f32
+    view.store %s1_2_0, %lds_r[%ws1, %c2, %c0, %lane] : f32, view<3x4x4x64xf32>
+    %s1_2_1 = vector.extract %v6[%c1] : vector<4xf32> -> f32
+    view.store %s1_2_1, %lds_r[%ws1, %c2, %c1, %lane] : f32, view<3x4x4x64xf32>
+    %s1_2_2 = vector.extract %v6[%c2] : vector<4xf32> -> f32
+    view.store %s1_2_2, %lds_r[%ws1, %c2, %c2, %lane] : f32, view<3x4x4x64xf32>
+    %s1_2_3 = vector.extract %v6[%c3] : vector<4xf32> -> f32
+    view.store %s1_2_3, %lds_r[%ws1, %c2, %c3, %lane] : f32, view<3x4x4x64xf32>
+    %s1_3_0 = vector.extract %v7[%c0] : vector<4xf32> -> f32
+    view.store %s1_3_0, %lds_r[%ws1, %c3, %c0, %lane] : f32, view<3x4x4x64xf32>
+    %s1_3_1 = vector.extract %v7[%c1] : vector<4xf32> -> f32
+    view.store %s1_3_1, %lds_r[%ws1, %c3, %c1, %lane] : f32, view<3x4x4x64xf32>
+    %s1_3_2 = vector.extract %v7[%c2] : vector<4xf32> -> f32
+    view.store %s1_3_2, %lds_r[%ws1, %c3, %c2, %lane] : f32, view<3x4x4x64xf32>
+    %s1_3_3 = vector.extract %v7[%c3] : vector<4xf32> -> f32
+    view.store %s1_3_3, %lds_r[%ws1, %c3, %c3, %lane] : f32, view<3x4x4x64xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.if %do_store {
+    %a1_0_0 = vector.extract %v4[%c0] : vector<4xf32> -> f32
+    %b1_1_0_0 = view.load %lds_r[%c0, %c0, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_0_0 = view.load %lds_r[%c1, %c0, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_0_0 = view.load %lds_r[%c2, %c0, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_0_0 = scalar.addf %a1_0_0, %b1_1_0_0 : f32
+    %t2_1_0_0 = scalar.addf %b2_1_0_0, %b3_1_0_0 : f32
+    %o1_0_0 = scalar.addf %t1_1_0_0, %t2_1_0_0 : f32
+    view.store %o1_0_0, %pv[%wg_safe, %cq4, %c0, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_0_1 = vector.extract %v4[%c1] : vector<4xf32> -> f32
+    %b1_1_0_1 = view.load %lds_r[%c0, %c0, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_0_1 = view.load %lds_r[%c1, %c0, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_0_1 = view.load %lds_r[%c2, %c0, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_0_1 = scalar.addf %a1_0_1, %b1_1_0_1 : f32
+    %t2_1_0_1 = scalar.addf %b2_1_0_1, %b3_1_0_1 : f32
+    %o1_0_1 = scalar.addf %t1_1_0_1, %t2_1_0_1 : f32
+    view.store %o1_0_1, %pv[%wg_safe, %cq4, %c1, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_0_2 = vector.extract %v4[%c2] : vector<4xf32> -> f32
+    %b1_1_0_2 = view.load %lds_r[%c0, %c0, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_0_2 = view.load %lds_r[%c1, %c0, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_0_2 = view.load %lds_r[%c2, %c0, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_0_2 = scalar.addf %a1_0_2, %b1_1_0_2 : f32
+    %t2_1_0_2 = scalar.addf %b2_1_0_2, %b3_1_0_2 : f32
+    %o1_0_2 = scalar.addf %t1_1_0_2, %t2_1_0_2 : f32
+    view.store %o1_0_2, %pv[%wg_safe, %cq4, %c2, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_0_3 = vector.extract %v4[%c3] : vector<4xf32> -> f32
+    %b1_1_0_3 = view.load %lds_r[%c0, %c0, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_0_3 = view.load %lds_r[%c1, %c0, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_0_3 = view.load %lds_r[%c2, %c0, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_0_3 = scalar.addf %a1_0_3, %b1_1_0_3 : f32
+    %t2_1_0_3 = scalar.addf %b2_1_0_3, %b3_1_0_3 : f32
+    %o1_0_3 = scalar.addf %t1_1_0_3, %t2_1_0_3 : f32
+    view.store %o1_0_3, %pv[%wg_safe, %cq4, %c3, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_1_0 = vector.extract %v5[%c0] : vector<4xf32> -> f32
+    %b1_1_1_0 = view.load %lds_r[%c0, %c1, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_1_0 = view.load %lds_r[%c1, %c1, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_1_0 = view.load %lds_r[%c2, %c1, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_1_0 = scalar.addf %a1_1_0, %b1_1_1_0 : f32
+    %t2_1_1_0 = scalar.addf %b2_1_1_0, %b3_1_1_0 : f32
+    %o1_1_0 = scalar.addf %t1_1_1_0, %t2_1_1_0 : f32
+    view.store %o1_1_0, %pv[%wg_safe, %cq5, %c0, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_1_1 = vector.extract %v5[%c1] : vector<4xf32> -> f32
+    %b1_1_1_1 = view.load %lds_r[%c0, %c1, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_1_1 = view.load %lds_r[%c1, %c1, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_1_1 = view.load %lds_r[%c2, %c1, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_1_1 = scalar.addf %a1_1_1, %b1_1_1_1 : f32
+    %t2_1_1_1 = scalar.addf %b2_1_1_1, %b3_1_1_1 : f32
+    %o1_1_1 = scalar.addf %t1_1_1_1, %t2_1_1_1 : f32
+    view.store %o1_1_1, %pv[%wg_safe, %cq5, %c1, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_1_2 = vector.extract %v5[%c2] : vector<4xf32> -> f32
+    %b1_1_1_2 = view.load %lds_r[%c0, %c1, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_1_2 = view.load %lds_r[%c1, %c1, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_1_2 = view.load %lds_r[%c2, %c1, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_1_2 = scalar.addf %a1_1_2, %b1_1_1_2 : f32
+    %t2_1_1_2 = scalar.addf %b2_1_1_2, %b3_1_1_2 : f32
+    %o1_1_2 = scalar.addf %t1_1_1_2, %t2_1_1_2 : f32
+    view.store %o1_1_2, %pv[%wg_safe, %cq5, %c2, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_1_3 = vector.extract %v5[%c3] : vector<4xf32> -> f32
+    %b1_1_1_3 = view.load %lds_r[%c0, %c1, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_1_3 = view.load %lds_r[%c1, %c1, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_1_3 = view.load %lds_r[%c2, %c1, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_1_3 = scalar.addf %a1_1_3, %b1_1_1_3 : f32
+    %t2_1_1_3 = scalar.addf %b2_1_1_3, %b3_1_1_3 : f32
+    %o1_1_3 = scalar.addf %t1_1_1_3, %t2_1_1_3 : f32
+    view.store %o1_1_3, %pv[%wg_safe, %cq5, %c3, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_2_0 = vector.extract %v6[%c0] : vector<4xf32> -> f32
+    %b1_1_2_0 = view.load %lds_r[%c0, %c2, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_2_0 = view.load %lds_r[%c1, %c2, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_2_0 = view.load %lds_r[%c2, %c2, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_2_0 = scalar.addf %a1_2_0, %b1_1_2_0 : f32
+    %t2_1_2_0 = scalar.addf %b2_1_2_0, %b3_1_2_0 : f32
+    %o1_2_0 = scalar.addf %t1_1_2_0, %t2_1_2_0 : f32
+    view.store %o1_2_0, %pv[%wg_safe, %cq6, %c0, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_2_1 = vector.extract %v6[%c1] : vector<4xf32> -> f32
+    %b1_1_2_1 = view.load %lds_r[%c0, %c2, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_2_1 = view.load %lds_r[%c1, %c2, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_2_1 = view.load %lds_r[%c2, %c2, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_2_1 = scalar.addf %a1_2_1, %b1_1_2_1 : f32
+    %t2_1_2_1 = scalar.addf %b2_1_2_1, %b3_1_2_1 : f32
+    %o1_2_1 = scalar.addf %t1_1_2_1, %t2_1_2_1 : f32
+    view.store %o1_2_1, %pv[%wg_safe, %cq6, %c1, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_2_2 = vector.extract %v6[%c2] : vector<4xf32> -> f32
+    %b1_1_2_2 = view.load %lds_r[%c0, %c2, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_2_2 = view.load %lds_r[%c1, %c2, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_2_2 = view.load %lds_r[%c2, %c2, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_2_2 = scalar.addf %a1_2_2, %b1_1_2_2 : f32
+    %t2_1_2_2 = scalar.addf %b2_1_2_2, %b3_1_2_2 : f32
+    %o1_2_2 = scalar.addf %t1_1_2_2, %t2_1_2_2 : f32
+    view.store %o1_2_2, %pv[%wg_safe, %cq6, %c2, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_2_3 = vector.extract %v6[%c3] : vector<4xf32> -> f32
+    %b1_1_2_3 = view.load %lds_r[%c0, %c2, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_2_3 = view.load %lds_r[%c1, %c2, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_2_3 = view.load %lds_r[%c2, %c2, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_2_3 = scalar.addf %a1_2_3, %b1_1_2_3 : f32
+    %t2_1_2_3 = scalar.addf %b2_1_2_3, %b3_1_2_3 : f32
+    %o1_2_3 = scalar.addf %t1_1_2_3, %t2_1_2_3 : f32
+    view.store %o1_2_3, %pv[%wg_safe, %cq6, %c3, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_3_0 = vector.extract %v7[%c0] : vector<4xf32> -> f32
+    %b1_1_3_0 = view.load %lds_r[%c0, %c3, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_3_0 = view.load %lds_r[%c1, %c3, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_3_0 = view.load %lds_r[%c2, %c3, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_3_0 = scalar.addf %a1_3_0, %b1_1_3_0 : f32
+    %t2_1_3_0 = scalar.addf %b2_1_3_0, %b3_1_3_0 : f32
+    %o1_3_0 = scalar.addf %t1_1_3_0, %t2_1_3_0 : f32
+    view.store %o1_3_0, %pv[%wg_safe, %cq7, %c0, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_3_1 = vector.extract %v7[%c1] : vector<4xf32> -> f32
+    %b1_1_3_1 = view.load %lds_r[%c0, %c3, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_3_1 = view.load %lds_r[%c1, %c3, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_3_1 = view.load %lds_r[%c2, %c3, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_3_1 = scalar.addf %a1_3_1, %b1_1_3_1 : f32
+    %t2_1_3_1 = scalar.addf %b2_1_3_1, %b3_1_3_1 : f32
+    %o1_3_1 = scalar.addf %t1_1_3_1, %t2_1_3_1 : f32
+    view.store %o1_3_1, %pv[%wg_safe, %cq7, %c1, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_3_2 = vector.extract %v7[%c2] : vector<4xf32> -> f32
+    %b1_1_3_2 = view.load %lds_r[%c0, %c3, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_3_2 = view.load %lds_r[%c1, %c3, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_3_2 = view.load %lds_r[%c2, %c3, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_3_2 = scalar.addf %a1_3_2, %b1_1_3_2 : f32
+    %t2_1_3_2 = scalar.addf %b2_1_3_2, %b3_1_3_2 : f32
+    %o1_3_2 = scalar.addf %t1_1_3_2, %t2_1_3_2 : f32
+    view.store %o1_3_2, %pv[%wg_safe, %cq7, %c2, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a1_3_3 = vector.extract %v7[%c3] : vector<4xf32> -> f32
+    %b1_1_3_3 = view.load %lds_r[%c0, %c3, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_1_3_3 = view.load %lds_r[%c1, %c3, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_1_3_3 = view.load %lds_r[%c2, %c3, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_1_3_3 = scalar.addf %a1_3_3, %b1_1_3_3 : f32
+    %t2_1_3_3 = scalar.addf %b2_1_3_3, %b3_1_3_3 : f32
+    %o1_3_3 = scalar.addf %t1_1_3_3, %t2_1_3_3 : f32
+    view.store %o1_3_3, %pv[%wg_safe, %cq7, %c3, %lane] : f32, view<[%n_part]x12x4x64xf32>
+  }
+  // Pass 2: reduce quads 8..11
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.if %is_wgt0 {
+    %ws2_r = index.sub %wave_r, %c1 : index
+    %ws2 = index.assume %ws2_r [range(%ws2_r, 0, 2)] : index
+    %s2_0_0 = vector.extract %v8[%c0] : vector<4xf32> -> f32
+    view.store %s2_0_0, %lds_r[%ws2, %c0, %c0, %lane] : f32, view<3x4x4x64xf32>
+    %s2_0_1 = vector.extract %v8[%c1] : vector<4xf32> -> f32
+    view.store %s2_0_1, %lds_r[%ws2, %c0, %c1, %lane] : f32, view<3x4x4x64xf32>
+    %s2_0_2 = vector.extract %v8[%c2] : vector<4xf32> -> f32
+    view.store %s2_0_2, %lds_r[%ws2, %c0, %c2, %lane] : f32, view<3x4x4x64xf32>
+    %s2_0_3 = vector.extract %v8[%c3] : vector<4xf32> -> f32
+    view.store %s2_0_3, %lds_r[%ws2, %c0, %c3, %lane] : f32, view<3x4x4x64xf32>
+    %s2_1_0 = vector.extract %v9[%c0] : vector<4xf32> -> f32
+    view.store %s2_1_0, %lds_r[%ws2, %c1, %c0, %lane] : f32, view<3x4x4x64xf32>
+    %s2_1_1 = vector.extract %v9[%c1] : vector<4xf32> -> f32
+    view.store %s2_1_1, %lds_r[%ws2, %c1, %c1, %lane] : f32, view<3x4x4x64xf32>
+    %s2_1_2 = vector.extract %v9[%c2] : vector<4xf32> -> f32
+    view.store %s2_1_2, %lds_r[%ws2, %c1, %c2, %lane] : f32, view<3x4x4x64xf32>
+    %s2_1_3 = vector.extract %v9[%c3] : vector<4xf32> -> f32
+    view.store %s2_1_3, %lds_r[%ws2, %c1, %c3, %lane] : f32, view<3x4x4x64xf32>
+    %s2_2_0 = vector.extract %v10[%c0] : vector<4xf32> -> f32
+    view.store %s2_2_0, %lds_r[%ws2, %c2, %c0, %lane] : f32, view<3x4x4x64xf32>
+    %s2_2_1 = vector.extract %v10[%c1] : vector<4xf32> -> f32
+    view.store %s2_2_1, %lds_r[%ws2, %c2, %c1, %lane] : f32, view<3x4x4x64xf32>
+    %s2_2_2 = vector.extract %v10[%c2] : vector<4xf32> -> f32
+    view.store %s2_2_2, %lds_r[%ws2, %c2, %c2, %lane] : f32, view<3x4x4x64xf32>
+    %s2_2_3 = vector.extract %v10[%c3] : vector<4xf32> -> f32
+    view.store %s2_2_3, %lds_r[%ws2, %c2, %c3, %lane] : f32, view<3x4x4x64xf32>
+    %s2_3_0 = vector.extract %v11[%c0] : vector<4xf32> -> f32
+    view.store %s2_3_0, %lds_r[%ws2, %c3, %c0, %lane] : f32, view<3x4x4x64xf32>
+    %s2_3_1 = vector.extract %v11[%c1] : vector<4xf32> -> f32
+    view.store %s2_3_1, %lds_r[%ws2, %c3, %c1, %lane] : f32, view<3x4x4x64xf32>
+    %s2_3_2 = vector.extract %v11[%c2] : vector<4xf32> -> f32
+    view.store %s2_3_2, %lds_r[%ws2, %c3, %c2, %lane] : f32, view<3x4x4x64xf32>
+    %s2_3_3 = vector.extract %v11[%c3] : vector<4xf32> -> f32
+    view.store %s2_3_3, %lds_r[%ws2, %c3, %c3, %lane] : f32, view<3x4x4x64xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.if %do_store {
+    %a2_0_0 = vector.extract %v8[%c0] : vector<4xf32> -> f32
+    %b1_2_0_0 = view.load %lds_r[%c0, %c0, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_0_0 = view.load %lds_r[%c1, %c0, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_0_0 = view.load %lds_r[%c2, %c0, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_0_0 = scalar.addf %a2_0_0, %b1_2_0_0 : f32
+    %t2_2_0_0 = scalar.addf %b2_2_0_0, %b3_2_0_0 : f32
+    %o2_0_0 = scalar.addf %t1_2_0_0, %t2_2_0_0 : f32
+    view.store %o2_0_0, %pv[%wg_safe, %cq8, %c0, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_0_1 = vector.extract %v8[%c1] : vector<4xf32> -> f32
+    %b1_2_0_1 = view.load %lds_r[%c0, %c0, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_0_1 = view.load %lds_r[%c1, %c0, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_0_1 = view.load %lds_r[%c2, %c0, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_0_1 = scalar.addf %a2_0_1, %b1_2_0_1 : f32
+    %t2_2_0_1 = scalar.addf %b2_2_0_1, %b3_2_0_1 : f32
+    %o2_0_1 = scalar.addf %t1_2_0_1, %t2_2_0_1 : f32
+    view.store %o2_0_1, %pv[%wg_safe, %cq8, %c1, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_0_2 = vector.extract %v8[%c2] : vector<4xf32> -> f32
+    %b1_2_0_2 = view.load %lds_r[%c0, %c0, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_0_2 = view.load %lds_r[%c1, %c0, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_0_2 = view.load %lds_r[%c2, %c0, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_0_2 = scalar.addf %a2_0_2, %b1_2_0_2 : f32
+    %t2_2_0_2 = scalar.addf %b2_2_0_2, %b3_2_0_2 : f32
+    %o2_0_2 = scalar.addf %t1_2_0_2, %t2_2_0_2 : f32
+    view.store %o2_0_2, %pv[%wg_safe, %cq8, %c2, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_0_3 = vector.extract %v8[%c3] : vector<4xf32> -> f32
+    %b1_2_0_3 = view.load %lds_r[%c0, %c0, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_0_3 = view.load %lds_r[%c1, %c0, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_0_3 = view.load %lds_r[%c2, %c0, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_0_3 = scalar.addf %a2_0_3, %b1_2_0_3 : f32
+    %t2_2_0_3 = scalar.addf %b2_2_0_3, %b3_2_0_3 : f32
+    %o2_0_3 = scalar.addf %t1_2_0_3, %t2_2_0_3 : f32
+    view.store %o2_0_3, %pv[%wg_safe, %cq8, %c3, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_1_0 = vector.extract %v9[%c0] : vector<4xf32> -> f32
+    %b1_2_1_0 = view.load %lds_r[%c0, %c1, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_1_0 = view.load %lds_r[%c1, %c1, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_1_0 = view.load %lds_r[%c2, %c1, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_1_0 = scalar.addf %a2_1_0, %b1_2_1_0 : f32
+    %t2_2_1_0 = scalar.addf %b2_2_1_0, %b3_2_1_0 : f32
+    %o2_1_0 = scalar.addf %t1_2_1_0, %t2_2_1_0 : f32
+    view.store %o2_1_0, %pv[%wg_safe, %cq9, %c0, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_1_1 = vector.extract %v9[%c1] : vector<4xf32> -> f32
+    %b1_2_1_1 = view.load %lds_r[%c0, %c1, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_1_1 = view.load %lds_r[%c1, %c1, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_1_1 = view.load %lds_r[%c2, %c1, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_1_1 = scalar.addf %a2_1_1, %b1_2_1_1 : f32
+    %t2_2_1_1 = scalar.addf %b2_2_1_1, %b3_2_1_1 : f32
+    %o2_1_1 = scalar.addf %t1_2_1_1, %t2_2_1_1 : f32
+    view.store %o2_1_1, %pv[%wg_safe, %cq9, %c1, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_1_2 = vector.extract %v9[%c2] : vector<4xf32> -> f32
+    %b1_2_1_2 = view.load %lds_r[%c0, %c1, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_1_2 = view.load %lds_r[%c1, %c1, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_1_2 = view.load %lds_r[%c2, %c1, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_1_2 = scalar.addf %a2_1_2, %b1_2_1_2 : f32
+    %t2_2_1_2 = scalar.addf %b2_2_1_2, %b3_2_1_2 : f32
+    %o2_1_2 = scalar.addf %t1_2_1_2, %t2_2_1_2 : f32
+    view.store %o2_1_2, %pv[%wg_safe, %cq9, %c2, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_1_3 = vector.extract %v9[%c3] : vector<4xf32> -> f32
+    %b1_2_1_3 = view.load %lds_r[%c0, %c1, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_1_3 = view.load %lds_r[%c1, %c1, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_1_3 = view.load %lds_r[%c2, %c1, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_1_3 = scalar.addf %a2_1_3, %b1_2_1_3 : f32
+    %t2_2_1_3 = scalar.addf %b2_2_1_3, %b3_2_1_3 : f32
+    %o2_1_3 = scalar.addf %t1_2_1_3, %t2_2_1_3 : f32
+    view.store %o2_1_3, %pv[%wg_safe, %cq9, %c3, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_2_0 = vector.extract %v10[%c0] : vector<4xf32> -> f32
+    %b1_2_2_0 = view.load %lds_r[%c0, %c2, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_2_0 = view.load %lds_r[%c1, %c2, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_2_0 = view.load %lds_r[%c2, %c2, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_2_0 = scalar.addf %a2_2_0, %b1_2_2_0 : f32
+    %t2_2_2_0 = scalar.addf %b2_2_2_0, %b3_2_2_0 : f32
+    %o2_2_0 = scalar.addf %t1_2_2_0, %t2_2_2_0 : f32
+    view.store %o2_2_0, %pv[%wg_safe, %cq10, %c0, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_2_1 = vector.extract %v10[%c1] : vector<4xf32> -> f32
+    %b1_2_2_1 = view.load %lds_r[%c0, %c2, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_2_1 = view.load %lds_r[%c1, %c2, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_2_1 = view.load %lds_r[%c2, %c2, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_2_1 = scalar.addf %a2_2_1, %b1_2_2_1 : f32
+    %t2_2_2_1 = scalar.addf %b2_2_2_1, %b3_2_2_1 : f32
+    %o2_2_1 = scalar.addf %t1_2_2_1, %t2_2_2_1 : f32
+    view.store %o2_2_1, %pv[%wg_safe, %cq10, %c1, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_2_2 = vector.extract %v10[%c2] : vector<4xf32> -> f32
+    %b1_2_2_2 = view.load %lds_r[%c0, %c2, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_2_2 = view.load %lds_r[%c1, %c2, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_2_2 = view.load %lds_r[%c2, %c2, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_2_2 = scalar.addf %a2_2_2, %b1_2_2_2 : f32
+    %t2_2_2_2 = scalar.addf %b2_2_2_2, %b3_2_2_2 : f32
+    %o2_2_2 = scalar.addf %t1_2_2_2, %t2_2_2_2 : f32
+    view.store %o2_2_2, %pv[%wg_safe, %cq10, %c2, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_2_3 = vector.extract %v10[%c3] : vector<4xf32> -> f32
+    %b1_2_2_3 = view.load %lds_r[%c0, %c2, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_2_3 = view.load %lds_r[%c1, %c2, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_2_3 = view.load %lds_r[%c2, %c2, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_2_3 = scalar.addf %a2_2_3, %b1_2_2_3 : f32
+    %t2_2_2_3 = scalar.addf %b2_2_2_3, %b3_2_2_3 : f32
+    %o2_2_3 = scalar.addf %t1_2_2_3, %t2_2_2_3 : f32
+    view.store %o2_2_3, %pv[%wg_safe, %cq10, %c3, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_3_0 = vector.extract %v11[%c0] : vector<4xf32> -> f32
+    %b1_2_3_0 = view.load %lds_r[%c0, %c3, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_3_0 = view.load %lds_r[%c1, %c3, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_3_0 = view.load %lds_r[%c2, %c3, %c0, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_3_0 = scalar.addf %a2_3_0, %b1_2_3_0 : f32
+    %t2_2_3_0 = scalar.addf %b2_2_3_0, %b3_2_3_0 : f32
+    %o2_3_0 = scalar.addf %t1_2_3_0, %t2_2_3_0 : f32
+    view.store %o2_3_0, %pv[%wg_safe, %cq11, %c0, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_3_1 = vector.extract %v11[%c1] : vector<4xf32> -> f32
+    %b1_2_3_1 = view.load %lds_r[%c0, %c3, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_3_1 = view.load %lds_r[%c1, %c3, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_3_1 = view.load %lds_r[%c2, %c3, %c1, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_3_1 = scalar.addf %a2_3_1, %b1_2_3_1 : f32
+    %t2_2_3_1 = scalar.addf %b2_2_3_1, %b3_2_3_1 : f32
+    %o2_3_1 = scalar.addf %t1_2_3_1, %t2_2_3_1 : f32
+    view.store %o2_3_1, %pv[%wg_safe, %cq11, %c1, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_3_2 = vector.extract %v11[%c2] : vector<4xf32> -> f32
+    %b1_2_3_2 = view.load %lds_r[%c0, %c3, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_3_2 = view.load %lds_r[%c1, %c3, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_3_2 = view.load %lds_r[%c2, %c3, %c2, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_3_2 = scalar.addf %a2_3_2, %b1_2_3_2 : f32
+    %t2_2_3_2 = scalar.addf %b2_2_3_2, %b3_2_3_2 : f32
+    %o2_3_2 = scalar.addf %t1_2_3_2, %t2_2_3_2 : f32
+    view.store %o2_3_2, %pv[%wg_safe, %cq11, %c2, %lane] : f32, view<[%n_part]x12x4x64xf32>
+    %a2_3_3 = vector.extract %v11[%c3] : vector<4xf32> -> f32
+    %b1_2_3_3 = view.load %lds_r[%c0, %c3, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b2_2_3_3 = view.load %lds_r[%c1, %c3, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %b3_2_3_3 = view.load %lds_r[%c2, %c3, %c3, %lane] : view<3x4x4x64xf32> -> f32
+    %t1_2_3_3 = scalar.addf %a2_3_3, %b1_2_3_3 : f32
+    %t2_2_3_3 = scalar.addf %b2_2_3_3, %b3_2_3_3 : f32
+    %o2_3_3 = scalar.addf %t1_2_3_3, %t2_2_3_3 : f32
+    view.store %o2_3_3, %pv[%wg_safe, %cq11, %c3, %lane] : f32, view<[%n_part]x12x4x64xf32>
   }
   kernel.return
 }

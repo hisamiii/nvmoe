@@ -2911,9 +2911,9 @@ low.func.def inline target<amdgpu.rdna3_5.core>(@sfc_bf16_w32) @sfc_shk2_ld_sm6_
   %b0, %cc = s_add_co_u32 %p0, %slo
   %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
   %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
-  %a0 = global_load_b32_saddr %voff, %base {offset = 0, slc = 1, dlc = 1}
-  %a1 = global_load_b32_saddr %voff, %base {offset = 256, slc = 1, dlc = 1}
-  %a2 = global_load_b32_saddr %voff, %base {offset = 512, slc = 1, dlc = 1}
+  %a0 = global_load_b32_saddr %voff, %base {offset = 0, slc = 1}
+  %a1 = global_load_b32_saddr %voff, %base {offset = 256, slc = 1}
+  %a2 = global_load_b32_saddr %voff, %base {offset = 512, slc = 1}
   return %a0, %a1, %a2
 }
 
@@ -4201,8 +4201,8 @@ low.func.def inline target<amdgpu.rdna3_5.core>(@sfc_bf16_w32) @sfc_shk2_ld_u32_
   %b0, %cc = s_add_co_u32 %p0, %slo
   %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
   %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
-  %r0 = global_load_b32_saddr %voff, %base {offset = 0}
-  %r1 = global_load_b32_saddr %voff, %base {offset = 256}
+  %r0 = global_load_b32_saddr %voff, %base {offset = 0, slc = 1}
+  %r1 = global_load_b32_saddr %voff, %base {offset = 256, slc = 1}
   return %r0, %r1
 }
 
@@ -4216,9 +4216,9 @@ low.func.def inline target<amdgpu.rdna3_5.core>(@sfc_bf16_w32) @sfc_shk2_ld_st3_
   %b0, %cc = s_add_co_u32 %p0, %slo
   %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
   %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
-  %r0 = global_load_b32_saddr %voff, %base {offset = 0}
-  %r1 = global_load_b32_saddr %voff, %base {offset = 256}
-  %r2 = global_load_b32_saddr %voff, %base {offset = 512}
+  %r0 = global_load_b32_saddr %voff, %base {offset = 0, slc = 1}
+  %r1 = global_load_b32_saddr %voff, %base {offset = 256, slc = 1}
+  %r2 = global_load_b32_saddr %voff, %base {offset = 512, slc = 1}
   return %r0, %r1, %r2
 }
 
@@ -4232,9 +4232,9 @@ low.func.def inline target<amdgpu.rdna3_5.core>(@sfc_bf16_w32) @sfc_shk2_ld_sm6_
   %b0, %cc = s_add_co_u32 %p0, %slo
   %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
   %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
-  %a0 = global_load_b32_saddr %voff, %base {offset = 0, slc = 1, dlc = 1}
-  %a1 = global_load_b32_saddr %voff, %base {offset = 256, slc = 1, dlc = 1}
-  %a2 = global_load_b32_saddr %voff, %base {offset = 512, slc = 1, dlc = 1}
+  %a0 = global_load_b32_saddr %voff, %base {offset = 0, slc = 1}
+  %a1 = global_load_b32_saddr %voff, %base {offset = 256, slc = 1}
+  %a2 = global_load_b32_saddr %voff, %base {offset = 512, slc = 1}
   return %a0, %a1, %a2
 }
 

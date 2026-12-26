@@ -1224,7 +1224,7 @@ class NemoChonkEngine:
         # clamp runs, so it must be pre-charged here or decode-time RSS growth breaches
         # the hard 16.00 GiB cap (observed 16.01 GiB peak without this charge).
         extra_res_gib = (
-            (18.0 / 1024.0 if self._k1_active else 0.0)
+            (22.0 / 1024.0 if self._k1_active else 0.0)
             + (0.40 if (self.enable_lm_head_cs and not self._exclude_output_weight_from_dense) else 0.0)
             + (self.cfg.dsa_hot_ram_cap_bytes / (1024.0**3))
             + ((self.warm_prefill_radix_ram_mib + self.warm_prefill_staging_mib) / 1024.0 if self.enable_warm_prefill else 0.0)
@@ -1528,7 +1528,7 @@ class NemoChonkEngine:
             ("pen_full_cnt", 64),
             ("k1_ks_partial", 256 * 3072 * 4),
             ("k1_ks_partial2", 32 * 768 * 4),
-            ("k1_ks_partial3", 4 * 16 * 512 * 4),
+            ("k1_ks_partial3", 4 * 20 * 512 * 4),
             ("k1_spec_routed_in", 4 * 3072 * 4),
             ("k1_spec_router_logits", 4 * 512 * 4),
             ("k1_gdp_multi_y", 18688 * 4),
