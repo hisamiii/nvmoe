@@ -59,6 +59,8 @@ def main() -> int:
     ap.add_argument("--k", default="16")
     ap.add_argument("--variant", default="", help="restrict ksplit/direct variants")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--suffix", default="", help="direct-variant kernel name suffix, e.g. w")
+    ap.add_argument("--act", type=int, default=-1, help="override act_mode")
     args = ap.parse_args()
 
     dpm = B.check_gpu_ready()
@@ -69,7 +71,9 @@ def main() -> int:
     print(f"=== probe {args.shape} ({kind}) K={k_vals} DPM={dpm} ===", flush=True)
 
     if kind == "direct":
-        res = B.bench_bf16_direct(k_vals=k_vals, **kw)
+        if args.act >= 0:
+            kw = dict(kw, act_mode=args.act)
+        res = B.bench_bf16_direct(k_vals=k_vals, kern_suffix=args.suffix, **kw)
         for k in k_vals:
             us, mb = res[k]
             print(

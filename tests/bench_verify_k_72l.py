@@ -231,7 +231,9 @@ def _extract_combine_kernels_as_vk() -> str:
     return "\n\n".join(out)
 
 
-def bench_bf16_direct(n: int, k: int, n_copies: int, k_vals: list[int], act_mode: int = 0) -> dict[int, tuple[float, float]]:
+def bench_bf16_direct(
+    n: int, k: int, n_copies: int, k_vals: list[int], act_mode: int = 0, kern_suffix: str = ""
+) -> dict[int, tuple[float, float]]:
     """Cold-DRAM sweep (>= 156 MB) of direct BF16 tANS GEMM at K=1,4,8,16."""
     avg_bits = 2.625
     wpr = int((k * avg_bits + 31) // 32) + 4
@@ -250,7 +252,7 @@ def bench_bf16_direct(n: int, k: int, n_copies: int, k_vals: list[int], act_mode
         else:
             base_src = VERIFY_LOOM.read_text()
             tgt = "@nc16_vk_w64"
-            kname = f"nc16_tans_bf16_verify_k{kv}"
+            kname = f"nc16_tans_bf16_verify_k{kv}{kern_suffix}"
 
         decls, launches = [], []
         decls.append(f"  %m_sh = check.generate.fill value(0) : tensor<{n}x3xi32>")
