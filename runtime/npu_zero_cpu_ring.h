@@ -141,6 +141,27 @@ int nc16_zcpu_run_72l_prefill_live(nc16_zcpu_ctx_t* ctx,
                                    const nc16_zcpu_72l_cfg_t* cfg,
                                    nc16_zcpu_72l_result_t* out);
 
+typedef struct nc16_zcpu_4k_result {
+  nc16_zcpu_72l_result_t base;     // Exact compatible fields with #950 baseline!
+  double fused_hcwr_ms;            // Live 40x fused wo GEMM + HC-Write + HC-Read-RMSNorm ms
+  uint64_t fused_hcwr_flops;       // Live executed GEMM FLOPs inside fused wo+HCWR kernels
+  double router_ms;                // Live 28x vectorized 0-ERT Router-Top10 ms
+  double hc_aux_ms;                // Live remaining unfused HC aux (4x MLP HC-WR + 28x MoE HC-W2R) ms
+  uint32_t fused_hcwr_layers;      // Number of HC-WR sublayers fused into GEMM epilogues (40 for B>=1024)
+} nc16_zcpu_4k_result_t;
+
+// Stage-2 4K-Fuse live executed 72-sublayer AIE2P NPU prefill runner on /dev/accel/accel0:
+//   - Double-buffered V-share 0-ERT dense GEMMs (M=4096/16384/32768, N=1024, K=3072)
+//   - Double-buffered V-share 0-ERT exact 2-pass 2:4 sparse W2 (M=3840/15360/30720, N=768, K=4096)
+//   - Fused wo Dense GEMM + 3-stream HC-Write + HC-Read-RMSNorm -> BFP16EBS8 (40 layers)
+//   - Fast 24-core low-IR GDP (nc16_4k_gdp_{512,2048}.xdna)
+//   - Fast 32-core 0-ERT 4x-less-KV DSA Attn + Indexer (nc16_4k_dsa_{512,2048}.xdna)
+//   - Vectorized 0-ERT Router-Top10 (nc16_4k_router_top10_{512,2048,8192}.xdna)
+//   - Zero-CPU io_uring O_DIRECT -> pinned <=6 MiB amdxdna ubuf ring (0 B CPU weight touch!)
+int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
+                                      const nc16_zcpu_72l_cfg_t* cfg,
+                                      nc16_zcpu_4k_result_t* out);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
