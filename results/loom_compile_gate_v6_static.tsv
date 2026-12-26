@@ -7,10 +7,10 @@ nc16_dsa_decode	0	OK	0	0	0	0	0	0	6	206296	PASS
 nc16_dsa_exact_prune	0	OK	0	0	0	0	0	0	8	62992	PASS
 nc16_gdp_decode	0	OK	0	0	0	0	0	0	4	87392	PASS
 nc16_k1_dense	0	OK	0	0	0	0	0	0	12	407280	PASS
-nc16_k1_moe_mix	0	OK	0	0	0	0	0	0	20	923816	PASS
+nc16_k1_moe_mix	0	OK	0	0	0	0	0	0	20	1231016	PASS
 nc16_lm_head_cs	0	OK	0	0	0	0	0	0	14	305008	PASS
-nc16_penumbra_lmhead	0	OK	0	0	0	0	0	0	16	202696	PASS
-nc16_sfc_bf16	0	OK	0	0	0	0	0	0	20	755784	PASS
+nc16_penumbra_lmhead	0	OK	0	0	0	0	0	0	16	235464	PASS
+nc16_sfc_bf16	0	OK	0	0	0	0	0	0	20	776264	PASS
 nc16_sfc_mxfp4	0	OK	0	0	0	0	0	0	28	715264	PASS
 nc16_tans_bf16	0	OK	0	0	0	0	0	0	24	1616272	PASS
 nc16_tans_mxfp4	0	OK	0	0	0	0	0	0	26	870912	PASS
