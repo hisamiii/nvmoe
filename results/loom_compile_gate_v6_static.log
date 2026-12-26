@@ -1,10 +1,12 @@
-=== loom compile gate (v6 static audit) 2026-12-26T07:52:55+01:00 ===
-wt=/home/q/.local/share/seimei/worktrees/71689e2f-nemochonk-v6-gpu-xpose-cpu
+=== loom compile gate (v6 static audit) 2026-12-26T08:06:19+01:00 ===
+wt=/home/q/.local/share/seimei/worktrees/7d95b0dc-nemochonk-unify-cpu-pre
 loomc=/home/q/Development/Scratch/loom-0.3/venv/bin/loom-compile
 --- nc16_abliterate
 RESULT nc16_abliterate rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=2 hsaco_bytes=25856 PASS
+--- nc16_abliterate_v2
+RESULT nc16_abliterate_v2 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=2 hsaco_bytes=34016 PASS
 --- nc16_decode_ops
-RESULT nc16_decode_ops rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=20 hsaco_bytes=260168 PASS
+RESULT nc16_decode_ops rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=22 hsaco_bytes=268440 PASS
 --- nc16_dense_w2_zskip
 RESULT nc16_dense_w2_zskip rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=4 hsaco_bytes=193896 PASS
 --- nc16_dsa_decode

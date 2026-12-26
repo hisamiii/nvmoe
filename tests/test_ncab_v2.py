@@ -560,8 +560,11 @@ class TestNCABv2CppCross(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(Nc16BlockDesc), 1720)
         self.assertEqual(Nc16BlockDesc.ablit_det_slice.offset, 1632)
         self.assertEqual(Nc16BlockDesc.ablit_v2.offset, 1712)
-        self.assertEqual(ctypes.sizeof(Nc16DecodeKernels), 640)
-        self.assertEqual(Nc16DecodeKernels.abliterate_v2.offset, 632)
+        # unified-tree append contract (feat/flight-unified-pre): abliterate_v2
+        # is the LAST kernel field (@728, after tap_copy @720); all prior
+        # offsets unchanged; sizeof grows 640 -> 736 vs the standalone branch.
+        self.assertEqual(ctypes.sizeof(Nc16DecodeKernels), 736)
+        self.assertEqual(Nc16DecodeKernels.abliterate_v2.offset, 728)
 
 
 class TestNCABv2KernelCompile(unittest.TestCase):

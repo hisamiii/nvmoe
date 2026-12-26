@@ -133,7 +133,11 @@ static void test_layout() {
   CHECK(sizeof(nc16_block_desc_t) == 1720, "nc16_block_desc_t size");
   CHECK(offsetof(nc16_block_desc_t, ablit_det_slice) == 1632, "det slice off");
   CHECK(offsetof(nc16_block_desc_t, ablit_v2) == 1712, "ablit_v2 off");
-  CHECK(offsetof(nc16_decode_kernels_t, abliterate_v2) == 632, "v2 kernel off");
+  // unified-tree append contract (feat/flight-unified-pre): abliterate_v2 is
+  // the LAST kernel field, appended after the full e10fee5 + 81192f7 stack
+  // (.. nc16_v6_transpose_w2_scales @712, tap_copy @720) so every prior
+  // kernel offset is unchanged; sizeof(nc16_decode_kernels_t) == 736.
+  CHECK(offsetof(nc16_decode_kernels_t, abliterate_v2) == 728, "v2 kernel off");
 }
 
 static void test_crc32() {

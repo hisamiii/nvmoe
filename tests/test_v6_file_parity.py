@@ -90,7 +90,7 @@ def test_abi() -> None:
     print("\n=== 1. ctypes abi mirrors vs compiled c++ (g++ offsetof cross-check) ===", flush=True)
     check("sizeof(Nc16DenseLinDesc)==72", ctypes.sizeof(RB.Nc16DenseLinDesc) == 72,
           f"got {ctypes.sizeof(RB.Nc16DenseLinDesc)}")
-    check("sizeof(Nc16DecodeKernels)==720", ctypes.sizeof(RB.Nc16DecodeKernels) == 720,
+    check("sizeof(Nc16DecodeKernels)==736", ctypes.sizeof(RB.Nc16DecodeKernels) == 736,
           f"got {ctypes.sizeof(RB.Nc16DecodeKernels)}")
     check("sizeof(Nc16WsLayout)==1184", ctypes.sizeof(RB.Nc16WsLayout) == 1184,
           f"got {ctypes.sizeof(RB.Nc16WsLayout)}")
@@ -102,6 +102,11 @@ def test_abi() -> None:
         "sfc_mx4_huf_pair_w2_rm": 696,
         "nc16_dwz48_w2_zskip": 704,
         "nc16_v6_transpose_w2_scales": 712,
+        # appended by the flight-unified-pre merges (81192f7 tap capture,
+        # dc3e95c ncab v2); all prior offsets unchanged, cross-checked vs
+        # g++ offsetof (sizeof grows 720 -> 736).
+        "tap_copy": 720,
+        "abliterate_v2": 728,
     }
     for f, off in exp_k.items():
         got = getattr(RB.Nc16DecodeKernels, f).offset
