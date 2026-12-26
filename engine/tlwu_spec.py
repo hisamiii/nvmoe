@@ -597,3 +597,65 @@ def validate_slot4_parity(
         "rate": (match / checked) if checked else 0.0,
         "exact_head": exact_head,
     }
+
+
+# ---------------------------------------------------------------------------
+# PEARL spec-glue hook (engine/pearl_spec.py; stdlib-only, imported lazily so
+# this module's import cost and numpy/torch requirements are unchanged)
+# ---------------------------------------------------------------------------
+
+
+def create_pearl_spec_loop(
+    client,
+    tap_hidden_fn,
+    *,
+    verify_backend,
+    omnisuffix_drafter=None,
+    dynk=None,
+    causal_cut=None,
+    h1c=None,
+    eos_id=None,
+    default_k: int = 4,
+    max_k: int = 16,
+    overlap: bool = True,
+    overlap_mode: str = "deferred",
+    hybrid_min_conf: float = 0.0,
+):
+    """Wire a TlwuDaemonClient (#1060/#1064 NPU drafter IPC) plus optional
+    OmniSuffix / DynK / CausalCut / H1c controllers into an
+    engine.pearl_spec.PearlSpecLoop.
+
+    tap_hidden_fn(context) must return the NC16_TAP_CAPTURE tap rows for the
+    context (<= 8 taps of 6,144 B bf16 each). verify_backend is the exact
+    greedy VerifyBackend (#1068 GPU batched verify-K, or the sequential K=1
+    exact path from resolve_verify_dispatch). Returns the configured loop;
+    call loop.run(prompt, max_tokens) to generate bit-exact greedy tokens.
+    """
+    from .pearl_spec import (
+        HybridDraftBackend,
+        OmniSuffixDraftBackend,
+        PearlSpecLoop,
+        TlwuDaemonDraftBackend,
+    )
+
+    tlwu_backend = TlwuDaemonDraftBackend(client, tap_hidden_fn)
+    if omnisuffix_drafter is not None:
+        draft = HybridDraftBackend(
+            OmniSuffixDraftBackend(omnisuffix_drafter),
+            tlwu_backend,
+            min_conf=hybrid_min_conf,
+        )
+    else:
+        draft = tlwu_backend
+    return PearlSpecLoop(
+        draft,
+        verify_backend,
+        dynk=dynk,
+        causal_cut=causal_cut,
+        h1c=h1c,
+        eos_id=eos_id,
+        default_k=default_k,
+        max_k=max_k,
+        overlap=overlap,
+        overlap_mode=overlap_mode,
+    )
