@@ -46,6 +46,8 @@ $(BUILD_DIR):
 
 $(SO_TARGET): runtime/loom_npu_hal.h runtime/loom_npu_hal.cc runtime/dmabuf_bridge.h runtime/dmabuf_bridge.cc | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -shared \
+		-Wl,--wrap=iree_hal_amd_xdna_executable_storage_query_invocation \
+		-Wl,--wrap=iree_hal_amd_xdna_function_prepare \
 		runtime/loom_npu_hal.cc runtime/dmabuf_bridge.cc \
 		-Wl,--start-group $(LOOM_HAL_ARCHIVES) $(LOOM_EXTRA_ARCHIVES) -Wl,--end-group \
 		-lpthread -ldl -lrt -lm -luring \

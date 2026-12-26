@@ -306,6 +306,14 @@ if(NC16_BUILD_XDNA_HAL AND EXISTS "${LOOM_MAIN_BUILD_DIR}/libamdf/libamdf_static
     "${LOOM_MAIN_BUILD_DIR}/libamdf/libamdf_static.a"
   )
 
+  # #1005 continuation dispatch: wrap the two XDNA executable-prepare entry
+  # points so multi-invocation HRX array_program kernels (4-row cascade dense)
+  # can skip tile-program setup on back-to-back identical invocations.
+  target_link_options(nc16_xdna_hal PRIVATE
+    "-Wl,--wrap=iree_hal_amd_xdna_executable_storage_query_invocation"
+    "-Wl,--wrap=iree_hal_amd_xdna_function_prepare"
+  )
+
   target_link_libraries(nc16_xdna_hal PRIVATE
     "-Wl,--start-group"
     ${LOOM_MAIN_HAL_ARCHIVES}
@@ -314,6 +322,32 @@ if(NC16_BUILD_XDNA_HAL AND EXISTS "${LOOM_MAIN_BUILD_DIR}/libamdf/libamdf_static
     Threads::Threads
     dl
     rt
+    m
+  )
+
+  # Zero-CPU-Repack pure AIE2P NPU prefill ring with native v5 + v6 .nc16 reader
+  # (v6 TOC / SHK2_4W / DWZ-48 / HUF_PAIR / E8M0_SC8 metadata + #1011 cold_active
+  # cascade gate). Links the in-process XDNA2 HAL for the live dispatch paths;
+  # the nc16_zcpu_probe_* / nc16_zcpu_expert_extent / nc16_zcpu_cold_active entry
+  # points are CPU-only and never open /dev/accel/accel0 or /dev/kfd.
+  add_library(nc16_zero_cpu_npu SHARED
+    npu_zero_cpu_ring.cc
+  )
+  target_include_directories(nc16_zero_cpu_npu PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(nc16_zero_cpu_npu PRIVATE
+    -O3 -march=native -Wall -Wextra -Wno-missing-field-initializers
+  )
+  set_target_properties(nc16_zero_cpu_npu PROPERTIES
+    BUILD_RPATH "$ORIGIN"
+    INSTALL_RPATH "$ORIGIN"
+  )
+  target_link_libraries(nc16_zero_cpu_npu PRIVATE
+    nc16_xdna_hal
+    PkgConfig::LIBURING
+    Threads::Threads
     m
   )
 endif()

@@ -162,6 +162,87 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
                                       const nc16_zcpu_72l_cfg_t* cfg,
                                       nc16_zcpu_4k_result_t* out);
 
+// ---------------------------------------------------------------------------
+// v5 + v6 .nc16 native format probe (CPU-only: no XDNA, no GPU, no O_DIRECT).
+// Detects the container version from the 4096 B global header and parses the
+// codec-table directory + dense TOC + expert TOC, counting v6 codecs
+// (SHK2_4W / DWZ-48 / HUF_PAIR / E8M0_SC8 / BFK2_V5) and v6 slab flags
+// (SPLIT_W1W2 / W2_PAGED4K / W2_CHUNKED / SCALES_TANS) plus the v5 QUAD8 /
+// ZSKIP_1L / ROWMAJOR slab flags, so the ring can read v6.nc16 natively while
+// keeping v5.nc16 working.
+// ---------------------------------------------------------------------------
+typedef struct nc16_zcpu_file_info {
+  uint32_t version;              // 5 (v5) or 6 (v6); 0 = invalid/unknown
+  uint32_t n_layers;
+  uint32_t n_moe_layers;
+  uint32_t n_experts;
+  uint32_t dense_toc_count;
+  uint32_t expert_toc_count;
+  uint32_t tans_tables_count;
+  uint64_t total_file_bytes;
+  uint32_t flags;                // nc16_global_header.flags
+  // v6 codec-table directory counts (NC16_V6_TBL_CODEC_*)
+  uint32_t v6_n_shk2_tables;     // NC16_V6_TBL_CODEC_SHK2
+  uint32_t v6_n_huf_pair_tables; // NC16_V6_TBL_CODEC_HUF_PAIR
+  uint32_t v6_n_e8m0_sc8_tables; // NC16_V6_TBL_CODEC_E8M0_SC8
+  uint32_t v6_n_bfk2_v5_tables;  // NC16_V6_TBL_CODEC_BFK2_V5
+  // v6 dense-tensor codec counts (enum nc16_codec)
+  uint32_t v6_n_shk2_4w;         // NC16_CODEC_BF16_SHK2_4W
+  uint32_t v6_n_dwz48;           // NC16_CODEC_BF16_DWZ48
+  uint32_t v6_n_huf_pair_w1;     // NC16_CODEC_MXFP4_HUF_PAIR_W1
+  uint32_t v6_n_huf_pair_w2z;    // NC16_CODEC_MXFP4_HUF_PAIR_W2Z
+  uint32_t v6_n_huf_pair_w2rm;   // NC16_CODEC_MXFP4_HUF_PAIR_W2RM
+  uint32_t v6_n_penumbra;        // NC16_CODEC_PENUMBRA_LMHEAD
+  uint32_t v6_lmhead_external;   // NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL
+  // v6 expert-slab flag counts (NC16_SLAB_FLAG_V6_*)
+  uint32_t v6_n_split_w1w2;
+  uint32_t v6_n_w2_paged4k;
+  uint32_t v6_n_w2_chunked;
+  uint32_t v6_n_scales_tans;
+  uint32_t v6_n_huf_pair_w1_slabs;
+  uint32_t v6_n_huf_pair_w2z_slabs;
+  uint32_t v6_n_huf_pair_w2rm_slabs;
+  // v5 expert-slab flag counts (NC16_SLAB_FLAG_W1_V5_QUAD8 etc.)
+  uint32_t v5_n_w1_quad8;
+  uint32_t v5_n_w2_zskip_1l;
+  uint32_t v5_n_w2_rowmajor;
+  uint32_t v5_n_w1_scales_ord1;
+  uint32_t v5_n_w2_scales_v5;
+} nc16_zcpu_file_info_t;
+
+// CPU-only standalone probe: opens `nc16_path` read-only (plain pread, no
+// O_DIRECT, no XDNA, no GPU), validates the NC16 magic + version, parses the
+// header + codec tables + dense/expert TOCs into `out_info`. Returns 0 on
+// success, negative errno-style code on failure. Safe to call with no device.
+int nc16_zcpu_probe_file_path(const char* nc16_path,
+                              nc16_zcpu_file_info_t* out_info);
+
+// Probe via an already-open ctx (re-uses ctx's stored path). Returns 0 on success.
+int nc16_zcpu_probe_file(nc16_zcpu_ctx_t* ctx, nc16_zcpu_file_info_t* out_info);
+
+// Detected container version of the ctx's file (5 or 6; 0 when no file open).
+uint32_t nc16_zcpu_version(const nc16_zcpu_ctx_t* ctx);
+
+// Real expert-slab extent lookup for the FD-isolated prefill->decode bridge.
+// For v6 SPLIT_W1W2 slabs returns the independent 4 KiB-aligned w1 and w2
+// extent (offset, bytes); for contiguous v5/v6 slabs both point at the slab.
+// Returns 0 on success, negative when the expert is not present.
+// The _path variant is CPU-only (plain fd, no ctx, no XDNA, no GPU).
+int nc16_zcpu_expert_extent_path(const char* nc16_path, uint16_t moe_idx,
+                                 uint16_t expert_idx, uint64_t* out_w1_off,
+                                 uint32_t* out_w1_bytes, uint64_t* out_w2_off,
+                                 uint32_t* out_w2_bytes);
+int nc16_zcpu_expert_extent(nc16_zcpu_ctx_t* ctx, uint16_t moe_idx,
+                            uint16_t expert_idx, uint64_t* out_w1_off,
+                            uint32_t* out_w1_bytes, uint64_t* out_w2_off,
+                            uint32_t* out_w2_bytes);
+
+// #1011 cold_active cascade gate, exposed for parity testing: returns 1 when
+// cold NVMe slab streaming is active (cascade dense wins), 0 when warm
+// (legacy dense wins). Mirrors the in-function gate in
+// nc16_zcpu_run_72l_prefill_4k_fuse.
+int nc16_zcpu_cold_active(const nc16_zcpu_72l_cfg_t* cfg);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
