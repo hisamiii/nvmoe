@@ -2334,7 +2334,7 @@ struct DecodeContext {
                             int32_t add_flag, int barrier_after,
                             const nc16_buf_slice_t* wl = nullptr,
                             const nc16_buf_slice_t* rl = nullptr,
-                            int32_t combine_mode = 2) {
+                            int32_t combine_mode = 0) {
     if (d.table_id >= NC16_DECODE_MAX_TABLES || !lut_valid[d.table_id]) {
       SetDecodeError("invalid table_id in dense linear");
       return -1;
@@ -2627,10 +2627,10 @@ struct DecodeContext {
     // kernel structurally produces [k_split][12*4*64=3072] f32 partials and
     // reads x as a single [k_dim] token, so this path requires n_out == 3072
     // and n_tokens == 1. The combine writes y into ws_buf (its y binding is
-    // hardwired to the decode workspace), so y_buf must be ws_buf; production
-    // callers pass ws.upd there and use combine_mode 2 (streams state update,
-    // no y write), while the CPU/GPU parity probe uses combine_mode 0 (raw
-    // sum written to the caller's y slice).
+    // hardwired to the decode workspace), so y_buf must be ws_buf; default
+    // combine_mode 0 writes the raw sum to y_ws (matching every other dense
+    // codec), while callers that omit a following DispatchWriteStreams (e.g.
+    // dense mlp_w2) explicitly pass combine_mode 2 to fuse hc_write_streams.
     if (d.codec == NC16_CODEC_BF16_DWZ48) {
       if (!kernels.nc16_dwz48_w2_zskip || !kernels.k1_ksplit_combine) {
         SetDecodeError("v6 DWZ-48 dense w2: kernel not loaded");
@@ -2690,7 +2690,7 @@ struct DecodeContext {
                           int barrier_after,
                           const nc16_buf_slice_t* wl = nullptr,
                           const nc16_buf_slice_t* rl = nullptr,
-                          int32_t combine_mode = 2) {
+                          int32_t combine_mode = 0) {
     return DispatchDenseLinearEx(d, ws_buf, x_ws.off, x_ws.len, ws_buf,
                                  y_ws.off, y_ws.len, 1u, add_flag,
                                  barrier_after, wl, rl, combine_mode);
@@ -4741,8 +4741,14 @@ struct DecodeContext {
             return -1;
           return DispatchMaybeAbliterate(b, abliterate);
         }
-        if (DispatchDenseLinear(b.mlp_w2, ws.mlp_a, ws.upd, 0, 1,
-                               &b.ffn_write_logit, &b.ffn_ret_logit) != 0)
+        if (b.mlp_w2.codec == NC16_CODEC_BF16_DWZ48) {
+          if (DispatchDenseLinear(b.mlp_w2, ws.mlp_a, ws.upd, 0, 1,
+                                  &b.ffn_write_logit, &b.ffn_ret_logit,
+                                  /*combine_mode=*/2) != 0)
+            return -1;
+          return DispatchMaybeAbliterate(b, abliterate);
+        }
+        if (DispatchDenseLinear(b.mlp_w2, ws.mlp_a, ws.upd, 0, 1) != 0)
           return -1;
         if (DispatchWriteStreams(b.ffn_write_logit, b.ffn_ret_logit, 1) != 0)
           return -1;
@@ -4776,8 +4782,15 @@ struct DecodeContext {
         }
         stg.mlp_a_tot += dense_ffn_dim;
       }
-      if (DispatchDenseLinear(b.mlp_w2, ws.mlp_a, ws.upd, 0, 1,
-                              &b.ffn_write_logit, &b.ffn_ret_logit) != 0)
+      if (b.mlp_w2.codec == NC16_CODEC_BF16_DWZ48) {
+        if (DispatchDenseLinear(b.mlp_w2, ws.mlp_a, ws.upd, 0, 1,
+                                &b.ffn_write_logit, &b.ffn_ret_logit,
+                                /*combine_mode=*/2) != 0)
+          return -1;
+        if (ProfSyncFlush(&stg.mlp_w2) != 0) return -1;
+        return DispatchMaybeAbliterate(b, abliterate);
+      }
+      if (DispatchDenseLinear(b.mlp_w2, ws.mlp_a, ws.upd, 0, 1) != 0)
         return -1;
       if (ProfSyncFlush(&stg.mlp_w2) != 0) return -1;
       if (DispatchWriteStreams(b.ffn_write_logit, b.ffn_ret_logit, 1) != 0)
@@ -5033,8 +5046,7 @@ struct DecodeContext {
                                  /*mode=0*/ 0, ws.k1_ks_partial, ws.upd, {}, {},
                                  ws.shared_out, 1);
       }
-      return DispatchDenseLinear(b.shared_w2, ws.shared_a, ws.shared_out, 0, 1,
-                                 &b.ffn_write_logit, &b.ffn_ret_logit);
+      return DispatchDenseLinear(b.shared_w2, ws.shared_a, ws.shared_out, 0, 1);
     }
     if (n_overlap_hits > 0 && overlap_hits != nullptr) {
       if (DispatchK1MoeW1Batch(overlap_hits, n_overlap_hits, 0ULL, 1) != 0)
@@ -5072,8 +5084,7 @@ struct DecodeContext {
       }
       stg.shared_a_tot += shared_hidden_dim;
     }
-    if (DispatchDenseLinear(b.shared_w2, ws.shared_a, ws.shared_out, 0, 1,
-                            &b.ffn_write_logit, &b.ffn_ret_logit) != 0)
+    if (DispatchDenseLinear(b.shared_w2, ws.shared_a, ws.shared_out, 0, 1) != 0)
       return -1;
     return ProfSyncFlush(&stg.shared_w2);
   }
