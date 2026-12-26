@@ -119,13 +119,14 @@ target_link_libraries(nc16_pearl_dflash PUBLIC Threads::Threads m)
 # PEARL async + NVMe-Sequoia micro-tree + SpecFit + GdpSpecRing + DsaKvRollback)
 add_library(nc16_draft_minmax SHARED
   draft_minmax.cc
+  spec2026.cc
   omni_suffix.cc
   pearl_dflash.cc
   suffix_trie.cc
   radix_prefix.cc
   gdp_ring.cc
 )
-set_source_files_properties(gdp_ring.cc draft_minmax.cc PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+set_source_files_properties(gdp_ring.cc draft_minmax.cc spec2026.cc PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 target_include_directories(nc16_draft_minmax PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../include
@@ -396,4 +397,28 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_draft_minmax.cc")
   )
   target_compile_options(test_draft_minmax PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra -Wpedantic)
   target_link_libraries(test_draft_minmax PRIVATE nc16_draft_minmax PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_spec2026.cc")
+  add_executable(test_spec2026
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_spec2026.cc
+  )
+  target_include_directories(test_spec2026 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(test_spec2026 PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra -Wpedantic)
+  target_link_libraries(test_spec2026 PRIVATE nc16_draft_minmax PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_spec2026.cc")
+  add_executable(bench_spec2026
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_spec2026.cc
+  )
+  target_include_directories(bench_spec2026 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(bench_spec2026 PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra -Wpedantic)
+  target_link_libraries(bench_spec2026 PRIVATE nc16_draft_minmax PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
 endif()
