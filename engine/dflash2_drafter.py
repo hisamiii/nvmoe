@@ -1,23 +1,39 @@
 """Standalone reference forward, quantization, Wanda FFN pruning, compact binary
-packer, and 100% bit-exact verification harness for:
+packer, and 100% bit-exact verification harness for two DFlash2 drafter
+architectures targeting NemoChonk-Nano-95B-A7B:
 
-  TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 (5L BF16 Qwen3 DFlash2 drafter)
+  [TensorFold] TensorFold/NemoChonk-Nano-95B-A7B-DFlash2
+    5L BF16 Qwen3 DFlash2, 24Q/8KV, FFN=12288, conv_k=4, is_causal=false,
+    sliding_window=4096, 4x sliding + 1x full NoPE layer, taps in 40-block space
+    (81 tensors, 921,720,064 params, 1,843,449,008 bytes)
+
+  [tlwu] tlwu/NemoChonk-Nano-95B-A7B-DFlash2
+    5L BF16 Qwen3 DFlash2, 16Q/2KV, FFN=6144, conv_k=2, is_causal=true,
+    sliding_window=2048, all 5 layers sliding with RoPE, taps directly in
+    72-sublayer space with tap_mode="readout"
+    (81 tensors, 559,838,464 params, 1,119,685,744 bytes)
 
 Architecture verified against primary sources:
-  - TensorFold/NemoChonk-Nano-95B-A7B-DFlash2/config.json & model.safetensors
-    (81 tensors, 921,720,064 params, 1,843,449,008 bytes)
+  - Both config.json & model.safetensors files (exact tensor inventories)
   - vLLM primary DFlash2 implementation:
     qwen3_dflash.py, qwen3_dflash2.py, ricursive_dflash2.py, dflash2/speculator.py
 
-Target tap contract (40 logical blocks <-> 44-block / 72-sublayer schedule):
-  NemoChonk-Nano-95B has 40 logical blocks (32 GDP + 8 DSA mixers; leading 2 and
-  trailing 2 GDP layers pair with dense MLPs, 28 middle mixers pair with
-  Shortcut-MoE, 8 mixers have no FFN). In engine/config.py's 44-block schedule:
+Target tap contract [TensorFold] (40 logical blocks <-> 44-block / 72-sublayer):
     target_layer_id  0 (blk.0  M-)  -> after blk44 =  1 (sublayer  1, mlp 0)
     target_layer_id 10 (blk.10 ME)  -> after blk44 = 12 (sublayer 19, moe 6)
     target_layer_id 19 (blk.19 ME)  -> after blk44 = 21 (sublayer 35, moe 13)
     target_layer_id 29 (blk.29 ME)  -> after blk44 = 31 (sublayer 53, moe 21)
     target_layer_id 39 (blk.39 M-)  -> after blk44 = 43 (sublayer 71, mlp 3)
+
+Target tap contract [tlwu] (direct 72-sublayer indices, tap_mode="readout"):
+  Each target_layer_id names the normalized INPUT of that target sublayer's
+  mixer (ws.x_norm = RMSNorm(read_logit @ streams) * norm_w in the NC16 runtime).
+    target_layer_id  5 -> sublayer  5 (DSA attn, blk 5)  -> ws.x_norm
+    target_layer_id 21 -> sublayer 21 (DSA attn, blk 14) -> ws.x_norm
+    target_layer_id 39 -> sublayer 39 (DSA attn, blk 24) -> ws.x_norm
+    target_layer_id 57 -> sublayer 57 (DSA attn, blk 34) -> ws.x_norm
+    target_layer_id 72 -> final readout (feeds lm_head)   -> ws.x_norm
+  All taps are already computed during the normal forward pass: 0 extra FLOPs.
 
 Strictly lossless target verification invariant:
   Draft model quantization / pruning NEVER alters target verification weights,
@@ -44,6 +60,13 @@ from safetensors import safe_open
 TARGET_LAYER_IDS_40: Tuple[int, ...] = (0, 10, 19, 29, 39)
 TARGET_BLK44_AFTER: Tuple[int, ...] = (1, 12, 21, 31, 43)
 TARGET_SUBLAYER_AFTER: Tuple[int, ...] = (1, 19, 35, 53, 71)
+
+# tlwu direct 72-sublayer tap mapping (tap_mode="readout", num_target_layers=72).
+# Each id names the normalized input (ws.x_norm) of that sublayer's mixer;
+# 72 names the final readout feeding lm_head. All pre-computed: 0 extra FLOPs.
+TLWU_TARGET_LAYER_IDS: Tuple[int, ...] = (5, 21, 39, 57, 72)
+TLWU_TAP_SUBLAYERS: Tuple[int, ...] = (5, 21, 39, 57)  # DSA attn sublayers
+TLWU_TAP_BLOCKS: Tuple[int, ...] = (5, 14, 24, 34)      # owning 44-block indices
 
 # Compact binary format magic/version for models/dflash2-nemochonk/dflash2_pruned.bin
 DFLASH2_BIN_MAGIC = b"DF2P0001"
@@ -181,7 +204,7 @@ class DFlash2Config:
         "sliding_attention",
         "full_attention",
     )
-    no_rope_layers: Tuple[int, ...] = (4,)
+    no_rope_layers: Tuple[int, ...] = ()
     is_causal: bool = False
     block_size: int = 16
     conv_group_size: int = 16
@@ -191,6 +214,7 @@ class DFlash2Config:
     selector_top_k: int = 32
     tap_mode: str = "block_readout"
     target_layer_ids: Tuple[int, ...] = (0, 10, 19, 29, 39)
+    arch: str = "tensorfold"
 
     @classmethod
     def from_json(cls, path: Path) -> "DFlash2Config":
@@ -208,7 +232,7 @@ class DFlash2Config:
             rope_theta=float(raw.get("rope_theta", 10000.0)),
             sliding_window=int(raw.get("sliding_window", 4096)),
             layer_types=tuple(raw.get("layer_types", cls.layer_types)),
-            no_rope_layers=tuple(int(x) for x in raw.get("no_rope_layers", (4,))),
+            no_rope_layers=tuple(int(x) for x in raw.get("no_rope_layers", ())),
             is_causal=bool(raw.get("is_causal", False)),
             block_size=int(dc.get("block_size", 16)),
             conv_group_size=int(dc.get("conv_group_size", 16)),
@@ -218,6 +242,7 @@ class DFlash2Config:
             selector_top_k=int(dc.get("selector_top_k", 32)),
             tap_mode=str(dc.get("tap_mode", "block_readout")),
             target_layer_ids=tuple(int(x) for x in dc.get("target_layer_ids", (0, 10, 19, 29, 39))),
+            arch=("tlwu" if dc.get("arch") == "A" else str(dc.get("arch", "tensorfold"))),
         )
 
 
@@ -667,7 +692,10 @@ class DFlash2Drafter:
                 k_all = kq
                 v_all = vq
 
-            # GQA SDPA (non-causal within block + all cached context)
+            # GQA SDPA. When is_causal=true (tlwu), block position i attends
+            # only to context + block positions 0..i (causal within block).
+            # When is_causal=false (TensorFold), all block positions attend
+            # bidirectionally within the block + all cached context.
             k_rep = k_all.repeat_interleave(rep, dim=1)  # [S, H, D]
             v_rep = v_all.repeat_interleave(rep, dim=1)
             # Compute attention in FP32 for numerical stability
@@ -675,6 +703,19 @@ class DFlash2Drafter:
             kf = k_rep.float().transpose(0, 1)  # [H, S, D]
             vf = v_rep.float().transpose(0, 1)  # [H, S, D]
             scores = torch.matmul(qf, kf.transpose(-2, -1)) * scale
+            if c.is_causal:
+                s_len = k_all.shape[0]
+                ctx_len = s_len - b
+                # Mask block positions j > i (causal within block).
+                # Context columns [0, ctx_len) are always visible.
+                block_cols = torch.arange(b, device=scores.device)
+                causal_mask = block_cols[None, :] > block_cols[:, None]  # [B, B]
+                if ctx_len > 0:
+                    full_mask = torch.zeros(b, s_len, dtype=torch.bool, device=scores.device)
+                    full_mask[:, ctx_len:] = causal_mask
+                else:
+                    full_mask = causal_mask
+                scores = scores.masked_fill(full_mask[None, :, :], float("-inf"))
             probs = torch.softmax(scores, dim=-1)
             attn_out = torch.matmul(probs, vf).transpose(0, 1).contiguous().view(b, -1).to(self.dtype)
 

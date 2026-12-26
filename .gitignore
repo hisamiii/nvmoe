@@ -10,3 +10,4 @@ packer/bench_tans
 __pycache__/
 .pytest_cache/
 upstream/
+models/
