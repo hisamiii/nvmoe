@@ -82,6 +82,7 @@ def main():
 
     # measured run
     times = []
+    toks = []
     params = SamplingParams(max_tokens=n_tokens, temperature=0.0)
     eng.reset_state()
     t0 = time.time()
@@ -90,11 +91,13 @@ def main():
         now = time.time()
         dt_ms = (now - prev) * 1000
         times.append(dt_ms)
+        toks.append(int(tok))
         prev = now
         if i < 3 or i >= n_tokens - 2:
             print(f"  tok {i}: {tok} ({dt_ms:.1f} ms)")
 
     total_ms = (time.time() - t0) * 1000
+    print(f"TOKENS {toks}", flush=True)
 
     # post-run metrics
     m1 = read_gpu_metrics()

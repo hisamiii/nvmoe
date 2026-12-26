@@ -16,6 +16,7 @@ Measures full 72-sublayer NemoChonk-Nano-95B-A7B GPU compute time across K = 1, 
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -230,7 +231,11 @@ def _extract_combine_kernels_as_vk() -> str:
     return "\n\n".join(out)
 
 
-def bench_bf16_direct(n: int, k: int, n_copies: int, k_vals: list[int], act_mode: int = 0) -> dict[int, tuple[float, float]]:
+def bench_bf16_direct(
+    n: int, k: int, n_copies: int, k_vals: list[int], act_mode: int = 0, kern_suffix: str = "",
+    kern_override: str = "",
+    kern16: str = "",
+) -> dict[int, tuple[float, float]]:
     """Cold-DRAM sweep (>= 156 MB) of direct BF16 tANS GEMM at K=1,4,8,16."""
     avg_bits = 2.625
     wpr = int((k * avg_bits + 31) // 32) + 4
@@ -249,7 +254,8 @@ def bench_bf16_direct(n: int, k: int, n_copies: int, k_vals: list[int], act_mode
         else:
             base_src = VERIFY_LOOM.read_text()
             tgt = "@nc16_vk_w64"
-            kname = f"nc16_tans_bf16_verify_k{kv}"
+            kname = (kern16 if (kv == 16 and kern16) else "") or kern_override or (
+                f"nc16_tans_bf16_verify_k{kv}{kern_suffix}")
 
         decls, launches = [], []
         decls.append(f"  %m_sh = check.generate.fill value(0) : tensor<{n}x3xi32>")
@@ -1055,12 +1061,36 @@ kernel.def target({tgt}) @b_init_lmh(%n_s: index) {{
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument(
+        "--k-vals",
+        default="1,4,8,16",
+        help="comma-separated token batch sizes to sweep (subset of 1,4,8,16)",
+    )
+    ap.add_argument(
+        "--tag",
+        default="",
+        help="free-form label echoed into the log for A/B provenance",
+    )
+    ap.add_argument(
+        "--kern16",
+        default="",
+        help="force the K=16 direct-variant kernel symbol (token-block A/B)",
+    )
+    args, _unknown = ap.parse_known_args()
     dpm = check_gpu_ready()
-    k_vals = [1, 4, 8, 16]
-    print(f"=== NemoChonk-Nano-95B-A7B 72L Cold-DRAM Verify-K Scaling Benchmark (gfx1151, DPM={dpm}) ===", flush=True)
+    k_vals = [int(v) for v in args.k_vals.split(",") if v.strip()]
+    if not k_vals or any(v not in (1, 4, 8, 16) for v in k_vals):
+        raise SystemExit(f"bad --k-vals {args.k_vals!r}")
+    print(
+        f"=== NemoChonk-Nano-95B-A7B 72L Cold-DRAM Verify-K Scaling Benchmark "
+        f"(gfx1151, DPM={dpm}, K={k_vals}{', tag=' + args.tag if args.tag else ''}) ===",
+        flush=True,
+    )
 
     # 1. 32L GDP: in_proj (18528x3072, 3 cold=228MB) + wo (3072x1536, ks=4, 28 cold=176MB) + step
-    gdp_in = bench_bf16_direct(18528, 3072, n_copies=3, k_vals=k_vals, act_mode=0)
+    gdp_in = bench_bf16_direct(18528, 3072, n_copies=3, k_vals=k_vals, act_mode=0,
+                               kern16=args.kern16)
     gdp_wo = bench_bf16_ksplit(3072, 1536, ks=4, n_copies=28, k_vals=k_vals, combine_mode="hc_write")
     gdp_step, hc_read = bench_gdp_32l_and_hc_read(k_vals)
     print(
@@ -1080,7 +1110,8 @@ def main() -> int:
     )
 
     # 2. Dense FFN (4L) + Shared FFN (28L) + Router/Down/Up (28L) + DSA (8L)
-    dw1 = bench_bf16_direct(12288, 3072, n_copies=4, k_vals=k_vals, act_mode=1)
+    dw1 = bench_bf16_direct(12288, 3072, n_copies=4, k_vals=k_vals, act_mode=1,
+                            kern16=args.kern16)
     dw2 = bench_bf16_w2_zskip(3072, 12288, n_copies=8, k_vals=k_vals)
     sw1 = bench_bf16_ksplit(4096, 3072, ks=4, n_copies=10, k_vals=k_vals, combine_mode="relu2")
     sw2 = bench_bf16_w2_zskip(3072, 4096, n_copies=16, k_vals=k_vals)
@@ -1112,13 +1143,17 @@ def main() -> int:
     # 3. 28L Routed MoE MXFP4 (real-trace decode_cot_code U=10,29,48,78 + warm code-edit U=20,28,40)
     moe = bench_moe_mxfp4_verify_k(
         [
-            (1, 10, "cot"),
-            (4, 29, "cot"),
-            (8, 48, "cot"),
-            (16, 78, "cot"),
-            (4, 20, "edit"),
-            (8, 28, "edit"),
-            (16, 40, "edit"),
+            (kc, uu, rr)
+            for (kc, uu, rr) in [
+                (1, 10, "cot"),
+                (4, 29, "cot"),
+                (8, 48, "cot"),
+                (16, 78, "cot"),
+                (4, 20, "edit"),
+                (8, 28, "edit"),
+                (16, 40, "edit"),
+            ]
+            if kc in k_vals
         ]
     )
     print(
@@ -1128,7 +1163,7 @@ def main() -> int:
     )
     print(
         "    28L Routed MoE (Edit U=20/28/40)  : "
-        + " | ".join(f"K={k}:{moe[(k,'edit')][0]/1e3:.2f}+{moe[(k,'edit')][1]/1e3:.2f}={moe[(k,'edit')][2]/1e3:.2f}ms" for k in [4, 8, 16]),
+        + " | ".join(f"K={k}:{moe[(k,'edit')][0]/1e3:.2f}+{moe[(k,'edit')][1]/1e3:.2f}={moe[(k,'edit')][2]/1e3:.2f}ms" for k in [4, 8, 16] if k in k_vals),
         flush=True,
     )
 
@@ -1178,6 +1213,8 @@ def main() -> int:
 
     print("\n--- Warm Code-Edit Shared-Expert Regime (U=20/28/40 for K=4/8/16) ---", flush=True)
     for k in [4, 8, 16]:
+        if k not in k_vals:
+            continue
         gdp_ms = (32.0 * gdp_in[k][0] + 32.0 * gdp_wo[k][0] + gdp_step[k]) / 1e3
         dense_ms = (
             4.0 * dw1[k][0]

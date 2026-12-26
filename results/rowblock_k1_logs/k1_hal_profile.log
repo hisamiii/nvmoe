@@ -1,0 +1,62 @@
+
+=== NC16_HAL_PROFILE (freq=99810000 Hz, 5 steady 1-CB subs, dropped=0, 747 dispatches/tok) ===
+  Span (last_end - first_start): 58.165 ms/tok | Sum(dispatches): 57.759 ms/tok | Gaps/barriers: 0.406 ms/tok
+  nc16_k1_bf16_v5_multi [291x1]                            n= 25.6   10.670 ms/tok  avg=  416.8 us  max= 1548.8 us
+  nc16_penumbra_fallback_scan [200x1]                      n=  0.2    7.166 ms/tok  avg= 7166.4 us  max=35831.8 us
+  nc16_tans_bf16_v5_build_ksplit [48x1]                    n= 20.0    3.970 ms/tok  avg=  198.5 us  max=  446.2 us
+  nc16_k1_mxfp4_v5_w1_batch [32x10]                        n= 22.4    2.649 ms/tok  avg=  118.3 us  max=  361.0 us
+  nc16_k1_bf16_v5_ksplit [64x4]                            n= 22.4    2.378 ms/tok  avg=  106.2 us  max=  451.1 us
+  nc16_k1_e8m0_v5_batch [20x1]                             n= 22.4    2.245 ms/tok  avg=  100.2 us  max=  108.6 us
+  nc16_k1_mxfp4_v5_w2_zskip_batch [8x10]                   n= 22.4    2.231 ms/tok  avg=   99.6 us  max=  210.0 us
+  nc16_tans_bf16_v5_build_ksplit [144x1]                   n=  6.4    2.196 ms/tok  avg=  343.1 us  max=  599.0 us
+  nc16_tans_bf16_v5_build_ksplit [64x1]                    n=  7.2    2.132 ms/tok  avg=  296.0 us  max=  313.0 us
+  nc16_tans_bf16_v5_build_ksplit [24x1]                    n=  6.4    1.982 ms/tok  avg=  309.7 us  max=  466.8 us
+  nc16_tans_bf16_v5_build_ksplit [72x1]                    n=  6.4    1.980 ms/tok  avg=  309.4 us  max=  464.8 us
+  nc16_tans_bf16_v5_build_ksplit [1x1]                     n=  6.4    1.802 ms/tok  avg=  281.5 us  max=  431.3 us
+  nc16_tans_bf16_v5_build_ksplit [2x1]                     n=  6.4    1.705 ms/tok  avg=  266.4 us  max=  382.0 us
+  nc16_k1_bf16_v5_w2_zskip [64x3]                          n= 25.6    1.694 ms/tok  avg=   66.2 us  max=  224.2 us
+  nc16_tans_bf16_v5_build_ksplit [8x1]                     n=  5.6    1.549 ms/tok  avg=  276.6 us  max=  290.5 us
+  nc16_tans_bf16_v5_build_ksplit [12x1]                    n=  5.6    1.516 ms/tok  avg=  270.6 us  max=  273.6 us
+  nc16_k1_bf16_v5_ksplit [192x4]                           n=  3.2    1.198 ms/tok  avg=  374.5 us  max=  400.3 us
+  nc16_k1_bf16_v5_ksplit [48x4]                            n= 28.8    1.170 ms/tok  avg=   40.6 us  max=  120.5 us
+  nc16_k1_bf16_v5_ksplit [48x8]                            n= 25.6    1.040 ms/tok  avg=   40.6 us  max=  159.7 us
+  nc16_tans_bf16_v5_build_ksplit [4x1]                     n=  3.2    0.873 ms/tok  avg=  272.8 us  max=  277.4 us
+  nc16_k1_ksplit_combine [12x1]                            n= 80.0    0.830 ms/tok  avg=   10.4 us  max=   43.4 us
+  nc16_k1_bf16_v5_multi_ks [72x8]                          n=  6.4    0.803 ms/tok  avg=  125.5 us  max=  148.2 us
+  nc16_k1_gpu_route_top10 [1x1]                            n= 22.4    0.703 ms/tok  avg=   31.4 us  max=   53.7 us
+  nc16_k1_bf16_v5_ksplit [12x16]                           n= 22.4    0.572 ms/tok  avg=   25.5 us  max=   81.3 us
+  nc16_penumbra_eval_ids [1024x1]                          n=  0.2    0.547 ms/tok  avg=  546.5 us  max= 2732.6 us
+  nc16_k1_bf16_v5_ksplit [8x16]                            n= 22.4    0.415 ms/tok  avg=   18.5 us  max=   51.6 us
+  nc16_tans_bf16_v5_build_ksplit [192x1]                   n=  0.8    0.348 ms/tok  avg=  348.2 us  max=  542.5 us
+  nc16_penumbra_screen_w [200x1]                           n=  0.2    0.335 ms/tok  avg=  335.0 us  max= 1675.1 us
+  nc16_k1_gdp_step_fast_gated [24x1]                       n= 23.2    0.291 ms/tok  avg=   12.6 us  max=   46.8 us
+  nc16_k1_hc_read_norm [1x1]                               n= 80.2    0.231 ms/tok  avg=    2.9 us  max=    5.8 us
+  nc16_k1_w2_combine_rmsnorm [1x1]                         n= 22.4    0.135 ms/tok  avg=    6.0 us  max=    9.7 us
+  nc16_k1_ksplit_combine [3x1]                             n= 22.4    0.067 ms/tok  avg=    3.0 us  max=    3.6 us
+  nc16_k1_ksplit_combine [2x1]                             n= 22.4    0.066 ms/tok  avg=    3.0 us  max=    3.4 us
+  nc16_k1_dsa_decode_coop_dyn [8x1]                        n=  6.4    0.065 ms/tok  avg=   10.2 us  max=   11.7 us
+  nc16_vec_add_write_streams [12x1]                        n= 22.4    0.054 ms/tok  avg=    2.4 us  max=    3.6 us
+  nc16_k1_ksplit_combine [16x1]                            n= 22.4    0.041 ms/tok  avg=    1.8 us  max=    2.6 us
+  nc16_k1_gdp_step_fast [24x1]                             n=  2.4    0.029 ms/tok  avg=   12.1 us  max=   14.9 us
+  nc16_penumbra_collect [64x1]                             n=  0.2    0.026 ms/tok  avg=   26.2 us  max=  131.0 us
+  nc16_penumbra_eval_tau [64x1]                            n=  0.2    0.021 ms/tok  avg=   20.9 us  max=  104.6 us
+  nc16_k1_ksplit_combine [18x1]                            n=  6.4    0.015 ms/tok  avg=    2.3 us  max=    2.6 us
+  nc16_dsa_kv_append_bf16_dyn [1x1]                        n=  6.4    0.010 ms/tok  avg=    1.6 us  max=    1.9 us
+  nc16_k1_ksplit_combine [48x1]                            n=  3.2    0.006 ms/tok  avg=    1.9 us  max=    2.0 us
+  nc16_penumbra_argmax [1x1]                               n=  0.2    0.001 ms/tok  avg=    1.0 us  max=    4.9 us
+  --- Last 15 dispatches (trailing + Penumbra) ---
+    [732] nc16_k1_gdp_step_fast_gated          [  24x1 ] dur=    1.2 us  gap=  +0.0 us
+    [733] nc16_k1_bf16_v5_ksplit               [  48x8 ] dur=   38.1 us  gap=  +0.8 us
+    [734] nc16_k1_ksplit_combine               [  12x1 ] dur=    3.5 us  gap=  +0.8 us
+    [735] nc16_k1_hc_read_norm                 [   1x1 ] dur=    2.9 us  gap=  +0.8 us
+    [736] nc16_k1_bf16_v5_ksplit               [ 192x4 ] dur=  389.5 us  gap=  +0.8 us
+    [737] nc16_k1_ksplit_combine               [  48x1 ] dur=    2.0 us  gap=  +0.8 us
+    [738] nc16_k1_bf16_v5_w2_zskip             [  64x3 ] dur=  224.2 us  gap=  +0.8 us
+    [739] nc16_k1_ksplit_combine               [  12x1 ] dur=   24.0 us  gap=  +0.8 us
+    [740] nc16_k1_hc_read_norm                 [   1x1 ] dur=    3.5 us  gap=  +0.8 us
+    [741] nc16_penumbra_screen_w               [ 200x1 ] dur= 1675.1 us  gap=  +0.8 us
+    [742] nc16_penumbra_eval_tau               [  64x1 ] dur=  104.6 us  gap=  +0.8 us
+    [743] nc16_penumbra_collect                [  64x1 ] dur=  131.0 us  gap=  +0.8 us
+    [744] nc16_penumbra_eval_ids               [1024x1 ] dur= 2732.6 us  gap=  +0.8 us
+    [745] nc16_penumbra_fallback_scan          [ 200x1 ] dur=35831.8 us  gap=  +0.7 us
+    [746] nc16_penumbra_argmax                 [   1x1 ] dur=    4.9 us  gap=  +0.7 us

@@ -1,0 +1,53 @@
+# verify token block: 72L K=16 A/B (gfx1151, DPM=auto), 2025-12-26 session
+# A = shipped vk_bf16_k16 at 16 tokens ; B = vk_bf16_k8 with gy=2 at 16 tokens
+# command: tests/bench_verify_k_72l.py --k-vals 16 --tag base_k16blk
+#          tests/bench_verify_k_72l.py --k-vals 16 --tag k8blk --kern16 nc16_tans_bf16_verify_k8
+# NOTE: sequential pair, not interleaved. This box drifts +-40% run to run, so read
+#       the ratios, not the absolutes.
+
+=== A base ===
+=== NemoChonk-Nano-95B-A7B 72L Cold-DRAM Verify-K Scaling Benchmark (gfx1151, DPM=auto, K=[16], tag=base_k16blk) ===
+[1] 32L GDP in_proj (228MB cold): K=16:51.193ms (1599.8us/L)
+    32L GDP wo+hc   (176MB cold): K=16:4.509ms
+    32L GDP step    (causal)    : K=16:1.308ms
+[2] 4L dense w1/w2  : K=16:4.54+2.67ms
+    28L shared w1/w2: K=16:7.86+4.56ms
+    28L rtr+up+8Ldsa: K=16:18.44ms
+[3] 28L Routed MoE (CoT U=10/29/48/78): K=16:24.48+12.83=37.31ms
+    28L Routed MoE (Edit U=20/28/40)  : K=16:13.22+8.23=21.45ms
+[4] Exact CS Q4_G128 lm_head (416MB cold): K=16:scr=10.033ms full=8.053ms
+
+=== 72-SUBLAYER COLD-DRAM GPU VERIFY-K SCALING (gfx1151, DPM=auto) ===
+  K |  32L GDP | Dense+DSA |  28L MoE | lm_head |  ms/batch |  ms/tok | GPU tok/s | vs K=1
+----------------------------------------------------------------------------------------
+ 16 |   57.009 |    38.068 |   37.312 |   8.053 |   140.442 |   8.778 |    113.93 |  1.00x
+
+--- Warm Code-Edit Shared-Expert Regime (U=20/28/40 for K=4/8/16) ---
+K=16 (edit): ms/batch=124.582 ms | ms/tok=7.786 ms | GPU=128.43 tok/s (1.13x vs K=1)
+
+=== B k8blk ===
+=== NemoChonk-Nano-95B-A7B 72L Cold-DRAM Verify-K Scaling Benchmark (gfx1151, DPM=auto, K=[16], tag=k8blk) ===
+[1] 32L GDP in_proj (228MB cold): K=16:22.292ms (696.6us/L)
+    32L GDP wo+hc   (176MB cold): K=16:4.582ms
+    32L GDP step    (causal)    : K=16:1.320ms
+[2] 4L dense w1/w2  : K=16:2.02+2.65ms
+    28L shared w1/w2: K=16:8.01+4.63ms
+    28L rtr+up+8Ldsa: K=16:18.37ms
+[3] 28L Routed MoE (CoT U=10/29/48/78): K=16:24.08+12.80=36.88ms
+    28L Routed MoE (Edit U=20/28/40)  : K=16:13.39+9.07=22.46ms
+[4] Exact CS Q4_G128 lm_head (416MB cold): K=16:scr=6.909ms full=12.685ms
+
+=== 72-SUBLAYER COLD-DRAM GPU VERIFY-K SCALING (gfx1151, DPM=auto) ===
+  K |  32L GDP | Dense+DSA |  28L MoE | lm_head |  ms/batch |  ms/tok | GPU tok/s | vs K=1
+----------------------------------------------------------------------------------------
+ 16 |   28.194 |    35.676 |   36.884 |  12.685 |   113.440 |   7.090 |    141.04 |  1.00x
+
+--- Warm Code-Edit Shared-Expert Regime (U=20/28/40 for K=4/8/16) ---
+K=16 (edit): ms/batch=99.019 ms | ms/tok=6.189 ms | GPU=161.58 tok/s (1.15x vs K=1)
+
+# read-out:
+#  direct verify GEMV stages (what vk_bf16_k* feeds): 32L GDP in_proj 51.193 -> 22.292 ms (2.30x),
+#  dense w1 4.54 -> 2.02 ms (2.25x), 4L dense total 7.21 -> 4.67 ms.
+#  stages on the k-split path are untouched (rtr+up+8Ldsa 18.44 -> 18.37, MoE 37.31 -> 36.88).
+#  lm_head moved 8.053 -> 12.685 ms in the same pair with no code path change: pure box noise.
+#  whole batch 140.442 -> 113.440 ms (1.24x); edit regime 124.582 -> 99.019 ms (1.26x).

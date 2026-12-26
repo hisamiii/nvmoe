@@ -1,0 +1,30 @@
+# warm K=1 golden-token check on the rowblock/token-block branch (gfx1151, DPM=auto)
+# command: tests/bench_k1_v5_72l.py --mode e2e_gpu --n-tokens 12 [--out-json /tmp/k1run_N.json]
+# golden list (results/GPU_FUSED_WMMA_K1_REPORT.md):
+#   [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+
+=== warm K=1 run 1 ===
+GPU-ONLY K=1: p50=36.865 ms (27.13 tok/s) | mean=36.723 ms (27.23 tok/s) | min=35.762 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 36.773, 'embed': 0.002, 'cpu_route': 1.071, 'uring_wait': 0.0, 'gpu_wait': 35.497, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+
+=== warm K=1 run 2 ===
+GPU-ONLY K=1: p50=35.811 ms (27.92 tok/s) | mean=36.080 ms (27.72 tok/s) | min=35.146 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 36.08, 'embed': 0.002, 'cpu_route': 1.119, 'uring_wait': 0.0, 'gpu_wait': 34.796, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+
+=== warm K=1 run 3 ===
+GPU-ONLY K=1: p50=36.349 ms (27.51 tok/s) | mean=37.090 ms (26.96 tok/s) | min=35.256 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 37.069, 'embed': 0.002, 'cpu_route': 1.344, 'uring_wait': 0.0, 'gpu_wait': 35.54, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+
+=== taps on (NC16_TAP_CAPTURE=1) ===
+GPU-ONLY K=1: p50=56.528 ms (17.69 tok/s) | mean=57.907 ms (17.27 tok/s) | min=54.393 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 58.184, 'embed': 0.004, 'cpu_route': 1.926, 'uring_wait': 0.0, 'gpu_wait': 55.933, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+
+# read-out: 4/4 runs 12/12 golden tokens exact, ssd_misses=0, gpu_submits=1.0,
+# gpu_waits=1.0, penumbra_fallbacks=0, peak 15.90 GiB (limit 16.00), swap 0 KiB.
+# p50 35.811 / 36.349 / 36.865 ms vs the 35.611 ms baseline in
+# results/GPU_FUSED_WMMA_K1_REPORT.md -> unchanged within box noise (the K=1 path
+# is not touched by this branch: only the n_tokens 9..16 verify dispatch moved).
