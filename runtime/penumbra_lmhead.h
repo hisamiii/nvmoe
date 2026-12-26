@@ -281,6 +281,20 @@ int nc16_penumbra_query_top1(const nc16_penumbra_handle_t* h,
                              uint32_t* out_overflow,
                              uint32_t* out_fallback_eval);
 
+// Computes rounding-safe weighted L2 radius out_wrad[V] directly from raw
+// Penumbra Phase A+B buffers for any strictly positive channel weights d_weights[K] > 0.
+int nc16_penumbra_compute_weighted_rad_raw(uint32_t V,
+                                           uint32_t K,
+                                           uint32_t n_chunks,
+                                           const int32_t* q4_nib,
+                                           const uint16_t* q4_scale,
+                                           const uint32_t* row_off,
+                                           const uint8_t* chunk_len,
+                                           const uint32_t* res_words,
+                                           const float* d_weights,
+                                           float* out_wrad,
+                                           uint32_t num_threads);
+
 }  // extern "C"
 
 #endif  // NC16_RUNTIME_PENUMBRA_LMHEAD_H_

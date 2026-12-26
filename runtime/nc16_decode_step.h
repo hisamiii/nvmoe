@@ -168,6 +168,7 @@ typedef struct nc16_decode_kernels {
   void* tans_mxfp4_v5_w2_combine_rmsnorm;
   // Zero-duplicate progressive Penumbra lm_head kernels (nc16_penumbra_lmhead.hsaco)
   void* pen_screen;
+  void* pen_screen_w;
   void* pen_eval_tau;
   void* pen_collect;
   void* pen_eval_ids;
@@ -210,7 +211,12 @@ typedef struct nc16_decode_kernels {
   void* k1_w2_combine_rmsnorm;
   void* k1_hc_read_norm;
   void* k1_gdp_step_fast;
+  void* k1_gdp_step_fast_gated;
+  void* k1_gpu_route_top10;
   void* k1_dsa_decode_coop;
+  void* dsa_kv_append_bf16_dyn;
+  void* k1_dsa_decode_coop_dyn;
+  void* sfc_bf16_shk2_gemv;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {
@@ -481,6 +487,17 @@ int nc16_decode_init_k1_fast_path(void* ctx, void* k1_aux_buf,
 int nc16_k1_ensure_zskip_file_from_nc16(const char* nc16_path,
                                         const char* zskip_cache_path,
                                         uint64_t* out_total_hal_bytes);
+
+// Standalone helper: packs 32 stacked GDP in_proj + 4 dense_w1 + 28 shared_w1
+// into SHK2_4W sidecar (.k1shk2) BEFORE dense_buf allocation (saves ~16 MiB RAM!).
+int nc16_k1_ensure_shk2_file_from_nc16(const char* nc16_path,
+                                       const char* shk2_cache_path,
+                                       uint64_t* out_total_hal_bytes);
+
+// Streams validated .k1shk2 payload directly into k1_shk2_buf and binds all 64 descriptors.
+int nc16_decode_init_k1_shk2(void* ctx, void* k1_shk2_buf, void* k1_shk2_host,
+                             uint64_t k1_shk2_bytes,
+                             const char* shk2_cache_path);
 
 // Resets sequence-level transient state (keeps expert slab cache warm!).
 void nc16_decode_reset_state(void* ctx);

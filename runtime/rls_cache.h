@@ -57,6 +57,10 @@ struct RlsPredictorConfig {
   // When true, stores persistent state strictly in fp16 (W_fp16 + G_fp16_tri + xbar_fp16 = 36.81 MiB).
   // When false, keeps fp32 G/C accumulators for bit-exact parity check against numpy/f32 reference.
   bool compact_fp16_state = true;
+  // Progressive warmup: triggers early Cholesky solves at cumulative tokens 16, 48, 96
+  // before switching to steady-state `update_every` (128), eliminating the 128-token
+  // blind-RLS window on short novel decode sessions (-3.9 MiB/tok at cold96+32).
+  bool progressive_warmup = false;
 
   // #860 / NC16-v5 winning binary RLS preset (gamma=0.60, H=16, forget=0.999).
   static RlsPredictorConfig V5Default() {
@@ -66,6 +70,7 @@ struct RlsPredictorConfig {
     cfg.horizon = 16;
     cfg.lambda = 10.0f;
     cfg.update_every = 128;
+    cfg.progressive_warmup = true;
     return cfg;
   }
 };
@@ -244,6 +249,7 @@ class OnlineGeometricRls {
   // Mini-batch buffer (update_every tokens) for batched GEMM + Cholesky solve.
   SolveBatch front_batch_;
   uint32_t batch_len_ = 0;
+  uint64_t total_tokens_observed_ = 0;
 
   // Clean background Cholesky solve thread (double-buffered batch handoff).
   std::thread bg_thread_;

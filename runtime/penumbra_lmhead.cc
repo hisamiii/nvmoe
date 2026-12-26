@@ -1057,4 +1057,140 @@ int nc16_penumbra_query_top1(const nc16_penumbra_handle_t* h,
   return 0;
 }
 
+int nc16_penumbra_compute_weighted_rad_raw(uint32_t V,
+                                           uint32_t K,
+                                           uint32_t n_chunks,
+                                           const int32_t* q4_nib,
+                                           const uint16_t* q4_scale,
+                                           const uint32_t* row_off,
+                                           const uint8_t* chunk_len,
+                                           const uint32_t* res_words,
+                                           const float* d_weights,
+                                           float* out_wrad,
+                                           uint32_t num_threads) {
+  if (!q4_nib || !q4_scale || !row_off || !chunk_len || !res_words ||
+      !d_weights || !out_wrad || V == 0u || K == 0u ||
+      (K % nc16::kPenumbraBlockSize) != 0u || n_chunks == 0u) {
+    return -1;
+  }
+  const uint32_t n_blk = K / nc16::kPenumbraBlockSize;
+  const uint32_t n_grp = (V + nc16::kPenumbraWaveSize - 1u) / nc16::kPenumbraWaveSize;
+
+  // Precompute max d_weights per 128-element block for airtight scale-rounding guard
+  std::vector<double> blk_max_d(n_blk, 0.0);
+  for (uint32_t b = 0u; b < n_blk; ++b) {
+    double md = 0.0;
+    for (uint32_t j = 0u; j < nc16::kPenumbraBlockSize; ++j) {
+      const double dj = static_cast<double>(d_weights[b * nc16::kPenumbraBlockSize + j]);
+      if (!(dj > 0.0) || !std::isfinite(dj)) return -1;
+      if (dj > md) md = dj;
+    }
+    blk_max_d[b] = md;
+  }
+
+  if (num_threads == 0u) {
+    uint32_t hw = std::thread::hardware_concurrency();
+    if (hw == 0u) hw = 4u;
+    num_threads = std::min<uint32_t>(hw, 12u);
+  }
+  if (n_grp < num_threads) num_threads = std::max<uint32_t>(1u, n_grp);
+
+  auto worker = [&](uint32_t tid) {
+    const uint32_t g0 = (n_grp * tid) / num_threads;
+    const uint32_t g1 = (n_grp * (tid + 1u)) / num_threads;
+    for (uint32_t g = g0; g < g1; ++g) {
+      const uint32_t row_base = g * nc16::kPenumbraWaveSize;
+      const uint32_t lane_lim = std::min<uint32_t>(nc16::kPenumbraWaveSize, V - row_base);
+      for (uint32_t lane = 0u; lane < lane_lim; ++lane) {
+        const uint32_t r = row_base + lane;
+        double rsq = 0.0;
+        double wsq = 0.0;
+        double ssq = 0.0;
+        bool has_nonfinite = false;
+
+        size_t pos = static_cast<size_t>(row_off[r]);
+        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+          nc16::BitReader br;
+          br.words = res_words;
+          br.pos = pos;
+          const uint32_t b0 = ch * nc16::kPenumbraBlocksPerChunk;
+          const uint32_t b1 = std::min<uint32_t>(n_blk, b0 + nc16::kPenumbraBlocksPerChunk);
+          for (uint32_t b = b0; b < b1; ++b) {
+            const size_t sc_idx =
+                (static_cast<size_t>(g) * n_blk + b) * nc16::kPenumbraWaveSize + lane;
+            const float sf = nc16::PenumbraF16ToF32(q4_scale[sc_idx]);
+            const uint32_t sf_sgn = (std::bit_cast<uint32_t>(sf) >> 31) & 1u;
+            const float sa = std::fabs(sf);
+            const double sf_d = static_cast<double>(sf);
+            const double s_md = sf_d * blk_max_d[b];
+            ssq += s_md * s_md;
+
+            for (uint32_t c = 0u; c < 4u; ++c) {
+              const size_t nib_idx =
+                  (((static_cast<size_t>(g) * n_blk + b) * 4u + c) *
+                       nc16::kPenumbraWaveSize +
+                   lane) *
+                  4u;
+              uint8_t pk[16];
+              std::memcpy(pk, &q4_nib[nib_idx], 16u);
+              const uint32_t col_base = b * 128u + c * 32u;
+              for (uint32_t j = 0u; j < 16u; ++j) {
+                const int32_t qi = static_cast<int32_t>(pk[j] & 0x0Fu) - 8;
+                const uint16_t wu = nc16::DecodeWeightResidual(&br, qi, sf_sgn, sa);
+                const float wf = nc16::PenumbraBf16ToF32(wu);
+                if (!std::isfinite(wf)) {
+                  has_nonfinite = true;
+                } else {
+                  const double dj = static_cast<double>(d_weights[col_base + j]);
+                  const double wd = static_cast<double>(wf) * dj;
+                  const double diff = (static_cast<double>(wf) - static_cast<double>(qi) * sf_d) * dj;
+                  rsq += diff * diff;
+                  wsq += wd * wd;
+                }
+              }
+              for (uint32_t j = 0u; j < 16u; ++j) {
+                const int32_t qi = static_cast<int32_t>((pk[j] >> 4) & 0x0Fu) - 8;
+                const uint16_t wu = nc16::DecodeWeightResidual(&br, qi, sf_sgn, sa);
+                const float wf = nc16::PenumbraBf16ToF32(wu);
+                if (!std::isfinite(wf)) {
+                  has_nonfinite = true;
+                } else {
+                  const double dj = static_cast<double>(d_weights[col_base + 16u + j]);
+                  const double wd = static_cast<double>(wf) * dj;
+                  const double diff = (static_cast<double>(wf) - static_cast<double>(qi) * sf_d) * dj;
+                  rsq += diff * diff;
+                  wsq += wd * wd;
+                }
+              }
+            }
+          }
+          pos += static_cast<size_t>(chunk_len[static_cast<size_t>(r) * n_chunks + ch]);
+        }
+
+        if (has_nonfinite) {
+          out_wrad[r] = std::numeric_limits<float>::infinity();
+        } else {
+          const double rad_d = 1.0005 * std::sqrt(rsq) + 0.0005 * std::sqrt(wsq) +
+                               0.0025 * std::sqrt(ssq) + 1.0e-6;
+          out_wrad[r] = nc16::PenumbraBumpUp1Ulp(static_cast<float>(rad_d));
+        }
+      }
+    }
+  };
+
+  if (num_threads <= 1u) {
+    worker(0u);
+  } else {
+    std::vector<std::thread> threads;
+    threads.reserve(num_threads);
+    for (uint32_t t = 0u; t < num_threads; ++t) {
+      threads.emplace_back(worker, t);
+    }
+    for (auto& th : threads) {
+      th.join();
+    }
+  }
+  return 0;
+}
+
 }  // extern "C"

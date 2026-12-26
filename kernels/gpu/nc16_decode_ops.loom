@@ -13,7 +13,7 @@
 //   8. nc16_dsa_indexer_score    : ReLU-weighted 4-head indexer scoring
 // =========================================================================
 
-amdgpu.target<gfx11-generic> @nc16_dec_w64 {subgroup_size = 64}
+amdgpu.target<gfx1151> @nc16_dec_w32 {subgroup_size = 32}
 
 func.def inline @nc16_bf16_round(%x: f32) -> (f32) {
   %u = scalar.bitcast %x : f32 to i32
@@ -81,7 +81,7 @@ func.def inline @nc16_tanh(%x: f32) -> (f32) {
 // 1. 3-Stream Wide Residual Read + FP32 RMSNorm (BF16-rounded per ref)
 //    Grid: workgroups(1, 1, 1), workgroup_size(256, 1, 1)
 // ---------------------------------------------------------------------------
-kernel.def target(@nc16_dec_w64) export("nc16_read_streams_rmsnorm") @nc16_read_streams_rmsnorm() {
+kernel.def target(@nc16_dec_w32) export("nc16_read_streams_rmsnorm") @nc16_read_streams_rmsnorm() {
   %c1 = index.constant 1 : index
   %c256 = index.constant 256 : index
   kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
@@ -152,7 +152,7 @@ kernel.def target(@nc16_dec_w64) export("nc16_read_streams_rmsnorm") @nc16_read_
 // 2. 3-Stream Wide Residual Write (in-place on streams[3, D])
 //    Grid: workgroups(ceil(D/256), 1, 1), workgroup_size(256, 1, 1)
 // ---------------------------------------------------------------------------
-kernel.def target(@nc16_dec_w64) export("nc16_write_streams") @nc16_write_streams(%dim_arg: index) {
+kernel.def target(@nc16_dec_w32) export("nc16_write_streams") @nc16_write_streams(%dim_arg: index) {
   %c1 = index.constant 1 : index
   %c255 = index.constant 255 : index
   %c256 = index.constant 256 : index
@@ -239,7 +239,7 @@ kernel.def target(@nc16_dec_w64) export("nc16_write_streams") @nc16_write_stream
 // 3. Standalone FP32 RMSNorm (routed_expert_norm D=768 or final norm D=3072)
 //    Grid: workgroups(1, 1, 1), workgroup_size(256, 1, 1)
 // ---------------------------------------------------------------------------
-kernel.def target(@nc16_dec_w64) export("nc16_rmsnorm_f32") @nc16_rmsnorm_f32() {
+kernel.def target(@nc16_dec_w32) export("nc16_rmsnorm_f32") @nc16_rmsnorm_f32() {
   %c1 = index.constant 1 : index
   %c256 = index.constant 256 : index
   kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
@@ -293,7 +293,7 @@ kernel.def target(@nc16_dec_w64) export("nc16_rmsnorm_f32") @nc16_rmsnorm_f32() 
 // 4. Clamped ReLU^2: relu(bf16(clamp * tanh(x / clamp)))^2
 //    Grid: workgroups(ceil(N/256), 1, 1), workgroup_size(256, 1, 1)
 // ---------------------------------------------------------------------------
-kernel.def target(@nc16_dec_w64) export("nc16_clamped_relu2") @nc16_clamped_relu2(%n_arg: index) {
+kernel.def target(@nc16_dec_w32) export("nc16_clamped_relu2") @nc16_clamped_relu2(%n_arg: index) {
   %c1 = index.constant 1 : index
   %c255 = index.constant 255 : index
   %c256 = index.constant 256 : index
@@ -337,7 +337,7 @@ kernel.def target(@nc16_dec_w64) export("nc16_clamped_relu2") @nc16_clamped_relu
 // 5. BF16-rounded Vector Add: out = bf16(a) + bf16(b)
 //    Grid: workgroups(ceil(N/256), 1, 1), workgroup_size(256, 1, 1)
 // ---------------------------------------------------------------------------
-kernel.def target(@nc16_dec_w64) export("nc16_vec_add_f32") @nc16_vec_add_f32(%n_arg: index) {
+kernel.def target(@nc16_dec_w32) export("nc16_vec_add_f32") @nc16_vec_add_f32(%n_arg: index) {
   %c1 = index.constant 1 : index
   %c255 = index.constant 255 : index
   %c256 = index.constant 256 : index
@@ -375,7 +375,7 @@ kernel.def target(@nc16_dec_w64) export("nc16_vec_add_f32") @nc16_vec_add_f32(%n
 //     Replaces vec_add_f32 + write_streams on all 28 MoE layers (1 dispatch!).
 //     Grid: workgroups(ceil(D/256), 1, 1), workgroup_size(256, 1, 1)
 // ---------------------------------------------------------------------------
-kernel.def target(@nc16_dec_w64) export("nc16_vec_add_write_streams") @nc16_vec_add_write_streams(%dim_arg: index) {
+kernel.def target(@nc16_dec_w32) export("nc16_vec_add_write_streams") @nc16_vec_add_write_streams(%dim_arg: index) {
   %c1 = index.constant 1 : index
   %c255 = index.constant 255 : index
   %c256 = index.constant 256 : index
@@ -473,7 +473,7 @@ kernel.def target(@nc16_dec_w64) export("nc16_vec_add_write_streams") @nc16_vec_
 //    Exact same signature & BF16 rounding semantics as legacy nc16_gdp_step.
 //    Grid: workgroups(24, 1, 1), workgroup_size(256, 1, 1)
 // ---------------------------------------------------------------------------
-kernel.def target(@nc16_dec_w64) export("nc16_gdp_step") @nc16_gdp_step() {
+kernel.def target(@nc16_dec_w32) export("nc16_gdp_step") @nc16_gdp_step() {
   %c24 = index.constant 24 : index
   %c256 = index.constant 256 : index
   %c1 = index.constant 1 : index
@@ -1090,7 +1090,7 @@ kernel.def target(@nc16_dec_w64) export("nc16_gdp_step") @nc16_gdp_step() {
 //    q[16, 256] f32, k_ctx[n_ctx, 256] f32, v_ctx[n_ctx, 256] f32 -> o[16, 256] f32
 //    Grid: workgroups(16, 1, 1), workgroup_size(64, 1, 1)
 // ---------------------------------------------------------------------------
-kernel.def target(@nc16_dec_w64) export("nc16_dsa_decode") @nc16_dsa_decode() {
+kernel.def target(@nc16_dec_w32) export("nc16_dsa_decode") @nc16_dsa_decode() {
   %c16 = index.constant 16 : index
   %c64 = index.constant 64 : index
   %c1 = index.constant 1 : index
@@ -1196,7 +1196,7 @@ kernel.def target(@nc16_dec_w64) export("nc16_dsa_decode") @nc16_dsa_decode() {
 //    token_pos < dsa_topk (2048).
 //    Grid: workgroups(1, 1, 1), workgroup_size(256, 1, 1)
 // ---------------------------------------------------------------------------
-kernel.def target(@nc16_dec_w64) export("nc16_dsa_kv_append_bf16") @nc16_dsa_kv_append_bf16() {
+kernel.def target(@nc16_dec_w32) export("nc16_dsa_kv_append_bf16") @nc16_dsa_kv_append_bf16() {
   %c1 = index.constant 1 : index
   %c256 = index.constant 256 : index
   kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
@@ -1223,5 +1223,51 @@ kernel.def target(@nc16_dec_w64) export("nc16_dsa_kv_append_bf16") @nc16_dsa_kv_
   %vb = func.call @nc16_bf16_round(%vr) : (f32) -> (f32)
   view.store %kb, %hkv[%slot_pos, %tid] : f32, view<[%max_slots]x256xf32>
   view.store %vb, %hvv[%slot_pos, %tid] : f32, view<[%max_slots]x256xf32>
+  kernel.return
+}
+
+// ---------------------------------------------------------------------------
+// 9. Dynamic-Pos DSA Hot-KV Append for Reusable 1-CB Command Buffer
+//    Reads slot_pos = ctrl[4], skips write if abort flag ctrl[0] != 0.
+//    Grid: workgroups(1, 1, 1), workgroup_size(256, 1, 1)
+// ---------------------------------------------------------------------------
+kernel.def target(@nc16_dec_w32) export("nc16_dsa_kv_append_bf16_dyn") @nc16_dsa_kv_append_bf16_dyn() {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(
+    %max_slots_arg: index,
+    %k_in_arg: buffer, %v_in_arg: buffer, %hot_k_arg: buffer, %hot_v_arg: buffer,
+    %ctrl_arg: buffer) {
+  %ki_b, %vi_b, %hk_b, %hv_b, %ctrl_b = buffer.assume.noalias
+      %k_in_arg, %v_in_arg, %hot_k_arg, %hot_v_arg, %ctrl_arg
+      : buffer, buffer, buffer, buffer, buffer
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %o0 = index.constant 0 : offset
+  %z0_i = scalar.constant 0 : i32
+  %cv = buffer.view %ctrl_b[%o0] : buffer -> view<8xi32>
+  %ab = view.load %cv[%c0] : view<8xi32> -> i32
+  %ok = scalar.cmpi eq, %ab, %z0_i : i32
+  scf.if %ok {
+    %tid_r = kernel.workitem.id<x> : index
+    %tid = index.assume %tid_r [range(%tid_r, 0, 255)] : index
+    %max_slots = index.assume %max_slots_arg [range(%max_slots_arg, 1, 65536)] : index
+    %sp_i = view.load %cv[%c4] : view<8xi32> -> i32
+    %sp_u = index.cast %sp_i : i32 to index
+    %slot_pos = index.assume %sp_u [ge(%sp_u, 0), lt(%sp_u, %max_slots)] : index
+
+    %kiv = buffer.view %ki_b[%o0] : buffer -> view<256xf32>
+    %viv = buffer.view %vi_b[%o0] : buffer -> view<256xf32>
+    %hkv = buffer.view %hk_b[%o0] : buffer -> view<[%max_slots]x256xf32>
+    %hvv = buffer.view %hv_b[%o0] : buffer -> view<[%max_slots]x256xf32>
+
+    %kr = view.load %kiv[%tid] : view<256xf32> -> f32
+    %vr = view.load %viv[%tid] : view<256xf32> -> f32
+    %kb = func.call @nc16_bf16_round(%kr) : (f32) -> (f32)
+    %vb = func.call @nc16_bf16_round(%vr) : (f32) -> (f32)
+    view.store %kb, %hkv[%slot_pos, %tid] : f32, view<[%max_slots]x256xf32>
+    view.store %vb, %hvv[%slot_pos, %tid] : f32, view<[%max_slots]x256xf32>
+  }
   kernel.return
 }

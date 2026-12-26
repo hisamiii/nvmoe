@@ -104,6 +104,7 @@ from .runtime_bridge import (
     decode_verify_k_ws_bytes,
     f32_to_u64,
     i32_to_u64,
+    k1_ensure_shk2_file_from_nc16,
     k1_ensure_zskip_file_from_nc16,
     penumbra_ensure_file_from_nc16,
 )
@@ -115,6 +116,7 @@ from .radix_prefix import (
     GdpSpecRing,
     GdpSpecRingConfig,
 )
+from .omni_suffix import OmniSpecConfig, OmniSuffixSpecEngine
 from .suffix_spec import (
     ExactRng,
     SuffixSpecConfig,
@@ -342,6 +344,7 @@ class NemoChonkEngine:
         enable_suffix_spec: bool = False,
         suffix_max_draft_len: int = 8,
         suffix_use_repo_curve: bool = False,
+        use_omni_suffix: bool = True,
         enable_warm_prefill: bool = True,
         use_v5_rls_cache: bool = True,
         rls_burst_guard_reqs: int = 1120,
@@ -373,6 +376,7 @@ class NemoChonkEngine:
         self.suffix_max_draft_len = max(1, min(int(suffix_max_draft_len), NC16_VERIFY_MAX_K - 1))
         self.vk_max_k = (self.suffix_max_draft_len + 1) if self.enable_suffix_spec else 0
         self.suffix_use_repo_curve = bool(suffix_use_repo_curve)
+        self.use_omni_suffix = bool(use_omni_suffix)
         self.enable_warm_prefill = bool(enable_warm_prefill)
         self.use_v5_rls_cache = bool(use_v5_rls_cache)
         self.rls_burst_guard_reqs = int(rls_burst_guard_reqs)
@@ -424,6 +428,10 @@ class NemoChonkEngine:
         self._k1_zskip_hal_bytes: int = 0
         self._exclude_w2_from_dense: bool = False
         self._k1_w2_excluded_names: set[str] = set()
+        self._k1_shk2_path: Optional[Path] = None
+        self._k1_shk2_hal_bytes: int = 0
+        self._exclude_shk2_from_dense: bool = False
+        self._k1_shk2_excluded_names: set[str] = set()
         self._k1_active: bool = False
         self._slab_class_counts: Tuple[int, int, int] = (0, 0, 0)
         self._slab_class_cache_caps: Tuple[int, int, int] = (0, 0, 0)
@@ -476,6 +484,35 @@ class NemoChonkEngine:
                             self._k1_w2_excluded_names.add(p + "ffn.ffn.w2.weight")
                         elif spec.ltype in ("shortcut_moe_gdp", "shortcut_moe_attn"):
                             self._k1_w2_excluded_names.add(p + "shared_experts.w2.weight")
+            use_k1_shk2 = os.environ.get("NC16_K1_SHK2", "0") == "1"
+            if (
+                use_k1_shk2
+                and not self.enable_suffix_spec
+                and (self.hsaco_dir / "nc16_sfc_bf16.hsaco").is_file()
+            ):
+                default_sh = Path(str(self.archive.path) + ".k1shk2")
+                sh_p = default_sh if os.access(default_sh.parent, os.W_OK) else (self.state_dir / "dense.k1shk2")
+                sh_bytes = k1_ensure_shk2_file_from_nc16(self.archive.path, sh_p)
+                if sh_bytes > 0:
+                    self._k1_shk2_path = sh_p
+                    self._k1_shk2_hal_bytes = sh_bytes
+                    self._exclude_shk2_from_dense = True
+                    for spec in self.schedule:
+                        p = f"layers.{spec.sub_idx}."
+                        if spec.ltype in ("linear_attention", "shortcut_moe_gdp"):
+                            for sfx in (
+                                "attention.wo_gate.weight",
+                                "attention.wv.weight",
+                                "attention.wk.weight",
+                                "attention.wq.weight",
+                                "attention.w_beta.weight",
+                                "attention.w_decay.weight",
+                            ):
+                                self._k1_shk2_excluded_names.add(p + sfx)
+                        if spec.ltype == "mlp":
+                            self._k1_shk2_excluded_names.add(p + "ffn.ffn.w1.weight")
+                        elif spec.ltype in ("shortcut_moe_gdp", "shortcut_moe_attn"):
+                            self._k1_shk2_excluded_names.add(p + "shared_experts.w1.weight")
 
         # C++ SSD KV pager + legacy PrefixCheckpointStore (kept for backward-compat API)
         self.kv_pager = SsdKvBridge(
@@ -555,16 +592,25 @@ class NemoChonkEngine:
                 # Lazy-open WarmPrefillEngine staging ring (+64 MiB reclaimed for decode pool!)
                 self.warm_prefill_engine = None
 
-        # Opt-in zero-weight SuffixDecoding engine (#878)
+        # Opt-in zero-weight OmniSuffix-2026 (default) or legacy #878 SuffixDecoding
         self.suffix_spec: Optional[SuffixSpecEngine] = None
+        self.omni_suffix: Optional[OmniSuffixSpecEngine] = None
         if self.enable_suffix_spec:
-            scfg = SuffixSpecConfig(
-                max_depth=32,
-                max_draft_len=self.suffix_max_draft_len,
-                enable_speculation=True,
-                use_repo_curve=self.suffix_use_repo_curve,
-            )
-            self.suffix_spec = SuffixSpecEngine(scfg)
+            if self.use_omni_suffix:
+                ocfg = OmniSpecConfig(
+                    max_draft_len=self.suffix_max_draft_len,
+                    enable_speculation=True,
+                    use_repo_curve=self.suffix_use_repo_curve,
+                )
+                self.omni_suffix = OmniSuffixSpecEngine(ocfg)
+            else:
+                scfg = SuffixSpecConfig(
+                    max_depth=32,
+                    max_draft_len=self.suffix_max_draft_len,
+                    enable_speculation=True,
+                    use_repo_curve=self.suffix_use_repo_curve,
+                )
+                self.suffix_spec = SuffixSpecEngine(scfg)
 
         # Runtime stats
         self.total_tokens_decoded = 0
@@ -596,6 +642,7 @@ class NemoChonkEngine:
         self._penumbra_buf: Optional[HalBuffer] = None
         self._k1_aux_buf: Optional[HalBuffer] = None
         self._k1_zskip_buf: Optional[HalBuffer] = None
+        self._k1_shk2_buf: Optional[HalBuffer] = None
         self._vk_ws_buf: Optional[HalBuffer] = None
         self.decode_step: Optional[DecodeStepBridge] = None
         self._ablit_buf: Optional[HalBuffer] = None
@@ -663,6 +710,9 @@ class NemoChonkEngine:
         if self.suffix_spec is not None:
             self.suffix_spec.close()
             self.suffix_spec = None
+        if self.omni_suffix is not None:
+            self.omni_suffix.close()
+            self.omni_suffix = None
         if self.warm_prefill_engine is not None:
             self.warm_prefill_engine.close()
             self.warm_prefill_engine = None
@@ -698,6 +748,7 @@ class NemoChonkEngine:
         self._penumbra_buf = None
         self._k1_aux_buf = None
         self._k1_zskip_buf = None
+        self._k1_shk2_buf = None
         self._cs_buf = None
         self._vk_ws_buf = None
         self._gdp_state_buf = None
@@ -874,6 +925,7 @@ class NemoChonkEngine:
                     "nc16_gdp_step",
                     "nc16_dsa_decode",
                     "nc16_dsa_kv_append_bf16",
+                    "nc16_dsa_kv_append_bf16_dyn",
                 ],
                 True,
             ),
@@ -912,6 +964,7 @@ class NemoChonkEngine:
                 "nc16_penumbra_lmhead.hsaco",
                 [
                     "nc16_penumbra_screen",
+                    "nc16_penumbra_screen_w",
                     "nc16_penumbra_eval_tau",
                     "nc16_penumbra_collect",
                     "nc16_penumbra_eval_ids",
@@ -976,9 +1029,19 @@ class NemoChonkEngine:
                     "nc16_k1_w2_combine_rmsnorm",
                     "nc16_k1_hc_read_norm",
                     "nc16_k1_gdp_step_fast",
+                    "nc16_k1_gdp_step_fast_gated",
+                    "nc16_k1_gpu_route_top10",
                     "nc16_k1_dsa_decode_coop",
+                    "nc16_k1_dsa_decode_coop_dyn",
                 ],
                 self._k1_active,
+            ),
+            "sfc_bf16": (
+                "nc16_sfc_bf16.hsaco",
+                [
+                    "sfc_bf16_shk2_gemv",
+                ],
+                self._exclude_shk2_from_dense,
             ),
         }
         for tag, (fname, exports, required) in hsacos.items():
@@ -998,6 +1061,8 @@ class NemoChonkEngine:
             excl.add("output.weight")
         if self._exclude_w2_from_dense:
             excl |= self._k1_w2_excluded_names
+        if self._exclude_shk2_from_dense:
+            excl |= self._k1_shk2_excluded_names
         self.dense_buf, self.dense_views, self.lut_views = self.archive.load_dense_into_hal(
             self.hal, max_dense_gib=MAX_DENSE_RAM_GIB, exclude_tensors=excl if excl else None
         )
@@ -1031,6 +1096,10 @@ class NemoChonkEngine:
         if self._exclude_w2_from_dense and self._k1_zskip_hal_bytes > 0:
             self._k1_zskip_buf = self.hal.alloc_buffer(
                 self._k1_zskip_hal_bytes, min_alignment=NC16_PAGE_ALIGN
+            )
+        if self._exclude_shk2_from_dense and self._k1_shk2_hal_bytes > 0:
+            self._k1_shk2_buf = self.hal.alloc_buffer(
+                self._k1_shk2_hal_bytes, min_alignment=NC16_PAGE_ALIGN
             )
 
         # Initialize RLS now so its working set is already accounted in live VmRSS!
@@ -1164,9 +1233,13 @@ class NemoChonkEngine:
             else 0.0
         )
         suffix_ram = (
-            (self.suffix_spec.stats().memory_bytes / (1024.0**3))
-            if self.suffix_spec is not None
-            else 0.0
+            (self.omni_suffix.stats().memory_bytes / (1024.0**3))
+            if self.omni_suffix is not None
+            else (
+                (self.suffix_spec.stats().memory_bytes / (1024.0**3))
+                if self.suffix_spec is not None
+                else 0.0
+            )
         )
         gdp_ring_ram = (
             (
@@ -1669,6 +1742,7 @@ class NemoChonkEngine:
             tans_mxfp4_v5_w2_combine=k.get("nc16_tans_mxfp4_v5_w2_combine", 0),
             tans_mxfp4_v5_w2_combine_rmsnorm=k.get("nc16_tans_mxfp4_v5_w2_combine_rmsnorm", 0),
             pen_screen=k.get("nc16_penumbra_screen", 0),
+            pen_screen_w=k.get("nc16_penumbra_screen_w", 0),
             pen_eval_tau=k.get("nc16_penumbra_eval_tau", 0),
             pen_collect=k.get("nc16_penumbra_collect", 0),
             pen_eval_ids=k.get("nc16_penumbra_eval_ids", 0),
@@ -1709,7 +1783,12 @@ class NemoChonkEngine:
             k1_w2_combine_rmsnorm=k.get("nc16_k1_w2_combine_rmsnorm", 0),
             k1_hc_read_norm=k.get("nc16_k1_hc_read_norm", 0),
             k1_gdp_step_fast=k.get("nc16_k1_gdp_step_fast", 0),
+            k1_gdp_step_fast_gated=k.get("nc16_k1_gdp_step_fast_gated", 0),
+            k1_gpu_route_top10=k.get("nc16_k1_gpu_route_top10", 0),
             k1_dsa_decode_coop=k.get("nc16_k1_dsa_decode_coop", 0),
+            dsa_kv_append_bf16_dyn=k.get("nc16_dsa_kv_append_bf16_dyn", 0),
+            k1_dsa_decode_coop_dyn=k.get("nc16_k1_dsa_decode_coop_dyn", 0),
+            sfc_bf16_shk2_gemv=k.get("sfc_bf16_shk2_gemv", 0),
         )
 
         init.ws = Nc16WsLayout(
@@ -1861,6 +1940,8 @@ class NemoChonkEngine:
                 self._k1_zskip_buf,
                 self._k1_zskip_path,
             )
+            if self._k1_shk2_buf is not None and self._k1_shk2_path is not None:
+                self.decode_step.init_k1_shk2(self._k1_shk2_buf, self._k1_shk2_path)
 
     # -----------------------------------------------------------------------
     # State reset & 15.1 MiB GDP prefix checkpoint save / restore
@@ -3108,9 +3189,10 @@ class NemoChonkEngine:
             raise ValueError("prompt_ids must be non-empty")
         params = params or SamplingParams()
         rng = np.random.default_rng(params.seed)
+        spec_engine = self.omni_suffix if self.omni_suffix is not None else self.suffix_spec
         spec_on = (
             bool(self.enable_suffix_spec if use_suffix_spec is None else use_suffix_spec)
-            and self.suffix_spec is not None
+            and spec_engine is not None
         )
         stats = GenerationStats(prompt_tokens=len(prompt_ids), suffix_spec_active=spec_on)
 
@@ -3175,10 +3257,10 @@ class NemoChonkEngine:
             stats.prefill_mode = self.npu_driver.mode
             stats.prefill_gpu_dispatches = 0
 
-        # Seed SuffixDecoding trie with full prompt (reset session history, keep corpus)
-        if spec_on and self.suffix_spec is not None:
-            self.suffix_spec.reset(clear_corpus=False)
-            self.suffix_spec.append_session(list(prompt_ids))
+        # Seed OmniSuffix-2026 / SuffixDecoding trie with full prompt (reset session history, keep corpus)
+        if spec_on and spec_engine is not None:
+            spec_engine.reset(clear_corpus=False)
+            spec_engine.append_session(list(prompt_ids))
 
         # 3. Autoregressive decode (pure K=1 default OR bit-exact opt-in --suffix-spec)
         cur_tok = int(prompt_ids[-1])
@@ -3195,8 +3277,8 @@ class NemoChonkEngine:
         try:
             while emitted_total < max_new:
                 did_spec = False
-                if spec_on and self.suffix_spec is not None and (max_new - emitted_total) >= 2:
-                    prop = self.suffix_spec.propose()
+                if spec_on and spec_engine is not None and (max_new - emitted_total) >= 2:
+                    prop = spec_engine.propose()
                     max_d = min(
                         prop.draft_len,
                         max_new - emitted_total - 1,
@@ -3276,8 +3358,15 @@ class NemoChonkEngine:
                                 for i in range(acc + 1):
                                     self._step_cpu_mock(batch_toks[i], cur_pos + i, abliterate=ablit)
 
-                        self.suffix_spec.observe(prop.match_len, k_exec - 1, acc, len(emitted))
-                        self.suffix_spec.append_session(emitted)
+                        if self.omni_suffix is not None:
+                            self.omni_suffix.observe(
+                                prop.source, prop.match_len, k_exec - 1, acc, len(emitted)
+                            )
+                            self.omni_suffix.append_session(emitted)
+                        else:
+                            assert self.suffix_spec is not None
+                            self.suffix_spec.observe(prop.match_len, k_exec - 1, acc, len(emitted))
+                            self.suffix_spec.append_session(emitted)
                         stats.suffix_spec_steps += 1
                         stats.suffix_spec_drafted += (k_exec - 1)
                         stats.suffix_spec_accepted_draft += acc
@@ -3313,8 +3402,8 @@ class NemoChonkEngine:
 
                 if not did_spec:
                     next_tok = self.step_and_sample(cur_tok, cur_pos, params, rng, abliterate=ablit)
-                    if spec_on and self.suffix_spec is not None:
-                        self.suffix_spec.append_session([next_tok])
+                    if spec_on and spec_engine is not None:
+                        spec_engine.append_session([next_tok])
                     self.token_history.append(cur_tok)
                     cur_pos += 1
                     self.seq_len = cur_pos

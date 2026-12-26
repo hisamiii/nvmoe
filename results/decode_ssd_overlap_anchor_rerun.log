@@ -1,0 +1,40 @@
+=== [UNIT TESTS] Runtime SSD Overlap Components ===
+  [PASS] DEFER_TASKRUN=1 FIXED_FILE=1 full+sparse-w2 bit-exact (1 extents)
+  [PASS] UringPriorityQueue QD=4 backfill + priority order + 0-I/O cancel (cancelled=4)
+  [PASS] OnlineGeometricRls progressive warmup (3 solves by tok 96 vs 0 baseline)
+
+=== [LIVE WD PC SN5000S STEADY-STATE K=1 OVERLAP (warm=2560, eval=32 & 128 novel tok, ~43-45 misses/tok = K1_250GBS_FLIGHT match)] ===
+    (GPU timeline anchored to K1_250GBS_FLIGHT.md: prolog=3.8ms + 28x0.95ms + lmh=1.75ms = 32.15ms)
+--- 32-token steady-state novel code (warm=2560, eval=32) ---
+  M0: BASE (COOP, defer, rdy-bug, 3596s)       | p50=46.06 ms wait=10.75 ms | miss=47.3 (132.5M) io=163.4M | pf: rec=61.8% prec=72.8% (rdy=350 inf=585 w1=  0 wst=349 zcan=  0) | eff=12.92 GB/s | sys=1.00x
+  M1: + DEFER_TASKRUN + IOSQE_FIXED_FILE       | p50=46.26 ms wait=10.89 ms | miss=47.3 (132.5M) io=163.4M | pf: rec=61.8% prec=72.8% (rdy=198 inf=737 w1=  0 wst=349 zcan=  0) | eff=12.76 GB/s | sys=1.01x
+  M2: + Fix rdy-bug + PriorityQueue QD=4 bkfl  | p50=45.30 ms wait= 9.25 ms | miss=47.3 (132.5M) io=162.3M | pf: rec=61.3% prec=73.4% (rdy=212 inf=716 w1=  0 wst=337 zcan= 19) | eff=15.02 GB/s | sys=1.00x
+  M3: + Prologue TokenTable + CoAct (r=75/p=75) | p50=43.06 ms wait= 7.93 ms | miss=47.5 (133.0M) io=153.9M | pf: rec=76.9% prec=83.1% (rdy=242 inf=927 w1=  0 wst=238 zcan= 20) | eff=17.60 GB/s | sys=1.01x
+  M4: + Spec W1-only med-conf (v6 split ready) | p50=41.68 ms wait= 7.66 ms | miss=47.5 (133.0M) io=144.5M | pf: rec=76.9% prec=82.7% (rdy= 34 inf=315 w1=820 wst=245 zcan= 13) | eff=18.20 GB/s | sys=1.00x
+  M5: + 8-cls/tight spares (3660s) + r=85/p=80 | p50=41.61 ms wait= 7.09 ms | miss=46.7 (130.8M) io=140.9M | pf: rec=83.0% prec=85.2% (rdy= 35 inf=321 w1=884 wst=216 zcan=  5) | eff=19.33 GB/s | sys=1.00x
+  M6: + v6 HUF_PAIR+SHK2 (3850s) + r=90/p=85   | p50=40.09 ms wait= 5.90 ms | miss=43.8 (122.7M) io=130.4M | pf: rec=86.2% prec=88.0% (rdy= 37 inf=309 w1=862 wst=165 zcan=  6) | eff=21.83 GB/s | sys=1.00x
+--- 64-token steady-state novel code (warm=2560, eval=64) ---
+  M0: BASE (COOP, defer, rdy-bug, 3596s)       | p50=44.22 ms wait=11.37 ms | miss=49.2 (138.2M) io=169.6M | pf: rec=61.6% prec=73.2% (rdy=764 inf=1176 w1=  0 wst=709 zcan=  0) | eff=12.75 GB/s | sys=1.00x
+  M2: + Fix rdy-bug + PriorityQueue QD=4 bkfl  | p50=43.48 ms wait=10.51 ms | miss=49.2 (138.2M) io=168.8M | pf: rec=61.0% prec=73.6% (rdy=458 inf=1465 w1=  0 wst=691 zcan= 35) | eff=13.78 GB/s | sys=1.00x
+  M3: + Prologue TokenTable + CoAct (r=75/p=75) | p50=40.83 ms wait= 8.62 ms | miss=49.2 (138.0M) io=160.0M | pf: rec=76.4% prec=82.8% (rdy=475 inf=1928 w1=  0 wst=500 zcan= 43) | eff=16.79 GB/s | sys=1.00x
+  M4: + Spec W1-only med-conf (v6 split ready) | p50=40.22 ms wait= 8.24 ms | miss=49.2 (138.0M) io=149.9M | pf: rec=76.7% prec=82.4% (rdy= 67 inf=627 w1=1720 wst=515 zcan= 17) | eff=17.57 GB/s | sys=1.00x
+  M5: + 8-cls/tight spares (3660s) + r=85/p=80 | p50=39.54 ms wait= 7.48 ms | miss=48.2 (135.5M) io=145.5M | pf: rec=82.6% prec=85.6% (rdy= 77 inf=645 w1=1829 wst=428 zcan= 11) | eff=18.98 GB/s | sys=1.00x
+  M6: + v6 HUF_PAIR+SHK2 (3850s) + r=90/p=85   | p50=38.41 ms wait= 6.40 ms | miss=45.5 (127.7M) io=135.3M | pf: rec=85.5% prec=88.4% (rdy= 79 inf=644 w1=1765 wst=326 zcan= 13) | eff=20.92 GB/s | sys=1.00x
+
+=== [LIVE SN5000S VERIFY-K AMORTIZATION: Steady-State Novel Code (84-85% hit) (slots=3660)] ===
+  K= 1 | gpu= 32.1ms/b | cold=49.2/tok (138.1 MiB/t) | tot=44.76 ms/tok ( 22.3 tok/s) | exposed_wait= 9.37 ms/tok | live_SSD=4.53 GB/s | sys=1.00x
+  K= 2 | gpu= 30.8ms/b | cold=49.4/tok (138.8 MiB/t) | tot=32.45 ms/tok ( 30.8 tok/s) | exposed_wait=14.96 ms/tok | live_SSD=5.07 GB/s | sys=1.00x
+  K= 4 | gpu= 32.3ms/b | cold=49.6/tok (139.2 MiB/t) | tot=28.87 ms/tok ( 34.6 tok/s) | exposed_wait=18.84 ms/tok | live_SSD=5.33 GB/s | sys=1.00x
+  K= 8 | gpu= 53.7ms/b | cold=50.6/tok (142.1 MiB/t) | tot=28.35 ms/tok ( 35.3 tok/s) | exposed_wait=19.48 ms/tok | live_SSD=5.49 GB/s | sys=1.00x
+  K=12 | gpu= 80.5ms/b | cold=49.9/tok (140.1 MiB/t) | tot=27.60 ms/tok ( 36.2 tok/s) | exposed_wait=18.75 ms/tok | live_SSD=5.57 GB/s | sys=1.00x
+  K=16 | gpu=107.4ms/b | cold=49.6/tok (139.6 MiB/t) | tot=27.24 ms/tok ( 36.7 tok/s) | exposed_wait=18.53 ms/tok | live_SSD=5.63 GB/s | sys=1.00x
+
+=== [LIVE SN5000S VERIFY-K AMORTIZATION: Warm-Repo/Copy Span (92-95% hit) (slots=3660)] ===
+  K= 1 | gpu= 32.1ms/b | cold=23.9/tok ( 67.5 MiB/t) | tot=36.52 ms/tok ( 27.4 tok/s) | exposed_wait= 2.78 ms/tok | live_SSD=3.97 GB/s | sys=1.00x
+  K= 2 | gpu= 30.8ms/b | cold=24.2/tok ( 68.2 MiB/t) | tot=21.45 ms/tok ( 46.6 tok/s) | exposed_wait= 4.97 ms/tok | live_SSD=4.60 GB/s | sys=1.00x
+  K= 4 | gpu= 32.3ms/b | cold=24.5/tok ( 69.2 MiB/t) | tot=16.20 ms/tok ( 61.7 tok/s) | exposed_wait= 7.16 ms/tok | live_SSD=5.08 GB/s | sys=1.00x
+  K= 8 | gpu= 53.7ms/b | cold=23.7/tok ( 66.9 MiB/t) | tot=14.57 ms/tok ( 68.6 tok/s) | exposed_wait= 6.69 ms/tok | live_SSD=5.24 GB/s | sys=1.00x
+  K=12 | gpu= 80.5ms/b | cold=26.4/tok ( 74.5 MiB/t) | tot=15.61 ms/tok ( 64.0 tok/s) | exposed_wait= 7.89 ms/tok | live_SSD=5.39 GB/s | sys=1.00x
+  K=16 | gpu=107.4ms/b | cold=22.3/tok ( 63.1 MiB/t) | tot=13.52 ms/tok ( 74.0 tok/s) | exposed_wait= 5.88 ms/tok | live_SSD=5.33 GB/s | sys=1.00x
+
+ALL TESTS PASSED | peak_rss = 968.55 MiB (<= 2048 MiB cap)

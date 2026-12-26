@@ -20,6 +20,8 @@ add_library(nc16_runtime STATIC
   dsa_exact_prune.cc
   ssd_kv_pager.cc
   prefix_ckpt.cc
+  ready_first_moe.cc
+  mode_pool.cc
 )
 
 target_include_directories(nc16_runtime PUBLIC
@@ -57,6 +59,8 @@ add_library(nc16_runtime_c SHARED
   ssd_kv_pager.cc
   prefix_ckpt.cc
   k1_repack.cc
+  ready_first_moe.cc
+  mode_pool.cc
   nc16_c_api.cc
 )
 target_include_directories(nc16_runtime_c PUBLIC
@@ -173,16 +177,27 @@ if(NC16_BUILD_LOOM_HAL AND EXISTS "${LOOM_BUILD_DIR}/libamdf/libamdf_static.a")
     m
   )
 
-  # Full C++ 72-sublayer decode token step (zero-copy io_uring + GPU overlap + lm_head_cs)
+  # Full C++ 72-sublayer decode token step (zero-copy io_uring + GPU overlap + lm_head_cs + SHK2_4W)
   add_library(nc16_decode SHARED
     nc16_decode_step.cc
     k1_repack.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/../packer/tans_codec.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../packer/shannon_fast_codec.c
+  )
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/../packer/tans_codec.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../packer/shannon_fast_codec.c
+    PROPERTIES LANGUAGE C
   )
   target_include_directories(nc16_decode PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../packer
   )
-  target_compile_options(nc16_decode PRIVATE -O3 -march=native -Wall -Wextra -Wno-missing-field-initializers)
+  target_compile_options(nc16_decode PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=native -Wall -Wextra -Wno-missing-field-initializers>
+    $<$<COMPILE_LANGUAGE:C>:-O3 -march=native -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L>
+  )
   set_target_properties(nc16_decode PROPERTIES
     BUILD_RPATH "$ORIGIN"
     INSTALL_RPATH "$ORIGIN"
@@ -258,6 +273,30 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_uring_rls.cc")
   )
   target_compile_options(test_uring_rls PRIVATE -O3 -march=native -Wall -Wextra)
   target_link_libraries(test_uring_rls PRIVATE nc16_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_decode_ssd_overlap.cc")
+  add_executable(bench_decode_ssd_overlap
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_decode_ssd_overlap.cc
+  )
+  target_compile_options(bench_decode_ssd_overlap PRIVATE -O3 -march=native -Wall -Wextra)
+  target_link_libraries(bench_decode_ssd_overlap PRIVATE nc16_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_ready_first_moe.cc")
+  add_executable(test_ready_first_moe
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_ready_first_moe.cc
+  )
+  target_compile_options(test_ready_first_moe PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra)
+  target_link_libraries(test_ready_first_moe PRIVATE nc16_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_ready_first_moe.cc")
+  add_executable(bench_ready_first_moe
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_ready_first_moe.cc
+  )
+  target_compile_options(bench_ready_first_moe PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra)
+  target_link_libraries(bench_ready_first_moe PRIVATE nc16_runtime)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_penumbra_lmhead.cc")
