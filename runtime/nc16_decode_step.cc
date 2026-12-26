@@ -617,6 +617,14 @@ struct DecodeContext {
   uint64_t gpu_abort_streams_off = 0;  // [9216] float (36,864 B)
   uint64_t gpu_route_log_off = 0;      // [28][16] int32 (1,792 B)
   uint64_t gpu_h_lat_log_off = 0;      // [28][768] float (86,016 B)
+  // 0-FLOP tap capture (NC16_TAP_CAPTURE=1): persistent capture area at the
+  // k1_aux_buf tail. x_norm slots: [5][3072] f32 (sublayers 5,21,39,57 + final
+  // readout 72); meta: [8] int32; router mirror (normal path): [28][16] int32.
+  bool tap_capture_enabled = false;
+  uint64_t gpu_tap_xnorm_off = 0;      // [5][3072] float (61,440 B)
+  uint64_t gpu_tap_meta_off = 0;       // [8] int32 (32 B)
+  uint64_t gpu_tap_router_off = 0;      // [28][16] int32 (1,792 B, host mirror)
+  int32_t tap_router_host[28][16] = {};  // normal-path top-k mirror (host RAM)
   int32_t any_valid_v5_slot = -1;
   uint64_t chained_1cb_tokens = 0;
   uint64_t chained_1cb_aborts = 0;
@@ -2526,6 +2534,38 @@ struct DecodeContext {
     return Dispatch(k, 1, 1, 1, sc, 2, bufs, offs, lens, 4, barrier_after);
   }
 
+  // 0-FLOP tap capture (NC16_TAP_CAPTURE=1): bit-exact f32 copy of ws.x_norm
+  // into the persistent capture slot for this sublayer. tap_slot: 0..3 for
+  // sublayers {5,21,39,57}, 4 for the final readout (72). No-op when capture
+  // is disabled or the tap_copy kernel is missing -> zero extra dispatches,
+  // bit-identical default behavior. The copy is chained into the same command
+  // buffer as the norm dispatch that produced x_norm, so it observes the
+  // exact pre-overwrite value in every execution path (normal, prelaunch,
+  // warm reusable 1-CB).
+  int MaybeCaptureTap(int32_t tap_slot, int barrier_after) {
+    if (!tap_capture_enabled || tap_slot < 0 || tap_slot > 4) return 0;
+    if (!kernels.tap_copy || gpu_tap_xnorm_off == 0) return 0;
+    const uint64_t sc[1] = {static_cast<uint64_t>(dim)};
+    void* const bufs[2] = {ws_buf, k1_aux_buf};
+    const uint64_t offs[2] = {
+        ws.x_norm.off,
+        gpu_tap_xnorm_off + static_cast<uint64_t>(tap_slot) * 3072ULL * 4ULL};
+    const uint64_t lens[2] = {ws.x_norm.len, 3072ULL * 4ULL};
+    return Dispatch(kernels.tap_copy, (dim + 255u) / 256u, 1, 1, sc, 1, bufs,
+                    offs, lens, 2, barrier_after);
+  }
+
+  // Maps a block's sub_idx to its tap slot, or -1 when not a tap sublayer.
+  static int32_t TapSlotForSubIdx(int32_t sub_idx) {
+    switch (sub_idx) {
+      case 5: return 0;
+      case 21: return 1;
+      case 39: return 2;
+      case 57: return 3;
+      default: return -1;
+    }
+  }
+
   int DispatchWriteStreams(const nc16_buf_slice_t& write_logit,
                            const nc16_buf_slice_t& ret_logit,
                            int barrier_after) {
@@ -4262,6 +4302,8 @@ struct DecodeContext {
     if (DispatchReadStreamsRmsNorm(final_read_logit, final_norm_w, ws.x_norm,
                                    1) != 0)
       return -1;
+    // 0-FLOP tap capture: slot 4 = final readout (target layer 72).
+    if (MaybeCaptureTap(4, 1) != 0) return -1;
     if (ProfSyncFlush(&stg.pen_readout) != 0) return -1;
 
     const bool want_pen =
@@ -4552,6 +4594,7 @@ struct DecodeContext {
     if (DispatchReadStreamsRmsNorm(b.attn_read_logit, b.attn_norm_w, ws.x_norm,
                                    1) != 0)
       return -1;
+    if (MaybeCaptureTap(TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
     if (!ProfDisableK1() && UseK1FastPath() && b_idx < k1_blocks.size()) {
       const auto& k1b = k1_blocks[b_idx];
       if (b.ltype == NC16_BLOCK_SHORTCUT_MOE_GDP) {
@@ -4685,6 +4728,14 @@ struct DecodeContext {
     for (uint32_t k = 0; k < topk; ++k) {
       top10[k] = order[k];
       sum_s += scores[top10[k]];
+    }
+    // 0-FLOP tap capture: mirror this layer's top-k expert IDs into the
+    // persistent host router mirror (normal pipelined path; the warm 1-CB
+    // path already logs them GPU-side at gpu_route_log_off).
+    if (tap_capture_enabled && moe_idx < 28u) {
+      for (uint32_t k = 0; k < topk && k < 16u; ++k) {
+        tap_router_host[moe_idx][k] = top10[k];
+      }
     }
     float* top_w = WsF32(ws.top_w);
     const float inv_sum = (sum_s > 0.0f) ? (route_scale / sum_s) : 0.0f;
@@ -4943,6 +4994,7 @@ struct DecodeContext {
       if (DispatchReadStreamsRmsNorm(b.attn_read_logit, b.attn_norm_w,
                                      ws.x_norm, 1) != 0)
         return -1;
+      if (MaybeCaptureTap(TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
       if (ProfSyncFlush(&stg.streams_rw) != 0) return -1;
       // Stage 2: Overlap hit e8m0_batch (w1+w2 scales!) with 6-way GDP / 3-way DSA in_proj!
       if (n_hit > 0) {
@@ -5374,6 +5426,7 @@ struct DecodeContext {
           if (DispatchReadStreamsRmsNorm(b.attn_read_logit, b.attn_norm_w,
                                          ws.x_norm, 1) != 0)
             return -1;
+          if (MaybeCaptureTap(TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
           if (DispatchMoeExpertsW1(hit_slots, n_hit, /*barrier_after_last=*/0,
                                    /*scales_already_decoded=*/true) != 0)
             return -1;
@@ -5391,6 +5444,7 @@ struct DecodeContext {
           if (DispatchReadStreamsRmsNorm(b.attn_read_logit, b.attn_norm_w,
                                          ws.x_norm, 1) != 0)
             return -1;
+          if (MaybeCaptureTap(TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
           if (n_hit > 0) {
             if (DispatchMoeExpertsW2(hit_slots, n_hit, /*barrier_after_last=*/0) != 0)
               return -1;
@@ -8420,6 +8474,12 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
   if (const char* ev = std::getenv("NC16_DISABLE_CHAINED_1CB")) {
     ctx->disable_chained_1cb = (std::atoi(ev) != 0);
   }
+  // 0-FLOP tap capture: init flag AND env gate (either enables; both must
+  // agree with kernels.tap_copy availability, checked at first use).
+  ctx->tap_capture_enabled =
+      (init->tap_capture_enabled != 0) ||
+      (std::getenv("NC16_TAP_CAPTURE") &&
+       std::atoi(std::getenv("NC16_TAP_CAPTURE")) != 0);
 
   ctx->embed_offset = init->embed_offset;
   ctx->embed_rows = init->embed_rows;
@@ -8845,7 +8905,8 @@ bool ParseW2SubIdx(const char* name, int32_t* out_sub_idx) {
 }
 
 uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
-                            std::vector<BlockK1Meta>* out_meta) {
+                            std::vector<BlockK1Meta>* out_meta,
+                            bool tap_capture = false) {
   uint64_t cur = 0;
   auto alloc_aux = [&](uint64_t len) -> uint64_t {
     uint64_t off = cur;
@@ -8945,6 +9006,13 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
   (void)alloc_aux(9216ULL * sizeof(float));
   (void)alloc_aux(28ULL * 16ULL * sizeof(int32_t));
   (void)alloc_aux(28ULL * 768ULL * sizeof(float));
+  if (tap_capture) {
+    // 0-FLOP tap capture area: [5][3072] f32 x_norm slots + [8] i32 meta
+    // + [28][16] i32 router mirror (normal-path host top-k copy target).
+    (void)alloc_aux(5ULL * 3072ULL * sizeof(float));
+    (void)alloc_aux(8ULL * sizeof(int32_t));
+    (void)alloc_aux(28ULL * 16ULL * sizeof(int32_t));
+  }
   return nc16_align_up(std::max<uint64_t>(cur, 4096ULL), NC16_PAGE_ALIGN);
 }
 
@@ -9286,7 +9354,8 @@ int nc16_decode_estimate_k1_bytes(void* ctx, const char* zskip_cache_path,
   }
   auto* c = static_cast<DecodeContext*>(ctx);
   if (out_aux_bytes) {
-    *out_aux_bytes = ComputeK1AuxLayout(c->blocks, nullptr);
+    *out_aux_bytes = ComputeK1AuxLayout(c->blocks, nullptr,
+                                        c->tap_capture_enabled);
   }
   if (out_zskip_bytes) {
     *out_zskip_bytes = 0;
@@ -9316,7 +9385,8 @@ int nc16_decode_init_k1_fast_path(void* ctx, void* k1_aux_buf,
     return -1;
   }
   auto* c = static_cast<DecodeContext*>(ctx);
-  const uint64_t need_aux = ComputeK1AuxLayout(c->blocks, &c->k1_blocks);
+  const uint64_t need_aux = ComputeK1AuxLayout(c->blocks, &c->k1_blocks,
+                                                 c->tap_capture_enabled);
   if (k1_aux_bytes < need_aux) {
     SetDecodeError("k1_aux_buf too small: need " + std::to_string(need_aux) +
                    " B, got " + std::to_string(k1_aux_bytes));
@@ -9488,6 +9558,11 @@ int nc16_decode_init_k1_fast_path(void* ctx, void* k1_aux_buf,
     c->gpu_abort_streams_off = alloc_tail(9216ULL * sizeof(float));
     c->gpu_route_log_off = alloc_tail(28ULL * 16ULL * sizeof(int32_t));
     c->gpu_h_lat_log_off = alloc_tail(28ULL * 768ULL * sizeof(float));
+    if (c->tap_capture_enabled) {
+      c->gpu_tap_xnorm_off = alloc_tail(5ULL * 3072ULL * sizeof(float));
+      c->gpu_tap_meta_off = alloc_tail(8ULL * sizeof(int32_t));
+      c->gpu_tap_router_off = alloc_tail(28ULL * 16ULL * sizeof(int32_t));
+    }
   }
   c->k1_aux_ready = true;
   c->RebuildGpuSlotTable();
@@ -10140,6 +10215,21 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
   if (out_used_full_logits) *out_used_full_logits = 0;
   if (out_surv_cnt) *out_surv_cnt = 0;
 
+  // 0-FLOP tap capture: reset per-token meta + host router mirror.
+  if (c->tap_capture_enabled && c->k1_aux_host && c->gpu_tap_meta_off != 0) {
+    int32_t* meta =
+        reinterpret_cast<int32_t*>(c->k1_aux_host + c->gpu_tap_meta_off);
+    meta[0] = token_id;   // input token id
+    meta[1] = token_pos;  // position
+    meta[2] = 0;          // valid mask (set to 0x1F at readback when all 5 slots captured)
+    meta[3] = static_cast<int32_t>(c->topk);
+    meta[4] = 0;
+    meta[5] = 0;
+    meta[6] = 0;
+    meta[7] = 0;
+    std::memset(c->tap_router_host, 0, sizeof(c->tap_router_host));
+  }
+
   // 1. Cached / O_DIRECT embedding lookup -> broadcast BF16->FP32 to 3 streams
   {
     const uint64_t t0 = NowUs();
@@ -10304,6 +10394,8 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
           return -1;
         if (c->DispatchReadStreamsRmsNorm(b.attn_read_logit, b.attn_norm_w,
                                           c->ws.x_norm, 1) != 0)
+          return -1;
+        if (c->MaybeCaptureTap(DecodeContext::TapSlotForSubIdx(b.sub_idx), 1) != 0)
           return -1;
 
         if (b.ltype == NC16_BLOCK_SHORTCUT_MOE_GDP) {
@@ -10649,6 +10741,12 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
         c->consec_zero_miss_layers += c->n_moe_layers;
       }
       completed_in_1cb = true;
+      // 0-FLOP tap capture: mark path so read_taps sources router IDs from
+      // the GPU log (gpu_route_log_off) for 1-CB tokens.
+      if (c->tap_capture_enabled && c->k1_aux_host &&
+          c->gpu_tap_meta_off != 0) {
+        reinterpret_cast<int32_t*>(c->k1_aux_host + c->gpu_tap_meta_off)[4] = 1;
+      }
     } else {
       // Rare mid-token surprise miss! Restore pre-miss streams and seamlessly
       // resume normal per-layer loop from miss_moe_block!
@@ -11186,6 +11284,58 @@ void nc16_decode_get_perf_stats(void* ctx,
 void nc16_decode_reset_perf_stats(void* ctx) {
   if (!ctx) return;
   static_cast<DecodeContext*>(ctx)->perf = {};
+}
+
+uint64_t nc16_decode_tap_capture_bytes(void) {
+  // [5][3072] f32 x_norm slots + [8] i32 meta + [28][16] i32 router mirror,
+  // each 256-byte aligned (matches the ComputeK1AuxLayout tail reservation).
+  uint64_t cur = 0;
+  auto alloc = [&](uint64_t len) {
+    cur = nc16_align_up(cur + len, 256ULL);
+  };
+  alloc(5ULL * 3072ULL * sizeof(float));
+  alloc(8ULL * sizeof(int32_t));
+  alloc(28ULL * 16ULL * sizeof(int32_t));
+  return cur;
+}
+
+int nc16_decode_read_taps(void* ctx, float* out_xnorm, int32_t* out_router,
+                          int32_t* out_meta) {
+  if (!ctx || !out_xnorm || !out_router || !out_meta) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  if (!c->tap_capture_enabled || !c->k1_aux_host ||
+      c->gpu_tap_xnorm_off == 0) {
+    SetDecodeError("nc16_decode_read_taps: tap capture not enabled");
+    return -1;
+  }
+  // x_norm slots: straight from the host-mapped capture area (GPU wrote them
+  // via nc16_tap_copy dispatches chained into the token's command buffer; the
+  // caller must call after the token step's GPU work has completed).
+  std::memcpy(out_xnorm, c->k1_aux_host + c->gpu_tap_xnorm_off,
+              5ULL * 3072ULL * sizeof(float));
+  // router IDs: warm 1-CB tokens logged GPU-side at gpu_route_log_off; the
+  // normal pipelined path mirrored host-side into tap_router_host. meta[4]
+  // records which path the last token took (1 = chained 1-CB).
+  const int32_t* meta =
+      reinterpret_cast<const int32_t*>(c->k1_aux_host + c->gpu_tap_meta_off);
+  if (meta[4] == 1) {
+    const int32_t* rlog = reinterpret_cast<const int32_t*>(
+        c->k1_aux_host + c->gpu_route_log_off);
+    std::memcpy(out_router, rlog, 28ULL * 16ULL * sizeof(int32_t));
+  } else {
+    std::memcpy(out_router, c->tap_router_host,
+                28ULL * 16ULL * sizeof(int32_t));
+  }
+  // meta: token_id, token_pos, valid mask, topk, path flag.
+  out_meta[0] = meta[0];
+  out_meta[1] = meta[1];
+  out_meta[2] = meta[2];
+  out_meta[3] = meta[3];
+  out_meta[4] = meta[4];
+  out_meta[5] = meta[5];
+  out_meta[6] = meta[6];
+  out_meta[7] = meta[7];
+  return 0;
 }
 
 }  // extern "C"

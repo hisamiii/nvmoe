@@ -217,6 +217,8 @@ typedef struct nc16_decode_kernels {
   void* dsa_kv_append_bf16_dyn;
   void* k1_dsa_decode_coop_dyn;
   void* sfc_bf16_shk2_gemv;
+  // 0-FLOP tap capture (NC16_TAP_CAPTURE): bit-exact f32 copy ws.x_norm -> slot
+  void* tap_copy;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {
@@ -406,6 +408,12 @@ typedef struct nc16_decode_init {
   uint32_t slab_class_counts[3];
   uint32_t slab_class_cache_caps[3];
   uint64_t slab_class_slot_bytes[3];
+  // 0-FLOP tap capture (NC16_TAP_CAPTURE=1): when != 0, the decode step copies
+  // ws.x_norm at sublayers {5,21,39,57} + final readout (72) into a persistent
+  // [5][3072] f32 area at the tail of k1_aux_buf, plus per-token meta.
+  // Requires kernels.tap_copy. Default 0 = bit-identical behavior, zero extra
+  // dispatches.
+  int32_t tap_capture_enabled;
 } nc16_decode_init_t;
 
 typedef struct nc16_decode_perf_stats {
@@ -535,6 +543,23 @@ int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
 // snapshots and O(1) commit/rollback telemetry during verify_k / verify_commit
 // (pass NULL to detach; existing verify_k path remains 100% unchanged).
 int nc16_decode_attach_gdp_spec_ring(void* ctx, void* gdp_spec_ring);
+
+// 0-FLOP tap capture readback (NC16_TAP_CAPTURE=1 only).
+// Copies the last token's captured taps out of the persistent host-mapped
+// capture area (tail of k1_aux_buf) into caller buffers:
+//   out_xnorm  : [5][3072] float32 (sublayers 5,21,39,57 + final readout 72)
+//   out_router : [28][16] int32 (top-k expert IDs per MoE layer, row-major;
+//                only the first topk entries of each row are meaningful)
+//   out_meta   : [8] int32 (token_id, token_pos, valid_mask, topk, reserved...)
+// Call only after the token step has completed (host-visible unified RAM).
+// Returns 0 on success, -1 when capture is disabled or args are invalid.
+int nc16_decode_read_taps(void* ctx, float* out_xnorm, int32_t* out_router,
+                          int32_t* out_meta);
+
+// Returns the exact extra k1_aux_buf bytes required when tap capture is
+// enabled (capture area appended at the aux tail): [5][3072] f32 + [8] i32
+// meta + [28][16] i32 host router mirror, 256-byte aligned.
+uint64_t nc16_decode_tap_capture_bytes(void);
 
 void nc16_decode_get_perf_stats(void* ctx, nc16_decode_perf_stats_t* out_stats);
 void nc16_decode_reset_perf_stats(void* ctx);

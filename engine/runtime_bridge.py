@@ -1468,6 +1468,7 @@ class Nc16DecodeKernels(ctypes.Structure):
         ("dsa_kv_append_bf16_dyn", ctypes.c_void_p),
         ("k1_dsa_decode_coop_dyn", ctypes.c_void_p),
         ("sfc_bf16_shk2_gemv", ctypes.c_void_p),
+        ("tap_copy", ctypes.c_void_p),
     ]
 
 
@@ -1631,6 +1632,7 @@ class Nc16DecodeInit(ctypes.Structure):
         ("slab_class_counts", ctypes.c_uint32 * 3),
         ("slab_class_cache_caps", ctypes.c_uint32 * 3),
         ("slab_class_slot_bytes", ctypes.c_uint64 * 3),
+        ("tap_capture_enabled", ctypes.c_int32),
     ]
 
 
@@ -2112,3 +2114,34 @@ class DecodeStepBridge:
     def reset_perf_stats(self) -> None:
         if self._handle:
             self._lib.nc16_decode_reset_perf_stats(self._handle)
+
+    def tap_capture_bytes(self) -> int:
+        """Extra k1_aux_buf bytes required when tap capture is enabled."""
+        fn = self._lib.nc16_decode_tap_capture_bytes
+        fn.restype = ctypes.c_uint64
+        fn.argtypes = []
+        return int(fn())
+
+    def read_taps(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """0-FLOP tap capture readback (NC16_TAP_CAPTURE=1 only).
+
+        Returns (xnorm, router, meta):
+          xnorm  : [5, 3072] float32 (sublayers 5, 21, 39, 57 + final readout 72)
+          router : [28, 16] int32 (top-k expert IDs per MoE layer)
+          meta   : [8] int32 (token_id, token_pos, valid, topk, path, ...)
+        Call only after the token step has completed (host-visible RAM).
+        """
+        xnorm = np.zeros((5, 3072), dtype=np.float32)
+        router = np.zeros((28, 16), dtype=np.int32)
+        meta = np.zeros(8, dtype=np.int32)
+        rc = int(
+            self._lib.nc16_decode_read_taps(
+                self._handle,
+                xnorm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                router.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                meta.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_read_taps failed: {self.last_error()}")
+        return xnorm, router, meta

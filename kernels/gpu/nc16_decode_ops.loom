@@ -1271,3 +1271,35 @@ kernel.def target(@nc16_dec_w32) export("nc16_dsa_kv_append_bf16_dyn") @nc16_dsa
   }
   kernel.return
 }
+
+// ---------------------------------------------------------------------------
+// NC16_TAP_CAPTURE: 0-FLOP bit-exact f32 tap copy (ws.x_norm -> capture slot).
+//     Pure elementwise copy, NO bf16 rounding: preserves the exact f32 bits
+//     the mixer input norm produced. Grid: workgroups(ceil(n/256),1,1).
+// ---------------------------------------------------------------------------
+kernel.def target(@nc16_dec_w32) export("nc16_tap_copy") @nc16_tap_copy(%n_arg: index) {
+  %c1 = index.constant 1 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %np = index.add %n_arg, %c255 : index
+  %wg = index.div %np, %c256 : index
+  kernel.launch.config workgroups(%wg, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%n_arg: index, %src_arg: buffer, %dst_arg: buffer) {
+  %s_b, %d_b = buffer.assume.noalias %src_arg, %dst_arg : buffer, buffer
+  %wg_x = kernel.workgroup.id<x> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 255)] : index
+  %n = index.assume %n_arg [range(%n_arg, 1, 65536)] : index
+  %c256 = index.constant 256 : index
+  %o0 = index.constant 0 : offset
+  %i = index.madd %wg_x, %c256, %tid : index
+  %ok = index.cmp ult, %i, %n : index
+  scf.if %ok {
+    %ik = index.assume %i [ge(%i, 0), lt(%i, %n)] : index
+    %sv = buffer.view %s_b[%o0] : buffer -> view<[%n]xf32>
+    %dv = buffer.view %d_b[%o0] : buffer -> view<[%n]xf32>
+    %val = view.load %sv[%ik] : view<[%n]xf32> -> f32
+    view.store %val, %dv[%ik] : f32, view<[%n]xf32>
+  }
+  kernel.return
+}

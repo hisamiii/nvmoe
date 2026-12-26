@@ -76,6 +76,8 @@ def _run_bench(
         lp.write_text(loom_text)
         proc = subprocess.run(
             [
+                "timeout",
+                "60",
                 "nice",
                 "-n",
                 "10",
@@ -182,10 +184,19 @@ kernel.def target({target}) @b_init_lut2625(%dummy: index) {{
 
 
 def _extract_combine_kernels_as_vk() -> str:
-    """Reuse exact combine kernels from nc16_tans_bf16.loom on @nc16_vk_w64 target."""
+    """Reuse exact combine kernels from nc16_tans_bf16.loom on @nc16_vk_w64 target.
+
+    Also pulls in any inline helper func.defs the extracted kernels call
+    (e.g. @nc16_bf16_clamped_relu2 called by ksplit_combine_relu2); without
+    them every kv>1 harness fails to parse with ERR_SYMBOL_002 (unresolved
+    symbol). Helpers are target-less inline funcs, so no retarget is needed.
+    """
+    import re
+
     src = (KERNELS_DIR / "nc16_tans_bf16.loom").read_text()
     # Extract w2_zskip_combine, w2_zskip_hc_combine, ksplit_combine_relu2
     out = []
+    seen = set()
     for kname in [
         "nc16_tans_bf16_w2_zskip_combine",
         "nc16_tans_bf16_w2_zskip_hc_combine",
@@ -197,6 +208,25 @@ def _extract_combine_kernels_as_vk() -> str:
         line_start = src.rfind("\n", 0, i0) + 1
         end = src.find("kernel.return\n}", i0) + len("kernel.return\n}")
         out.append(src[line_start:end].replace("@nc16_bf16_w64", "@nc16_vk_w64"))
+        seen.add(kname)
+    # recursively pull in inline helper func.defs referenced via func.call
+    changed = True
+    while changed:
+        changed = False
+        text = "\n\n".join(out)
+        for m in re.finditer(r"func\.call @([A-Za-z0-9_]+)", text):
+            fn = m.group(1)
+            if fn in seen:
+                continue
+            dm = re.search(rf"^func\.def[^\n]*@{fn}\(", src, re.M)
+            if dm is None:
+                continue
+            dstart = dm.start()
+            dend = src.find("\n}", dstart)
+            assert dend != -1, f"unterminated func.def {fn}"
+            out.append(src[dstart:dend + 2])
+            seen.add(fn)
+            changed = True
     return "\n\n".join(out)
 
 

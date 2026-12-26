@@ -1,0 +1,66 @@
+{
+  "e2e_gpu": {
+    "mode": "e2e_gpu_only",
+    "nc16_version": 5,
+    "load_sec": 3.18,
+    "n_tokens": 12,
+    "ssd_misses_during_bench": 0,
+    "cache_reqs_during_bench": 3360,
+    "p50_ms": 35.289,
+    "mean_ms": 37.522,
+    "min_ms": 34.601,
+    "p50_tok_s": 28.34,
+    "mean_tok_s": 26.65,
+    "per_tok_ms": [
+      35.36,
+      34.6,
+      34.87,
+      35.29,
+      35.11,
+      34.95,
+      34.67,
+      36.58,
+      39.92,
+      43.76,
+      43.06,
+      39.92
+    ],
+    "cpp_per_tok_ms": {
+      "total": 37.311,
+      "embed": 0.002,
+      "cpu_route": 0.857,
+      "uring_wait": 0.0,
+      "gpu_wait": 36.273,
+      "lmh": 0.0,
+      "gpu_submits": 1.0,
+      "gpu_waits": 1.0,
+      "penumbra_hits": 12,
+      "penumbra_fallbacks": 0,
+      "zero_copy_slab_reads": 0
+    },
+    "memory": {
+      "slab_slots": 3590,
+      "live_total_gib": 15.903,
+      "peak_total_gib": 15.903,
+      "vm_rss_gib": 10.296,
+      "hal_device_bo_gib": 5.607,
+      "vm_swap_kb": 0
+    },
+    "dpm_level": "auto",
+    "greedy_tokens": [
+      13125,
+      1046,
+      3339,
+      1460,
+      1327,
+      24996,
+      11205,
+      1320,
+      10188,
+      1413,
+      2906,
+      1398
+    ],
+    "text_preview": " Paris. It is the largest city in France and one of"
+  }
+}
