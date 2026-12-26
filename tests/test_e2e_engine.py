@@ -358,20 +358,20 @@ def _find_free_port() -> int:
 
 
 def test_openai_sse_server_and_signal_cleanup() -> None:
-    """Spawns real serve/nc16_serve.py (--backend cpu_mock) on a free port,
+    """Spawns real `python -m serve` (--backend cpu_mock) on a free port,
     verifies /v1/models, /health, streaming SSE + non-streaming /v1/chat/completions,
     then sends SIGTERM and proves clean exit with 0 stray procs."""
     port = _find_free_port()
     base = f"http://127.0.0.1:{port}"
     cmd = [
         sys.executable,
-        str(REPO_ROOT / "serve" / "nc16_serve.py"),
+        "-m", "serve",
         "--backend", "cpu_mock",
         "--host", "127.0.0.1",
         "--port", str(port),
         "--expert-cache-gib", "0.5",
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, cwd=str(REPO_ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         # Wait for /health ready
         ready = False
@@ -387,7 +387,7 @@ def test_openai_sse_server_and_signal_cleanup() -> None:
                         break
             except Exception:
                 time.sleep(0.1)
-        assert ready, "nc16_serve.py did not become ready within 10s"
+        assert ready, "python -m serve did not become ready within 10s"
         assert health["status"] == "ok" and health["rss_cap_gib"] == HARD_RSS_CAP_GIB
         assert health["rss_gib"] <= HARD_RSS_CAP_GIB
         assert health["mtp_enabled"] is False and health["k_decode"] == 1
@@ -415,8 +415,8 @@ def test_openai_sse_server_and_signal_cleanup() -> None:
             resp = json.loads(r.read().decode("utf-8"))
         assert resp["object"] == "chat.completion"
         assert resp["usage"]["completion_tokens"] == 6
-        assert resp["nc16_stats"]["prefill_gpu_dispatches"] == 0
-        assert resp["nc16_stats"]["peak_rss_gib"] <= HARD_RSS_CAP_GIB
+        assert resp["x_nemochonk"]["gpu_submits"] == 0
+        assert resp["x_nemochonk"]["peak_rss_gib"] <= HARD_RSS_CAP_GIB
 
         # POST /v1/chat/completions (streaming SSE)
         req_stream = json.dumps({
