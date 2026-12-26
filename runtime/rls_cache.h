@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "nc16_format.h"
+#include "hopt_cache.h"
 
 namespace nc16 {
 
@@ -30,6 +31,21 @@ enum class EvictionPolicy : uint8_t {
   kUS3Fifo = 0,       // O(1) byte-aware unified S3-FIFO fallback
   kEmaRlsHazard = 1,  // Winning EMA / Dual-EMA + online geometric-hazard RLS
   kSieveGuarded = 2,  // O(1) SIEVE with 4-token (2240-req) MoE burst guard
+  kHoptNextUse = 3,   // B1: finite-horizon next-use (H-OPT 2612.35846)
+  kHawkeyeReuseEma = 4,  // H3: causal Belady-imitation, per-item reuse-distance EMA
+};
+
+// H1 admission gate (opt-in; kNone preserves exact current behavior).
+enum class AdmitGate : uint8_t {
+  kNone = 0,
+  kGhost2Hit = 1,  // bypass a miss unless the item was also missed within the ghost window
+  kFreqEma = 2,    // bypass a miss while the decaying access frequency < threshold
+};
+
+// H3 eviction key shape for kHawkeyeReuseEma.
+enum class HawkeyeKeyMode : uint8_t {
+  kDueClamped = 0,  // v = max(0, last_req + pred_dist - cur_req); evict max v (belady-like)
+  kDistOnly = 1,    // v = pred_dist; evict max v (ties broken by LRU recency)
 };
 
 enum class BlendMode : int32_t {
@@ -99,6 +115,12 @@ struct UnifiedCacheConfig {
   bool use_3band_lagrange = false;
   int64_t burst_guard_reqs = 0;
 
+  // H2 static early-layer priority (opt-in, 0 = disabled): layers
+  // [0, layer_mult_band) get a layer_mult_early x eviction-score multiplier
+  // (starved-layer protection, generalizes the fixed 1.15x 3-band lagrange).
+  double layer_mult_early = 0.0;
+  uint32_t layer_mult_band = 5;
+
   // U-S3-FIFO parameters
   double s3_small_frac = 0.1;
   int32_t s3_promo_thresh = 1;
@@ -120,6 +142,87 @@ struct UnifiedCacheConfig {
     cfg.burst_guard_reqs = guard_reqs;
     return cfg;
   }
+
+  // Blueprint B1 (H-OPT 2612.35846): finite-horizon next-use eviction
+  // (EvictionPolicy::kHoptNextUse). Opt-in only; defaults preserve the
+  // kEmaRlsHazard behavior byte-for-byte. See hopt_cache.h for the model.
+  uint32_t hopt_horizon = 4;   // H tokens of lookahead (1..8; UINT32_MAX=inf)
+  HoptForecastMode hopt_forecast = HoptForecastMode::kRlsGeometric;
+  double hopt_gamma = 0.60;        // must match the RLS predictor gamma
+  uint32_t hopt_rls_horizon = 16;  // must match the RLS predictor horizon
+  double hopt_ema_blend = 0.5;     // RLS-distance weight in kEmaBlend
+  bool hopt_allow_bypass = true;    // 1-hit bypass on admission
+  uint32_t hopt_reqs_per_token = 280;  // 28 layers x top-10
+  HoptKeyMode hopt_key_mode = HoptKeyMode::kDistanceSize;
+
+  // H1 admission gate (feat/belady-cache-hacks; opt-in, kNone = exact
+  // current behavior). Gate state: per-item decaying access frequency and
+  // last-bypassed-miss request index.
+  AdmitGate admit_gate = AdmitGate::kNone;
+  uint32_t gate_ghost_window_tok = 128;  // kGhost2Hit window
+  double gate_freq_thresh = 2.0;         // kFreqEma admission threshold
+  double gate_freq_half_life_tok = 32.0; // kFreqEma frequency decay
+
+  // H3 causal Belady-imitation (kHawkeyeReuseEma; opt-in). Per-item EMA of
+  // observed reuse distances (past accesses only) predicts the next-use
+  // distance; eviction victimizes the max key. Strictly causal.
+  double hawkeye_alpha = 0.30;       // EMA weight on the newest reuse distance
+  double hawkeye_default_tok = 32.0; // predicted distance for items w/o history
+  double hawkeye_rls_blend = 1.0;    // 1=pure reuse-EMA dist, 0=pure RLS-hazard dist
+  HawkeyeKeyMode hawkeye_key_mode = HawkeyeKeyMode::kDueClamped;
+  bool hawkeye_size_aware = false;   // multiply key by slab size in MiB
+  bool hawkeye_allow_bypass = true;  // stream-through when incoming key >= max resident key
+
+  // H3xH4 overlay on kEmaRlsHazard (opt-in, 0 = off, exact current behavior):
+  // items whose causal reuse-distance EMA predicts them due within
+  // protect_due_tok tokens get an absolute eviction-score bonus (protected
+  // from eviction while predicted imminent). Reuse-distance EMA state is
+  // only tracked when this or the hawkeye policy is active.
+  double protect_due_tok = 0.0;
+  double protect_alpha = 0.30;       // reuse-distance EMA weight for the overlay
+
+  // Topic-horizon head blend (board #984; opt-in, 0 = exact current behavior):
+  // eviction score gains +topic_horizon_weight * phat[l][e], where phat is the
+  // head's predicted probability that (l,e) is used in [t+17 .. t+256].
+  // Higher score = kept, so the head protects medium-horizon residents that
+  // the RLS hazard (horizon 16) and the dual EMA (HL 4/24) cannot see.
+  double topic_horizon_weight = 0.0;
+  // replace = the head's phat substitutes for the RLS next-use probability at
+  // the calibrated alpha_l scale (score = (e_eff + a*th) * inv_sz) instead of
+  // being added on top of it (score = (e_eff + a*p + th) * inv_sz).
+  bool topic_horizon_replace = false;
+  // rescue = the head only touches items the finite-horizon hazard calls dead
+  // (p <= topic_horizon_rescue_cut): those get +w*(phat - pcut) when phat is
+  // above pcut. Hot items keep their exact baseline ordering, so the overlay
+  // cannot dilute the short-horizon signal the hit rate mostly depends on.
+  double topic_horizon_rescue_cut = -1.0;
+  double topic_horizon_pcut = 0.5;
+
+  // Opt-in preset: finite-horizon next-use eviction driven by the same
+  // causal OnlineGeometricRls hazard scores as V5DualEmaRls.
+  static UnifiedCacheConfig V5HoptNextUse(uint64_t cap_bytes,
+                                          uint32_t horizon = 4,
+                                          HoptForecastMode forecast =
+                                              HoptForecastMode::kRlsGeometric) {
+    UnifiedCacheConfig cfg = V5DualEmaRls(cap_bytes, 0);
+    cfg.policy = EvictionPolicy::kHoptNextUse;
+    cfg.hopt_horizon = horizon;
+    cfg.hopt_forecast = forecast;
+    cfg.burst_guard_reqs = 0;  // exact Belady ordering needs no guard
+    cfg.use_3band_lagrange = false;
+    return cfg;
+  }
+
+  // Opt-in preset: H3 causal Belady-imitation (per-item reuse-distance EMA
+  // next-use prediction). Defaults: due-clamped key, 32-token default
+  // distance for history-less items, stream-through bypass on.
+  static UnifiedCacheConfig V5Hawkeye(uint64_t cap_bytes) {
+    UnifiedCacheConfig cfg = V5DualEmaRls(cap_bytes, 0);
+    cfg.policy = EvictionPolicy::kHawkeyeReuseEma;
+    cfg.burst_guard_reqs = 0;
+    cfg.use_3band_lagrange = false;
+    return cfg;
+  }
 };
 
 struct CacheAccessResult {
@@ -137,6 +240,8 @@ struct UnifiedCacheStats {
   uint64_t resident_bytes = 0;
   uint32_t resident_items = 0;
   uint64_t peak_resident_bytes = 0;
+  uint64_t hopt_bypasses = 0;  // kHoptNextUse 1-hit bypass admissions skipped
+  uint64_t gate_bypasses = 0;   // H1 admission-gate bypasses (misses not admitted)
 };
 
 // Exact byte formula for compact fp16 geometric-hazard RLS state.
@@ -291,6 +396,11 @@ class UnifiedExpertCache {
   // guarantees resident count in class c <= class_caps[c] on every insertion.
   void SetItemClasses(const std::vector<uint8_t>& item_class,
                       const std::vector<uint32_t>& class_caps);
+  // Live-update class caps (H2 per-layer budgeting controller). Enforcement
+  // is lazy: over-cap classes shrink on subsequent insertions of that class.
+  void SetClassCaps(const std::vector<uint32_t>& class_caps);
+  // Current per-class resident counts (valid when SetItemClasses was called).
+  const std::vector<uint32_t>& ClassCounts() const { return class_cnt_; }
 
   // Selects up to max_k non-resident (cold) experts in `layer` with highest
   // Dual-EMA + RLS urgency score >= min_score, skipping items where
@@ -308,14 +418,33 @@ class UnifiedExpertCache {
   // (length = n_layers * n_experts, or nullptr to disable predictor).
   void BeginToken(int32_t tok, const float* pred_scores);
 
+  // Topic-horizon head scores (board #984): per-(layer,expert) predicted
+  // probability of use in the medium future window [t+17 .. t+256], length
+  // n_layers * n_experts in the item_exp_ layout. Blended into the eviction
+  // score with cfg.topic_horizon_weight (0 = exact current behavior). The
+  // caller owns the buffer and must pass strictly causal scores (computed
+  // from tokens <= t-1); pass nullptr to disable.
+  void SetTopicScores(const float* topic_scores);
+
+  // kHoptNextUse oracle mode only (trace replay): per-request-position
+  // absolute next-use request indices over the flat request stream (large
+  // sentinel = never again). The cache truncates visible distances at the
+  // configured horizon. Not used by the causal forecast modes.
+  void SetHoptOracleStream(const int64_t* next_use_by_req_pos,
+                           int64_t n_positions);
+
   // Refresh eviction scores for resident items in a single MoE layer after
   // PredictLayer(layer, ...) updates pred_scores[layer * n_experts ..].
   void UpdateLayerPreds(int32_t layer, const float* pred_scores);
 
   // Access one item (expert slab or split w1/w2 item). Enforces strict
   // resident_bytes <= capacity_bytes invariant on every insertion.
+  // polluted=true (H1c rejected-draft zero-pollution): the access leaves zero
+  // cache-state trace (no EMA/frequency/reuse updates, never admitted); only
+  // hit/miss accounting is recorded.
   CacheAccessResult Access(int32_t item_id,
-                           std::vector<int32_t>* out_evicted = nullptr);
+                           std::vector<int32_t>* out_evicted = nullptr,
+                           bool polluted = false);
 
   bool IsResident(int32_t item_id) const;
   uint64_t ResidentBytes() const { return static_cast<uint64_t>(used_bytes_); }
@@ -331,6 +460,19 @@ class UnifiedExpertCache {
   CacheAccessResult AccessS3Fifo(int32_t x, std::vector<int32_t>* out_evicted);
   CacheAccessResult AccessSieveGuarded(int32_t x, std::vector<int32_t>* out_evicted);
   CacheAccessResult AccessEmaRls(int32_t x, std::vector<int32_t>* out_evicted);
+  // H3 kHawkeyeReuseEma path: causal per-item reuse-distance EMA next-use
+  // prediction; heap root (min cscore_ = max key) is the eviction victim.
+  CacheAccessResult AccessHawkeye(int32_t x, std::vector<int32_t>* out_evicted);
+  // Negated eviction key (min-heap root = max key = victim).
+  double HawkeyeNegKey(int32_t x, int64_t cur_req) const;
+  // H1 admission gate helpers.
+  void GateFreqUpdate(int32_t x, int64_t req_id);
+  bool GateReject(int32_t x, int64_t req_id) const;
+  // kHoptNextUse helpers (Blueprint B1): predicted next-use token distance
+  // from the causal RLS hazard scores, and the negated byte-aware eviction
+  // key (min-heap root = max key = eviction victim).
+  uint32_t HoptPredictDistTok(int32_t x, int64_t cur_req) const;
+  double HoptKeyScore(int32_t x) const;
   void RebuildSizeWeights();
   double ComputeItemScore(int32_t x, double td) const;
   inline bool HeapLess(int32_t i, int32_t j) const {
@@ -386,6 +528,7 @@ class UnifiedExpertCache {
   int64_t req_seq_ = 0;
   int32_t cur_tok_ = -1;
   const float* cur_pred_ = nullptr;
+  const float* topic_ = nullptr;   // topic-horizon occupancy probabilities
   bool scores_dirty_ = true;
   bool use_slow_ = false;
 
@@ -417,6 +560,23 @@ class UnifiedExpertCache {
   double s3_s_cap_ = 0.0;
   double s3_m_cap_ = 0.0;
   double s3_g_cap_ = 0.0;
+
+  // kHoptNextUse state (Blueprint B1)
+  HoptDistanceLut hopt_lut_;
+  std::vector<int64_t> hopt_next_req_;  // absolute next-use request index
+  const int64_t* hopt_oracle_stream_ = nullptr;
+  int64_t hopt_oracle_n_ = 0;
+  int64_t hopt_cur_req_ = 0;   // request position of the in-flight Access
+  int64_t hopt_cap_req_ = 0;   // horizon * reqs_per_token (huge = uncapped)
+
+  // H1 admission-gate state (opt-in)
+  std::vector<int64_t> gate_last_miss_req_;  // last bypassed-miss req (-1 = none)
+  std::vector<double> gate_freq_;             // decaying access frequency
+  std::vector<int64_t> gate_freq_req_;       // last freq update req
+
+  // H3 kHawkeyeReuseEma state (opt-in)
+  std::vector<double> hk_ema_dist_;   // EMA of observed reuse distance (reqs)
+  std::vector<uint8_t> hk_has_hist_;  // item has >= 2 lifetime accesses
 
   UnifiedCacheStats stats_;
 };

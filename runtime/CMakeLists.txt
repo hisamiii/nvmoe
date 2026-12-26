@@ -17,6 +17,9 @@ pkg_check_modules(LIBZSTD REQUIRED IMPORTED_TARGET libzstd)
 add_library(nc16_runtime STATIC
   uring_provider.cc
   rls_cache.cc
+  hopt_cache.cc
+  topic_horizon.cc
+  swarm_batch_sched.cc
   dsa_exact_prune.cc
   ssd_kv_pager.cc
   prefix_ckpt.cc
@@ -55,6 +58,8 @@ endif()
 add_library(nc16_runtime_c SHARED
   uring_provider.cc
   rls_cache.cc
+  hopt_cache.cc
+  topic_horizon.cc
   dsa_exact_prune.cc
   ssd_kv_pager.cc
   prefix_ckpt.cc
@@ -86,8 +91,10 @@ add_library(nc16_suffix_radix SHARED
   suffix_trie.cc
   radix_prefix.cc
   gdp_ring.cc
+  gdp_tree_wy.cc
 )
 set_source_files_properties(gdp_ring.cc PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+set_source_files_properties(gdp_tree_wy.cc PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 target_include_directories(nc16_suffix_radix PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../include
@@ -101,6 +108,8 @@ add_library(nc16_warm_prefill SHARED
   radix_prefix.cc
   npu_prefill_stream.cc
   rls_cache.cc
+  hopt_cache.cc
+  topic_horizon.cc
 )
 target_include_directories(nc16_warm_prefill PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -275,6 +284,38 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_uring_rls.cc")
   target_link_libraries(test_uring_rls PRIVATE nc16_runtime)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_swarm_batch_sched.cc")
+  add_executable(test_swarm_batch_sched
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_swarm_batch_sched.cc
+  )
+  target_compile_options(test_swarm_batch_sched PRIVATE -O3 -march=native -Wall -Wextra)
+  target_link_libraries(test_swarm_batch_sched PRIVATE nc16_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_belady_hacks.cc")
+  add_executable(test_belady_hacks
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_belady_hacks.cc
+  )
+  target_compile_options(test_belady_hacks PRIVATE -O3 -march=native -Wall -Wextra)
+  target_link_libraries(test_belady_hacks PRIVATE nc16_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_topic_horizon.cc")
+  add_executable(test_topic_horizon
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_topic_horizon.cc
+  )
+  target_compile_options(test_topic_horizon PRIVATE -O3 -march=native -Wall -Wextra)
+  target_link_libraries(test_topic_horizon PRIVATE nc16_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_hopt_replay.cc")
+  add_executable(bench_hopt_replay
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_hopt_replay.cc
+  )
+  target_compile_options(bench_hopt_replay PRIVATE -O3 -march=native -Wall -Wextra)
+  target_link_libraries(bench_hopt_replay PRIVATE nc16_runtime)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_decode_ssd_overlap.cc")
   add_executable(bench_decode_ssd_overlap
     ${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_decode_ssd_overlap.cc
@@ -345,6 +386,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_radix_prefill_floor.cc")
   )
   target_compile_options(test_radix_prefill_floor PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra)
   target_link_libraries(test_radix_prefill_floor PRIVATE nc16_warm_prefill nc16_npu_repack PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_gdp_tree_wy.cc")
+  add_executable(test_gdp_tree_wy
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_gdp_tree_wy.cc
+  )
+  target_include_directories(test_gdp_tree_wy PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(test_gdp_tree_wy PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra -Wpedantic)
+  target_link_libraries(test_gdp_tree_wy PRIVATE nc16_suffix_radix PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_gdp_ring.cc")

@@ -90,6 +90,8 @@ enum class IoPriority : uint8_t {
   kPrefetchL1 = 1,  // High-confidence L+1 lookahead prefetch
   kPrefetchL2 = 2,  // Medium-priority L+2 lookahead prefetch
   kPrefetchL3 = 3,  // Low-priority L+3 / prologue / boundary prefetch
+  kPrefetchDraft = 4,  // B3: draft-ahead t+1 forecast, strictly below all
+                       // demand and router-lookahead tiers, byte-budgeted
 };
 
 struct StagedIoRequest {
@@ -97,6 +99,7 @@ struct StagedIoRequest {
   IoPriority priority = IoPriority::kPrefetchL1;
   int32_t moe_layer = 0;
   float score = 0.0f;
+  uint64_t draft_epoch = 0;  // B3: draft proposal epoch (stale cancellation)
 };
 
 struct UringPriorityStats {
@@ -104,6 +107,7 @@ struct UringPriorityStats {
   uint64_t prefetch_submitted = 0;
   uint64_t backfill_promotions = 0;
   uint64_t cancelled_zero_io = 0;
+  uint64_t draft_dropped_budget = 0;  // B3: draft prefetch dropped (over budget)
 };
 
 struct SparseW2Extent {
@@ -362,11 +366,29 @@ class UringPriorityQueue {
   int ClearAndDrain(const std::function<void(const StagedIoRequest&)>& on_cancel,
                     std::vector<SlabReadCompletion>* out_completions = nullptr);
 
+  // Blueprint B3 (draft-ahead prefetch into the K=1 bus slack):
+  // byte budget covering staged + in-flight draft-tier requests. Draft
+  // requests staged beyond the budget are dropped (never submitted).
+  void SetDraftByteBudget(uint64_t bytes) { draft_byte_budget_ = bytes; }
+  uint64_t DraftByteBudget() const { return draft_byte_budget_; }
+  uint64_t DraftStagedBytes() const { return draft_staged_bytes_; }
+  uint64_t DraftInFlightBytes() const;
+  // Zero-I/O cancellation of staged draft-tier requests whose epoch is
+  // older than min_epoch (draft rejected -> stale forecast).
+  uint32_t CancelStaleEpoch(
+      uint64_t min_epoch,
+      const std::function<void(const StagedIoRequest&)>& on_cancel);
+
  private:
+  void AccountDraftPromoted(const StagedIoRequest& item);
+  void ReleaseDraftReaped(const std::vector<SlabReadCompletion>* reaped);
   UringWeightProvider* prov_ = nullptr;
   uint32_t hw_qd_target_ = 4u;
   std::vector<StagedIoRequest> staged_;
   UringPriorityStats pstats_;
+  uint64_t draft_byte_budget_ = 63ULL * 1024 * 1024;  // 10.94 ms at 5.786 GB/s
+  uint64_t draft_staged_bytes_ = 0;
+  std::vector<std::pair<uint64_t, uint64_t>> draft_inflight_;  // (tag, bytes)
 };
 
 #ifdef NC16_WITH_LOOM_HEADERS

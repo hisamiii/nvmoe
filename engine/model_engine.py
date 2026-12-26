@@ -359,6 +359,7 @@ class NemoChonkEngine:
         spec_prefetch_max_per_layer: int = 4,
         spec_prefetch_min_score: float = 0.08,
         enable_multiclass_slabs: bool = True,
+        tap_capture: bool = False,
     ):
         assert backend in ("loom_gpu", "cpu_mock"), f"invalid backend {backend!r}"
         self.cfg = ModelConfig()
@@ -393,6 +394,13 @@ class NemoChonkEngine:
         self.spec_prefetch_max_per_layer = int(spec_prefetch_max_per_layer)
         self.spec_prefetch_min_score = float(spec_prefetch_min_score)
         self.enable_multiclass_slabs = bool(enable_multiclass_slabs)
+        # 0-FLOP 5-tap capture (ws.x_norm at sublayers [5,21,39,57] + final
+        # readout 72, plus 28L router expert IDs + token ids). Default off:
+        # zero extra dispatches, bit-identical decode. Enable with
+        # tap_capture=True or NC16_TAP_CAPTURE=1.
+        self.tap_capture = bool(tap_capture) or (
+            os.environ.get("NC16_TAP_CAPTURE", "0") == "1"
+        )
 
         # State directory for SSD-paged FP8 DSA KV ring & GDP/Radix prefix checkpoints
         self._tmp_state_dir: Optional[tempfile.TemporaryDirectory] = None
@@ -958,6 +966,7 @@ class NemoChonkEngine:
                     "nc16_dsa_decode",
                     "nc16_dsa_kv_append_bf16",
                     "nc16_dsa_kv_append_bf16_dyn",
+                    "nc16_tap_copy",
                 ],
                 True,
             ),
@@ -1858,6 +1867,7 @@ class NemoChonkEngine:
             sfc_mx4_huf_pair_w2_rm=k.get("sfc_mx4_huf_pair_w2_rm", 0),
             nc16_dwz48_w2_zskip=k.get("nc16_dwz48_w2_zskip", 0),
             nc16_v6_transpose_w2_scales=k.get("nc16_v6_transpose_w2_scales", 0),
+            tap_copy=k.get("nc16_tap_copy", 0),
         )
 
         init.ws = Nc16WsLayout(
@@ -1973,6 +1983,7 @@ class NemoChonkEngine:
             init.slab_class_counts[ci] = int(self._slab_class_counts[ci])
             init.slab_class_cache_caps[ci] = int(self._slab_class_cache_caps[ci])
             init.slab_class_slot_bytes[ci] = int(self._slab_class_slot_bytes[ci])
+        init.tap_capture_enabled = 1 if self.tap_capture else 0
 
         self.decode_step = DecodeStepBridge(init, max_surv=16384)
 

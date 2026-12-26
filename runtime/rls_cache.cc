@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <thread>
 
 namespace nc16 {
@@ -1262,6 +1263,11 @@ UnifiedExpertCache::UnifiedExpertCache(const UnifiedCacheConfig& config,
       layer_mult_[l] = 1.15;
     }
   }
+  if (cfg_.layer_mult_early > 0.0) {
+    for (uint32_t l = 0; l < cfg_.n_layers && l < cfg_.layer_mult_band; ++l) {
+      layer_mult_[l] = cfg_.layer_mult_early;
+    }
+  }
   use_slow_ = (cfg_.w_slow > 0.0);
 
   inv_sz_pow_.resize(n_items);
@@ -1323,6 +1329,33 @@ UnifiedExpertCache::UnifiedExpertCache(const UnifiedCacheConfig& config,
   s3_s_cap_ = cap * cfg_.s3_small_frac;
   s3_m_cap_ = cap - s3_s_cap_;
   s3_g_cap_ = s3_m_cap_ * cfg_.s3_ghost_mult;
+
+  // kHoptNextUse state (Blueprint B1, opt-in)
+  if (cfg_.policy == EvictionPolicy::kHoptNextUse) {
+    if (cfg_.hopt_horizon == std::numeric_limits<uint32_t>::max()) {
+      hopt_cap_req_ = std::numeric_limits<int64_t>::max() / 4;
+    } else {
+      hopt_cap_req_ = static_cast<int64_t>(cfg_.hopt_horizon) *
+                      static_cast<int64_t>(cfg_.hopt_reqs_per_token);
+    }
+    hopt_next_req_.assign(n_items, std::numeric_limits<int64_t>::max() / 4);
+    if (cfg_.hopt_forecast != HoptForecastMode::kOracleTruncated) {
+      hopt_lut_ = HoptDistanceLut(cfg_.hopt_gamma, cfg_.hopt_rls_horizon,
+                                  cfg_.hopt_horizon);
+    }
+  }
+
+  // H1 admission-gate + H3 hawkeye state (opt-in; allocated always, small)
+  gate_last_miss_req_.assign(n_items, -1);
+  gate_freq_.assign(n_items, 0.0);
+  gate_freq_req_.assign(n_items, -1);
+  hk_ema_dist_.assign(n_items, 0.0);
+  hk_has_hist_.assign(n_items, 0);
+  if (cfg_.policy == EvictionPolicy::kHawkeyeReuseEma &&
+      cfg_.hawkeye_rls_blend < 1.0) {
+    hopt_lut_ = HoptDistanceLut(cfg_.hopt_gamma, cfg_.hopt_rls_horizon,
+                                cfg_.hopt_rls_horizon);
+  }
 }
 
 UnifiedExpertCache::~UnifiedExpertCache() = default;
@@ -1438,6 +1471,84 @@ void UnifiedExpertCache::BeginToken(int32_t tok, const float* pred_scores) {
     cur_pred_ = pred_scores;
     scores_dirty_ = true;
   }
+  // Blueprint B1: refresh predicted next-use for all residents from this
+  // token's causal hazard scores (O(residents) O(1) LUT lookups). The
+  // eviction key (hopt_next_req_[y] - cur_req) then shrinks naturally as
+  // req_seq_ advances within the token, matching Belady semantics.
+  if (cfg_.policy == EvictionPolicy::kHoptNextUse &&
+      cfg_.hopt_forecast != HoptForecastMode::kOracleTruncated) {
+    const int64_t rpt = static_cast<int64_t>(cfg_.hopt_reqs_per_token);
+    for (int32_t j = 0; j < nc_; ++j) {
+      const int32_t x = clist_[j];
+      hopt_next_req_[x] =
+          req_seq_ + static_cast<int64_t>(HoptPredictDistTok(x, req_seq_)) * rpt;
+    }
+  }
+}
+
+void UnifiedExpertCache::SetTopicScores(const float* topic_scores) {
+  if (topic_scores == topic_) return;
+  topic_ = topic_scores;
+  scores_dirty_ = true;
+}
+
+void UnifiedExpertCache::SetHoptOracleStream(const int64_t* next_use_by_req_pos,
+                                             int64_t n_positions) {
+  hopt_oracle_stream_ = next_use_by_req_pos;
+  hopt_oracle_n_ = n_positions;
+}
+
+uint32_t UnifiedExpertCache::HoptPredictDistTok(int32_t x,
+                                                int64_t cur_req) const {
+  const uint32_t cap = hopt_lut_.CapDistance();
+  uint32_t d_rls = cap;
+  if (cur_pred_ != nullptr) {
+    d_rls = hopt_lut_.DistanceForHazard(cur_pred_[item_exp_[x]]);
+  }
+  if (cfg_.hopt_forecast == HoptForecastMode::kRlsGeometric) return d_rls;
+  // kEmaBlend: blend with an EMA recency distance proxy (tokens since last
+  // access + 1, capped), weight cfg_.hopt_ema_blend on the RLS distance.
+  const int64_t rpt = static_cast<int64_t>(cfg_.hopt_reqs_per_token);
+  uint32_t d_rec = cap;
+  const int64_t last = last_req_[x];
+  if (last >= 0 && cur_req > last) {
+    const int64_t r = (cur_req - last) / rpt + 1;
+    d_rec = static_cast<uint32_t>(
+        std::min<int64_t>(r, static_cast<int64_t>(cap)));
+  }
+  const double w = cfg_.hopt_ema_blend;
+  double d = w * static_cast<double>(d_rls) +
+             (1.0 - w) * static_cast<double>(d_rec);
+  if (d < 1.0) d = 1.0;
+  if (d > static_cast<double>(cap)) d = static_cast<double>(cap);
+  return static_cast<uint32_t>(d + 0.5);
+}
+
+double UnifiedExpertCache::HoptKeyScore(int32_t x) const {
+  // Negated next-use key: the min-heap root (min score) is the max-key
+  // eviction victim. kDistanceSize matches the repo Belady OPT baseline
+  // rule key(i) = next_use_distance(i) * size_mib(i); kDistanceOnly uses
+  // the distance alone (heap ties then break by LRU recency via HeapLess).
+  int64_t d = hopt_next_req_[x] - hopt_cur_req_;
+  if (d < 0) d = 0;
+  // Finite-horizon truncation applied at KEY time (relative to the current
+  // request), not frozen at last-access time.
+  if (cfg_.hopt_forecast == HoptForecastMode::kOracleTruncated &&
+      d > hopt_cap_req_) {
+    d = hopt_cap_req_;
+  }
+  // Cold items never accessed under a causal forecast get a fresh
+  // prediction so TopColdPrefetchCandidates ranks them meaningfully.
+  if (in_c_[x] == 0 &&
+      cfg_.hopt_forecast != HoptForecastMode::kOracleTruncated) {
+    d = static_cast<int64_t>(HoptPredictDistTok(x, hopt_cur_req_)) *
+        static_cast<int64_t>(cfg_.hopt_reqs_per_token);
+  }
+  if (cfg_.hopt_key_mode == HoptKeyMode::kDistanceOnly) {
+    return -static_cast<double>(d);
+  }
+  const double sz_mib = (item_size_[x] > 1.0) ? (item_size_[x] / 1048576.0) : 1.0;
+  return -(static_cast<double>(d) * sz_mib);
 }
 
 void UnifiedExpertCache::UpdateLayerPreds(int32_t layer,
@@ -1485,6 +1596,19 @@ bool UnifiedExpertCache::IsResident(int32_t item_id) const {
 }
 
 double UnifiedExpertCache::ComputeItemScore(int32_t x, double td) const {
+  if (cfg_.policy == EvictionPolicy::kHoptNextUse) {
+    return HoptKeyScore(x);
+  }
+  // H3xH4 protect-due overlay: items whose causal reuse-distance EMA predicts
+  // them due within protect_due_tok tokens are shielded from eviction.
+  if (cfg_.protect_due_tok > 0.0 && hk_has_hist_[x]) {
+    const int64_t window = static_cast<int64_t>(
+        cfg_.protect_due_tok * static_cast<double>(cfg_.hopt_reqs_per_token));
+    const int64_t dt = (last_req_[x] + static_cast<int64_t>(hk_ema_dist_[x])) - req_seq_;
+    if (dt >= 0 && dt <= window) {
+      return 1.0e30;
+    }
+  }
   const int32_t lx = item_layer_[x];
   const double ls = log_s_[x] - td * inv_h_[lx];
   const double e1 = (ls > -60.0) ? std::exp2(ls) : 0.0;
@@ -1502,7 +1626,20 @@ double UnifiedExpertCache::ComputeItemScore(int32_t x, double td) const {
   const int32_t mode = static_cast<int32_t>(cfg_.blend_mode);
   if (mode == 0) {
     const double pv = (p > 0.0) ? p : 0.0;
-    return (e_eff + a * pv) * inv_sz_pow_[x];
+    double th = 0.0;
+    if (topic_ != nullptr && cfg_.topic_horizon_weight != 0.0) {
+      th = cfg_.topic_horizon_weight * static_cast<double>(topic_[item_exp_[x]]);
+    }
+    if (cfg_.topic_horizon_replace && topic_ != nullptr) {
+      return (e_eff + a * th) * inv_sz_pow_[x];
+    }
+    if (topic_ != nullptr && cfg_.topic_horizon_rescue_cut >= 0.0 &&
+        pv <= cfg_.topic_horizon_rescue_cut) {
+      const double ph = static_cast<double>(topic_[item_exp_[x]]);
+      const double bonus = ph - cfg_.topic_horizon_pcut;
+      if (bonus > 0.0) th += cfg_.topic_horizon_weight * bonus;
+    }
+    return (e_eff + a * pv + th) * inv_sz_pow_[x];
   } else if (mode == 1) {
     return ls_eff + a * p - log_sz_pen_[x];
   } else if (mode == 4) {
@@ -1766,11 +1903,45 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
   const int64_t req_id = req_seq_++;
   stats_.total_requests++;
 
+  // Blueprint B1 (kHoptNextUse): update the incoming item's next-use on
+  // every access (hit or miss), exactly like the repo Belady baseline sets
+  // cur_next[x] = next_use[i] before the residency check.
+  if (cfg_.policy == EvictionPolicy::kHoptNextUse) {
+    hopt_cur_req_ = req_id;
+    if (cfg_.hopt_forecast == HoptForecastMode::kOracleTruncated) {
+      int64_t nx = std::numeric_limits<int64_t>::max() / 4;
+      if (hopt_oracle_stream_ != nullptr && req_id < hopt_oracle_n_) {
+        nx = hopt_oracle_stream_[req_id];
+      }
+      // Store the TRUE next use; the horizon cap is applied in
+      // HoptKeyScore relative to the current request.
+      hopt_next_req_[x] = nx;
+    } else {
+      hopt_next_req_[x] =
+          req_id + static_cast<int64_t>(HoptPredictDistTok(x, req_id)) *
+                       static_cast<int64_t>(cfg_.hopt_reqs_per_token);
+    }
+  }
+
   log_s_[x] = LogAddExp2(log_s_[x], td * inv_h_[lx]);
   if (use_slow_) {
     log_s2_[x] = LogAddExp2(log_s2_[x], td * inv_h2_[lx]);
   }
+  const int64_t prev_req = last_req_[x];
   last_req_[x] = req_id;
+  GateFreqUpdate(x, req_id);
+  if (cfg_.protect_due_tok > 0.0 && prev_req >= 0) {
+    // Causal reuse-distance EMA feeding the protect-due overlay (past
+    // accesses only). Skipped entirely when the overlay is off.
+    const double d = static_cast<double>(req_id - prev_req);
+    if (hk_has_hist_[x]) {
+      hk_ema_dist_[x] =
+          cfg_.protect_alpha * d + (1.0 - cfg_.protect_alpha) * hk_ema_dist_[x];
+    } else {
+      hk_ema_dist_[x] = d;
+      hk_has_hist_[x] = 1;
+    }
+  }
 
   if (in_c_[x]) {
     res.hit = true;
@@ -1789,6 +1960,18 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
   stats_.miss_bytes += static_cast<uint64_t>(sz);
   if (sz > cap) return res;
 
+  // H1 admission gate (opt-in): a rejected miss is served but never admitted
+  // and never evicts a resident (stream-through).
+  if (cfg_.admit_gate != AdmitGate::kNone) {
+    const bool reject = GateReject(x, req_id);
+    if (reject) {
+      gate_last_miss_req_[x] = req_id;
+      stats_.gate_bypasses++;
+      return res;
+    }
+    gate_last_miss_req_[x] = -1;
+  }
+
   const uint8_t x_cls = (use_item_classes_ && x >= 0 &&
                          static_cast<size_t>(x) < item_class_.size())
                             ? item_class_[x]
@@ -1806,6 +1989,7 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
            class_cnt_[x_cls] >= class_cap_[x_cls];
   };
 
+  bool hopt_skip_admit = false;  // Blueprint B1 1-hit bypass (kHoptNextUse)
   if (need_evict()) {
     if (scores_dirty_) {
       for (int32_t j = 0; j < nc_; ++j) {
@@ -1818,6 +2002,27 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
     }
     guard_hold_buf_.clear();
     while (need_evict() && nc_ > 0) {
+      // Blueprint B1 1-hit bypass: stream the incoming item through without
+      // evicting when its own next-use key >= the max-key resident victim
+      // (min-heap root = min score = max key). Oracle mode keeps the repo
+      // Belady >= rule (exact parity); forecast modes use strict < on the
+      // negated score (strict > on the key) because horizon-capped distances
+      // tie at the cap and >= would bypass almost every admission. Only
+      // applied while no guarded items are held back (default hopt config
+      // has no guards).
+      if (cfg_.policy == EvictionPolicy::kHoptNextUse &&
+          cfg_.hopt_allow_bypass && guard_hold_buf_.empty()) {
+        const double sx = HoptKeyScore(x);
+        const bool bypass_hit =
+            (cfg_.hopt_forecast == HoptForecastMode::kOracleTruncated)
+                ? (sx <= cscore_[0])
+                : (sx < cscore_[0]);
+        if (bypass_hit) {
+          stats_.hopt_bypasses++;
+          hopt_skip_admit = true;
+          break;
+        }
+      }
       const int32_t v = clist_[0];
       nc_--;
       if (nc_ > 0) {
@@ -1888,7 +2093,7 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
     guard_hold_buf_.clear();
   }
 
-  if (!need_evict()) {
+  if (!need_evict() && !hopt_skip_admit) {
     in_c_[x] = 1;
     ins_req_[x] = req_id;
     used_bytes_ += sz;
@@ -1912,13 +2117,286 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
   return res;
 }
 
+// H1 admission gate: decaying per-item access frequency update. No-op when
+// the gate is disabled (kNone), preserving exact current behavior.
+void UnifiedExpertCache::GateFreqUpdate(int32_t x, int64_t req_id) {
+  if (cfg_.admit_gate == AdmitGate::kNone) return;
+  const double half_life_req =
+      cfg_.gate_freq_half_life_tok * static_cast<double>(cfg_.hopt_reqs_per_token);
+  const int64_t last = gate_freq_req_[x];
+  double f = gate_freq_[x];
+  if (last >= 0 && req_id > last && half_life_req > 0.0) {
+    f *= std::exp2(-static_cast<double>(req_id - last) / half_life_req);
+  }
+  gate_freq_[x] = f + 1.0;
+  gate_freq_req_[x] = req_id;
+}
+
+// H1 admission gate decision for a MISS (called before gate_last_miss_req_
+// is updated). kGhost2Hit: reject unless the item was also bypassed-missed
+// within the ghost window. kFreqEma: reject while decaying freq < thresh.
+bool UnifiedExpertCache::GateReject(int32_t x, int64_t req_id) const {
+  switch (cfg_.admit_gate) {
+    case AdmitGate::kNone:
+      return false;
+    case AdmitGate::kGhost2Hit: {
+      const int64_t win = static_cast<int64_t>(cfg_.gate_ghost_window_tok) *
+                          static_cast<int64_t>(cfg_.hopt_reqs_per_token);
+      const int64_t lm = gate_last_miss_req_[x];
+      return (lm < 0) || (req_id - lm > win);
+    }
+    case AdmitGate::kFreqEma:
+      return gate_freq_[x] < cfg_.gate_freq_thresh;
+  }
+  return false;
+}
+
+// H3 eviction key (negated: the min-heap root holds the max key = victim).
+// pred_dist blends the per-item reuse-distance EMA with the RLS-hazard
+// distance (HoptDistanceLut inversion) when hawkeye_rls_blend < 1.
+double UnifiedExpertCache::HawkeyeNegKey(int32_t x, int64_t cur_req) const {
+  const double rpt = static_cast<double>(cfg_.hopt_reqs_per_token);
+  double dist_req = cfg_.hawkeye_default_tok * rpt;
+  if (hk_has_hist_[x]) dist_req = hk_ema_dist_[x];
+  if (cfg_.hawkeye_rls_blend < 1.0 && cur_pred_ != nullptr) {
+    const uint32_t rls_tok = hopt_lut_.DistanceForHazard(cur_pred_[item_exp_[x]]);
+    const double w = cfg_.hawkeye_rls_blend;
+    dist_req = w * dist_req + (1.0 - w) * static_cast<double>(rls_tok) * rpt;
+  }
+  double v = 0.0;
+  if (cfg_.hawkeye_key_mode == HawkeyeKeyMode::kDistOnly) {
+    v = dist_req;
+  } else {
+    v = static_cast<double>(last_req_[x]) + dist_req - static_cast<double>(cur_req);
+    if (v < 0.0) v = 0.0;  // overdue items tie at 0; LRU tie-break among them
+  }
+  if (cfg_.hawkeye_size_aware) v *= item_size_[x] / 1048576.0;
+  return -v;
+}
+
+// H3 kHawkeyeReuseEma access path: causal Belady-imitation. Per-item EMA of
+// observed reuse distances (past accesses only) predicts the next-use
+// distance; the resident with the max predicted key is evicted. Supports the
+// H1 admission gate, per-class caps, burst guard, and 1-hit stream-through
+// bypass. Strictly causal: no future trace information is used anywhere.
+CacheAccessResult UnifiedExpertCache::AccessHawkeye(
+    int32_t x, std::vector<int32_t>* out_evicted) {
+  CacheAccessResult res{};
+  const double cap = static_cast<double>(cfg_.capacity_bytes);
+  const int64_t req_id = req_seq_++;
+  stats_.total_requests++;
+  const double sz = item_size_[x];
+  const uint8_t x_cls = (use_item_classes_ && x >= 0 &&
+                         static_cast<size_t>(x) < item_class_.size())
+                            ? item_class_[x]
+                            : 0u;
+
+  // Causal reuse-distance EMA (uses only past accesses of this item).
+  const int64_t prev = last_req_[x];
+  if (prev >= 0) {
+    const double d = static_cast<double>(req_id - prev);
+    if (hk_has_hist_[x]) {
+      hk_ema_dist_[x] =
+          cfg_.hawkeye_alpha * d + (1.0 - cfg_.hawkeye_alpha) * hk_ema_dist_[x];
+    } else {
+      hk_ema_dist_[x] = d;
+      hk_has_hist_[x] = 1;
+    }
+  }
+  last_req_[x] = req_id;
+  GateFreqUpdate(x, req_id);
+
+  if (in_c_[x]) {
+    res.hit = true;
+    stats_.hits++;
+    const int32_t p = pos_[x];
+    cscore_[p] = HawkeyeNegKey(x, req_id);
+    HeapSiftDown(p);
+    HeapSiftUp(pos_[x]);
+    return res;
+  }
+
+  res.hit = false;
+  stats_.misses++;
+  stats_.miss_bytes += static_cast<uint64_t>(sz);
+  if (sz > cap) return res;
+
+  if (cfg_.admit_gate != AdmitGate::kNone) {
+    const bool reject = GateReject(x, req_id);
+    if (reject) {
+      gate_last_miss_req_[x] = req_id;
+      stats_.gate_bypasses++;
+      return res;
+    }
+    gate_last_miss_req_[x] = -1;
+  }
+
+  auto need_evict = [&]() -> bool {
+    if (used_bytes_ + sz > cap) return true;
+    if (use_item_classes_ && x_cls < class_cap_.size() &&
+        class_cnt_[x_cls] >= class_cap_[x_cls]) {
+      return true;
+    }
+    return false;
+  };
+  auto need_class_evict = [&]() -> bool {
+    return use_item_classes_ && x_cls < class_cap_.size() &&
+           class_cnt_[x_cls] >= class_cap_[x_cls];
+  };
+
+  bool skip_admit = false;
+  if (need_evict()) {
+    // Keys that depend on the advancing request cursor (kDueClamped) or on
+    // the current token's RLS preds (rls_blend < 1) go stale in the heap
+    // between accesses; refresh all resident keys lazily on eviction
+    // pressure, mirroring the kEmaRlsHazard scores_dirty_ protocol.
+    const bool keys_time_vary =
+        (cfg_.hawkeye_key_mode == HawkeyeKeyMode::kDueClamped) ||
+        (cfg_.hawkeye_rls_blend < 1.0);
+    if (scores_dirty_ && keys_time_vary) {
+      for (int32_t j = 0; j < nc_; ++j) {
+        cscore_[j] = HawkeyeNegKey(clist_[j], req_id);
+      }
+      for (int32_t i = (nc_ >> 1) - 1; i >= 0; --i) {
+        HeapSiftDown(i);
+      }
+      scores_dirty_ = false;
+    }
+    guard_hold_buf_.clear();
+    while (need_evict() && nc_ > 0) {
+      // 1-hit stream-through bypass: incoming key >= max resident key.
+      if (cfg_.hawkeye_allow_bypass && guard_hold_buf_.empty() &&
+          HawkeyeNegKey(x, req_id) <= cscore_[0]) {
+        stats_.hopt_bypasses++;
+        skip_admit = true;
+        break;
+      }
+      const int32_t v = clist_[0];
+      nc_--;
+      if (nc_ > 0) {
+        const int32_t mv = clist_[nc_];
+        clist_[0] = mv;
+        cscore_[0] = cscore_[nc_];
+        pos_[mv] = 0;
+        HeapSiftDown(0);
+      }
+      if (need_class_evict() && item_class_[v] != x_cls) {
+        pos_[v] = -1;
+        guard_hold_buf_.push_back(v);
+        continue;
+      }
+      if (cfg_.burst_guard_reqs > 0 &&
+          (req_id - ins_req_[v]) < cfg_.burst_guard_reqs) {
+        pos_[v] = -1;
+        guard_hold_buf_.push_back(v);
+        continue;
+      }
+      const double vsz = item_size_[v];
+      in_c_[v] = 0;
+      pos_[v] = -1;
+      used_bytes_ -= vsz;
+      if (use_item_classes_ && item_class_[v] < class_cnt_.size() &&
+          class_cnt_[item_class_[v]] > 0) {
+        class_cnt_[item_class_[v]]--;
+      }
+      res.evicted_count++;
+      res.evicted_bytes += static_cast<uint64_t>(vsz);
+      stats_.evictions++;
+      if (out_evicted) out_evicted->push_back(v);
+    }
+    // Heap emptied while still needing eviction: evict held-back items.
+    for (size_t gi = 0; gi < guard_hold_buf_.size(); ++gi) {
+      if (!need_evict()) break;
+      const int32_t v = guard_hold_buf_[gi];
+      if (v < 0) continue;
+      if (need_class_evict() && item_class_[v] != x_cls) continue;
+      const double vsz = item_size_[v];
+      in_c_[v] = 0;
+      pos_[v] = -1;
+      used_bytes_ -= vsz;
+      if (use_item_classes_ && item_class_[v] < class_cnt_.size() &&
+          class_cnt_[item_class_[v]] > 0) {
+        class_cnt_[item_class_[v]]--;
+      }
+      res.evicted_count++;
+      res.evicted_bytes += static_cast<uint64_t>(vsz);
+      stats_.evictions++;
+      if (out_evicted) out_evicted->push_back(v);
+      guard_hold_buf_[gi] = -1;
+    }
+    for (size_t gi = 0; gi < guard_hold_buf_.size(); ++gi) {
+      const int32_t g = guard_hold_buf_[gi];
+      if (g < 0) continue;
+      const int32_t idx = nc_++;
+      pos_[g] = idx;
+      clist_[idx] = g;
+      cscore_[idx] = HawkeyeNegKey(g, req_id);
+      HeapSiftUp(idx);
+    }
+    guard_hold_buf_.clear();
+  }
+
+  if (!need_evict() && !skip_admit) {
+    in_c_[x] = 1;
+    ins_req_[x] = req_id;
+    used_bytes_ += sz;
+    if (use_item_classes_ && x_cls < class_cnt_.size()) {
+      class_cnt_[x_cls]++;
+    }
+    const int32_t idx = nc_++;
+    pos_[x] = idx;
+    clist_[idx] = x;
+    cscore_[idx] = HawkeyeNegKey(x, req_id);
+    HeapSiftUp(idx);
+  }
+
+  stats_.resident_bytes = static_cast<uint64_t>(used_bytes_);
+  stats_.resident_items = static_cast<uint32_t>(nc_);
+  if (stats_.resident_bytes > stats_.peak_resident_bytes) {
+    stats_.peak_resident_bytes = stats_.resident_bytes;
+  }
+  return res;
+}
+
+void UnifiedExpertCache::SetClassCaps(const std::vector<uint32_t>& caps) {
+  if (!use_item_classes_ || caps.size() != class_cap_.size()) return;
+  class_cap_ = caps;
+}
+
 CacheAccessResult UnifiedExpertCache::Access(
-    int32_t item_id, std::vector<int32_t>* out_evicted) {
+    int32_t item_id, std::vector<int32_t>* out_evicted, bool polluted) {
+  if (polluted) {
+    // H1c rejected-draft zero-pollution: the access leaves zero cache-state
+    // trace (no EMA / frequency / reuse-distance updates, never admitted);
+    // only hit/miss accounting is recorded.
+    CacheAccessResult res{};
+    req_seq_++;
+    stats_.total_requests++;
+    if (item_id >= 0 && static_cast<size_t>(item_id) < in_c_.size() &&
+        IsResident(item_id)) {
+      res.hit = true;
+      stats_.hits++;
+    } else {
+      stats_.misses++;
+      if (item_id >= 0 && static_cast<size_t>(item_id) < item_size_.size()) {
+        stats_.miss_bytes += static_cast<uint64_t>(item_size_[item_id]);
+      }
+    }
+    return res;
+  }
   if (cfg_.policy == EvictionPolicy::kUS3Fifo) {
     return AccessS3Fifo(item_id, out_evicted);
   }
   if (cfg_.policy == EvictionPolicy::kSieveGuarded) {
     return AccessSieveGuarded(item_id, out_evicted);
+  }
+  if (cfg_.policy == EvictionPolicy::kHoptNextUse) {
+    // Blueprint B1: reuses the AccessEmaRls residency/heap machinery with
+    // the next-use key score (ComputeItemScore branch) + 1-hit bypass.
+    return AccessEmaRls(item_id, out_evicted);
+  }
+  if (cfg_.policy == EvictionPolicy::kHawkeyeReuseEma) {
+    return AccessHawkeye(item_id, out_evicted);
   }
   return AccessEmaRls(item_id, out_evicted);
 }
