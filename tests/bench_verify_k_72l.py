@@ -31,6 +31,75 @@ LOOM_03_BENCH = Path(
     "/home/q/Development/Scratch/loom-0.3/build/loom/src/loom/tools/loom-benchmark/loom-benchmark"
 )
 
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from engine.tlwu_spec import V6_VERIFY_K_AUDIT, resolve_verify_dispatch
+
+# v6 K=1 decode kernels (the sequential-fallback baseline). These are the
+# kernels the exact sequential K=1 verify path dispatches on v6.nc16; there
+# are NO multi-token (K>1) v6 verify exports (see V6_VERIFY_K_AUDIT).
+V6_K1_KERNEL_SYMBOLS = {
+    "dense linear (SHK2_4W)": "sfc_bf16_shk2_gemv",
+    "dense/shared w2 (DWZ-48)": "nc16_dwz48_w2_zskip",
+    "routed expert w1 (HUF_PAIR)": "nc16_k1_huf_pair_w1_batch",
+    "routed expert w2 (HUF_PAIR)": "nc16_k1_huf_pair_w2_zskip_batch",
+    "e8m0 scales (E8M0_SC8)": "nc16_k1_e8m0_v5_batch",
+    "lm_head (Penumbra)": "nc16_penumbra_argmax",
+}
+
+
+def resolve_verify_k_symbols(archive_version: int, k_vals) -> dict:
+    """Map (component, K) -> verify kernel symbol for one archive version.
+
+    Returns {"dispatch": VerifyDispatch, "symbols": {(component, k): symbol|None},
+    "missing": [str, ...]}. K>1 entries are None exactly when the multi-token
+    verify kernel is missing (v6: all components; v2/v3/v5: wired exports).
+    """
+    dispatch = resolve_verify_dispatch(archive_version)
+    symbols = {}
+    missing = list(dispatch.missing_kernels)
+    for component in V6_K1_KERNEL_SYMBOLS:
+        for k in k_vals:
+            if k == 1:
+                if int(archive_version) == 6:
+                    symbols[(component, k)] = V6_K1_KERNEL_SYMBOLS[component]
+                else:
+                    symbols[(component, k)] = "<legacy K=1 harness kernel>"
+            else:
+                symbols[(component, k)] = (
+                    None if not dispatch.native_available else "<wired verify-k export>"
+                )
+    return {"dispatch": dispatch, "symbols": symbols, "missing": missing}
+
+
+def print_v6_verify_audit(k_vals) -> None:
+    """Print the source-verified v6 verify-k audit + dispatch table."""
+    res = resolve_verify_k_symbols(6, k_vals)
+    dispatch = res["dispatch"]
+    print("=== v6.nc16 VERIFY-K DISPATCH AUDIT (source-verified at 071000c, CPU-only) ===", flush=True)
+    print(f"dispatch mode: {dispatch.mode} (native batched verify_k available: {dispatch.native_available})", flush=True)
+    for e in V6_VERIFY_K_AUDIT:
+        print(
+            f"  [{'MISSING' if e['status'] == 'missing' else e['status']}] {e['component']} [{e['codec']}]\n"
+            f"      K=1 kernel : {e['k1_kernel']}\n"
+            f"      K>1 kernel : {e['multi_token_kernel'] or '(none)'}\n"
+            f"      note       : {e['note']}",
+            flush=True,
+        )
+    print("resolved (component, K) -> kernel symbol:", flush=True)
+    for (component, k), sym in sorted(res["symbols"].items()):
+        tag = sym if sym else "MISSING -> exact sequential K=1 fallback"
+        print(f"  {component} K={k}: {tag}", flush=True)
+    for note in dispatch.notes:
+        print(f"  note: {note}", flush=True)
+    print(
+        "fallback path: NemoChonkEngine.generate_speculative() (draft_mode='tlwu') "
+        "verifies drafts with the exact sequential K=1 greedy loop - bit-exact by "
+        "construction, rollback-free (rejected drafts are never stepped).",
+        flush=True,
+    )
+
 
 def check_gpu_ready(max_wait_s: int = 600) -> str:
     """Wait cleanly until /dev/kfd has no active users, gpu_busy_percent == 0, and DPM == auto."""
@@ -1077,11 +1146,35 @@ def main() -> int:
         default="",
         help="force the K=16 direct-variant kernel symbol (token-block A/B)",
     )
+    ap.add_argument(
+        "--archive-version",
+        default="3",
+        choices=["3", "5", "6"],
+        help=(
+            "archive version whose verify-k dispatch to report/bench. '6' prints "
+            "the source-verified v6 audit + missing multi-token kernels and exits "
+            "without touching the GPU (no v6 bench harnesses are wired in this "
+            "CPU-only change); '3' (default) runs the legacy nc16_verify_k.loom "
+            "harnesses unchanged."
+        ),
+    )
     args, _unknown = ap.parse_known_args()
-    dpm = check_gpu_ready()
     k_vals = [int(v) for v in args.k_vals.split(",") if v.strip()]
     if not k_vals or any(v not in (1, 4, 8, 16) for v in k_vals):
         raise SystemExit(f"bad --k-vals {args.k_vals!r}")
+    if args.archive_version == "6":
+        # audit-only mode: zero GPU access, clear missing-kernel flagging
+        print_v6_verify_audit(k_vals)
+        return 0
+    if args.archive_version == "5":
+        print(
+            "note: --archive-version 5 keeps the legacy nc16_verify_k.loom "
+            "harnesses below (v3-format proxies); the wired v5 verify exports "
+            "live in kernels/gpu/nc16_verify_k_v5.loom (see "
+            "engine/tlwu_spec.py resolve_verify_dispatch).",
+            flush=True,
+        )
+    dpm = check_gpu_ready()
     print(
         f"=== NemoChonk-Nano-95B-A7B 72L Cold-DRAM Verify-K Scaling Benchmark "
         f"(gfx1151, DPM={dpm}, K={k_vals}{', tag=' + args.tag if args.tag else ''}) ===",

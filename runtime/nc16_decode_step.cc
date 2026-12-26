@@ -758,6 +758,8 @@ struct DecodeContext {
   // k1_aux_buf tail. x_norm slots: [5][3072] f32 (sublayers 5,21,39,57 + final
   // readout 72); meta: [8] int32; router mirror (normal path): [28][16] int32.
   bool tap_capture_enabled = false;
+  uint32_t tap_valid_mask = 0;         // bit s set iff slot s was captured by the
+                                       // most recent recording (meta[2] at readback)
   uint64_t gpu_tap_xnorm_off = 0;      // [5][3072] float (61,440 B)
   uint64_t gpu_tap_meta_off = 0;       // [8] int32 (32 B)
   uint64_t gpu_tap_router_off = 0;      // [28][16] int32 (1,792 B, host mirror)
@@ -783,6 +785,7 @@ struct DecodeContext {
   uint32_t cached_1cb_moe_blocks[28] = {};
   PendingDsa1Cb cached_1cb_dsa_log[16] = {};
   uint32_t cached_1cb_n_dsa_log = 0;
+  uint32_t cached_1cb_tap_mask = 0;  // tap_valid_mask saved at reusable-CB record
 
   // Slab pool & fast O(1) slot allocator (supports uniform OR 3-class pool;
   // slot_hdrs indexed by slab_slot saves 6.7 MiB vs item_id-indexed array!)
@@ -3130,6 +3133,7 @@ struct DecodeContext {
   int MaybeCaptureTap(int32_t tap_slot, int barrier_after) {
     if (!tap_capture_enabled || tap_slot < 0 || tap_slot > 4) return 0;
     if (!kernels.tap_copy || gpu_tap_xnorm_off == 0) return 0;
+    tap_valid_mask |= (1u << static_cast<uint32_t>(tap_slot));
     const uint64_t sc[1] = {static_cast<uint64_t>(dim)};
     void* const bufs[2] = {ws_buf, k1_aux_buf};
     const uint64_t offs[2] = {
@@ -11782,11 +11786,13 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
 
   // 0-FLOP tap capture: reset per-token meta + host router mirror.
   if (c->tap_capture_enabled && c->k1_aux_host && c->gpu_tap_meta_off != 0) {
+    c->tap_valid_mask = 0;
     int32_t* meta =
         reinterpret_cast<int32_t*>(c->k1_aux_host + c->gpu_tap_meta_off);
     meta[0] = token_id;   // input token id
     meta[1] = token_pos;  // position
-    meta[2] = 0;          // valid mask (set to 0x1F at readback when all 5 slots captured)
+    meta[2] = 0;          // valid mask (host-tracked in tap_valid_mask, returned
+                          // by nc16_decode_read_taps as meta[2]; bit s = slot s)
     meta[3] = static_cast<int32_t>(c->topk);
     meta[4] = 0;
     meta[5] = 0;
@@ -11913,6 +11919,9 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
       n_dsa_log = c->cached_1cb_n_dsa_log;
       std::memcpy(dsa_log, c->cached_1cb_dsa_log,
                   n_dsa_log * sizeof(DecodeContext::PendingDsa1Cb));
+      // Replay executes the tap_copy dispatches recorded into the cached CB, so
+      // restore the slot mask saved at record time (token start cleared it).
+      c->tap_valid_mask = c->cached_1cb_tap_mask;
       uint64_t sig_1cb = 0;
       if (nc16_hal_reusable_submit_async(c->hal, c->cached_1cb, &sig_1cb) != 0) {
         SetDecodeError(std::string("reusable_submit_async failed: ") +
@@ -12252,6 +12261,7 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
         c->cached_1cb_n_dsa_log = n_dsa_log;
         std::memcpy(c->cached_1cb_dsa_log, dsa_log,
                     n_dsa_log * sizeof(DecodeContext::PendingDsa1Cb));
+        c->cached_1cb_tap_mask = c->tap_valid_mask;
         if (nc16_hal_reusable_submit_async(c->hal, c->cached_1cb, &sig_1cb) !=
             0) {
           SetDecodeError(std::string("reusable_submit_async failed: ") +
@@ -13340,10 +13350,13 @@ int nc16_decode_read_taps(void* ctx, float* out_xnorm, int32_t* out_router,
     std::memcpy(out_router, c->tap_router_host,
                 28ULL * 16ULL * sizeof(int32_t));
   }
-  // meta: token_id, token_pos, valid mask, topk, path flag.
+  // meta: token_id, token_pos, valid mask, topk, path flag. meta[2] is the
+  // host-tracked bitmask of tap slots captured by this token's recording
+  // (bit 4 = slot-4 final readout), restored from the cached-CB record on
+  // reusable 1-CB replay tokens.
   out_meta[0] = meta[0];
   out_meta[1] = meta[1];
-  out_meta[2] = meta[2];
+  out_meta[2] = static_cast<int32_t>(c->tap_valid_mask);
   out_meta[3] = meta[3];
   out_meta[4] = meta[4];
   out_meta[5] = meta[5];
