@@ -381,6 +381,8 @@ class NemoChonkEngine:
         tlwu_bin_path: Optional[str | Path] = None,
         tlwu_max_draft_k: int = 8,
         tlwu_lm_head_mode: str = "auto",
+        boot_preload: Optional[bool] = None,
+        warm_seed: Optional[bool] = None,
     ):
         self._closed = False  # first: __del__ -> close() must survive a failed __init__
         assert backend in ("loom_gpu", "cpu_mock"), f"invalid backend {backend!r}"
@@ -440,6 +442,27 @@ class NemoChonkEngine:
             or (os.environ.get("NC16_TAP_CAPTURE", "0") == "1")
             or (self.draft_mode == "tlwu" and backend == "loom_gpu")
         )
+        # Boot order_table preloader + prefill-histogram warm seeding
+        # (#1060 follow-up). Boot preload defaults ON (NC16_BOOT_PRELOAD=0
+        # disables); warm seeding defaults OFF (NC16_WARM_SEED=1 enables):
+        # live A/B on the v6 model measured no first-32-token miss reduction
+        # from seeding (prompt-body hot experts are not re-routed by the
+        # continuation) while it costs ~1k extra slab reads + evictions at
+        # request start on long gpu prefills.
+        self.boot_preload = (
+            bool(boot_preload)
+            if boot_preload is not None
+            else (os.environ.get("NC16_BOOT_PRELOAD", "1") != "0")
+        )
+        self.warm_seed = (
+            bool(warm_seed)
+            if warm_seed is not None
+            else (os.environ.get("NC16_WARM_SEED", "0") == "1")
+        )
+        self.boot_preload_stats: Dict[str, Any] = {"enabled": False}
+        self.warm_seed_stats: Dict[str, Any] = {"enabled": False}
+        self.last_prefill_histogram: Optional[bytes] = None
+        self._expert_item_map: Optional[Dict[tuple, int]] = None
 
         # State directory for SSD-paged FP8 DSA KV ring & GDP/Radix prefix checkpoints
         self._tmp_state_dir: Optional[tempfile.TemporaryDirectory] = None
@@ -1424,7 +1447,146 @@ class NemoChonkEngine:
         # 6. Build C++ 72-sublayer decode step context + Penumbra + K1 fast path
         self._init_cpp_decode_step()
 
+        # 7. Boot order_table preloader (NC16_BOOT_PRELOAD, default 1): warm the
+        #    expert cache with the top-ranked order_table experts so token 0
+        #    starts warm. Fills existing pool slots only (zero extra RAM).
+        self._boot_preload_order_table()
+
         self.assert_total_ram_within_cap(tag="loom_gpu_init")
+
+    def _expert_item_map_cached(self) -> Dict[tuple, int]:
+        """(moe_idx, expert_idx) -> expert_toc item id (cached)."""
+        if self._expert_item_map is None:
+            m: Dict[tuple, int] = {}
+            if self.archive is not None:
+                for iid, ed in enumerate(self.archive.expert_toc):
+                    m[(int(ed.moe_idx), int(ed.expert_idx))] = iid
+            self._expert_item_map = m
+        return self._expert_item_map
+
+    def _boot_preload_order_table(self) -> None:
+        """Boot order_table preloader (NC16_BOOT_PRELOAD, default 1; cap via
+        NC16_BOOT_PRELOAD_MAX, default 1024 experts).
+
+        Reads the embedded v6 order_table (28 KiB, layout
+        order_table[moe_layer][slot] -> expert_idx) and sequentially preloads
+        the top-ranked experts (lowest slot indices of every layer) into FREE
+        slab-pool slots through nc16_decode_preload_experts, so token 0 starts
+        warm. Fills existing pool slots only: zero extra RAM above the
+        already-allocated pool (verified by assert_total_ram_within_cap right
+        after). NOTE: current v6.nc16 files ship the identity mapping (packer
+        fallback); the preloader consumes whatever ordering the table carries.
+        """
+        self.boot_preload_stats = {"enabled": False}
+        if (
+            not self.boot_preload
+            or self.decode_step is None
+            or self.archive is None
+            or not getattr(self.archive, "is_v6", False)
+        ):
+            return
+        table = self.archive.read_order_table()
+        if table is None or table.size == 0:
+            return
+        n_layers = int(self.cfg.n_moe_layers)
+        n_experts = int(self.cfg.n_experts)
+        total_cap = int(os.environ.get("NC16_BOOT_PRELOAD_MAX", "1024"))
+        if total_cap <= 0 or n_layers <= 0 or n_experts <= 0:
+            return
+        per_layer = max(1, (total_cap + n_layers - 1) // n_layers)
+        item_of = self._expert_item_map_cached()
+        ids: List[int] = []
+        seen: set = set()
+        rows = min(n_layers, int(table.size) // max(1, n_experts))
+        for mi in range(rows):
+            row = table[mi * n_experts : (mi + 1) * n_experts]
+            for p in range(min(per_layer, int(row.size))):
+                e = int(row[p])
+                key = (mi, e)
+                if key in seen:
+                    continue
+                iid = item_of.get(key)
+                if iid is None:
+                    continue
+                seen.add(key)
+                ids.append(iid)
+        if not ids:
+            return
+        t0 = time.perf_counter()
+        loaded = self.decode_step.preload_experts(np.asarray(ids, dtype=np.int32))
+        wall = time.perf_counter() - t0
+        self.boot_preload_stats = {
+            "enabled": True,
+            "requested": len(ids),
+            "loaded": int(loaded),
+            "wall_sec": round(wall, 3),
+            "table_entries": int(table.size),
+        }
+
+    def _warm_seed_from_prefill_hist(self) -> None:
+        """Prefill-histogram warm seeding (NC16_WARM_SEED=1 enables, default off; top-k per
+        layer via NC16_WARM_SEED_TOPK, default 128).
+
+        Reads the host-side router activation histogram accumulated in C++
+        during this request's prefill steps, stores the 28 KiB
+        (28 layers x 128 entries x (u32 item_id, u32 count)) histogram in
+        last_prefill_histogram (state-struct handoff), and seeds the expert
+        cache with the prompt's hottest experts via preload_experts (loaded
+        counts physical slot reads only; already-resident candidates are not
+        counted). No-ops when prefill never stepped the GPU decode (NPU
+        prefill paths produce no parent-side histogram)."""
+        self.warm_seed_stats = {"enabled": False}
+        if not self.warm_seed or self.decode_step is None or self.backend != "loom_gpu":
+            return
+        n_layers = int(self.cfg.n_moe_layers)
+        n_experts = int(self.cfg.n_experts)
+        res = self.decode_step.read_router_hist(n_layers * n_experts, reset=True)
+        if res is None:
+            return
+        counts, tokens = res
+        if tokens <= 0 or counts.size == 0 or not counts.any():
+            self.warm_seed_stats = {
+                "enabled": True,
+                "seeded": 0,
+                "hist_tokens": int(tokens),
+            }
+            return
+        topk = max(1, int(os.environ.get("NC16_WARM_SEED_TOPK", "128")))
+        counts = counts.reshape(n_layers, n_experts)
+        item_of = self._expert_item_map_cached()
+        blob = np.zeros((n_layers, topk, 2), dtype=np.uint32)
+        ids: List[int] = []
+        arange = np.arange(n_experts, dtype=np.int64)
+        for mi in range(n_layers):
+            row = counts[mi].astype(np.int64)
+            # descending count, ties broken by lower expert idx (deterministic)
+            order = np.lexsort((arange, -row))
+            n = 0
+            for e in order:
+                c = int(row[e])
+                if c <= 0 or n >= topk:
+                    break
+                iid = item_of.get((mi, int(e)))
+                if iid is None:
+                    continue
+                blob[mi, n, 0] = int(iid)
+                blob[mi, n, 1] = c
+                ids.append(iid)
+                n += 1
+        # 28 KiB state-struct handoff (28 x 128 x 8 B when topk == 128)
+        self.last_prefill_histogram = blob.tobytes()
+        loaded = (
+            self.decode_step.preload_experts(np.asarray(ids, dtype=np.int32))
+            if ids
+            else 0
+        )
+        self.warm_seed_stats = {
+            "enabled": True,
+            "hist_tokens": int(tokens),
+            "candidates": len(ids),
+            "loaded": int(loaded),
+            "hist_bytes": len(self.last_prefill_histogram),
+        }
 
     def memory_budget_breakdown(self) -> dict:
         """Truthful #882 F01 total memory breakdown (VmRSS + HAL device BOs + RLS working set
@@ -3623,6 +3785,12 @@ class NemoChonkEngine:
 
         # 1. Try restoring longest prefix checkpoint (FP32 GDP + DSA KV via WarmPrefillEngine!)
         self.reset_state()
+        # Reset the C++ prefill router histogram so this request's warm
+        # seeding only reflects this prompt (NC16_WARM_SEED).
+        if self.warm_seed and self.decode_step is not None and self.backend == "loom_gpu":
+            self.decode_step.read_router_hist(
+                int(self.cfg.n_moe_layers) * int(self.cfg.n_experts), reset=True
+            )
         start_pos = 0
         if use_prefix_cache and len(prompt_ids) >= 128:
             matched = self.try_restore_prefix_checkpoint(prompt_ids[:-1])
@@ -3715,6 +3883,10 @@ class NemoChonkEngine:
             stats.prefill_mode = self.npu_driver.mode
             stats.prefill_gpu_dispatches = 0
 
+        # Prefill-histogram warm seeding (NC16_WARM_SEED=1, default off): pin the
+        # prompt's hottest experts so the first decode tokens start warm.
+        self._warm_seed_from_prefill_hist()
+
         # Seed active speculative drafter with full prompt (reset session history, keep corpus)
         if spec_on and self.draft_minmax is not None:
             self.draft_minmax.reset(clear_corpus=False, clear_persistent_recap=False)
@@ -3772,28 +3944,34 @@ class NemoChonkEngine:
                         )
 
                         if self.backend == "loom_gpu" and self.decode_step is not None and self._vk_ws_buf is not None:
-                            k_exec, argmax_ids, _lgs, _uf = self.decode_step.verify_k(
-                                batch_toks,
-                                cur_pos,
-                                abliterate=ablit,
-                                mode=NC16_DECODE_GREEDY_CS,
-                                cs_margin=-1e-4,
-                                match_len=prop_match_len,
-                                path_probs=prop_path_probs[: len(batch_toks)] if prop_path_probs is not None else None,
-                            )
-                            emitted: List[int] = []
-                            acc = 0
-                            for i in range(k_exec - 1):
-                                pred_t = int(argmax_ids[i])
-                                if pred_t == int(batch_toks[i + 1]):
-                                    emitted.append(pred_t)
-                                    acc += 1
+                            try:
+                                k_exec, argmax_ids, _lgs, _uf = self.decode_step.verify_k(
+                                    batch_toks,
+                                    cur_pos,
+                                    abliterate=ablit,
+                                    mode=NC16_DECODE_GREEDY_CS,
+                                    cs_margin=-1e-4,
+                                    match_len=prop_match_len,
+                                    path_probs=prop_path_probs[: len(batch_toks)] if prop_path_probs is not None else None,
+                                )
+                                emitted: List[int] = []
+                                acc = 0
+                                for i in range(k_exec - 1):
+                                    pred_t = int(argmax_ids[i])
+                                    if pred_t == int(batch_toks[i + 1]):
+                                        emitted.append(pred_t)
+                                        acc += 1
+                                    else:
+                                        emitted.append(pred_t)
+                                        break
                                 else:
-                                    emitted.append(pred_t)
-                                    break
-                            else:
-                                emitted.append(int(argmax_ids[k_exec - 1]))
-                            self.decode_step.verify_commit(acc + 1, cur_pos)
+                                    emitted.append(int(argmax_ids[k_exec - 1]))
+                                self.decode_step.verify_commit(acc + 1, cur_pos)
+                            except Exception:
+                                # H1C: abort any open verify window so rejected speculative
+                                # tails never pollute the expert cache.
+                                self.decode_step.verify_abort()
+                                raise
                         else:
                             # CPU mock backend: snapshot state, run K steps, verify, exact rollback
                             snap_gdp = self.serialize_gdp_state_fp32_bytes()

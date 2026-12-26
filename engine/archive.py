@@ -500,6 +500,7 @@ class Nc16Archive:
         self.table_meta: Dict[int, bytes] = {}  # v6: raw meta bytes per table_id
         self.table_lut_bytes: Dict[int, int] = {}  # v6: exact LUT bytes per table_id
         self.v6_ext: Optional[Nc16V6Extension] = None
+        self._order_table_cache: Optional[np.ndarray] = None
         self.dense_toc: Dict[str, Nc16TensorDesc] = {}
         self.expert_toc: List[Nc16ExpertDesc] = []
         self.expert_map: Dict[Tuple[int, int], int] = {}  # (moe_idx, expert_idx) -> item_id
@@ -681,6 +682,28 @@ class Nc16Archive:
         if not p.is_absolute():
             p = self.path.parent / p
         return p
+
+    def read_order_table(self) -> Optional[np.ndarray]:
+        """Reads the embedded v6 order_table payload (28 KiB, 14,336 u16 entries,
+        layout order_table[moe_layer][slot] -> expert_idx) via the io_uring
+        reader. Returns a uint16 array of shape (order_table_count,), or None
+        when the archive is not v6 or carries no order table. Cached after the
+        first read. NOTE: the table shipped in current v6.nc16 files is the
+        identity mapping (packer fallback, no measured Zipf trace yet); the
+        boot preloader consumes whatever ordering the table carries."""
+        if self._order_table_cache is not None:
+            return self._order_table_cache
+        if self.version != NC16_VERSION_V6 or self.v6_ext is None:
+            return None
+        count = int(self.v6_ext.order_table_count)
+        nbytes = int(self.v6_ext.order_table_bytes)
+        off = int(self.v6_ext.order_table_offset)
+        if count <= 0 or nbytes < count * 2 or off <= 0:
+            return None
+        raw = self.uring.read_bytes(off, count * 2)
+        table = np.frombuffer(raw, dtype="<u2").copy()
+        self._order_table_cache = table
+        return table
 
     def v6_expert_extents(self, item_id: int) -> Tuple[int, int, int, int]:
         """(w1_extent_off, w1_extent_bytes, w2_extent_off, w2_extent_bytes) for one

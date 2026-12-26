@@ -1857,6 +1857,23 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
         ctypes.c_int32,
     ]
     lib.nc16_decode_verify_commit.restype = ctypes.c_int
+    lib.nc16_decode_verify_abort.argtypes = [ctypes.c_void_p]
+    lib.nc16_decode_verify_abort.restype = ctypes.c_int
+    lib.nc16_decode_preload_experts.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.nc16_decode_preload_experts.restype = ctypes.c_int
+    lib.nc16_decode_read_router_hist.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_int,
+    ]
+    lib.nc16_decode_read_router_hist.restype = ctypes.c_int
     lib.nc16_decode_attach_gdp_spec_ring.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.nc16_decode_attach_gdp_spec_ring.restype = ctypes.c_int
     lib.nc16_decode_attach_omni_suffix.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -2262,6 +2279,52 @@ class DecodeStepBridge:
         )
         if rc != 0:
             raise RuntimeError(f"nc16_decode_verify_commit failed: {self.last_error()}")
+
+    def verify_abort(self) -> None:
+        """Abandons a stale H1c verify window (exception paths between
+        verify_k and verify_commit). No-op when no window is active."""
+        rc = int(self._lib.nc16_decode_verify_abort(self._handle))
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_verify_abort failed: {self.last_error()}")
+
+    def preload_experts(self, item_ids) -> int:
+        """Sequentially preloads expert item ids into free slab-pool slots
+        (boot order_table preloader + prefill-histogram warm seeding). Fills
+        existing pool slots only (zero extra RAM). Returns items now resident."""
+        ids = np.ascontiguousarray(item_ids, dtype=np.int32)
+        if ids.size == 0:
+            return 0
+        out_loaded = ctypes.c_uint32(0)
+        rc = int(
+            self._lib.nc16_decode_preload_experts(
+                self._handle,
+                ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                int(ids.size),
+                ctypes.byref(out_loaded),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_preload_experts failed: {self.last_error()}")
+        return int(out_loaded.value)
+
+    def read_router_hist(self, n_counts: int, reset: bool = True):
+        """Reads (and optionally resets) the NC16_WARM_SEED router activation
+        histogram. Returns (counts u32[n_counts], tokens_accumulated) or None
+        when the histogram is disabled."""
+        counts = np.zeros(int(n_counts), dtype=np.uint32)
+        tokens = ctypes.c_uint64(0)
+        rc = int(
+            self._lib.nc16_decode_read_router_hist(
+                self._handle,
+                counts.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                int(n_counts),
+                ctypes.byref(tokens),
+                1 if reset else 0,
+            )
+        )
+        if rc < 0:
+            return None
+        return counts[:rc], int(tokens.value)
 
     def perf_stats(self) -> dict:
         st = Nc16DecodePerfStats()

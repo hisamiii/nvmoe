@@ -818,6 +818,40 @@ struct DecodeContext {
   nc16::AlignedSlabPool fallback_bounce;
   int32_t global_cache_tok = 0;
 
+  // Boot order_table preloader + prefill-histogram warm seeding (#1060 follow-up).
+  // NC16_WARM_SEED (default 1): accumulate per-layer router top-k activation
+  // counts host-side (zero GPU dispatches, 10 increments per MoE layer per
+  // token) so the engine can seed the expert cache with the prompt's hottest
+  // experts after prefill. Counts are read+reset through
+  // nc16_decode_read_router_hist.
+  bool warm_seed_hist_enabled = false;
+  std::vector<uint32_t> warm_seed_counts;  // [n_moe_layers * n_experts] u32
+  uint64_t warm_seed_tokens = 0;
+
+  // H1c zero-admit rejected speculative tails (NC16_H1C, default 1). During a
+  // sequential verify-K window every expert Access is polluted (no logical
+  // admission, no EMA/reuse update, no eviction) and physical first-loads are
+  // recorded per stepped token; RLS ObserveLayer/EndToken are deferred into a
+  // per-token log. verify_commit then evicts rejected tokens' first-loaded
+  // experts and replays accepted tokens causally (preds + Access + Observe),
+  // so only accepted tokens update residency/RLS. Outside windows every flag
+  // is false and behavior is bit-identical to baseline.
+  bool h1c_enabled = false;
+  bool h1c_window = false;
+  uint32_t h1c_cur_tok = 0;
+  int64_t h1c_cur_cache_tok = 0;
+  // Per stepped token: accessed item ids (causal order) and first-loads.
+  std::vector<std::vector<int32_t>> h1c_tok_access;
+  std::vector<std::vector<std::pair<int32_t, int32_t>>> h1c_tok_newslots;
+  // Per stepped token deferred RLS observation log entries.
+  struct H1cRlsEntry {
+    uint32_t moe_idx;
+    float h_lat[768];
+    int32_t top10[16];
+  };
+  std::vector<std::vector<H1cRlsEntry>> h1c_rls_log;
+  std::vector<int64_t> h1c_tok_cache_tok;
+
   // Cross-layer async SpecPrefetch state (zero cache pollution!)
   static constexpr uint32_t kSpecMaxDepth = 4u;
   static constexpr uint32_t kTokenTableSlots = 2048u;
@@ -1136,6 +1170,169 @@ struct DecodeContext {
       for (int32_t s : deferred_free_slots) ReturnFreeSlot(s);
       deferred_free_slots.clear();
     }
+  }
+
+  // H1c/warm-seed helpers (boot preload + verify-window zero-admit).
+  // Releases the physical slots of logically evicted items outside any
+  // in-flight token (init-time preload, verify_commit replay): unpublishes the
+  // item -> slot mapping and returns the slot to the free list.
+  void ReleaseEvictedItems(const std::vector<int32_t>& evicted) {
+    for (int32_t ev_id : evicted) {
+      if (ev_id < 0 || static_cast<size_t>(ev_id) >= item_to_slot.size()) continue;
+      const int32_t old_s = item_to_slot[static_cast<size_t>(ev_id)];
+      if (old_s >= 0) {
+        item_to_slot[static_cast<size_t>(ev_id)] = -1;
+        SyncGpuSlotEntry(ev_id, -1, nullptr);
+        ReturnFreeSlot(old_s);
+      }
+    }
+  }
+
+  // Records one expert access for the active H1c verify window token.
+  inline void H1cRecordAccess(int32_t iid) {
+    if (!h1c_window) return;
+    if (h1c_cur_tok < h1c_tok_access.size()) {
+      h1c_tok_access[h1c_cur_tok].push_back(iid);
+    }
+  }
+
+  // Records a physical first-load (new slot allocation) for the active window
+  // token; verify_commit evicts these for rejected tail tokens.
+  inline void H1cRecordNewSlot(int32_t iid, int32_t slot) {
+    if (!h1c_window) return;
+    if (h1c_cur_tok < h1c_tok_newslots.size()) {
+      h1c_tok_newslots[h1c_cur_tok].emplace_back(iid, slot);
+    }
+  }
+
+  // H1c exhaustion relief: evicts the OLDEST still-mapped physical first-load
+  // recorded for an EARLIER token of the active window (strictly before
+  // h1c_cur_tok, whose step fully completed, so no io is in flight), skipping
+  // slots pinned by the caller's in-flight top-k loop. Window loads were never
+  // logically admitted, so dropping them cannot pollute logical residency;
+  // compute stays correct because every layer re-checks physical residency and
+  // re-loads on miss. Returns false when no evictable window load remains.
+  bool H1cEvictOldestWindowLoad(const int32_t* pinned, uint32_t n_pinned) {
+    const uint32_t n_tok = static_cast<uint32_t>(h1c_tok_newslots.size());
+    const uint32_t t_lim = std::min(h1c_cur_tok, n_tok);
+    for (uint32_t t = 0; t < t_lim; ++t) {
+      auto& tok_slots = h1c_tok_newslots[t];
+      for (size_t i = 0; i < tok_slots.size(); ++i) {
+        const int32_t iid = tok_slots[i].first;
+        const int32_t ss = tok_slots[i].second;
+        if (iid < 0 || static_cast<size_t>(iid) >= item_to_slot.size()) continue;
+        if (item_to_slot[static_cast<size_t>(iid)] != ss) continue;
+        bool pin = false;
+        for (uint32_t p = 0; p < n_pinned; ++p) {
+          if (pinned[p] == ss) {
+            pin = true;
+            break;
+          }
+        }
+        if (pin) continue;
+        item_to_slot[static_cast<size_t>(iid)] = -1;
+        SyncGpuSlotEntry(iid, -1, nullptr);
+        ReturnFreeSlot(ss);
+        tok_slots.erase(tok_slots.begin() + static_cast<std::ptrdiff_t>(i));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // RLS observation with H1c deferral: inside a verify window the observation
+  // is logged per stepped token and replayed at verify_commit for accepted
+  // tokens only; outside windows it forwards immediately (baseline behavior).
+  void ObserveLayerOrDefer(uint32_t moe_idx, const float* h_lat,
+                           const int32_t* top10, uint32_t k) {
+    if (h1c_window) {
+      if (h1c_cur_tok < h1c_rls_log.size() && moe_idx < 28u) {
+        H1cRlsEntry e;
+        e.moe_idx = moe_idx;
+        std::memcpy(e.h_lat, h_lat, sizeof(e.h_lat));
+        std::memcpy(e.top10, top10, sizeof(e.top10));
+        h1c_rls_log[h1c_cur_tok].push_back(e);
+      }
+      return;
+    }
+    rls->ObserveLayer(moe_idx, h_lat, top10, k);
+  }
+
+  // Abandons an active H1c window without any commit processing (error paths).
+  void H1cWindowAbort() {
+    if (!h1c_window) return;
+    h1c_window = false;
+    h1c_tok_access.clear();
+    h1c_tok_newslots.clear();
+    h1c_rls_log.clear();
+    h1c_tok_cache_tok.clear();
+    h1c_cur_tok = 0;
+  }
+
+  // H1c window commit (called from nc16_decode_verify_commit): rejected tail
+  // tokens' physical first-loads are evicted/unpublished, then accepted tokens
+  // are replayed causally (preds + real Access + RLS observation) so ONLY
+  // accepted tokens update cache residency and RLS predictor state.
+  void H1cCommitWindow(uint32_t n_accepted, uint32_t k_exec) {
+    if (!h1c_window) return;
+    h1c_window = false;
+    const uint32_t n_tok = static_cast<uint32_t>(h1c_tok_access.size());
+    const uint32_t k_lim = std::min(k_exec, n_tok);
+    // 1. Rejected tails: return first-loaded slots + unpublish (these items
+    //    were never logically admitted inside the window).
+    for (uint32_t t = n_accepted; t < k_lim; ++t) {
+      for (const auto& pr : h1c_tok_newslots[t]) {
+        const int32_t iid = pr.first;
+        const int32_t ss = pr.second;
+        if (iid >= 0 && static_cast<size_t>(iid) < item_to_slot.size() &&
+            item_to_slot[static_cast<size_t>(iid)] == ss) {
+          item_to_slot[static_cast<size_t>(iid)] = -1;
+          SyncGpuSlotEntry(iid, -1, nullptr);
+          ReturnFreeSlot(ss);
+        }
+      }
+    }
+    // 2. Accepted tokens: causal replay of logical admission + RLS observation.
+    for (uint32_t t = 0; t < n_accepted && t < k_lim; ++t) {
+      const int32_t ctok =
+          (t < h1c_tok_cache_tok.size())
+              ? static_cast<int32_t>(h1c_tok_cache_tok[t])
+              : global_cache_tok;
+      bool began = false;
+      for (const auto& e : h1c_rls_log[t]) {
+        if (e.moe_idx >= n_moe_layers) continue;
+        rls->PredictLayer(e.moe_idx, e.h_lat,
+                          pred_all_buf.data() +
+                              static_cast<size_t>(e.moe_idx) * n_experts);
+        if (!began) {
+          cache->BeginToken(ctok, pred_all_buf.data());
+          began = true;
+        } else {
+          cache->UpdateLayerPreds(static_cast<int32_t>(e.moe_idx),
+                                  pred_all_buf.data() +
+                                      static_cast<size_t>(e.moe_idx) * n_experts);
+        }
+        for (uint32_t sk = 0; sk < topk && sk < 16u; ++sk) {
+          const int32_t eid = e.top10[sk];
+          if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts) continue;
+          const int32_t iid =
+              expert_map[static_cast<size_t>(e.moe_idx) * n_experts +
+                         static_cast<uint32_t>(eid)];
+          if (iid < 0 || static_cast<size_t>(iid) >= item_to_slot.size()) continue;
+          evicted_scratch.clear();
+          (void)cache->Access(iid, &evicted_scratch);
+          ReleaseEvictedItems(evicted_scratch);
+        }
+        rls->ObserveLayer(e.moe_idx, e.h_lat, e.top10, topk);
+      }
+      if (began) rls->EndToken();
+    }
+    // 3. Clear window state.
+    h1c_tok_access.clear();
+    h1c_tok_newslots.clear();
+    h1c_rls_log.clear();
+    h1c_tok_cache_tok.clear();
+    h1c_cur_tok = 0;
   }
 
   void ProcessCqeCompletions(
@@ -6303,6 +6500,22 @@ struct DecodeContext {
       std::memcpy(tap_h_lat_host[moe_idx], h_lat_loc,
                   static_cast<size_t>(expert_latent_dim) * sizeof(float));
     }
+    // Prefill-histogram warm seeding (NC16_WARM_SEED, default 1): accumulate
+    // this layer's router top-k activation counts host-side (zero GPU
+    // dispatches, topk increments per MoE layer per token). Read + reset via
+    // nc16_decode_read_router_hist after prefill.
+    if (warm_seed_hist_enabled && moe_idx < 28u &&
+        warm_seed_counts.size() >=
+            static_cast<size_t>(moe_idx + 1u) * n_experts) {
+      for (uint32_t k = 0; k < topk && k < 16u; ++k) {
+        const int32_t eid = top10[k];
+        if (eid >= 0 && static_cast<uint32_t>(eid) < n_experts) {
+          warm_seed_counts[static_cast<size_t>(moe_idx) * n_experts +
+                           static_cast<uint32_t>(eid)]++;
+        }
+      }
+      if (moe_idx == 0u) warm_seed_tokens++;
+    }
     float* top_w = WsF32(ws.top_w);
     const float inv_sum = (sum_s > 0.0f) ? (route_scale / sum_s) : 0.0f;
     for (uint32_t k = 0; k < topk; ++k) {
@@ -6321,10 +6534,14 @@ struct DecodeContext {
     //    prompt!) and pins all active layer slots against intra-layer eviction!
     rls->PredictLayer(moe_idx, h_lat_loc,
                       pred_all_buf.data() + static_cast<size_t>(moe_idx) * n_experts);
-    if (moe_idx == 0) {
-      cache->BeginToken(global_cache_tok, pred_all_buf.data());
-    } else {
-      cache->UpdateLayerPreds(static_cast<int32_t>(moe_idx), pred_all_buf.data());
+    // H1c: in-window the cache token/pred state is deferred to verify_commit
+    // (polluted accesses never score against it); outside windows unchanged.
+    if (!h1c_window) {
+      if (moe_idx == 0) {
+        cache->BeginToken(global_cache_tok, pred_all_buf.data());
+      } else {
+        cache->UpdateLayerPreds(static_cast<int32_t>(moe_idx), pred_all_buf.data());
+      }
     }
 
     SlotDispatchInfo hit_slots[16];
@@ -6359,7 +6576,12 @@ struct DecodeContext {
       }
 
       evicted_scratch.clear();
-      const auto cres = cache->Access(iid, &evicted_scratch);
+      // H1c zero-admit: inside a verify window the access is polluted (no
+      // logical admission / EMA / eviction); the hit decision then follows
+      // PHYSICAL residency because logical admission is deferred to
+      // verify_commit. Outside windows this is exactly the baseline call.
+      const auto cres = cache->Access(iid, &evicted_scratch, h1c_window);
+      H1cRecordAccess(iid);
       for (int32_t ev_id : evicted_scratch) {
         if (ev_id >= 0 && static_cast<size_t>(ev_id) < item_to_slot.size()) {
           int32_t old_s = item_to_slot[ev_id];
@@ -6374,7 +6596,9 @@ struct DecodeContext {
           }
         }
       }
-      if (cres.hit && item_to_slot[iid] >= 0) {
+      // H1c: in-window the hit decision follows physical residency (logical
+      // admission is deferred to verify_commit); outside windows unchanged.
+      if ((cres.hit || h1c_window) && item_to_slot[iid] >= 0) {
         if (pf_idx >= 0) {
           // Item became resident already; release redundant prefetch entry cleanly
           auto& pf = active_prefetches[static_cast<size_t>(pf_idx)];
@@ -6441,11 +6665,32 @@ struct DecodeContext {
         int32_t ss = item_to_slot[iid];
         if (ss < 0) {
           ss = AllocFreeSlot(ItemClass(iid));
+          if (ss < 0 && h1c_window) {
+            // H1c exhaustion relief, strict zero-admit preserved: the window
+            // runs with zero logical admissions, so a long window can drain
+            // the free list with orphan physical loads the eviction policy
+            // cannot see. Evict the oldest orphan first-load from an earlier
+            // token of this window (never logically admitted; compute-safe:
+            // every layer re-checks residency and re-loads on miss). Only when
+            // no earlier-token orphan remains do we force one real (admitting)
+            // access as the last resort; strict zero-admit is degraded only on
+            // that rare sub-path.
+            while (ss < 0 && H1cEvictOldestWindowLoad(pinned_slots, n_pinned)) {
+              ss = AllocFreeSlot(ItemClass(iid));
+            }
+            if (ss < 0) {
+              evicted_scratch.clear();
+              (void)cache->Access(iid, &evicted_scratch);
+              ReleaseEvictedItems(evicted_scratch);
+              ss = AllocFreeSlot(ItemClass(iid));
+            }
+          }
           if (ss < 0) {
             SetDecodeError("slab slot pool exhausted without eviction");
             return -1;
           }
           item_to_slot[iid] = ss;
+          H1cRecordNewSlot(iid, ss);
         }
         pinned_slots[n_pinned++] = ss;
         const auto& ed = expert_toc[static_cast<size_t>(iid)];
@@ -6456,7 +6701,8 @@ struct DecodeContext {
     }
 
     // Update online TokenExpertTable + L-1 -> L CoActTable causally!
-    if (enable_spec_prefetch) {
+    // H1c: suppressed inside verify windows (speculative state pollution).
+    if (enable_spec_prefetch && !h1c_window) {
       ObserveTokenEarlyAndCoAct(moe_idx, top10, topk);
       // Release any unused prefetches for layers <= moe_idx (0-I/O cancel if staged!)
       ReleaseStalePrefetches(static_cast<int32_t>(moe_idx));
@@ -6518,10 +6764,10 @@ struct DecodeContext {
     // lower-priority L+2/L+3 candidates staged in userspace until WaitForTags completes!
     const uint32_t pending_dem_new = static_cast<uint32_t>(uring_reqs_scratch.size());
     const bool defer_spec = (n_miss > 0 && spec_defer_on_miss && !spec_backfill_qd);
-    if (enable_spec_prefetch && chain_tail && spec_cand_count > 0) {
+    if (enable_spec_prefetch && !h1c_window && chain_tail && spec_cand_count > 0) {
       IssueRouterLookaheadPrefetches(uring_reqs_scratch, pending_dem_new,
                                      /*stage_only=*/defer_spec);
-    } else if (enable_spec_prefetch && !defer_spec) {
+    } else if (enable_spec_prefetch && !h1c_window && !defer_spec) {
       PumpStagedPrefetches(uring_reqs_scratch, pending_dem_new);
     }
     if (!uring_reqs_scratch.empty()) {
@@ -6727,7 +6973,7 @@ struct DecodeContext {
         uint64_t b1_sig = 0;
         if (SubmitAsync(&b1_sig, /*device_only=*/true) != 0) return -1;
 
-        rls->ObserveLayer(moe_idx, h_lat_loc, top10, topk);
+        ObserveLayerOrDefer(moe_idx, h_lat_loc, top10, topk);
 
         const uint64_t t_io0 = NowUs();
         SlotDispatchInfo miss_slots[16];
@@ -6752,7 +6998,7 @@ struct DecodeContext {
 
         // Immediately promote staged L+1..L+D prefetches to refill NVMe to QD=4
         // during Batch 2 + Merge + L+1 Step A!
-        if (enable_spec_prefetch && chain_tail) {
+        if (enable_spec_prefetch && !h1c_window && chain_tail) {
           uring_reqs_scratch.clear();
           PumpStagedPrefetches(uring_reqs_scratch, /*pending_demand_reads=*/0u);
           if (!uring_reqs_scratch.empty()) {
@@ -6868,7 +7114,7 @@ struct DecodeContext {
             uint64_t hit_sig = 0;
             if (SubmitAsync(&hit_sig, /*device_only=*/true) != 0) return -1;
           }
-          rls->ObserveLayer(moe_idx, h_lat_loc, top10, topk);
+          ObserveLayerOrDefer(moe_idx, h_lat_loc, top10, topk);
 
           const uint64_t t_io0 = NowUs();
           SlotDispatchInfo miss_slots[16];
@@ -7030,7 +7276,7 @@ struct DecodeContext {
           uint64_t b1_sig = 0;
           if (SubmitAsync(&b1_sig, /*device_only=*/true) != 0) return -1;
 
-          rls->ObserveLayer(moe_idx, h_lat_loc, top10, topk);
+          ObserveLayerOrDefer(moe_idx, h_lat_loc, top10, topk);
 
           const uint64_t t_io0 = NowUs();
           SlotDispatchInfo miss_slots[16];
@@ -7154,7 +7400,7 @@ struct DecodeContext {
 
     // When n_miss == 0, overlap RLS observation right after GPU submit!
     if (n_miss == 0) {
-      rls->ObserveLayer(moe_idx, h_lat_loc, top10, topk);
+      ObserveLayerOrDefer(moe_idx, h_lat_loc, top10, topk);
     }
     return 0;
   }
@@ -10385,6 +10631,22 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
       (std::getenv("NC16_TAP_CAPTURE") &&
        std::atoi(std::getenv("NC16_TAP_CAPTURE")) != 0);
 
+  // H1c zero-admit rejected tails (default ON; NC16_H1C=0 disables) +
+  // prefill-histogram warm seeding (default OFF; NC16_WARM_SEED=1 enables:
+  // live A/B measured no miss reduction, only extra request-start reads).
+  ctx->h1c_enabled =
+      !(std::getenv("NC16_H1C") && std::atoi(std::getenv("NC16_H1C")) == 0);
+  ctx->warm_seed_hist_enabled =
+      (std::getenv("NC16_WARM_SEED") &&
+       std::atoi(std::getenv("NC16_WARM_SEED")) != 0);
+  if (ctx->warm_seed_hist_enabled && init->n_moe_layers > 0u &&
+      init->n_experts > 0u) {
+    ctx->warm_seed_counts.assign(
+        static_cast<size_t>(init->n_moe_layers) * init->n_experts, 0u);
+  } else {
+    ctx->warm_seed_hist_enabled = false;
+  }
+
   ctx->embed_offset = init->embed_offset;
   ctx->embed_rows = init->embed_rows;
   ctx->embed_cols = init->embed_cols;
@@ -12422,8 +12684,12 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
   }
 
   const uint32_t n_total_kv = static_cast<uint32_t>(token_pos + 1);
+  // H1c: the chained 1-CB path runs its own GPU-side router + async cache
+  // replay, so it is disabled inside verify windows; stepped tokens then all
+  // flow through the normal pipelined path where the tentative (polluted)
+  // access semantics are enforced at a single choke point.
   const bool can_chained_1cb =
-      !c->disable_chained_1cb && !c->ProfActive() && c->UseK1FastPath() &&
+      !c->disable_chained_1cb && !c->h1c_window && !c->ProfActive() && c->UseK1FastPath() &&
       c->consec_zero_miss_layers >= 28u && c->kernels.k1_gpu_route_top10 &&
       c->kernels.k1_gdp_step_fast_gated && c->kernels.dsa_kv_append_bf16 &&
       c->gpu_item_to_slot_off != 0 && c->any_valid_v5_slot >= 0 &&
@@ -12980,9 +13246,11 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
   if (!completed_in_1cb) {
     // Advance RLS mini-batch token counter (hands off async Cholesky at 128 tok,
     // running on background thread while GPU finishes trailing blocks + lm_head!)
-    c->rls->EndToken();
+    // H1c: inside a verify window the token-boundary RLS observation is
+    // deferred to verify_commit (accepted tokens only).
+    if (!c->h1c_window) c->rls->EndToken();
     // Hide next-token MoE 0..2 cold slabs behind the ~5-6 ms trailing + lm_head window!
-    if (c->enable_spec_prefetch && c->spec_enable_boundary_prefetch &&
+    if (c->enable_spec_prefetch && !c->h1c_window && c->spec_enable_boundary_prefetch &&
         c->slab_direct_io_safe && c->consec_zero_miss_layers < 28u) {
       c->uring_reqs_scratch.clear();
       c->IssueSpecPrefetches(0u, 2u, c->uring_reqs_scratch, 2u, 0.25);
@@ -13197,6 +13465,20 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
     c->vk_seq_pos0 = token_pos_start;
     c->vk_seq_defer_kv = true;
 
+    // H1c zero-admit window (NC16_H1C, default 1): every stepped token runs
+    // with polluted cache accesses (no logical admission / EMA / eviction),
+    // physical first-loads are recorded per token, and RLS observations are
+    // deferred. verify_commit evicts rejected tails' first-loads and replays
+    // accepted tokens causally, so only accepted tokens update residency/RLS.
+    if (c->h1c_enabled) {
+      c->h1c_window = true;
+      c->h1c_cur_tok = 0;
+      c->h1c_tok_access.assign(k_req, {});
+      c->h1c_tok_newslots.assign(k_req, {});
+      c->h1c_rls_log.assign(k_req, {});
+      c->h1c_tok_cache_tok.assign(k_req, 0);
+    }
+
     // Prefix-acceptance early exit (default on): stop at the first draft
     // mismatch. With early exit the executed steps are exactly the accepted
     // prefix (commit n == ke), so no rollback snapshots are needed; disabling
@@ -13260,12 +13542,17 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
       int32_t out_id = -1;
       int32_t used_full = 0;
       int32_t surv_cnt = 0;
+      c->h1c_cur_tok = t;
       if (nc16_decode_step_token(ctx, c->vk_input_tokens[t],
                                  token_pos_start + static_cast<int32_t>(t),
                                  abliterate, mode, cs_margin, &out_id,
                                  &used_full, &surv_cnt, nullptr, nullptr, 0) != 0) {
         c->vk_seq_defer_kv = false;
+        c->H1cWindowAbort();
         return -1;
+      }
+      if (c->h1c_window && t < c->h1c_tok_cache_tok.size()) {
+        c->h1c_tok_cache_tok[t] = c->global_cache_tok;
       }
       ke = t + 1u;
       any_full |= used_full;
@@ -13668,12 +13955,18 @@ int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
     c->vk_seq_gdp_snaps.clear();
     c->vk_seq_k = 0;
     c->vk_seq_has_gdp = false;
+    // H1c window commit: evict rejected tails' first-loaded experts, then
+    // replay accepted tokens causally (only accepted tokens update
+    // residency/RLS). No-op when the window never opened (NC16_H1C=0).
+    c->H1cCommitWindow(n_accepted_inputs, k_exec);
     c->perf.tokens_stepped += n_accepted_inputs;
     c->perf.verify_k_tokens_accepted += n_accepted_inputs;
     c->vk_last_k_init = 0;
     c->vk_last_k_executed = 0;
     return 0;
   }
+  // Defensive: a stale window must never leak into the batched commit path.
+  c->H1cWindowAbort();
   const uint32_t k_exec = c->vk_last_k_executed;
   if (k_exec == 0 || n_accepted_inputs == 0 || n_accepted_inputs > k_exec) {
     SetDecodeError("nc16_decode_verify_commit: invalid n_accepted_inputs");
@@ -14226,6 +14519,144 @@ int nc16_decode_read_taps_h(void* ctx, float* out_h_lat) {
   // Warm 1-CB tokens log latents GPU-side instead (meta[4] == 1) and are not
   // mirrored here, so callers must check meta[4] == 0 before trusting a row.
   std::memcpy(out_h_lat, c->tap_h_lat_host, sizeof(c->tap_h_lat_host));
+  return 0;
+}
+
+// Boot order_table preloader + prefill-histogram warm seeding entry point
+// (#1060 follow-up). Sequentially loads the given expert item ids into free
+// slab-pool slots (logical admission via the cache + synchronous O_DIRECT
+// read straight into the slot + GPU descriptor publish). Fills EXISTING pool
+// slots only: zero extra RAM above the already-allocated pool. Stops cleanly
+// when the free list is exhausted. Returns 0 on success (out_loaded = number
+// of items now resident), -1 on error.
+int nc16_decode_preload_experts(void* ctx, const int32_t* item_ids,
+                                uint32_t n_ids, uint32_t* out_loaded) {
+  if (!ctx || (!item_ids && n_ids > 0)) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  if (c->h1c_window) {
+    SetDecodeError("nc16_decode_preload_experts: inside a verify window");
+    return -1;
+  }
+  uint32_t loaded = 0;
+  for (uint32_t i = 0; i < n_ids; ++i) {
+    const int32_t iid = item_ids[i];
+    if (iid < 0 || static_cast<size_t>(iid) >= c->item_to_slot.size()) continue;
+    // Already physically resident: ensure logical admission only (not counted
+    // as a physical load; out_loaded counts actual slot reads only).
+    if (c->item_to_slot[static_cast<size_t>(iid)] >= 0) {
+      c->evicted_scratch.clear();
+      (void)c->cache->Access(iid, &c->evicted_scratch);
+      c->ReleaseEvictedItems(c->evicted_scratch);
+      continue;
+    }
+    // Logical admission first (may evict residents to make byte room).
+    c->evicted_scratch.clear();
+    (void)c->cache->Access(iid, &c->evicted_scratch);
+    c->ReleaseEvictedItems(c->evicted_scratch);
+    if (c->item_to_slot[static_cast<size_t>(iid)] >= 0) {
+      continue;
+    }
+    const int32_t ss = c->AllocFreeSlot(c->ItemClass(iid));
+    if (ss < 0) break;  // free list exhausted: keep what we loaded
+    c->item_to_slot[static_cast<size_t>(iid)] = ss;
+    const auto& ed = c->expert_toc[static_cast<size_t>(iid)];
+    // Synchronous sequential O_DIRECT read straight into the slot.
+    nc16::SlabReadRequest req;
+    req.file_offset = ed.file_offset;
+    req.length = ed.slab_bytes;
+    if (c->slab_direct_io_safe) {
+      req.dst = static_cast<void*>(c->slab_pool_host + c->SlotBaseOff(ss));
+    } else {
+      if (c->fallback_bounce.NumSlots() < 1u ||
+          c->fallback_bounce.SlotBytes() < ed.slab_bytes) {
+        if (!c->fallback_bounce.Allocate(
+                1u, std::max<uint64_t>(ed.slab_bytes, c->slab_slot_bytes))) {
+          c->item_to_slot[static_cast<size_t>(iid)] = -1;
+          SetDecodeError("nc16_decode_preload_experts: bounce pool OOM");
+          return -1;
+        }
+      }
+      req.dst = c->fallback_bounce.SlotPtr(0);
+    }
+    const uint64_t tag = c->next_io_tag++;
+    req.user_tag = tag;
+    req.is_prefetch = false;
+    c->uring_reqs_scratch.clear();
+    c->uring_reqs_scratch.push_back(req);
+    c->uring_comps_scratch.clear();
+    if (c->uring->SubmitAsync(c->uring_reqs_scratch, &c->uring_comps_scratch) != 0) {
+      c->item_to_slot[static_cast<size_t>(iid)] = -1;
+      c->ReturnFreeSlot(ss);
+      SetDecodeError("nc16_decode_preload_experts: submit failed");
+      return -1;
+    }
+    const uint64_t tags[1] = {tag};
+    c->uring_comps_scratch.clear();
+    if (c->uring->WaitForTags(tags, 1, &c->uring_comps_scratch) != 0) {
+      c->item_to_slot[static_cast<size_t>(iid)] = -1;
+      c->ReturnFreeSlot(ss);
+      SetDecodeError("nc16_decode_preload_experts: wait failed");
+      return -1;
+    }
+    for (const auto& comp : c->uring_comps_scratch) {
+      if (comp.user_tag == tag && comp.res < 0) {
+        c->item_to_slot[static_cast<size_t>(iid)] = -1;
+        c->ReturnFreeSlot(ss);
+        SetDecodeError("nc16_decode_preload_experts: read failed res=" +
+                       std::to_string(comp.res));
+        return -1;
+      }
+    }
+    uint8_t* dst_slot = c->slab_pool_host + c->SlotBaseOff(ss);
+    if (!c->slab_direct_io_safe) {
+      std::memcpy(dst_slot, c->fallback_bounce.SlotPtr(0), ed.slab_bytes);
+    }
+    nc16_expert_slab_hdr_t sh;
+    std::memcpy(&sh, dst_slot, sizeof(sh));
+    if (sh.magic != NC16_SLAB_MAGIC) {
+      c->item_to_slot[static_cast<size_t>(iid)] = -1;
+      c->ReturnFreeSlot(ss);
+      SetDecodeError("nc16_decode_preload_experts: corrupt slab magic");
+      return -1;
+    }
+    c->slot_hdrs[static_cast<size_t>(ss)] = sh;
+    c->SyncGpuSlotEntry(iid, ss, &sh);
+    loaded++;
+  }
+  if (out_loaded) *out_loaded = loaded;
+  return 0;
+}
+
+// Reads (and optionally resets) the host-side router activation histogram
+// accumulated under NC16_WARM_SEED. out_counts receives min(max_counts,
+// n_moe_layers*n_experts) u32 counts; returns that count, or -1 when the
+// histogram is disabled.
+int nc16_decode_read_router_hist(void* ctx, uint32_t* out_counts,
+                                 uint32_t max_counts, uint64_t* out_tokens,
+                                 int reset) {
+  if (!ctx || !out_counts) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  if (!c->warm_seed_hist_enabled) return -1;
+  const uint32_t n = static_cast<uint32_t>(c->warm_seed_counts.size());
+  const uint32_t m = std::min(n, max_counts);
+  if (m > 0) {
+    std::memcpy(out_counts, c->warm_seed_counts.data(),
+                static_cast<size_t>(m) * sizeof(uint32_t));
+  }
+  if (out_tokens) *out_tokens = c->warm_seed_tokens;
+  if (reset) {
+    std::fill(c->warm_seed_counts.begin(), c->warm_seed_counts.end(), 0u);
+    c->warm_seed_tokens = 0;
+  }
+  return static_cast<int>(m);
+}
+
+// Abandons a stale H1c verify window (python exception paths between
+// verify_k and verify_commit). No-op when no window is active.
+int nc16_decode_verify_abort(void* ctx) {
+  if (!ctx) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  c->H1cWindowAbort();
   return 0;
 }
 

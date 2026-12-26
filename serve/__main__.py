@@ -112,7 +112,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--drafter-bin", type=Path, default=None,
                     help="drafter bin path (dflash2/tlwu pack) for hybrid_dflash2/tlwu")
     ap.add_argument("--suffix-max-draft", type=int, default=8)
-    ap.add_argument("--expert-cache-gib", type=float, default=None)
+    # Default 9.5 GiB (measured on the v6 archive): the engine auto-clamp
+    # sizes the pool to fill the whole 16.00 GiB unified budget
+    # (chosen = min(request, 16.0 - live_rss - hal_dev - extra)), which left
+    # zero headroom for decode-time slab faulting: the default v6 launch
+    # tripped 503 rss_cap_exceeded at decode_step_1 with peak 16.089 GiB
+    # (VmRSS 10.523 + HAL 5.418). 9.5 GiB keeps the parent peak ~15.4-15.5
+    # GiB, i.e. <= 15.96 GiB combined with the 169.3 MiB tlwu daemon child.
+    ap.add_argument("--expert-cache-gib", type=float, default=9.5)
     ap.add_argument("--state-dir", type=Path, default=None)
     ap.add_argument("--device", type=str, default="rdna://0?completion_spin_ns=0")
     ap.add_argument("--max-rss-gib", type=float, default=HARD_RSS_CAP_GIB,

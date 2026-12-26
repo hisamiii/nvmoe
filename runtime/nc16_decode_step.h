@@ -628,6 +628,30 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
 int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
                               int32_t token_pos_start);
 
+// Abandons a stale H1c verify window (call on exception paths between
+// nc16_decode_verify_k and nc16_decode_verify_commit). No-op when no window
+// is active. Returns 0 on success.
+int nc16_decode_verify_abort(void* ctx);
+
+// Boot order_table preloader + prefill-histogram warm seeding (#1060
+// follow-up): sequentially loads the given expert item ids into FREE slab-pool
+// slots (logical cache admission + synchronous O_DIRECT read straight into the
+// slot + GPU descriptor publish). Fills existing pool slots only (zero extra
+// RAM above the allocated pool); stops cleanly when the free list is
+// exhausted. out_loaded receives the number of items now resident.
+// Returns 0 on success, -1 on error.
+int nc16_decode_preload_experts(void* ctx, const int32_t* item_ids,
+                                uint32_t n_ids, uint32_t* out_loaded);
+
+// Reads (and optionally resets) the host-side router activation histogram
+// accumulated under NC16_WARM_SEED (default 1). out_counts receives
+// min(max_counts, n_moe_layers*n_experts) u32 per-expert activation counts;
+// out_tokens (optional) receives the number of tokens accumulated.
+// Returns the count copied, or -1 when the histogram is disabled.
+int nc16_decode_read_router_hist(void* ctx, uint32_t* out_counts,
+                                 uint32_t max_counts, uint64_t* out_tokens,
+                                 int reset);
+
 // Opt-in hook: attaches an external nc16::GdpSpecRing* to manage S_pre anchor
 // snapshots and O(1) commit/rollback telemetry during verify_k / verify_commit
 // (pass NULL to detach; existing verify_k path remains 100% unchanged).
