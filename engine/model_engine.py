@@ -1114,14 +1114,17 @@ class NemoChonkEngine:
         # 5. Live-measured slab pool sizing (strictly <= max_rss_gib = 16.00 GiB, 0 swap!)
         live_rss_gib = process_rss_gib()
         hal_dev_gib = self.hal.total_allocated_bytes / (1024.0**3)
-        # Account for k1_aux (~15 MiB with m_ks=1, moe_up ks=4) + embed cache (3 MiB), legacy CS if active, KV hot cap, radix cap, and 36 MiB peak safety margin
+        # Account for k1_aux (~15 MiB with m_ks=1, moe_up ks=4) + embed cache (3 MiB), legacy CS if active, KV hot cap, radix+staging caps, and 76 MiB peak safety margin.
+        # warm staging ring (64 MiB) is allocated lazily on first prefill, AFTER this
+        # clamp runs, so it must be pre-charged here or decode-time RSS growth breaches
+        # the hard 16.00 GiB cap (observed 16.01 GiB peak without this charge).
         extra_res_gib = (
             (18.0 / 1024.0 if self._k1_active else 0.0)
             + (0.40 if (self.enable_lm_head_cs and not self._exclude_output_weight_from_dense) else 0.0)
             + (self.cfg.dsa_hot_ram_cap_bytes / (1024.0**3))
-            + (self.warm_prefill_radix_ram_mib / 1024.0 if self.enable_warm_prefill else 0.0)
+            + ((self.warm_prefill_radix_ram_mib + self.warm_prefill_staging_mib) / 1024.0 if self.enable_warm_prefill else 0.0)
             + (0.07 if self.enable_suffix_spec else 0.0)
-            + 0.035  # ~36 MiB safety margin for Cholesky scratch, slot_hdrs, & Python GC
+            + 0.075  # ~76 MiB safety margin for Cholesky scratch, slot_hdrs, RLS/Python decode-time growth
         )
         avail_gib = max(MIN_EXPERT_CACHE_GIB, self.max_rss_gib - live_rss_gib - hal_dev_gib - extra_res_gib)
         chosen_gib = min(float(expert_cache_gib), avail_gib) if expert_cache_gib > 0 else avail_gib
