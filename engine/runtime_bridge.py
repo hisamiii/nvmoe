@@ -1794,6 +1794,17 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
         ctypes.c_int32,
     ]
     lib.nc16_decode_run_block.restype = ctypes.c_int
+    lib.nc16_decode_debug_load_embed.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+    lib.nc16_decode_debug_load_embed.restype = ctypes.c_int
+    lib.nc16_decode_debug_dump_ws.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.nc16_decode_debug_dump_ws.restype = ctypes.c_int
+    lib.nc16_decode_debug_final_readout.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.nc16_decode_debug_final_readout.restype = ctypes.c_int
     lib.nc16_decode_step_token.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int32,
@@ -2103,6 +2114,29 @@ class DecodeStepBridge:
         )
         if rc != 0:
             raise RuntimeError(f"nc16_decode_run_block({block_idx}) failed: {self.last_error()}")
+
+    def debug_load_embed(self, token_id: int) -> None:
+        rc = int(self._lib.nc16_decode_debug_load_embed(self._handle, int(token_id)))
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_debug_load_embed failed: {self.last_error()}")
+
+    def debug_dump_ws(self, tag: str) -> None:
+        rc = int(
+            self._lib.nc16_decode_debug_dump_ws(self._handle, tag.encode("utf-8"))
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_debug_dump_ws failed: {self.last_error()}")
+
+    def debug_final_readout(self, mode: int, cs_margin: float = 0.0) -> int:
+        out_tok = ctypes.c_int32(-1)
+        rc = int(
+            self._lib.nc16_decode_debug_final_readout(
+                self._handle, int(mode), ctypes.c_float(cs_margin), ctypes.byref(out_tok)
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_debug_final_readout failed: {self.last_error()}")
+        return int(out_tok.value)
 
     def step_token(
         self,

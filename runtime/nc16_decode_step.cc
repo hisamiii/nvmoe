@@ -2501,6 +2501,84 @@ struct DecodeContext {
     return reinterpret_cast<int32_t*>(vk_ws_host + s.off);
   }
 
+  // ---- NC16_VK_BISECT debug hook (env-gated; production no-op) ----
+  // When NC16_VK_BISECT=<dir> is set, the batched verify_k path runs fully
+  // synchronous per block (chain tail disabled) and dumps token-0 residual /
+  // intermediate slices to <dir>/<tag>_<slice>.bin. tests/bisect_vk_k1.py
+  // diffs them against the K=1 path (driven block-by-block via
+  // nc16_decode_run_block + nc16_decode_debug_dump_ws) to pinpoint the first
+  // diverging block / sub-op between step_token and batched verify_k.
+  static const char* BisectDir() {
+    static const char* dir = std::getenv("NC16_VK_BISECT");
+    return dir;
+  }
+  bool BisectActive() const { return BisectDir() != nullptr; }
+  void BisectWriteFile(const char* tag, const char* slice, const void* data,
+                       uint64_t bytes) const {
+    const char* dir = BisectDir();
+    if (!dir || !data || bytes == 0) return;
+    char path[640];
+    std::snprintf(path, sizeof(path), "%s/%s_%s.bin", dir, tag, slice);
+    if (FILE* f = std::fopen(path, "wb")) {
+      std::fwrite(data, 1, static_cast<size_t>(bytes), f);
+      std::fclose(f);
+    }
+  }
+  // Dumps token-0 slices from the vk workspace (from_vk=true) or the K=1 ws
+  // workspace. vk slices are token-major [K, ...], so token 0 starts at
+  // s.off; ws slices are single-token already.
+  void BisectDumpSlices(const char* tag, bool from_vk) const {
+    if (!BisectActive()) return;
+    const uint8_t* base = from_vk ? vk_ws_host : ws_host;
+    if (!base) return;
+    const nc16_ws_layout_t& w = ws;
+    const VkWsLayout& v = vk;
+    auto dump = [&](const char* name, const nc16_buf_slice_t& s,
+                    uint64_t bytes) {
+      if (s.len >= bytes) BisectWriteFile(tag, name, base + s.off, bytes);
+    };
+    const uint64_t d4 = static_cast<uint64_t>(dim) * 4ULL;
+    if (from_vk) {
+      dump("streams", v.streams, 3ULL * d4);
+      dump("x_norm", v.x_norm, d4);
+      dump("routed_in", v.routed_in, d4);
+      dump("router_logits", v.router_logits,
+           static_cast<uint64_t>(n_experts) * 4ULL);
+      dump("h_lat", v.h_lat, static_cast<uint64_t>(expert_latent_dim) * 4ULL);
+      dump("top_w", v.top_w, static_cast<uint64_t>(topk) * 4ULL);
+      dump("upd", v.upd, d4);
+      dump("mlp_a", v.mlp_a, static_cast<uint64_t>(dense_ffn_dim) * 4ULL);
+      dump("shared_out", v.shared_out, d4);
+      dump("routed_out", v.routed_out, d4);
+      dump("routed_sum", v.routed_sum,
+           static_cast<uint64_t>(expert_latent_dim) * 4ULL);
+      dump("routed_norm", v.routed_norm,
+           static_cast<uint64_t>(expert_latent_dim) * 4ULL);
+      dump("shared_in", v.shared_in, d4);
+      dump("gdp_y", v.gdp_y, 1536ULL * 4ULL);
+      dump("dsa_o", v.dsa_o, 4096ULL * 4ULL);
+    } else {
+      dump("streams", w.streams, 3ULL * d4);
+      dump("x_norm", w.x_norm, d4);
+      dump("routed_in", w.routed_in, d4);
+      dump("router_logits", w.router_logits,
+           static_cast<uint64_t>(n_experts) * 4ULL);
+      dump("h_lat", w.h_lat, static_cast<uint64_t>(expert_latent_dim) * 4ULL);
+      dump("top_w", w.top_w, static_cast<uint64_t>(topk) * 4ULL);
+      dump("upd", w.upd, d4);
+      dump("mlp_a", w.mlp_a, static_cast<uint64_t>(dense_ffn_dim) * 4ULL);
+      dump("shared_out", w.shared_out, d4);
+      dump("routed_out", w.routed_out, d4);
+      dump("routed_sum", w.routed_sum,
+           static_cast<uint64_t>(expert_latent_dim) * 4ULL);
+      dump("routed_norm", w.routed_norm,
+           static_cast<uint64_t>(expert_latent_dim) * 4ULL);
+      dump("shared_in", w.shared_in, d4);
+      dump("gdp_y", w.gdp_y, 1536ULL * 4ULL);
+      dump("dsa_o", w.dsa_o, 4096ULL * 4ULL);
+    }
+  }
+
   inline const V5KsEntry* FindV5Ksplit(const nc16_dense_lin_desc_t& d) const {
     if (!v5_ks_enabled || !v5_ks_buf || d.codec != NC16_CODEC_BF16_SHIFT_K2) {
       return nullptr;
@@ -9351,6 +9429,13 @@ struct DecodeContext {
     // 7. Merge routed + shared + chain tail non-MoE blocks + next Step A or lm_head
     if (VkRecordMoeMergeAndWrite(k_cur, b, abliterate) != 0) return -1;
 
+    if (BisectActive()) {
+      // NC16_VK_BISECT: skip the chain tail so the caller can sync + dump
+      // after every single block; next block is always b_idx + 1.
+      if (out_next_moe_idx) *out_next_moe_idx = b_idx + 1u;
+      return SubmitAsync(out_sig);
+    }
+
     uint32_t next_i = b_idx + 1u;
     while (next_i < blocks.size() &&
            (blocks[next_i].ltype == NC16_BLOCK_MLP ||
@@ -12127,6 +12212,99 @@ int nc16_decode_run_block(void* ctx, int32_t block_idx, int32_t token_pos,
   return rc;
 }
 
+// NC16_VK_BISECT debug APIs (tests only, env-gated dumps): drive the K=1 path
+// block-by-block so tests/bisect_vk_k1.py can diff it against the batched
+// verify_k path residual-by-residual.
+int nc16_decode_debug_load_embed(void* ctx, int32_t token_id) {
+  if (!ctx) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  // Verbatim copy of nc16_decode_step_token step 1 (cached O_DIRECT embedding
+  // lookup -> BF16->FP32 broadcast to the 3 residual streams), without running
+  // any block.
+  if (token_id < 0 || static_cast<uint32_t>(token_id) >= c->embed_rows) {
+    SetDecodeError("token_id out of range");
+    return -1;
+  }
+  if (c->embed_cache_tags.empty()) {
+    c->embed_cache_tags.assign(DecodeContext::kEmbedCacheSlots, -1);
+    c->embed_cache_bf16.resize(
+        static_cast<size_t>(DecodeContext::kEmbedCacheSlots) * c->embed_cols);
+  }
+  const uint32_t e_slot =
+      static_cast<uint32_t>(token_id) & (DecodeContext::kEmbedCacheSlots - 1u);
+  uint16_t* row_ptr =
+      c->embed_cache_bf16.data() + static_cast<size_t>(e_slot) * c->embed_cols;
+  if (c->embed_cache_tags[e_slot] != token_id) {
+    int rc = c->uring->ReadEmbeddingRow(
+        c->embed_offset, static_cast<uint64_t>(token_id), c->embed_row_stride,
+        static_cast<uint64_t>(c->embed_cols) * 2ULL, row_ptr);
+    if (rc != 0) {
+      SetDecodeError("ReadEmbeddingRow failed rc=" + std::to_string(rc));
+      return -1;
+    }
+    c->embed_cache_tags[e_slot] = token_id;
+  }
+  float* st0 = c->WsF32(c->ws.streams);
+  float* st1 = st0 + c->dim;
+  float* st2 = st1 + c->dim;
+  for (uint32_t i = 0; i < c->dim; ++i) {
+    uint32_t u = static_cast<uint32_t>(row_ptr[i]) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    st0[i] = f;
+    st1[i] = f;
+    st2[i] = f;
+  }
+  return 0;
+}
+
+int nc16_decode_debug_dump_ws(void* ctx, const char* tag) {
+  if (!ctx || !tag) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  c->BisectDumpSlices(tag, /*from_vk=*/false);
+  return 0;
+}
+
+int nc16_decode_debug_final_readout(void* ctx, int32_t mode, float cs_margin,
+                                    int32_t* out_token_id) {
+  if (!ctx) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  bool used_cs = false;
+  bool used_pen = false;
+  if (nc16_hal_batch_begin(c->hal) != 0) {
+    SetDecodeError(nc16_hal_last_error());
+    return -1;
+  }
+  if (c->RecordFinalReadoutAndLmHead(mode, cs_margin, &used_cs, &used_pen) != 0)
+    return -1;
+  uint64_t sig = 0;
+  if (c->SubmitAsync(&sig) != 0) return -1;
+  if (c->WaitSignal(sig) != 0) return -1;
+  c->BisectDumpSlices("ref_final", /*from_vk=*/false);
+  if (out_token_id) {
+    if (used_pen && mode == NC16_DECODE_GREEDY_CS) {
+      *out_token_id = c->WsI32(c->ws.pen_out_id)[0];
+    } else if (used_pen || used_cs) {
+      SetDecodeError("debug_final_readout: unsupported mode/path combo");
+      return -1;
+    } else {
+      const uint32_t V =
+          c->pen_ready ? c->pen_vocab : c->output_weight.n_out;
+      const float* lg = c->WsF32(c->ws.logits);
+      int32_t best_id = 0;
+      float best_val = lg[0];
+      for (uint32_t i = 1; i < V; ++i) {
+        if (lg[i] > best_val) {
+          best_val = lg[i];
+          best_id = static_cast<int32_t>(i);
+        }
+      }
+      *out_token_id = best_id;
+    }
+  }
+  return 0;
+}
+
 int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
                            int32_t abliterate, int32_t mode, float cs_margin,
                            int32_t* out_token_id,
@@ -13213,41 +13391,98 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
 
   // 2. Leading non-MoE blocks (0..4) + first MoE block Step A
   uint32_t k_cur = k_init;
-  if (nc16_hal_batch_begin(c->hal) != 0) {
-    SetDecodeError(nc16_hal_last_error());
-    return -1;
-  }
   uint32_t cur_idx = 0;
-  while (cur_idx < c->blocks.size() &&
-         (c->blocks[cur_idx].ltype == NC16_BLOCK_MLP ||
-          c->blocks[cur_idx].ltype == NC16_BLOCK_LINEAR_ATTN)) {
-    if (c->VkRecordNonMoeBlock(k_cur, c->blocks[cur_idx], abliterate) != 0)
-      return -1;
-    cur_idx++;
-  }
-
   bool used_pen = false;
-  if (cur_idx < c->blocks.size()) {
-    if (c->VkRecordMoeStepA(k_cur, c->blocks[cur_idx]) != 0) return -1;
-  } else {
+  uint64_t pending_sig = 0;
+  if (c->BisectActive()) {
+    // NC16_VK_BISECT: fully synchronous per-block execution with residual
+    // dumps after every block (chain tail disabled inside
+    // VkRunMoeBodyAndChainTail). Same dispatches as the pipelined path, only
+    // the sync granularity differs, so numerics are unchanged.
+    while (cur_idx < c->blocks.size()) {
+      const auto& bb = c->blocks[cur_idx];
+      char tag[64];
+      if (bb.ltype == NC16_BLOCK_MLP || bb.ltype == NC16_BLOCK_LINEAR_ATTN) {
+        if (nc16_hal_batch_begin(c->hal) != 0) {
+          SetDecodeError(nc16_hal_last_error());
+          return -1;
+        }
+        if (c->VkRecordNonMoeBlock(k_cur, bb, abliterate) != 0) return -1;
+        if (c->SubmitAsync(&pending_sig) != 0) return -1;
+        if (c->WaitSignal(pending_sig) != 0) return -1;
+        pending_sig = 0;
+        std::snprintf(tag, sizeof(tag), "batch_b%u", cur_idx);
+        c->BisectDumpSlices(tag, /*from_vk=*/true);
+        cur_idx++;
+        continue;
+      }
+      if (nc16_hal_batch_begin(c->hal) != 0) {
+        SetDecodeError(nc16_hal_last_error());
+        return -1;
+      }
+      if (c->VkRecordMoeStepA(k_cur, bb) != 0) return -1;
+      if (c->SubmitAsync(&pending_sig) != 0) return -1;
+      if (c->WaitSignal(pending_sig) != 0) return -1;
+      pending_sig = 0;
+      std::snprintf(tag, sizeof(tag), "batch_stepA_b%u", cur_idx);
+      c->BisectDumpSlices(tag, /*from_vk=*/true);
+      uint32_t next_idx = cur_idx + 1u;
+      if (c->VkRunMoeBodyAndChainTail(cur_idx, &k_cur, token_pos_start,
+                                      abliterate, mode, cs_margin, match_len,
+                                      &next_idx, &used_pen, &pending_sig) != 0) {
+        return -1;
+      }
+      if (c->WaitSignal(pending_sig) != 0) return -1;
+      pending_sig = 0;
+      std::snprintf(tag, sizeof(tag), "batch_b%u", cur_idx);
+      c->BisectDumpSlices(tag, /*from_vk=*/true);
+      cur_idx++;
+    }
+    if (nc16_hal_batch_begin(c->hal) != 0) {
+      SetDecodeError(nc16_hal_last_error());
+      return -1;
+    }
     if (c->VkRecordFinalReadoutAndLmHead(k_cur, mode, cs_margin, &used_pen) !=
         0)
       return -1;
-  }
-  uint64_t pending_sig = 0;
-  if (c->SubmitAsync(&pending_sig) != 0) return -1;
-
-  // 3. Pipelined loop over all 28 Shortcut-MoE blocks
-  while (cur_idx < c->blocks.size()) {
+    if (c->SubmitAsync(&pending_sig) != 0) return -1;
     if (c->WaitSignal(pending_sig) != 0) return -1;
-    c->FlushDeferredFreeSlots();
-    uint32_t next_idx = cur_idx + 1u;
-    if (c->VkRunMoeBodyAndChainTail(cur_idx, &k_cur, token_pos_start,
-                                    abliterate, mode, cs_margin, match_len,
-                                    &next_idx, &used_pen, &pending_sig) != 0) {
+    pending_sig = 0;
+    c->BisectDumpSlices("batch_final", /*from_vk=*/true);
+  } else {
+    if (nc16_hal_batch_begin(c->hal) != 0) {
+      SetDecodeError(nc16_hal_last_error());
       return -1;
     }
-    cur_idx = next_idx;
+    while (cur_idx < c->blocks.size() &&
+           (c->blocks[cur_idx].ltype == NC16_BLOCK_MLP ||
+            c->blocks[cur_idx].ltype == NC16_BLOCK_LINEAR_ATTN)) {
+      if (c->VkRecordNonMoeBlock(k_cur, c->blocks[cur_idx], abliterate) != 0)
+        return -1;
+      cur_idx++;
+    }
+
+    if (cur_idx < c->blocks.size()) {
+      if (c->VkRecordMoeStepA(k_cur, c->blocks[cur_idx]) != 0) return -1;
+    } else {
+      if (c->VkRecordFinalReadoutAndLmHead(k_cur, mode, cs_margin, &used_pen) !=
+          0)
+        return -1;
+    }
+    if (c->SubmitAsync(&pending_sig) != 0) return -1;
+
+    // 3. Pipelined loop over all 28 Shortcut-MoE blocks
+    while (cur_idx < c->blocks.size()) {
+      if (c->WaitSignal(pending_sig) != 0) return -1;
+      c->FlushDeferredFreeSlots();
+      uint32_t next_idx = cur_idx + 1u;
+      if (c->VkRunMoeBodyAndChainTail(cur_idx, &k_cur, token_pos_start,
+                                      abliterate, mode, cs_margin, match_len,
+                                      &next_idx, &used_pen, &pending_sig) != 0) {
+        return -1;
+      }
+      cur_idx = next_idx;
+    }
   }
 
   // 4. Final wait for trailing blocks + batched lm_head

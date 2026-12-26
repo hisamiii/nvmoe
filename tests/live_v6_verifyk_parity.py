@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live v6.nc16 verify-K parity harness (K=1,2,4,8) on /dev/kfd.
+"""Live v6.nc16 verify-K parity harness (K=1,2,4,8,16) on /dev/kfd.
 
 Mirrors the tests/bench_k1_v5_72l.py e2e_gpu protocol (BOS + "The capital of
 France is" prompt, step_token-driven, mode=1 GREEDY_CS, cs_margin=0.0) so the
@@ -222,16 +222,16 @@ def mode_parity(eng: NemoChonkEngine) -> int:
     print(f"prompt={prompt} cur_tok={cur_tok} pos0={pos0} vocab={vocab}", flush=True)
 
     # reference continuation (this IS the golden continuation when the
-    # protocol matches bench_k1_v5_72l.py): need ref[0..9] for K=8 rows
-    ref = ref_continuation(eng, cur_tok, pos0, 10)
-    print(f"ref[0..9]={ref}", flush=True)
+    # protocol matches bench_k1_v5_72l.py): need ref[0..16] for K=16 rows
+    ref = ref_continuation(eng, cur_tok, pos0, 17)
+    print(f"ref[0..16]={ref}", flush=True)
     print(f"ref[:10]==golden[:10]: {ref[:10] == GOLDEN12[:10]}", flush=True)
 
     rows = []
     rc = 0
-    plan = [(1, 0), (2, 1), (4, 3), (8, 7),   # full accept (AL = K-1)
-            (2, 0), (4, 2), (8, 6),           # partial (wrong last draft)
-            (8, 4)]                           # mission AL=4 tok/s row
+    plan = [(1, 0), (2, 1), (4, 3), (8, 7), (16, 15),   # full accept (AL = K-1)
+            (2, 0), (4, 2), (8, 6), (16, 7),          # partial (wrong drafts)
+            (8, 4)]                                   # mission AL=4 tok/s row
     seen = set()
     for K, al in plan:
         if (K, al) in seen:
@@ -329,6 +329,9 @@ def main() -> int:
     args = ap.parse_args()
 
     prompt = make_prompt()
+    # build the repetitive prompt before engine init: loading the tokenizer
+    # transients ~0.27 GiB and would trip the 16 GiB ram cap if done after
+    rep = make_rep_prompt() if args.mode == "e2e_spec" else None
     if args.mode == "parity":
         eng = build_engine(suffix_spec=True, cache_gib=args.cache_gib)
         try:
@@ -349,7 +352,6 @@ def main() -> int:
         # then prove the production generate_stream verify-K loop (seq branch
         # + verify_commit, incl. rollback when NC16_VERIFY_SEQ_EARLY=0) emits
         # bit-identical tokens to the pure K=1 control on the same prompt.
-        rep = make_rep_prompt()
         print(f"rep_prompt={rep}", flush=True)
         out_ctrl = run_genstream(eng, rep, use_spec=False)
         out_ctrl["mode"] = "e2e_spec_ctrl"

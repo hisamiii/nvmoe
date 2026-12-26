@@ -579,6 +579,18 @@ void nc16_decode_reset_state(void* ctx);
 int nc16_decode_run_block(void* ctx, int32_t block_idx, int32_t token_pos,
                           int32_t abliterate);
 
+// NC16_VK_BISECT debug APIs (tests only): block-by-block K=1 driver used to
+// diff the K=1 step_token path against the batched verify_k path.
+// nc16_decode_debug_load_embed replicates step_token's embedding broadcast
+// into ws.streams without running any block; nc16_decode_debug_dump_ws dumps
+// token-0 ws slices to $NC16_VK_BISECT/<tag>_<slice>.bin;
+// nc16_decode_debug_final_readout runs the K=1 final readout + lm_head on the
+// current ws state and returns the greedy token id.
+int nc16_decode_debug_load_embed(void* ctx, int32_t token_id);
+int nc16_decode_debug_dump_ws(void* ctx, const char* tag);
+int nc16_decode_debug_final_readout(void* ctx, int32_t mode, float cs_margin,
+                                    int32_t* out_token_id);
+
 // Executes ONE full 72-sublayer token decode step in C++!
 // `abliterate` = steer_mode (0=OFF, 1=FALSE_REFUSAL_ONLY, 2=FULL_SUPPRESS).
 int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
