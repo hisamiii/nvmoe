@@ -97,21 +97,6 @@ def _emit_fast24_low_ops(L: list[str], core_sym: str) -> None:
     e("}")
     e("")
 
-    e(
-        f"low.func.def inline target<amd.xdna.aie2p.core>(@{core_sym}) @vtrans_8x8_bf16("
-        "%x: reg<aie2p.vec256 x4>) -> (reg<aie2p.vec256 x4>) asm {"
-    )
-    e("  %lo = slice %x[0] : reg<aie2p.vec256 x4> -> reg<aie2p.vec256 x2>")
-    e("  %hi = slice %x[2] : reg<aie2p.vec256 x4> -> reg<aie2p.vec256 x2>")
-    e("  %m52 = mova.i32 52")
-    e("  %m53 = mova.i32 53")
-    e("  %tlo = vshuffle %lo, %hi, %m52")
-    e("  %thi = vshuffle %lo, %hi, %m53")
-    e("  %r = concat(%tlo, %thi) : (reg<aie2p.vec256 x2>, reg<aie2p.vec256 x2>) -> reg<aie2p.vec256 x4>")
-    e("  return %r")
-    e("}")
-    e("")
-
     # 4-cycle native hardware 64-lane tanh(x) -> BF16
     e(
         f"low.func.def inline target<amd.xdna.aie2p.core>(@{core_sym}) @vtanh_64_low("

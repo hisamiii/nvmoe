@@ -1,0 +1,29 @@
+[health-before] {'gpu_busy_percent': 0, 'dpm': 'auto'} | kfd_fds=0
+
+=== [1] Live #950 Baseline Re-Verification (Warm Pure-NPU 72L) ===
+  #950 B= 4096 warm:  1584.7 tok/s ( 631.0 us/tok) | dense=300.0 (25.1TF) sp=82.0 (34.5TF) gdp=142.3 dsa=32.2 aux=74.5 us/tok
+  #950 B=16384 warm:  1582.9 tok/s ( 631.8 us/tok) | dense=300.3 (25.1TF) sp=82.1 (34.5TF) gdp=142.8 dsa=32.0 aux=74.7 us/tok
+
+=== [2] Stage-2 4K-Fuse LIVE Warm Pure-NPU 72L (B=16..32768) ===
+  4K-F B=   16 warm:   137.2 tok/s (7290.2 us/tok) | dense=678.3 (11.3TF) fHCWR= 0.0 (0L) sp=461.2 (6.1TF) gdp=3191.8 dsa=355.8 hcAux=2083.5 rt=519.6 us/tok | rss=63MiB
+  4K-F B=   64 warm:   373.7 tok/s (2676.0 us/tok) | dense=655.8 (11.5TF) fHCWR= 0.0 (0L) sp=462.5 (6.1TF) gdp=828.2 dsa=88.0 hcAux=511.3 rt=130.2 us/tok | rss=63MiB
+  4K-F B=  256 warm:   610.7 tok/s (1637.5 us/tok) | dense=762.3 (9.9TF) fHCWR= 0.0 (0L) sp=473.6 (6.0TF) gdp=203.8 dsa=22.2 hcAux=140.8 rt=34.8 us/tok | rss=63MiB
+  4K-F B= 1024 warm:  1809.5 tok/s ( 552.6 us/tok) | dense=252.3 (28.0TF) fHCWR=42.0 (40L) sp=81.4 (34.8TF) gdp=110.5 dsa=13.3 hcAux=35.4 rt=17.7 us/tok | rss=63MiB
+  4K-F B= 4096 warm:  2033.0 tok/s ( 491.9 us/tok) | dense=214.1 (33.0TF) fHCWR=45.7 (40L) sp=63.1 (44.8TF) gdp=116.5 dsa=18.7 hcAux=24.5 rt= 9.3 us/tok | rss=63MiB
+  4K-F B=16384 warm:  2491.5 tok/s ( 401.4 us/tok) | dense=170.7 (41.4TF) fHCWR=34.8 (40L) sp=45.8 (62.1TF) gdp=101.0 dsa=17.2 hcAux=24.5 rt= 7.5 us/tok | rss=63MiB
+  4K-F B=32768 warm:  2583.6 tok/s ( 387.1 us/tok) | dense=167.9 (42.1TF) fHCWR=34.3 (40L) sp=43.7 (65.0TF) gdp= 92.0 dsa=17.2 hcAux=24.5 rt= 7.5 us/tok | rss=63MiB
+
+=== [3] Stage-2 4K-Fuse Cold SN5000S O_DIRECT (Apples-to-Apples 3,650-Slot Cold Slabs) ===
+  B=  16 (cold= 537): TTFT= 0.271s |    59.0 tok/s (npu=0.191s [  84.0 tok/s], nvme=0.271s [5.13 GB/s]) | cpu=2.64% wt_touch=0B rss=63MiB
+  B=  64 (cold=1860): TTFT= 1.006s |    63.6 tok/s (npu=0.451s [ 141.9 tok/s], nvme=1.005s [5.22 GB/s]) | cpu=1.89% wt_touch=0B rss=63MiB
+  B= 256 (cold=4308): TTFT= 2.468s |   103.7 tok/s (npu=1.083s [ 236.4 tok/s], nvme=2.468s [5.28 GB/s]) | cpu=1.61% wt_touch=0B rss=63MiB
+  B=1024 (cold=6785): TTFT= 4.229s |   242.1 tok/s (npu=1.732s [ 591.2 tok/s], nvme=4.229s [5.36 GB/s]) | cpu=1.72% wt_touch=0B rss=63MiB
+  B=4096 (cold=8605): TTFT= 5.370s |   762.7 tok/s (npu=3.213s [1275.0 tok/s], nvme=5.369s [5.36 GB/s]) | cpu=1.80% wt_touch=0B rss=63MiB
+
+=== [4] Stage-2 4K-Fuse Long-Context Cold (10,686 Slabs = 35.72 GB SN5000S O_DIRECT) ===
+  B= 4096 (cold=10686): TTFT= 6.662s |   614.8 tok/s (npu=3.586s [1142.1 tok/s], nvme=6.661s [5.36 GB/s], unpack=1919ms) | cpu=1.61% wt_touch=0B rss=63MiB
+  B=16384 (cold=10686): TTFT= 8.347s |  1962.8 tok/s (npu=8.347s [1962.8 tok/s], nvme=6.661s [5.36 GB/s], unpack=1919ms) | cpu=1.47% wt_touch=0B rss=63MiB
+  B=32768 (cold=10686): TTFT=14.604s |  2243.8 tok/s (npu=14.604s [2243.8 tok/s], nvme=6.665s [5.36 GB/s], unpack=1922ms) | cpu=1.04% wt_touch=0B rss=63MiB
+
+[health-after] {'gpu_busy_percent': 0, 'dpm': 'auto'} | kfd_fds=0 | peak_rss=63.4 MiB <= 4096 MiB
+Saved live Stage-2 telemetry -> /home/q/.local/share/seimei/worktrees/d45aef98-nemochonk-npu-gdp-crush/results/npu_4k_fuse_live.json
