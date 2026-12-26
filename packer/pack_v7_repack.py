@@ -591,6 +591,11 @@ def repack_v6_to_v7(
             if zipf_trace_path is not None:
                 with open(zipf_trace_path, "r") as tf:
                     trace_counts = json.load(tf)
+                if isinstance(trace_counts, dict):
+                    # trace JSON may wrap the per-layer counts under a
+                    # "trace_counts" key alongside metadata (mirrors the
+                    # #1069 repack worktree fix)
+                    trace_counts = trace_counts["trace_counts"]
                 order_bytes = v7c.build_zipf_order_table(n_ml, n_exp, trace_counts=trace_counts)
             else:
                 # Build structural proxy across all layers present (fill missing layers deterministically)
@@ -693,6 +698,17 @@ def repack_v6_to_v7(
                 | v7c.NC16_HDR_FLAG_V7_ZIPF_ORDER
                 | (v7c.NC16_HDR_FLAG_V7_PER_LAYER_SHK2 if per_layer_shk2 else 0)
             )
+            # Slice mode (--max-dense) can truncate the dense TOC past
+            # output.weight (dense index 1053 in the full archive) while
+            # inheriting NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL from the v6 source;
+            # the strict C++ loader (Nc16V6Loader::parse_lmhead) then rejects
+            # the archive (flag set but no output.weight descriptor). Clear the
+            # flag when no kept dense entry is the external lmhead. Full
+            # repacks (max_dense=None) keep output.weight and are unaffected.
+            if (new_flags & v7c.NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL) and not any(
+                e[1] == "output.weight" for e in dense_entries
+            ):
+                new_flags &= ~v7c.NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL
             struct.pack_into("<I", hdr_v6, 8, v7c.NC16_VERSION_V7)
             struct.pack_into("<QQII", hdr_v6, 80, tans_off, tans_bytes, len(all_tables), new_flags)
             struct.pack_into("<QQQI", hdr_v6, 104, dtoc_off, ddata_off, ddata_bytes, n_dense)
@@ -707,6 +723,16 @@ def repack_v6_to_v7(
                 struct.pack_into("<QQQI", hdr_v6, 200, 0, 0, 0, 0)
             struct.pack_into("<QII", hdr_v6, 232, tot_bytes, 0, 0)
             # v6/v7 extension at offset 304
+            # NOTE(#1066 layout, do not "fix" unilaterally): this writes the v7
+            # extension with a 4-byte-shifted word layout vs nc16_v6_extension_t
+            # for the words in [+24,+44) (u32 order_table_bytes @+24, count @+28,
+            # v6_flags @+32, w2_stream_align @+36, slab_align @+40; @+44 keeps a
+            # stale v6 copy). header_crc32c @+48 lands at the canonical offset.
+            # This shifted layout is the on-disk truth for all v7 archives
+            # produced so far (incl. the verified #1069 full repack); loaders
+            # normalize it (see nc16_v7_extension_t in include/nc16_format.h,
+            # Nc16V6Loader::open, engine/archive.py Nc16V7Extension). A writer
+            # fix needs a coordinated format rev + repack, not a silent change.
             struct.pack_into(
                 "<QQQIIIII", hdr_v6, NC16_V6_EXT_OFFSET,
                 0, 0, order_off, order_bytes_len, n_ml * n_exp,

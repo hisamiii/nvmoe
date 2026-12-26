@@ -1321,7 +1321,8 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
       }
       int32_t ss = item_to_slot[iid];
       if (ss < 0) {
-        ss = AllocFreeSlot(ItemClass(iid));
+        ss = AllocFreeSlot(ItemClass(iid),
+                               expert_toc[static_cast<size_t>(iid)].slab_bytes);
         if (ss < 0 && h1c_window) {
           // H1c exhaustion relief, strict zero-admit preserved: the window
           // runs with zero logical admissions, so a long window can drain
@@ -1333,13 +1334,15 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
           // access as the last resort; strict zero-admit is degraded only on
           // that rare sub-path.
           while (ss < 0 && H1cEvictOldestWindowLoad(pinned_slots, n_pinned)) {
-            ss = AllocFreeSlot(ItemClass(iid));
+            ss = AllocFreeSlot(ItemClass(iid),
+                               expert_toc[static_cast<size_t>(iid)].slab_bytes);
           }
           if (ss < 0) {
             evicted_scratch.clear();
             (void)cache->Access(iid, &evicted_scratch);
             ReleaseEvictedItems(evicted_scratch);
-            ss = AllocFreeSlot(ItemClass(iid));
+            ss = AllocFreeSlot(ItemClass(iid),
+                               expert_toc[static_cast<size_t>(iid)].slab_bytes);
           }
         }
         if (ss < 0) {

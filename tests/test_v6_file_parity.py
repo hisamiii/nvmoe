@@ -117,7 +117,7 @@ def test_abi() -> None:
     print("\n=== 1. ctypes abi mirrors vs compiled c++ (g++ offsetof cross-check) ===", flush=True)
     check("sizeof(Nc16DenseLinDesc)==72", ctypes.sizeof(RB.Nc16DenseLinDesc) == 72,
           f"got {ctypes.sizeof(RB.Nc16DenseLinDesc)}")
-    check("sizeof(Nc16DecodeKernels)==768", ctypes.sizeof(RB.Nc16DecodeKernels) == 768,
+    check("sizeof(Nc16DecodeKernels)==824", ctypes.sizeof(RB.Nc16DecodeKernels) == 824,
           f"got {ctypes.sizeof(RB.Nc16DecodeKernels)}")
     check("sizeof(Nc16WsLayout)==1200", ctypes.sizeof(RB.Nc16WsLayout) == 1200,
           f"got {ctypes.sizeof(RB.Nc16WsLayout)}")
@@ -140,6 +140,15 @@ def test_abi() -> None:
         "v6_shk2_ksplit": 744,
         "k1_huf_pair_w1_batch": 752,
         "k1_huf_pair_w2_zskip_batch": 760,
+        # appended by the v7 wave32 b128 wide-bitstream dispatch layer
+        # (feat/v7-runtime-plumb; all prior offsets unchanged, sizeof 768 -> 824).
+        "v7_shk2_multi_b128": 768,
+        "v7_shk2_ksplit_b128": 776,
+        "v7_huf_pair_w1_b128": 784,
+        "v7_huf_pair_w2_zskip_b128": 792,
+        "v7_shk2_verify_k4_b128": 800,
+        "v7_shk2_verify_k8_b128": 808,
+        "v7_shk2_verify_k16_b128": 816,
     }
     for f, off in exp_k.items():
         got = getattr(RB.Nc16DecodeKernels, f).offset

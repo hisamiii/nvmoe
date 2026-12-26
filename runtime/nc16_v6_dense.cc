@@ -317,7 +317,9 @@ int DecodeContext::DispatchDenseLinearEx(const nc16_dense_lin_desc_t& d, void* x
     const uint64_t stream_words = d.s1_len / 4ULL;
     const uint64_t sc[6] = {n, k, stream_words, I32ToU64(add_flag),
                             I32ToU64(static_cast<int32_t>(shift_mode)), base_len};
-    const uint32_t wg = static_cast<uint32_t>((n + 63ULL) / 64ULL);
+    // #1067: sfc_bf16_shk2_gemv upgraded to workgroup_size(128) (2 groups/WG);
+    // host grid x must match the kernel's internal (n + 127) / 128.
+    const uint32_t wg = static_cast<uint32_t>((n + 127ULL) / 128ULL);
     void* const bufs[9] = {x_buf,     dense_buf, dense_buf, dense_buf, dense_buf,
                            dense_buf, dense_buf, dense_buf, y_buf};
     const uint64_t offs[9] = {x_off,   lut_off, ist_off,     orow_off, gb_off,

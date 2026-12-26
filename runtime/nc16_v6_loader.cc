@@ -55,12 +55,39 @@ int Nc16V6Loader::open(const std::string& path) {
     if (read_at(0, &hdr_, 4096) != 0) { close(); return -2; }
 
     if (memcmp(hdr_.magic, "NC16\0\0\0\1", 8) != 0) { close(); return -3; }
-    if (hdr_.version != NC16_VERSION_V6) { close(); return -4; }
+    if (hdr_.version != NC16_VERSION_V6 && hdr_.version != NC16_VERSION_V7) {
+        close();
+        return -4;
+    }
     if (hdr_.header_bytes != 4096) { close(); return -5; }
 
-    /* v6 extension at offset 304 */
+    /* v6/v7 extension at offset 304 */
     memcpy(&v6_ext_, reinterpret_cast<const uint8_t*>(&hdr_) + NC16_V6_EXT_OFFSET,
            sizeof(v6_ext_));
+
+    /* pack_v7_repack.py (#1066) writes the v7 extension with the shifted
+     * nc16_v7_extension_t word layout (fields in [+24,+44) sit 4 bytes earlier
+     * than in nc16_v6_extension_t; header_crc32c @+48 and lmhead_sidecar @+52
+     * match). Normalize the shifted words into the canonical v6 struct view so
+     * every consumer (slab_align/w2_stream_align/order_table/v6_flags) reads
+     * correct values. v6 parsing is bit-identical to before. */
+    if (hdr_.version == NC16_VERSION_V7) {
+        const nc16_v7_extension_t* v7ext = nc16_v7_ext(&hdr_);
+        v6_ext_.order_table_bytes = v7ext->order_table_bytes; /* u32 -> u64 */
+        v6_ext_.order_table_count = v7ext->order_table_count;
+        v6_ext_.v6_flags = v7ext->v6_flags;
+        v6_ext_.w2_chunk_bytes = v7ext->w2_stream_align; /* slot repurposed */
+        v6_ext_.w1_split_align = v7ext->slab_align;      /* slot repurposed */
+    }
+
+    /* v7 archives always carry a header CRC32C written by
+     * packer/pack_v7_repack.py (CRC32C of the 4096 B header with the
+     * header_crc32c field zeroed); enforce it at open. v6 keeps the legacy
+     * opt-in verify_header_crc32c() path (backwards compatibility). */
+    if (hdr_.version == NC16_VERSION_V7 && !verify_header_crc32c()) {
+        close();
+        return -10;
+    }
 
     if (parse_tables() != 0) { close(); return -6; }
     if (parse_dense_toc() != 0) { close(); return -7; }
@@ -110,6 +137,7 @@ int Nc16V6Loader::parse_tables() {
     uint64_t off = hdr_.tans_tables_offset;
     uint64_t end = off + hdr_.tans_tables_bytes;
     uint32_t count = hdr_.tans_tables_count;
+    const uint64_t tbl_align = table_align();  /* 64 B for v7, 4096 B for v6 */
     tables_.clear();
     tables_.reserve(count);
 
@@ -133,7 +161,7 @@ int Nc16V6Loader::parse_tables() {
         tables_.push_back(info);
 
         off = info.lut_offset + th.lut_bytes;
-        off = nc16_align_up(off, NC16_PAGE_ALIGN);
+        off = nc16_align_up(off, tbl_align);
     }
     return 0;
 }
@@ -258,10 +286,11 @@ int Nc16V6Loader::parse_expert_slab_header(V6ExpertInfo& info) const {
     info.tbl_w1_scale_ctx1 = sh.tbl_w1_scale_ctx1;
     info.tbl_w2_scale = sh.tbl_w2_scale;
 
-    /* when split, w2 extent follows the w1 extent at a 4 KiB boundary */
+    /* when split, w2 extent follows the w1 extent at the archive slab
+     * alignment (512 B for v7 V7_ALIGN512, 4 KiB for v6) */
     if (sh.flags & NC16_SLAB_FLAG_V6_SPLIT_W1W2) {
-        /* w1 extent size = align_up(slab payload_bytes, 4096) */
-        uint64_t w1_extent_bytes = nc16_align_up(sh.payload_bytes, NC16_PAGE_ALIGN);
+        /* w1 extent size = align_up(slab payload_bytes, slab_align) */
+        uint64_t w1_extent_bytes = nc16_align_up(sh.payload_bytes, slab_align());
         info.w1_extent_bytes = static_cast<uint32_t>(w1_extent_bytes);
         info.w2_extent_off = info.desc.file_offset + w1_extent_bytes;
         /* w2 extent runs to the end of this slab's allocation */
@@ -278,7 +307,8 @@ int Nc16V6Loader::parse_expert_slab_header(V6ExpertInfo& info) const {
         Nc16V6W2Header w2h;
         if (read_at(info.w2_extent_off, &w2h, sizeof(w2h)) != 0) return -3;
         if (w2h.magic != NC16_V6_W2_MAGIC) return -4;
-        if (w2h.stream_off % NC16_PAGE_ALIGN != 0) return -5;
+        /* v6: stream_off 4 KiB-aligned; v7: 64 B-aligned (NC16_V7_W2_STREAM_ALIGN) */
+        if (w2h.stream_off % w2_stream_align() != 0) return -5;
         info.has_w2v6 = true;
         info.w2_n_4k_pages = w2h.n_4k_pages;
         info.w2_scales_off = w2h.scales_off;
@@ -314,6 +344,36 @@ const V6TableInfo* Nc16V6Loader::find_table(uint16_t table_id) const {
         if (t.table_id == table_id) return &t;
     }
     return nullptr;
+}
+
+uint64_t Nc16V6Loader::table_align() const {
+    if (hdr_.version == NC16_VERSION_V7 &&
+        (hdr_.flags & NC16_HDR_FLAG_V7_TBL_ALIGN64) != 0) {
+        return NC16_V7_TABLE_ALIGN;
+    }
+    return NC16_PAGE_ALIGN;
+}
+
+uint64_t Nc16V6Loader::slab_align() const {
+    if (hdr_.version == NC16_VERSION_V7) {
+        /* open() normalized the on-disk v7 slab_align word (@+40) into the
+         * w1_split_align slot; fall back to the header flag. */
+        if (v6_ext_.w1_split_align != 0) return v6_ext_.w1_split_align;
+        if ((hdr_.flags & NC16_HDR_FLAG_V7_SLAB_ALIGN512) != 0) return NC16_V7_SLAB_ALIGN;
+    }
+    return NC16_PAGE_ALIGN;
+}
+
+uint64_t Nc16V6Loader::w2_stream_align() const {
+    if (hdr_.version == NC16_VERSION_V7) {
+        /* open() normalized the on-disk v7 w2_stream_align word (@+36) into
+         * the w2_chunk_bytes slot; fall back to the fixed default. */
+        if (v6_ext_.w2_chunk_bytes != 0 && v6_ext_.w2_chunk_bytes <= NC16_PAGE_ALIGN) {
+            return v6_ext_.w2_chunk_bytes;
+        }
+        return NC16_V7_W2_STREAM_ALIGN;
+    }
+    return NC16_PAGE_ALIGN;
 }
 
 bool Nc16V6Loader::verify_header_crc32c() const {

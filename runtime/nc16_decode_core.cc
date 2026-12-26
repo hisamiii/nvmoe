@@ -171,9 +171,21 @@ uint32_t DecodeContext::FreeSlotCount(uint8_t cls) const {
              : static_cast<uint32_t>(free_slots.size());
 }
 
-int32_t DecodeContext::AllocFreeSlot(uint8_t cls) {
+int32_t DecodeContext::AllocFreeSlot(uint8_t cls, uint64_t need_bytes) {
   auto& fl = use_multiclass_slabs ? class_free_slots[cls] : free_slots;
   if (fl.empty()) return -1;
+  if (slab_arena_) {
+    // #1035 packed mode: bind a free slot id to a variable-size arena span.
+    if (need_bytes == 0) return -1;
+    const int64_t off = slab_arena_->Alloc(need_bytes);
+    if (off < 0) return -1;  // OOM-safe: caller maps to the eviction path
+    int32_t s = fl.back();
+    fl.pop_back();
+    slot_byte_off[static_cast<size_t>(s)] = static_cast<uint64_t>(off);
+    slot_alloc_bytes_[static_cast<size_t>(s)] =
+        slab_arena_->RoundUpSize(need_bytes);
+    return s;
+  }
   int32_t s = fl.back();
   fl.pop_back();
   return s;
@@ -181,6 +193,16 @@ int32_t DecodeContext::AllocFreeSlot(uint8_t cls) {
 
 void DecodeContext::ReturnFreeSlot(int32_t slot) {
   if (slot < 0) return;
+  if (slab_arena_) {
+    // #1035 packed mode: release the arena span before recycling the id.
+    const uint64_t off = slot_byte_off[static_cast<size_t>(slot)];
+    const uint64_t bytes = slot_alloc_bytes_[static_cast<size_t>(slot)];
+    if (bytes != 0) {
+      slab_arena_->Free(off, bytes);
+      slot_alloc_bytes_[static_cast<size_t>(slot)] = 0ULL;
+      slot_byte_off[static_cast<size_t>(slot)] = 0ULL;
+    }
+  }
   if (use_multiclass_slabs) {
     const uint8_t cls = slot_class[static_cast<size_t>(slot)];
     class_free_slots[cls].push_back(slot);
@@ -331,7 +353,8 @@ void DecodeContext::PumpStagedPrefetches(std::vector<nc16::SlabReadRequest>& out
       spec_staged_cancelled_zero_io++;
       continue;
     }
-    const int32_t ss = AllocFreeSlot(cls);
+    const int32_t ss = AllocFreeSlot(
+        cls, expert_toc[static_cast<size_t>(pf.item_id)].slab_bytes);
     if (ss < 0) break;
     const auto& ed = expert_toc[static_cast<size_t>(pf.item_id)];
     const uint64_t tag = next_io_tag++;
@@ -685,7 +708,8 @@ void DecodeContext::IssueSpecPrefetches(uint32_t start_moe_layer, uint32_t looka
       const uint8_t cls = ItemClass(iid);
       const uint32_t min_res = (use_multiclass_slabs && cls == 2u) ? 2u : 10u;
       if (FreeSlotCount(cls) <= min_res) continue;
-      const int32_t ss = AllocFreeSlot(cls);
+      const int32_t ss = AllocFreeSlot(
+          cls, expert_toc[static_cast<size_t>(iid)].slab_bytes);
       if (ss < 0) continue;
       const auto& ed = expert_toc[static_cast<size_t>(iid)];
       const uint64_t tag = next_io_tag++;
@@ -726,7 +750,7 @@ bool DecodeContext::UseK1FastPath() const {
     return kernels.k1_bf16_multi != nullptr &&
            kernels.k1_bf16_ksplit != nullptr;
   }
-  if (archive_version == NC16_VERSION_V6) {
+  if (Nc16IsV6Family(archive_version)) {
     return kernels.v6_shk2_multi != nullptr &&
            kernels.v6_shk2_ksplit != nullptr &&
            kernels.k1_e8m0_batch != nullptr &&
@@ -745,7 +769,7 @@ bool DecodeContext::UseK1MoeBatched(const SlotDispatchInfo* subset,
       slab_pool_bytes == 0) {
     return false;
   }
-  if (archive_version == NC16_VERSION_V6) {
+  if (Nc16IsV6Family(archive_version)) {
     if (!kernels.k1_huf_pair_w1_batch ||
         !kernels.k1_huf_pair_w2_zskip_batch || !slab_pool_host) {
       return false;
@@ -1052,6 +1076,21 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
   }
   ctx->item_to_slot.assign(init->n_expert_items, -1);
   ctx->slot_hdrs.resize(ctx->slab_num_slots);
+  // #1035 packed slab arena: when requested, replace the fixed worst-case
+  // slot layout with a variable-size page-granular span allocator over the
+  // same slab_pool_bytes. Slot *indices* stay dense (kernel desc arrays are
+  // indexed by slot id); only the byte offsets become dynamic.
+  if (init->slab_packed_arena != 0 && ctx->slab_pool_bytes > 0) {
+    const uint32_t gran = init->slab_arena_granularity != 0
+                              ? init->slab_arena_granularity
+                              : NC16_PAGE_ALIGN;
+    ctx->slab_arena_ =
+        std::make_unique<nc16::PackedSlabArena>(ctx->slab_pool_bytes, gran);
+    ctx->slot_alloc_bytes_.assign(ctx->slab_num_slots, 0ULL);
+    // Offsets are assigned dynamically at AllocFreeSlot time; zero the table
+    // so a slot that was never allocated can never alias a live span.
+    std::fill(ctx->slot_byte_off.begin(), ctx->slot_byte_off.end(), 0ULL);
+  }
   ctx->prefetch_item_mask.assign(init->n_expert_items, 0u);
   ctx->active_prefetches.reserve(64);
   ctx->token_early_table.resize(DecodeContext::kTokenTableSlots);

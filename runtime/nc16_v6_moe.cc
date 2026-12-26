@@ -18,7 +18,7 @@ bool DecodeContext::UseCompactMoe(const nc16_expert_slab_hdr_t& hdr) const {
 }
 
 bool DecodeContext::IsV6Slab(const nc16_expert_slab_hdr_t& hdr) const {
-  return archive_version == NC16_VERSION_V6 &&
+  return Nc16IsV6Family(archive_version) &&
          (hdr.flags & NC16_SLAB_FLAG_V6_HUF_PAIR_W1) != 0;
 }
 
@@ -678,7 +678,7 @@ int DecodeContext::DispatchMoeV5E8m0Scales(const SlotDispatchInfo* subset, uint3
   if (count == 0 || (!do_w1 && !do_w2)) return 0;
   // v6 HUF_PAIR slabs route to the v6 e8m0 decode (merged-LUT staging);
   // gated on archive_version first because v6 flag bits overlap legacy ones.
-  if (archive_version == NC16_VERSION_V6 && IsV6Slab(subset[0].hdr)) {
+  if (Nc16IsV6Family(archive_version) && IsV6Slab(subset[0].hdr)) {
     for (uint32_t i = 1; i < count; ++i) {
       if (!IsV6Slab(subset[i].hdr)) {
         SetDecodeError("v6 moe e8m0 subset mixes slab versions");
@@ -909,7 +909,7 @@ int DecodeContext::DispatchMoeExpertsW1(const SlotDispatchInfo* subset, uint32_t
   if (count == 0) return 0;
   // v6 HUF_PAIR slabs route to the v6 w1 dispatch (v5/v3 untouched: the
   // gate is false for them because IsV6Slab requires version 6).
-  if (archive_version == NC16_VERSION_V6 && IsV6Slab(subset[0].hdr)) {
+  if (Nc16IsV6Family(archive_version) && IsV6Slab(subset[0].hdr)) {
     for (uint32_t i = 1; i < count; ++i) {
       if (!IsV6Slab(subset[i].hdr)) {
         SetDecodeError("v6 moe w1 subset mixes slab versions");
@@ -1171,7 +1171,7 @@ int DecodeContext::DispatchMoeExpertsW2(const SlotDispatchInfo* subset, uint32_t
                          uint32_t desc_bank) {
   if (count == 0) return 0;
   // v6 HUF_PAIR slabs route to the v6 w2 dispatch (zskip or rm).
-  if (archive_version == NC16_VERSION_V6 && IsV6Slab(subset[0].hdr)) {
+  if (Nc16IsV6Family(archive_version) && IsV6Slab(subset[0].hdr)) {
     for (uint32_t i = 1; i < count; ++i) {
       if (!IsV6Slab(subset[i].hdr)) {
         SetDecodeError("v6 moe w2 subset mixes slab versions");

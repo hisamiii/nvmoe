@@ -1,6 +1,7 @@
-=== loom compile gate (v6 static audit) 2026-12-26T22:58:06+01:00 ===
-wt=/home/q/.local/share/seimei/worktrees/71e51ac2-nemochonk-v6-isa-cleanup-neon
+=== loom compile gate (v6+v7 static audit) 2026-12-27T00:32:23+01:00 ===
+wt=/home/q/.local/share/seimei/worktrees/fe2f87f7-nemochonk-v7-runtime-plumb
 loomc=/home/q/Development/Scratch/loom-0.3/venv/bin/loom-compile
+san_out=/home/q/.local/share/seimei/worktrees/fe2f87f7-nemochonk-v7-runtime-plumb/runtime/build/san_gate (worktree-local; /tmp untouched)
 --- nc16_abliterate
 RESULT nc16_abliterate rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=2 hsaco_bytes=25856 PASS
 --- nc16_abliterate_v2
@@ -33,10 +34,33 @@ RESULT nc16_tans_bf16 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 
 RESULT nc16_tans_mxfp4 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=26 hsaco_bytes=870912 PASS
 --- nc16_tans_v5
 RESULT nc16_tans_v5 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=30 hsaco_bytes=1034984 PASS
+--- nc16_v7_wide_bitstream
+RESULT nc16_v7_wide_bitstream rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=14 hsaco_bytes=358288 PASS
 --- nc16_verify_k
 RESULT nc16_verify_k rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=48 hsaco_bytes=5390104 PASS
 --- nc16_verify_k_v5
 RESULT nc16_verify_k_v5 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=20 hsaco_bytes=1743144 PASS
 --- nc16_verify_k_v6
 RESULT nc16_verify_k_v6 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=12 hsaco_bytes=2602824 PASS
-=== gate result: ALL_PASS ===
+=== nm purity check on production hsacos (/home/q/.local/share/seimei/worktrees/fe2f87f7-nemochonk-v7-runtime-plumb/runtime/build/kernels) ===
+PURITY nc16_abliterate.hsaco sanitizer_symbols=0
+PURITY nc16_abliterate_v2.hsaco sanitizer_symbols=0
+PURITY nc16_decode_ops.hsaco sanitizer_symbols=0
+PURITY nc16_dense_w2_zskip.hsaco sanitizer_symbols=0
+PURITY nc16_dsa_decode.hsaco sanitizer_symbols=0
+PURITY nc16_dsa_exact_prune.hsaco sanitizer_symbols=0
+PURITY nc16_gdp_decode.hsaco sanitizer_symbols=0
+PURITY nc16_k1_dense.hsaco sanitizer_symbols=0
+PURITY nc16_k1_moe_mix.hsaco sanitizer_symbols=0
+PURITY nc16_lm_head_cs.hsaco sanitizer_symbols=0
+PURITY nc16_penumbra_lmhead.hsaco sanitizer_symbols=0
+PURITY nc16_sfc_bf16.hsaco sanitizer_symbols=0
+PURITY nc16_sfc_mxfp4.hsaco sanitizer_symbols=0
+PURITY nc16_tans_bf16.hsaco sanitizer_symbols=0
+PURITY nc16_tans_mxfp4.hsaco sanitizer_symbols=0
+PURITY nc16_tans_v5.hsaco sanitizer_symbols=0
+PURITY nc16_v7_wide_bitstream.hsaco sanitizer_symbols=0
+PURITY nc16_verify_k.hsaco sanitizer_symbols=0
+PURITY nc16_verify_k_v5.hsaco sanitizer_symbols=0
+PURITY nc16_verify_k_v6.hsaco sanitizer_symbols=0
+=== gate result: ALL_PASS (deploy + static gate + nm purity) ===

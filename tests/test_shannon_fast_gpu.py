@@ -457,7 +457,7 @@ def test_gpu_bf16_parity() -> dict:
             st_tr = np.ascontiguousarray(st[: nw.value])
             lut = np.ctypeslib.as_array(t4b.lut).astype(np.int32).copy()
             y_got = _run_loom(
-                BF16_LOOM, "sfc_bf16_shk2_gemv", ((n + 63) // 64, n_tok, 1),
+                BF16_LOOM, "sfc_bf16_shk2_gemv", ((n + 127) // 128, n_tok, 1),
                 [n, k, st_tr.size, add_flag, sm, base_s.size],
                 [x, lut, ist16.view(np.int16), orow.view(np.int32), gb.view(np.int32),
                  base_s.view(np.int8), st_tr.view(np.int32), sm6.view(np.int32), y_init],

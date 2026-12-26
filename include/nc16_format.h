@@ -37,10 +37,19 @@ extern "C" {
 #define NC16_VERSION_V4    4U
 #define NC16_VERSION_V5    5U
 #define NC16_VERSION_V6    6U
+#define NC16_VERSION_V7    7U
 #define NC16_PAGE_ALIGN    4096U
 #define NC16_STREAM_ALIGN  64U
 #define NC16_V6_W2_CHUNK_ALIGN  (512U * 1024U)  /* 512 KiB NVMe-aligned w2 column chunks */
 #define NC16_V6_W1_SPLIT_ALIGN  4096U           /* 4 KiB split w1 extent alignment */
+/* NC16-v7 wide-bitstream b128 alignments (docs/V7_WIDE_BITSTREAM_ABI.md) */
+#define NC16_V7_SLAB_ALIGN      512U   /* expert slabs & w1/w2 extents (vs v6 4096 B) */
+#define NC16_V7_TABLE_ALIGN     64U    /* NCV6 table records (vs v6 4096 B) */
+#define NC16_V7_W2_STREAM_ALIGN 64U    /* W2V6 stream_off (vs v6 4096 B) */
+/* v7 EOF zero sentinels (guarantee in-bounds 4B-aligned b128 loads) */
+#define NC16_V7_SHK2_SENTINEL_U32   32U  /* 128 B s1_v7 EOF sentinel (vs v6 512 B) */
+#define NC16_V7_HUF_W1_SENTINEL_U16 32U  /* 64 B w1 stream EOF sentinel (vs v6 512 B) */
+#define NC16_V7_HUF_W2Z_SENTINEL_U16 8U  /* 16 B w2_zskip EOF sentinel (vs v6 4 u16) */
 
 #define NC16_TABLE_LOG     10U
 #define NC16_TABLE_SIZE    (1U << NC16_TABLE_LOG) /* 1024 entries */
@@ -135,6 +144,18 @@ enum nc16_codec {
 #define NC16_SLAB_FLAG_V6_W2_PAGED4K     0x0080U  /* w2 extent starts with nc16_v6_w2_hdr_t ("W2V6") and
                                                    * carries a 4 KiB page -> first-column table */
 
+/* NC16-v7 slab flags (extend the u16 slab flags space; docs/V7_WIDE_BITSTREAM_ABI.md) */
+#define NC16_SLAB_FLAG_V7_W1_B128   0x0100U  /* HUF_PAIR W1 uses wave32 b128 records + 64 B odd plane */
+#define NC16_SLAB_FLAG_V7_W2Z_B128  0x0200U  /* HUF_PAIR W2_ZSKIP has 16 B EOF zero sentinel for 4B-aligned b128 */
+#define NC16_SLAB_FLAG_V7_ALIGN512  0x0400U  /* slab / w1 / w2 aligned to 512 B, W2V6.stream_off aligned to 64 B */
+
+/* NC16-v7 global header flags (hdr.flags upper bits) */
+#define NC16_HDR_FLAG_V7_WIDE_B128      0x01000000U /* archive contains v7 wave32 b128 wide bitstreams */
+#define NC16_HDR_FLAG_V7_SLAB_ALIGN512  0x02000000U /* expert slabs & w1/w2 extents aligned to 512 B (vs v6 4096 B) */
+#define NC16_HDR_FLAG_V7_TBL_ALIGN64    0x04000000U /* NCV6 table records aligned to 64 B (vs v6 4096 B) */
+#define NC16_HDR_FLAG_V7_PER_LAYER_SHK2 0x08000000U /* per-layer custom SHK2 tables built (--per-layer-shk2) */
+#define NC16_HDR_FLAG_V7_ZIPF_ORDER     0x10000000U /* verified non-identity Zipf order_table present */
+
 /* NC16-v6 global header flags (hdr.flags upper bits) */
 #define NC16_HDR_FLAG_V6_PENUMBRA_INTEGRATED 0x00010000U /* lm_head Penumbra section inside .nc16 */
 #define NC16_HDR_FLAG_V6_ORDER_TABLE         0x00020000U /* CoAct/Zipf expert ordering table present */
@@ -174,7 +195,8 @@ typedef struct nc16_v6_table_hdr {
 } nc16_v6_table_hdr_t;
 
 /* V6 extension block carved from global header pad (offset 304, 256 B reserved).
- * Enabled when hdr.version == NC16_VERSION_V6. */
+ * Enabled when hdr.version == NC16_VERSION_V6. v7 does NOT reuse this layout
+ * on disk (see nc16_v7_extension_t below); v7 flags live in hdr.flags. */
 typedef struct nc16_v6_extension {
     uint64_t penumbra_offset;     /* integrated Penumbra lm_head section (0 if sidecar) */
     uint64_t penumbra_bytes;
@@ -190,6 +212,34 @@ typedef struct nc16_v6_extension {
                                    * directory) that serves output.weight bit-exactly */
     uint32_t reserved_v6[35];     /* pad to 256 B total */
 } nc16_v6_extension_t;
+
+/* V7 extension block AS ACTUALLY WRITTEN ON DISK by packer/pack_v7_repack.py
+ * (#1066, f417c94) at the same offset 304. The words in [+24,+44) are
+ * 4-byte-shifted vs nc16_v6_extension_t: order_table_bytes is a u32 @+24
+ * (v6: u64 spanning +24..+31), order_table_count @+28 (v6: @+32), v6_flags
+ * @+32 (v6: @+36), w2_stream_align @+36 (v6: w2_chunk_bytes @+40), slab_align
+ * @+40 (v6: w1_split_align @+44); the @+44 word is a stale v6 copy and must be
+ * ignored. header_crc32c @+48 and lmhead_sidecar @+52 match the v6 layout.
+ * This is the on-disk truth for every v7 archive produced so far, including the
+ * verified full repack models/nemochonk-nano-95b-mxfp4-v7.nc16.tmp (#1069).
+ * Loaders must read version-dependently or normalize into the v6 view (see
+ * Nc16V6Loader::open). TODO(#1066 follow-up): fix the writer to emit the
+ * canonical nc16_v6_extension_t layout under a format rev + repack; until that
+ * lands, parsers must keep accepting this shifted layout. */
+typedef struct nc16_v7_extension {
+    uint64_t penumbra_offset;     /* same as v6 */
+    uint64_t penumbra_bytes;
+    uint64_t order_table_offset;  /* same as v6 (@+16) */
+    uint32_t order_table_bytes;   /* @+24 u32 (v6: u64 @+24) */
+    uint32_t order_table_count;   /* @+28 (v6: @+32) */
+    uint32_t v6_flags;            /* @+32 (v6: @+36); upper 16 bits of hdr.flags */
+    uint32_t w2_stream_align;     /* @+36 = NC16_V7_W2_STREAM_ALIGN (64) */
+    uint32_t slab_align;          /* @+40 = NC16_V7_SLAB_ALIGN (512) */
+    uint32_t stale_v6_word;       /* @+44: stale v6 w1_split_align copy, ignore */
+    uint32_t header_crc32c;       /* @+48, same offset as v6 */
+    char     lmhead_sidecar[64];  /* @+52, same offset as v6 */
+    uint32_t reserved_v7[35];     /* pad to 256 B total */
+} nc16_v7_extension_t;
 
 /* V6 per-expert split-extent descriptor (stored in expert TOC reserved[] when
  * NC16_SLAB_FLAG_V6_SPLIT_W1W2 is set). Allows GPU decode to fetch the w1
@@ -255,6 +305,10 @@ typedef struct nc16_v6_w2_hdr {
  * sizes 0); raw_bytes and crc32 describe the original tensor and the
  * bit-exact payload lives in the Penumbra sidecar named by the v6 extension. */
 #define NC16_TD_FLAG_V6_LMHEAD_EXTERNAL 0x0001U
+
+/* NC16-v7 tensor_desc.flags bits (SHK2_4W wide-bitstream payloads) */
+#define NC16_TD_FLAG_V7_SHK2_B128 0x0100U  /* SHK2_4W s1 bitstream uses wave32 b128 records + wave_off */
+#define NC16_TD_FLAG_V7_SM6_B128  0x0200U  /* SHK2_4W sm6 uses wave32 k64 bank-staggered b128 blocks */
 
 /* Header flags */
 #define NC16_HDR_FLAG_PARTIAL_PACK  1U /* subset of layers/experts (e.g. unit test pack) */
@@ -462,6 +516,7 @@ static_assert(sizeof(nc16_expert_slab_hdr_t) == 640, "nc16_expert_slab_hdr_t mus
 static_assert(sizeof(nc16_tensor_desc_t) == 128, "nc16_tensor_desc_t must be 128 B");
 static_assert(sizeof(nc16_v6_table_hdr_t) == 32, "nc16_v6_table_hdr_t must be 32 B");
 static_assert(sizeof(nc16_v6_extension_t) == 256, "nc16_v6_extension_t must be 256 B");
+static_assert(sizeof(nc16_v7_extension_t) == 256, "nc16_v7_extension_t must be 256 B");
 static_assert(sizeof(nc16_v6_expert_extents_t) == 48, "nc16_v6_expert_extents_t must be 48 B");
 static_assert(sizeof(nc16_v6_w2_hdr_t) == 64, "nc16_v6_w2_hdr_t must be 64 B");
 #else
@@ -471,6 +526,7 @@ _Static_assert(sizeof(nc16_expert_slab_hdr_t) == 640, "nc16_expert_slab_hdr_t mu
 _Static_assert(sizeof(nc16_tensor_desc_t) == 128, "nc16_tensor_desc_t must be 128 B");
 _Static_assert(sizeof(nc16_v6_table_hdr_t) == 32, "nc16_v6_table_hdr_t must be 32 B");
 _Static_assert(sizeof(nc16_v6_extension_t) == 256, "nc16_v6_extension_t must be 256 B");
+_Static_assert(sizeof(nc16_v7_extension_t) == 256, "nc16_v7_extension_t must be 256 B");
 _Static_assert(sizeof(nc16_v6_expert_extents_t) == 48, "nc16_v6_expert_extents_t must be 48 B");
 _Static_assert(sizeof(nc16_v6_w2_hdr_t) == 64, "nc16_v6_w2_hdr_t must be 64 B");
 #endif
@@ -484,14 +540,19 @@ static inline uint64_t nc16_tensor_stream2_off(const nc16_tensor_desc_t *td) {
                          NC16_STREAM_ALIGN);
 }
 
-/* V6 extension lives at byte offset 304 inside the 4096 B global header pad.
- * Valid when hdr->version == NC16_VERSION_V6. */
+/* Extension block lives at byte offset 304 inside the 4096 B global header pad.
+ * Valid when hdr->version == NC16_VERSION_V6 (nc16_v6_extension_t layout) or
+ * NC16_VERSION_V7 (nc16_v7_extension_t shifted layout). */
 #define NC16_V6_EXT_OFFSET 304U
 static inline const nc16_v6_extension_t *nc16_v6_ext(const nc16_global_header_t *hdr) {
     return (const nc16_v6_extension_t *)((const uint8_t *)hdr + NC16_V6_EXT_OFFSET);
 }
 static inline nc16_v6_extension_t *nc16_v6_ext_mut(nc16_global_header_t *hdr) {
     return (nc16_v6_extension_t *)((uint8_t *)hdr + NC16_V6_EXT_OFFSET);
+}
+/* v7 on-disk extension view (shifted word layout, see nc16_v7_extension_t). */
+static inline const nc16_v7_extension_t *nc16_v7_ext(const nc16_global_header_t *hdr) {
+    return (const nc16_v7_extension_t *)((const uint8_t *)hdr + NC16_V6_EXT_OFFSET);
 }
 
 /* CRC32C (Castagnoli, poly 0x1EDC6F41, reflected 0x82F63B78) — v6 integrity. */
@@ -502,6 +563,12 @@ uint32_t nc16_crc32c(const void *data, size_t len, uint32_t seed);
 
 /* C++ runtime constants & type aliases (zero duplication with C header) */
 static constexpr uint64_t kNc16Alignment = NC16_PAGE_ALIGN;
+/* v7 is a strictly lossless repack of v6 (docs/V7_WIDE_BITSTREAM_ABI.md):
+ * every archive_version == NC16_VERSION_V6 gate in the runtime also applies
+ * to v7 archives. Use this helper instead of a bare == NC16_VERSION_V6. */
+static constexpr bool Nc16IsV6Family(uint32_t version) {
+    return version == NC16_VERSION_V6 || version == NC16_VERSION_V7;
+}
 static constexpr uint32_t kNc16DefaultMoeLayers = NC16_N_MOE_LAYERS;
 static constexpr uint32_t kNc16DefaultExpertsPerLayer = NC16_N_EXPERTS;
 static constexpr uint32_t kNc16DefaultTotalExperts =
@@ -517,6 +584,7 @@ using Nc16ExpertSlabHeader = nc16_expert_slab_hdr_t;
 using Nc16TensorDescriptor = nc16_tensor_desc_t;
 using Nc16V6TableHeader = nc16_v6_table_hdr_t;
 using Nc16V6Extension = nc16_v6_extension_t;
+using Nc16V7Extension = nc16_v7_extension_t;
 using Nc16V6ExpertExtents = nc16_v6_expert_extents_t;
 using Nc16V6W2Header = nc16_v6_w2_hdr_t;
 #endif

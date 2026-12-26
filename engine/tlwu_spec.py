@@ -405,7 +405,7 @@ def load_candidate_lm_head(
     argmax, so exactness here affects draft quality, never correctness.
     """
     repo_root = Path(repo_root) if repo_root else REPO_ROOT
-    is_v6 = bool(getattr(archive, "is_v6", False))
+    is_v6 = bool(getattr(archive, "is_v6_or_v7", getattr(archive, "is_v6", False)))
     pen_path = Path(penumbra_path) if penumbra_path else None
     if pen_path is None and is_v6:
         sidecar = getattr(archive, "v6_lmhead_sidecar_path", None)

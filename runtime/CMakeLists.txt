@@ -25,6 +25,8 @@ add_library(nc16_runtime STATIC
   prefix_ckpt.cc
   ready_first_moe.cc
   mode_pool.cc
+  nc16_v6_loader.cc
+  packed_slab_arena.cc
 )
 
 target_include_directories(nc16_runtime PUBLIC
@@ -67,6 +69,7 @@ add_library(nc16_runtime_c SHARED
   ready_first_moe.cc
   mode_pool.cc
   nc16_c_api.cc
+  packed_slab_arena.cc
 )
 target_include_directories(nc16_runtime_c PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -237,6 +240,7 @@ if(NC16_BUILD_LOOM_HAL AND EXISTS "${LOOM_BUILD_DIR}/libamdf/libamdf_static.a")
     nc16_k1_fast.cc
     nc16_v6_moe.cc
     nc16_v6_dense.cc
+    nc16_v7_wide.cc
     nc16_gdp_dsa.cc
     nc16_block_record.cc
     nc16_verify_k.cc

@@ -267,10 +267,12 @@ def test_v6_verify_kernels_missing():
     ):
         assert sym in exports, f"native v6 verify kernel {sym} missing from loom exports"
     # legacy families (v2/v3/v5 names) must not grow v6 codec verify exports;
-    # the nc16_v6_* namespace above is the only allowed codec-verify family.
+    # the nc16_v6_* namespace above is the only allowed v6 codec-verify family.
+    # the nc16_v7_* wide-bitstream family (#1066 f417c94, 7 b128 exports in
+    # kernels/gpu/nc16_v7_wide_bitstream.loom) is the allowed v7 verify family.
     for e in exports:
         low = e.lower()
-        if "verify" in low and not low.startswith("nc16_v6_"):
+        if "verify" in low and not low.startswith(("nc16_v6_", "nc16_v7_")):
             for codec in ("shk2", "dwz48", "dwz_48", "huf_pair", "hufpair", "e8m0"):
                 assert codec not in low, f"unexpected legacy v6 verify export {e}"
     # C++ hard rejects / error strings proving the legacy gaps

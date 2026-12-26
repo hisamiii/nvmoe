@@ -550,7 +550,7 @@ class NemoChonkEngine:
         if (
             self.backend == "loom_gpu"
             and self.archive is not None
-            and self.archive.is_v6
+            and self.archive.is_v6_or_v7
             and self.archive.v6_lmhead_external
             and "output.weight" in self.archive.dense_toc
         ):
@@ -574,7 +574,7 @@ class NemoChonkEngine:
             and self.archive is not None
             and self.enable_penumbra_lm_head
             and "output.weight" in self.archive.dense_toc
-            and not (self.archive.is_v6 and self.archive.v6_lmhead_external)
+            and not (self.archive.is_v6_or_v7 and self.archive.v6_lmhead_external)
             and (self.hsaco_dir / "nc16_penumbra_lmhead.hsaco").is_file()
         ):
             pen_p = self.penumbra_index_path
@@ -596,7 +596,7 @@ class NemoChonkEngine:
         if (
             self.backend == "loom_gpu"
             and self.archive is not None
-            and (self.archive.is_v5 or self.archive.is_v6)
+            and (self.archive.is_v5 or self.archive.is_v6_or_v7)
             and self.enable_k1_megakernels
             and (self.hsaco_dir / "nc16_k1_dense.hsaco").is_file()
             and (self.hsaco_dir / "nc16_k1_moe_mix.hsaco").is_file()
@@ -816,6 +816,16 @@ class NemoChonkEngine:
         self.cache: Optional[ExpertCacheBridge] = None
         self.rls: Optional[RlsBridge] = None
         self.kernels: Dict[str, int] = {}
+
+        # v7 wave32 b128 wide-bitstream auto-selection (docs/V7_WIDE_BITSTREAM_ABI.md):
+        # active when the archive is v7, the env override NC16_V7_WIDE is not "0",
+        # and all 7 b128 kernel handles resolved from nc16_v7_wide_bitstream.hsaco.
+        self._v7_wide_env = os.environ.get("NC16_V7_WIDE", "1") != "0"
+        # #1035 packed slab arena opt-in (default 0 = legacy fixed worst-case
+        # slots, bit-identical). Requires the c++ decode-step path.
+        self._packed_slab_arena_env = os.environ.get("NC16_PACKED_SLAB_ARENA", "0") == "1"
+        self._packed_slab_active = False
+        self._packed_slab_granularity = 0
 
         # Workspace & state buffers
         self._ws_buf: Optional[HalBuffer] = None
@@ -1162,7 +1172,7 @@ class NemoChonkEngine:
                 ],
                 # v6 MoE reuses the v5 wave64 e8m0 scale decode kernels
                 # (nc16_tans_e8m0_v5_decode) for its E8M0_SC8 scale payloads.
-                self.archive.is_v5 or self.archive.is_v6,
+                self.archive.is_v5 or self.archive.is_v6_or_v7,
             ),
             "penumbra": (
                 "nc16_penumbra_lmhead.hsaco",
@@ -1201,7 +1211,7 @@ class NemoChonkEngine:
                 # payloads); v6 verify-k rides the native v6 kernels instead
                 # (IsV6Slab branch).
                 self.enable_suffix_spec
-                and not (self.archive is not None and self.archive.is_v6),
+                and not (self.archive is not None and self.archive.is_v6_or_v7),
             ),
             "verify_k_v5": (
                 "nc16_verify_k_v5.hsaco",
@@ -1254,7 +1264,7 @@ class NemoChonkEngine:
                     "nc16_v6_shk2_multi",
                     "nc16_v6_shk2_ksplit",
                 ],
-                self._exclude_shk2_from_dense or self.archive.is_v6,
+                self._exclude_shk2_from_dense or self.archive.is_v6_or_v7,
             ),
             # v6 native HUF_PAIR MoE expert kernels (wave32, gfx1151)
             "sfc_mxfp4": (
@@ -1267,7 +1277,7 @@ class NemoChonkEngine:
                     "nc16_k1_huf_pair_w1_batch",
                     "nc16_k1_huf_pair_w2_zskip_batch",
                 ],
-                self.archive.is_v6,
+                self.archive.is_v6_or_v7,
             ),
             # v6 DWZ-48 dense/shared w2 kernel (optional; dense v6 path)
             "dwz48": (
@@ -1276,6 +1286,24 @@ class NemoChonkEngine:
                     "nc16_dwz48_w2_zskip",
                 ],
                 False,
+            ),
+            # v7 wave32 b128 wide-bitstream kernels (docs/V7_WIDE_BITSTREAM_ABI.md).
+            # Required on v7 archives unless NC16_V7_WIDE=0 forces the v6 fallback
+            # path; optional otherwise (v6 archives never load them).
+            "v7_wide": (
+                "nc16_v7_wide_bitstream.hsaco",
+                [
+                    "nc16_v7_shk2_multi_b128",
+                    "nc16_v7_shk2_ksplit_b128",
+                    "nc16_v7_huf_pair_w1_b128",
+                    "nc16_v7_huf_pair_w2_zskip_b128",
+                    "nc16_v7_shk2_verify_k4_b128",
+                    "nc16_v7_shk2_verify_k8_b128",
+                    "nc16_v7_shk2_verify_k16_b128",
+                ],
+                self.archive is not None
+                and self.archive.is_v7
+                and os.environ.get("NC16_V7_WIDE", "1") != "0",
             ),
         }
         for tag, (fname, exports, required) in hsacos.items():
@@ -1368,9 +1396,54 @@ class NemoChonkEngine:
         max_slab = int(sizes_arr.max()) if len(sizes_arr) > 0 else 3 * 1024 * 1024
         uniform_slot = align_up(max(max_slab, 64 * 1024), NC16_PAGE_ALIGN)
 
+        # #1035 packed slab arena (env NC16_PACKED_SLAB_ARENA=1, default 0):
+        # variable-size page-granular spans instead of fixed worst-case slots.
+        # The policy cache is charged each item's ACTUAL aligned slab bytes
+        # (the capacity win); the C++ DecodeContext manages slab_pool_bytes
+        # with a PackedSlabArena. Requires the C++ decode-step path (the
+        # python fallback MoE path keeps fixed slots and is not packed-aware).
+        use_packed = (
+            self._packed_slab_arena_env
+            and self.archive is not None
+            and len(sizes_arr) > 0
+            and not self.enable_suffix_spec
+        )
+        if use_packed:
+            gran = 512 if getattr(self.archive, "is_v7", False) else NC16_PAGE_ALIGN
+            aligned = np.array([align_up(int(s), gran) for s in sizes_arr], dtype=np.int64)
+            max_aligned = int(aligned.max())
+            min_aligned = int(aligned.min())
+            spare = (
+                min(max(16, avail_bytes // max(min_aligned, 1)) // 8,
+                    self.cfg.topk * max(1, self.vk_max_k))
+                if self.enable_suffix_spec
+                else (24 if self.enable_spec_prefetch else self.cfg.topk)
+            )
+            spare = max(self.cfg.topk, spare)
+            reserve_bytes = spare * max_aligned
+            self._slab_class_counts = (0, 0, 0)
+            self._slab_class_cache_caps = (0, 0, 0)
+            self._slab_class_slot_bytes = (0, 0, 0)
+            pool_bytes = avail_bytes
+            self.cache_capacity_bytes = int(max(min_aligned, avail_bytes - reserve_bytes))
+            # dense slot ids must cover the worst-case simultaneous resident
+            # count (capacity // smallest item) plus the spare slots.
+            n_slots = self.cache_capacity_bytes // max(min_aligned, 1) + spare
+            self._slab_total_slots = int(max(16, min(n_slots, len(sizes_arr))))
+            self.slab_slot_bytes = int(max_aligned)  # bounce pool + legacy mirror
+            self._packed_slab_granularity = int(gran)
+            self._packed_slab_active = True
+            # charge the policy cache each item's actual aligned bytes
+            item_sizes = aligned.astype(np.float64)
+            use_mc = False
+        else:
+            self._packed_slab_active = False
+            self._packed_slab_granularity = 0
+
         # 3-class slab pool for v5 (eliminates fixed-slot padding -> +70..100 extra resident slots!)
         use_mc = (
-            self.enable_multiclass_slabs
+            (not use_packed)
+            and self.enable_multiclass_slabs
             and self.archive.is_v5
             and not self.enable_suffix_spec
             and len(sizes_arr) > 0
@@ -1407,7 +1480,7 @@ class NemoChonkEngine:
                     sizes_arr <= s0, float(s0), np.where(sizes_arr <= s1, float(s1), float(s2))
                 ).astype(np.float64)
 
-        if not use_mc:
+        if not use_mc and not use_packed:
             self._slab_class_counts = (0, 0, 0)
             self._slab_class_cache_caps = (0, 0, 0)
             self._slab_class_slot_bytes = (0, 0, 0)
@@ -1482,7 +1555,7 @@ class NemoChonkEngine:
             not self.boot_preload
             or self.decode_step is None
             or self.archive is None
-            or not getattr(self.archive, "is_v6", False)
+            or not getattr(self.archive, "is_v6_or_v7", getattr(self.archive, "is_v6", False))
         ):
             return
         table = self.archive.read_order_table()
@@ -1587,6 +1660,25 @@ class NemoChonkEngine:
             "loaded": int(loaded),
             "hist_bytes": len(self.last_prefill_histogram),
         }
+
+    def v7_wide_active(self) -> bool:
+        """True when the v7 wave32 b128 wide-bitstream kernels should drive
+        decode: archive version == 7, env override NC16_V7_WIDE != 0, and all
+        7 b128 kernel handles resolved (docs/V7_WIDE_BITSTREAM_ABI.md)."""
+        if self.archive is None or not self.archive.is_v7 or not self._v7_wide_env:
+            return False
+        return all(
+            self.kernels.get(sym, 0)
+            for sym in (
+                "nc16_v7_shk2_multi_b128",
+                "nc16_v7_shk2_ksplit_b128",
+                "nc16_v7_huf_pair_w1_b128",
+                "nc16_v7_huf_pair_w2_zskip_b128",
+                "nc16_v7_shk2_verify_k4_b128",
+                "nc16_v7_shk2_verify_k8_b128",
+                "nc16_v7_shk2_verify_k16_b128",
+            )
+        )
 
     def memory_budget_breakdown(self) -> dict:
         """Truthful #882 F01 total memory breakdown (VmRSS + HAL device BOs + RLS working set
@@ -2097,8 +2189,20 @@ class NemoChonkEngine:
         init.archive_version = int(self.archive.version)
 
         init.slab_slot_bytes = int(self.slab_alloc.slot_bytes)
-        init.slab_num_slots = int(self.slab_alloc.num_slots)
-        init.slab_direct_io_safe = 1 if self.slab_pool_buf.is_direct_io_safe else 0
+        if getattr(self, "_packed_slab_active", False):
+            # #1035 packed mode: dense slot ids come from the packed plan, not
+            # from pool_bytes // slot_bytes (the arena assigns spans dynamically).
+            init.slab_num_slots = int(self._slab_total_slots)
+            init.slab_packed_arena = 1
+            init.slab_arena_granularity = int(self._packed_slab_granularity)
+            # 512 B-granular spans are not O_DIRECT-target aligned; force the
+            # bounce path. 4 KiB granularity keeps direct IO safe.
+            init.slab_direct_io_safe = 1 if int(self._packed_slab_granularity) >= NC16_PAGE_ALIGN else 0
+        else:
+            init.slab_num_slots = int(self.slab_alloc.num_slots)
+            init.slab_packed_arena = 0
+            init.slab_arena_granularity = 0
+            init.slab_direct_io_safe = 1 if self.slab_pool_buf.is_direct_io_safe else 0
 
         init.embed_offset = int(self.archive.hdr.embed_offset)
         init.embed_rows = int(self.archive.hdr.embed_rows)
@@ -2241,6 +2345,13 @@ class NemoChonkEngine:
             v6_shk2_ksplit=k.get("nc16_v6_shk2_ksplit", 0),
             k1_huf_pair_w1_batch=k.get("nc16_k1_huf_pair_w1_batch", 0),
             k1_huf_pair_w2_zskip_batch=k.get("nc16_k1_huf_pair_w2_zskip_batch", 0),
+            v7_shk2_multi_b128=k.get("nc16_v7_shk2_multi_b128", 0),
+            v7_shk2_ksplit_b128=k.get("nc16_v7_shk2_ksplit_b128", 0),
+            v7_huf_pair_w1_b128=k.get("nc16_v7_huf_pair_w1_b128", 0),
+            v7_huf_pair_w2_zskip_b128=k.get("nc16_v7_huf_pair_w2_zskip_b128", 0),
+            v7_shk2_verify_k4_b128=k.get("nc16_v7_shk2_verify_k4_b128", 0),
+            v7_shk2_verify_k8_b128=k.get("nc16_v7_shk2_verify_k8_b128", 0),
+            v7_shk2_verify_k16_b128=k.get("nc16_v7_shk2_verify_k16_b128", 0),
         )
 
         init.ws = Nc16WsLayout(
@@ -3163,6 +3274,11 @@ class NemoChonkEngine:
         assert spec.ltype in ("shortcut_moe_gdp", "shortcut_moe_attn")
         assert self.archive is not None and self.cache is not None and self.rls is not None
         assert self.slab_alloc is not None
+        if getattr(self, "_packed_slab_active", False):
+            raise RuntimeError(
+                "nc16_packed_slab_arena=1 requires the c++ decode-step path; "
+                "the python fallback MoE path uses fixed slots and is not packed-aware"
+            )
 
         # Step A: shortcut pre-norm + router logits + latent h[768]
         self.hal.batch_begin()

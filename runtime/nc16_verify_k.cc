@@ -2267,7 +2267,8 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
     } else {
       int32_t ss = item_to_slot[iid];
       if (ss < 0) {
-        ss = AllocFreeSlot(ItemClass(iid));
+        ss = AllocFreeSlot(ItemClass(iid),
+                           expert_toc[static_cast<size_t>(iid)].slab_bytes);
         if (ss < 0) {
           SetDecodeError("verify_k slab slot pool exhausted without eviction");
           return -1;
@@ -3400,7 +3401,7 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
   // step_token K times with per-step FP32 GDP snapshots, so every position is
   // bit-identical to a solo K=1 step by construction. NC16_VERIFY_SEQ=0
   // forces the batched pass (Neon A/B); =1 forces seq on any archive.
-  bool seq_mode = (c->archive_version == NC16_VERSION_V6);
+  bool seq_mode = Nc16IsV6Family(c->archive_version);
   if (const char* env = std::getenv("NC16_VERIFY_SEQ")) {
     seq_mode = (std::atoi(env) != 0);
   }

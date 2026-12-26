@@ -52,13 +52,14 @@ struct V6ExpertInfo {
     uint32_t w1_stream_len;
     uint32_t w1_scales_off;
     uint32_t w1_scales_len;
-    uint32_t w1_grp_base_off;
+    uint32_t w1_grp_base_off;   /* v6: grp_base[n_grp64] u32; v7 (V7_W1_B128): wave_off[n_waves+1] u32 in u16 elements */
     uint32_t w1_orig_col_off;
     uint16_t tbl_w1_scale;
     uint16_t tbl_w1_scale_ctx1;
     uint16_t tbl_w2_scale;
     /* "W2V6" w2 extent header (valid when NC16_SLAB_FLAG_V6_W2_PAGED4K);
-     * all offsets relative to w2_extent_off */
+     * all offsets relative to w2_extent_off. v7 (V7_W2Z_B128): stream_off is
+     * 64 B-aligned and the stream carries a 16 B (8 u16) EOF zero sentinel. */
     bool     has_w2v6;
     uint16_t w2_n_4k_pages;
     uint32_t w2_scales_off;
@@ -82,7 +83,7 @@ class Nc16V6Loader {
     Nc16V6Loader(const Nc16V6Loader&) = delete;
     Nc16V6Loader& operator=(const Nc16V6Loader&) = delete;
 
-    /* Opens the .nc16 v6 file, reads + validates the 4096 B global header,
+    /* Opens the .nc16 v6/v7 file, reads + validates the 4096 B global header,
      * loads the v6 codec table directory, dense TOC, and expert TOC.
      * Returns 0 on success, negative errno-style code on failure. */
     int open(const std::string& path);
@@ -93,6 +94,38 @@ class Nc16V6Loader {
 
     const Nc16GlobalHeader& header() const { return hdr_; }
     const Nc16V6Extension& v6_ext() const { return v6_ext_; }
+
+    /* Archive version (NC16_VERSION_V6 or NC16_VERSION_V7). */
+    uint32_t version() const { return hdr_.version; }
+    bool is_v7() const { return hdr_.version == NC16_VERSION_V7; }
+
+    /* v7 wide-bitstream capabilities (docs/V7_WIDE_BITSTREAM_ABI.md). */
+    bool v7_wide_b128() const { return (hdr_.flags & NC16_HDR_FLAG_V7_WIDE_B128) != 0; }
+    bool v7_per_layer_shk2() const {
+        return (hdr_.flags & NC16_HDR_FLAG_V7_PER_LAYER_SHK2) != 0;
+    }
+    bool v7_zipf_order() const { return (hdr_.flags & NC16_HDR_FLAG_V7_ZIPF_ORDER) != 0; }
+
+    /* Section alignments. v7 (flags + extension fields written by
+     * packer/pack_v7_repack.py): 64 B NCV6 table records, 512 B slab/extents,
+     * 64 B W2V6 stream_off. v6: 4096 B everywhere. */
+    uint64_t table_align() const;
+    uint64_t slab_align() const;
+    uint64_t w2_stream_align() const;
+
+    /* EOF zero-sentinel sizes for bounds-checked b128 stream reads
+     * (docs/V7_WIDE_BITSTREAM_ABI.md section 1): v7 shrinks every sentinel so
+     * 4B-aligned global_load_b128 refills stay in-bounds. v6 values: W2V6
+     * stream 4 u16 (8 B), SHK2 s1 128 u32 (512 B), HUF_PAIR W1 256 u16 (512 B). */
+    uint32_t w2z_sentinel_u16() const {
+        return is_v7() ? NC16_V7_HUF_W2Z_SENTINEL_U16 : 4u;
+    }
+    uint32_t shk2_sentinel_u32() const {
+        return is_v7() ? NC16_V7_SHK2_SENTINEL_U32 : 128u;
+    }
+    uint32_t w1_sentinel_u16() const {
+        return is_v7() ? NC16_V7_HUF_W1_SENTINEL_U16 : 256u;
+    }
 
     /* Dense tensor lookup by safetensors name. nullptr if not found. */
     const Nc16TensorDescriptor* find_tensor(const std::string& name) const;

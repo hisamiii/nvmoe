@@ -34,6 +34,8 @@
 #include "k1_repack.h"
 #include "loom_gpu_hal.h"
 #include "nc16_format.h"
+#include "nc16_v7_wide.h"
+#include "packed_slab_arena.h"
 #include "omni_suffix.h"
 #include "penumbra_lmhead.h"
 #include "ready_first_moe.h"
@@ -432,7 +434,8 @@ uint32_t ExtractAliveColsFromBitmap(const uint64_t bitmap[64],
 // gate in tests/test_v6_file_parity.py re-derives them from the .loom sources
 // and the real v6 archive so an OOB wedge like 2ecace42 is impossible.
 // v6 slab flag bits live in their OWN namespace and overlap legacy bits;
-// every v6 branch must be gated on archive_version == NC16_VERSION_V6 first.
+// every v6 branch must be gated on Nc16IsV6Family(archive_version) first
+// (v6 or v7; v7 is a strictly lossless repack of v6).
 static constexpr uint32_t kV6MoeMaxSubset = 10;   // <= topk; physical slot cap
 static constexpr uint32_t kV6MoeDescInts = 8;      // exp_desc row stride (i32)
 static constexpr uint32_t kV6MoeW1GridX = 16;      // sfc_mx4_huf_pair_w1 grid.x
@@ -651,6 +654,12 @@ struct DecodeContext {
   std::vector<int32_t> deferred_free_slots;
   std::vector<int32_t> item_to_slot;
   std::vector<nc16_expert_slab_hdr_t> slot_hdrs;
+  // #1035 packed slab arena (init.slab_packed_arena != 0): variable-size
+  // page-granular span allocator over slab_pool_bytes. slot_byte_off[slot]
+  // is assigned dynamically at AllocFreeSlot time; slot_alloc_bytes_ tracks
+  // the rounded span size per slot for ReturnFreeSlot. Null in legacy mode.
+  std::unique_ptr<nc16::PackedSlabArena> slab_arena_;
+  std::vector<uint64_t> slot_alloc_bytes_;
   nc16::AlignedSlabPool fallback_bounce;
   int32_t global_cache_tok = 0;
 
@@ -864,7 +873,10 @@ struct DecodeContext {
   uint64_t SlotBaseOff(int32_t slot) const;
   uint8_t ItemClass(int32_t iid) const;
   uint32_t FreeSlotCount(uint8_t cls) const;
-  int32_t AllocFreeSlot(uint8_t cls);
+  // need_bytes: requested slab bytes (expert_toc[iid].slab_bytes). Ignored in
+  // legacy fixed-slot mode; in #1035 packed mode the arena span is allocated
+  // for exactly this size (rounded to the arena granularity).
+  int32_t AllocFreeSlot(uint8_t cls, uint64_t need_bytes = 0);
   void ReturnFreeSlot(int32_t slot);
   void FlushDeferredFreeSlots();
 
@@ -1006,6 +1018,16 @@ struct DecodeContext {
   int DispatchK1Shk2(const K1Shk2Desc& sd, const nc16_buf_slice_t& x_ws,
                      const nc16_buf_slice_t& y_ws, int32_t add_flag,
                      int barrier_after);
+
+  // ---- v7 wave32 b128 wide-bitstream dispatch (nc16_v7_wide.cc) ----
+  // Auto-selected when archive_version == NC16_VERSION_V7 with env override
+  // NC16_V7_WIDE=0/1; exact launch ABIs per docs/V7_WIDE_BITSTREAM_ABI.md.
+  bool v7_wide_active() const;
+  int DispatchV7Shk2Multi(const nc16::V7Shk2MultiArgs& a, int barrier_after);
+  int DispatchV7Shk2Ksplit(const nc16::V7Shk2KsplitArgs& a, int barrier_after);
+  int DispatchV7HufPairW1(const nc16::V7HufW1Args& a, int barrier_after);
+  int DispatchV7HufPairW2Zskip(const nc16::V7HufW2Args& a, int barrier_after);
+  int DispatchV7Shk2VerifyK(const nc16::V7VerifyKArgs& a, int barrier_after);
 
   int DispatchK1E8m0Batch(const SlotDispatchInfo* subset, uint32_t count,
                           uint64_t desc_rel_off, int barrier_after,
@@ -1152,7 +1174,7 @@ struct DecodeContext {
 
   bool UseCompactMoe(const nc16_expert_slab_hdr_t& hdr) const;
 
-  // ---- v6 HUF_PAIR MoE dispatch (archive_version == NC16_VERSION_V6 only) ----
+  // ---- v6/v7 HUF_PAIR MoE dispatch (Nc16IsV6Family(archive_version)) ----
   // Kernel ABIs: kernels/gpu/nc16_sfc_mxfp4.loom (sfc_mx4_huf_pair_w1 /
   // w2_zskip / w2_rm; all @sfc_mx4_w32 wave32, block (256,1,1), grid.z =
   // n_tokens = 1 in decode). Slab + W2V6 extent layout: packer/pack_v6.py and

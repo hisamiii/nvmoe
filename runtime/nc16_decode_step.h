@@ -258,6 +258,17 @@ typedef struct nc16_decode_kernels {
   void* v6_shk2_ksplit;
   void* k1_huf_pair_w1_batch;
   void* k1_huf_pair_w2_zskip_batch;
+  // v7 wave32 b128 wide-bitstream kernels (nc16_v7_wide_bitstream.hsaco,
+  // docs/V7_WIDE_BITSTREAM_ABI.md). Appended last so all prior kernel
+  // offsets are unchanged. Auto-selected when archive version == 7 with
+  // env override NC16_V7_WIDE=0/1 (see DecodeContext::v7_wide_active()).
+  void* v7_shk2_multi_b128;
+  void* v7_shk2_ksplit_b128;
+  void* v7_huf_pair_w1_b128;
+  void* v7_huf_pair_w2_zskip_b128;
+  void* v7_shk2_verify_k4_b128;
+  void* v7_shk2_verify_k8_b128;
+  void* v7_shk2_verify_k16_b128;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {
@@ -387,7 +398,7 @@ typedef struct nc16_decode_init {
   void* vk_ws_host_ptr;
   uint64_t vk_ws_bytes;
   uint32_t vk_max_k;         // Max K for batched verify (0 when pure K=1, up to 16)
-  uint32_t archive_version;  // 2, 3, or 5 (auto-detected from .nc16 header)
+  uint32_t archive_version;  // 2, 3, 5, 6, or 7 (auto-detected from .nc16 header)
 
   // Slab pool configuration
   uint64_t slab_slot_bytes;
@@ -469,6 +480,13 @@ typedef struct nc16_decode_init {
   // Requires kernels.tap_copy. Default 0 = bit-identical behavior, zero extra
   // dispatches.
   int32_t tap_capture_enabled;
+  // #1035 packed slab arena (feat/v7-runtime-plumb): when slab_packed_arena
+  // != 0 the DecodeContext manages slab_pool_bytes with a variable-size
+  // page-granular PackedSlabArena (granularity = slab_arena_granularity,
+  // 512 B for v7 / 4096 B for v6) instead of fixed worst-case slots.
+  // Default 0 = legacy fixed-slot behavior, bit-identical.
+  int32_t slab_packed_arena;
+  uint32_t slab_arena_granularity;
 } nc16_decode_init_t;
 
 typedef struct nc16_decode_perf_stats {

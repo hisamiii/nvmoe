@@ -166,7 +166,9 @@ int DecodeContext::DispatchK1W2ZskipAndCombine(const K1ZskipDesc& zd,
 int DecodeContext::DispatchK1Shk2(const K1Shk2Desc& sd, const nc16_buf_slice_t& x_ws,
                    const nc16_buf_slice_t& y_ws, int32_t add_flag,
                    int barrier_after) {
-  const uint32_t wg = (sd.n_out + 63u) / 64u;
+  // #1067: sfc_bf16_shk2_gemv upgraded to workgroup_size(128) (2 groups/WG);
+  // host grid x must match the kernel's internal (n_out + 127) / 128.
+  const uint32_t wg = (sd.n_out + 127u) / 128u;
   const uint64_t sc[6] = {static_cast<uint64_t>(sd.n_out),
                           static_cast<uint64_t>(sd.k_in),
                           static_cast<uint64_t>(sd.stream_words),
@@ -219,7 +221,7 @@ int DecodeContext::DispatchK1E8m0Batch(const SlotDispatchInfo* subset, uint32_t 
     if (mask & 2u) {
       int32_t* e = d + static_cast<size_t>(n_it++) * 10u;
       e[0] = 1536;
-      if (archive_version == NC16_VERSION_V6) {
+      if (Nc16IsV6Family(archive_version)) {
         const uint64_t w1_ext =
             nc16_align_up(si.hdr.payload_bytes, NC16_PAGE_ALIGN);
         const uint64_t w2_base = s_base + w1_ext;
@@ -263,7 +265,7 @@ int DecodeContext::DispatchK1MoeW1Batch(const SlotDispatchInfo* subset, uint32_t
   if (count == 0) return 0;
   const uint64_t desc_off = ws.k1_w1_desc.off + desc_rel_off;
   int32_t* d = reinterpret_cast<int32_t*>(ws_host + desc_off);
-  const bool is_v6 = (archive_version == NC16_VERSION_V6);
+  const bool is_v6 = Nc16IsV6Family(archive_version);
   for (uint32_t i = 0; i < count; ++i) {
     const auto& si = subset[i];
     const uint64_t s_base = SlotBaseOff(si.slab_slot);
@@ -317,7 +319,7 @@ int DecodeContext::DispatchK1MoeW2Batch(const SlotDispatchInfo* subset, uint32_t
   if (count == 0) return 0;
   const uint64_t desc_off = ws.k1_w2_desc.off + desc_rel_off;
   int32_t* d = reinterpret_cast<int32_t*>(ws_host + desc_off);
-  const bool is_v6 = (archive_version == NC16_VERSION_V6);
+  const bool is_v6 = Nc16IsV6Family(archive_version);
   for (uint32_t i = 0; i < count; ++i) {
     const auto& si = subset[i];
     const uint64_t s_base = SlotBaseOff(si.slab_slot);
@@ -401,7 +403,7 @@ void DecodeContext::SyncGpuSlotEntry(int32_t iid, int32_t slab_slot,
     return;
   }
   const uint64_t s_base = SlotBaseOff(slab_slot);
-  if (archive_version == NC16_VERSION_V6) {
+  if (Nc16IsV6Family(archive_version)) {
     constexpr uint16_t kV6Req =
         NC16_SLAB_FLAG_V6_HUF_PAIR_W1 | NC16_SLAB_FLAG_V6_HUF_PAIR_W2Z |
         NC16_SLAB_FLAG_V6_SCALES_TANS | NC16_SLAB_FLAG_V6_SPLIT_W1W2 |
@@ -630,7 +632,7 @@ int DecodeContext::DispatchK1MoeW1BatchPrebuilt(uint32_t count, int barrier_afte
   const uint64_t lens[6] = {ws.h_lat.len, static_cast<uint64_t>(count) * 48ULL,
                             dense_buf_bytes, slab_pool_bytes,
                             ws.v5_w1_scales.len, ws.h_act.len};
-  if (archive_version == NC16_VERSION_V6) {
+  if (Nc16IsV6Family(archive_version)) {
     return Dispatch(kernels.k1_huf_pair_w1_batch, 16, count, 1, sc, 2, bufs,
                     offs, lens, 6, barrier_after);
   }
@@ -642,7 +644,7 @@ int DecodeContext::DispatchK1MoeW2BatchPrebuilt(uint32_t count, int barrier_afte
   const uint64_t sc[2] = {topk, slab_pool_bytes};
   const uint64_t slot_out_len =
       static_cast<uint64_t>(topk) * 8ULL * 768ULL * 4ULL;
-  if (archive_version == NC16_VERSION_V6) {
+  if (Nc16IsV6Family(archive_version)) {
     void* const bufs[7] = {ws_buf, ws_buf, ws_buf, dense_buf, slab_pool_buf,
                            ws_buf, ws_buf};
     const uint64_t offs[7] = {ws.h_act.off, ws.top_w.off, ws.k1_w2_desc.off,

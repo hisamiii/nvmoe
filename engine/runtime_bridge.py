@@ -1491,6 +1491,15 @@ class Nc16DecodeKernels(ctypes.Structure):
         ("v6_shk2_ksplit", ctypes.c_void_p),
         ("k1_huf_pair_w1_batch", ctypes.c_void_p),
         ("k1_huf_pair_w2_zskip_batch", ctypes.c_void_p),
+        # v7 wave32 b128 wide-bitstream kernels (nc16_v7_wide_bitstream.hsaco;
+        # appended so all prior kernel offsets are unchanged).
+        ("v7_shk2_multi_b128", ctypes.c_void_p),
+        ("v7_shk2_ksplit_b128", ctypes.c_void_p),
+        ("v7_huf_pair_w1_b128", ctypes.c_void_p),
+        ("v7_huf_pair_w2_zskip_b128", ctypes.c_void_p),
+        ("v7_shk2_verify_k4_b128", ctypes.c_void_p),
+        ("v7_shk2_verify_k8_b128", ctypes.c_void_p),
+        ("v7_shk2_verify_k16_b128", ctypes.c_void_p),
     ]
 
 
@@ -1665,6 +1674,9 @@ class Nc16DecodeInit(ctypes.Structure):
         ("slab_class_cache_caps", ctypes.c_uint32 * 3),
         ("slab_class_slot_bytes", ctypes.c_uint64 * 3),
         ("tap_capture_enabled", ctypes.c_int32),
+        # #1035 packed slab arena (appended; all prior offsets unchanged).
+        ("slab_packed_arena", ctypes.c_int32),
+        ("slab_arena_granularity", ctypes.c_uint32),
     ]
 
 
