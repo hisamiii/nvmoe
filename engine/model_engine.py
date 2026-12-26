@@ -117,6 +117,11 @@ from .radix_prefix import (
     GdpSpecRingConfig,
 )
 from .omni_suffix import OmniSpecConfig, OmniSuffixSpecEngine
+from .draft_minmax import (
+    DraftBackendKind,
+    DraftMinmaxBridge,
+    DraftMinmaxConfig,
+)
 from .suffix_spec import (
     ExactRng,
     SuffixSpecConfig,
@@ -342,6 +347,8 @@ class NemoChonkEngine:
         enable_penumbra_lm_head: bool = True,
         penumbra_index_path: Optional[str | Path] = None,
         enable_suffix_spec: bool = False,
+        draft_mode: str = "off",
+        dflash2_bin_path: Optional[str | Path] = None,
         suffix_max_draft_len: int = 8,
         suffix_use_repo_curve: bool = False,
         use_omni_suffix: bool = True,
@@ -373,7 +380,11 @@ class NemoChonkEngine:
         self.cs_index_path = Path(cs_index_path) if cs_index_path else None
         self.enable_penumbra_lm_head = bool(enable_penumbra_lm_head)
         self.penumbra_index_path = Path(penumbra_index_path) if penumbra_index_path else None
-        self.enable_suffix_spec = bool(enable_suffix_spec)
+        self.draft_mode = str(draft_mode or "off")
+        if self.draft_mode == "off" and enable_suffix_spec:
+            self.draft_mode = "suffix"
+        self.enable_suffix_spec = bool(enable_suffix_spec or self.draft_mode != "off")
+        self.dflash2_bin_path = Path(dflash2_bin_path) if dflash2_bin_path else None
         self.suffix_max_draft_len = max(1, min(int(suffix_max_draft_len), NC16_VERIFY_MAX_K - 1))
         self.vk_max_k = (self.suffix_max_draft_len + 1) if self.enable_suffix_spec else 0
         self.suffix_use_repo_curve = bool(suffix_use_repo_curve)
@@ -632,10 +643,26 @@ class NemoChonkEngine:
                 # Lazy-open WarmPrefillEngine staging ring (+64 MiB reclaimed for decode pool!)
                 self.warm_prefill_engine = None
 
-        # Opt-in zero-weight OmniSuffix-2026 (default) or legacy #878 SuffixDecoding
+        # Opt-in speculative drafter: unified DraftMinmaxBridge (spec-2026
+        # suite: OmniSuffix-2026 + 232 MiB DFlash2 + PEARL async) when
+        # draft_mode is set, else direct OmniSuffix-2026 (default) or legacy
+        # #878 SuffixDecoding via enable_suffix_spec.
         self.suffix_spec: Optional[SuffixSpecEngine] = None
         self.omni_suffix: Optional[OmniSuffixSpecEngine] = None
-        if self.enable_suffix_spec:
+        self.draft_minmax: Optional[DraftMinmaxBridge] = None
+        if self.draft_mode in ("omni_suffix", "hybrid_dflash2"):
+            dm_cfg = DraftMinmaxConfig(
+                max_k=min(16, self.suffix_max_draft_len + 1),
+                enable_omni_suffix=True,
+                enable_dflash2=(self.draft_mode == "hybrid_dflash2"),
+                enable_pearl_async=(self.draft_mode == "hybrid_dflash2"),
+                enable_micro_tree=True,
+                use_repo_curve=self.suffix_use_repo_curve,
+            )
+            self.draft_minmax = DraftMinmaxBridge(dm_cfg)
+            if self.dflash2_bin_path is not None and self.dflash2_bin_path.is_file():
+                self.draft_minmax.load_dflash2_manifest(self.dflash2_bin_path)
+        elif self.enable_suffix_spec:
             if self.use_omni_suffix:
                 ocfg = OmniSpecConfig(
                     max_draft_len=self.suffix_max_draft_len,
@@ -747,6 +774,9 @@ class NemoChonkEngine:
         if self.decode_step is not None:
             self.decode_step.close()
             self.decode_step = None
+        if self.draft_minmax is not None:
+            self.draft_minmax.close()
+            self.draft_minmax = None
         if self.suffix_spec is not None:
             self.suffix_spec.close()
             self.suffix_spec = None
@@ -1986,6 +2016,12 @@ class NemoChonkEngine:
         init.tap_capture_enabled = 1 if self.tap_capture else 0
 
         self.decode_step = DecodeStepBridge(init, max_surv=16384)
+        if self.gdp_spec_ring is not None and getattr(self.gdp_spec_ring, "_handle", None):
+            self.decode_step.attach_gdp_spec_ring(self.gdp_spec_ring._handle)
+        if self.draft_minmax is not None and self.draft_minmax.omni_handle:
+            self.decode_step.attach_omni_suffix(self.draft_minmax.omni_handle)
+            if self.draft_mode == "hybrid_dflash2":
+                self.decode_step.enable_dflash_taps(True)
 
         if self._exclude_output_weight_from_dense and self._penumbra_path is not None:
             if self._penumbra_buf is None:
@@ -3277,7 +3313,7 @@ class NemoChonkEngine:
         spec_engine = self.omni_suffix if self.omni_suffix is not None else self.suffix_spec
         spec_on = (
             bool(self.enable_suffix_spec if use_suffix_spec is None else use_suffix_spec)
-            and spec_engine is not None
+            and (spec_engine is not None or self.draft_minmax is not None)
         )
         stats = GenerationStats(prompt_tokens=len(prompt_ids), suffix_spec_active=spec_on)
 
@@ -3342,8 +3378,11 @@ class NemoChonkEngine:
             stats.prefill_mode = self.npu_driver.mode
             stats.prefill_gpu_dispatches = 0
 
-        # Seed OmniSuffix-2026 / SuffixDecoding trie with full prompt (reset session history, keep corpus)
-        if spec_on and spec_engine is not None:
+        # Seed active speculative drafter with full prompt (reset session history, keep corpus)
+        if spec_on and self.draft_minmax is not None:
+            self.draft_minmax.reset(clear_corpus=False, clear_persistent_recap=False)
+            self.draft_minmax.append_session(list(prompt_ids), is_prompt=True)
+        elif spec_on and spec_engine is not None:
             spec_engine.reset(clear_corpus=False)
             spec_engine.append_session(list(prompt_ids))
 
@@ -3362,17 +3401,35 @@ class NemoChonkEngine:
         try:
             while emitted_total < max_new:
                 did_spec = False
-                if spec_on and spec_engine is not None and (max_new - emitted_total) >= 2:
-                    prop = spec_engine.propose()
+                if spec_on and (spec_engine is not None or self.draft_minmax is not None) and (max_new - emitted_total) >= 2:
+                    dm_prop = None
+                    if self.draft_minmax is not None:
+                        dm_prop = self.draft_minmax.propose()
+                        prop_dlen = dm_prop.draft_len
+                        prop_tokens = dm_prop.tokens[1:]
+                        prop_match_len = dm_prop.omni_match_len
+                        prop_path_probs = dm_prop.path_probs
+                    else:
+                        assert spec_engine is not None
+                        prop = spec_engine.propose()
+                        prop_dlen = prop.draft_len
+                        prop_tokens = list(prop.tokens)
+                        prop_match_len = prop.match_len
+                        prop_path_probs = None
                     max_d = min(
-                        prop.draft_len,
+                        prop_dlen,
                         max_new - emitted_total - 1,
-                        max(0, self.vk_max_k - 1) if self.backend == "loom_gpu" else prop.draft_len,
+                        max(0, self.vk_max_k - 1) if self.backend == "loom_gpu" else prop_dlen,
                     )
                     if max_d >= 1 and not (self.backend == "loom_gpu" and params.temperature > 0.0):
                         did_spec = True
-                        draft_toks = [int(t) for t in prop.tokens[:max_d]]
+                        draft_toks = [int(t) for t in prop_tokens[:max_d]]
                         batch_toks = [cur_tok] + draft_toks
+                        post_job_id = (
+                            self.draft_minmax.launch_post_verify(dm_prop)
+                            if (self.draft_minmax is not None and dm_prop is not None)
+                            else 0
+                        )
 
                         if self.backend == "loom_gpu" and self.decode_step is not None and self._vk_ws_buf is not None:
                             k_exec, argmax_ids, _lgs, _uf = self.decode_step.verify_k(
@@ -3381,7 +3438,8 @@ class NemoChonkEngine:
                                 abliterate=ablit,
                                 mode=NC16_DECODE_GREEDY_CS,
                                 cs_margin=-1e-4,
-                                match_len=prop.match_len,
+                                match_len=prop_match_len,
+                                path_probs=prop_path_probs[: len(batch_toks)] if prop_path_probs is not None else None,
                             )
                             emitted: List[int] = []
                             acc = 0
@@ -3443,14 +3501,23 @@ class NemoChonkEngine:
                                 for i in range(acc + 1):
                                     self._step_cpu_mock(batch_toks[i], cur_pos + i, abliterate=ablit)
 
-                        if self.omni_suffix is not None:
+                        if self.draft_minmax is not None and dm_prop is not None:
+                            self.draft_minmax.observe_external(
+                                dm_prop,
+                                executed_draft_len=k_exec - 1,
+                                accepted_draft_count=acc,
+                                emitted_tokens=emitted,
+                                post_verify_job_id=post_job_id,
+                                auto_append=True,
+                            )
+                        elif self.omni_suffix is not None:
                             self.omni_suffix.observe(
                                 prop.source, prop.match_len, k_exec - 1, acc, len(emitted)
                             )
                             self.omni_suffix.append_session(emitted)
                         else:
                             assert self.suffix_spec is not None
-                            self.suffix_spec.observe(prop.match_len, k_exec - 1, acc, len(emitted))
+                            self.suffix_spec.observe(prop_match_len, k_exec - 1, acc, len(emitted))
                             self.suffix_spec.append_session(emitted)
                         stats.suffix_spec_steps += 1
                         stats.suffix_spec_drafted += (k_exec - 1)
@@ -3487,7 +3554,9 @@ class NemoChonkEngine:
 
                 if not did_spec:
                     next_tok = self.step_and_sample(cur_tok, cur_pos, params, rng, abliterate=ablit)
-                    if spec_on and spec_engine is not None:
+                    if spec_on and self.draft_minmax is not None:
+                        self.draft_minmax.append_session([next_tok], is_prompt=False)
+                    elif spec_on and spec_engine is not None:
                         spec_engine.append_session([next_tok])
                     self.token_history.append(cur_tok)
                     cur_pos += 1
@@ -3533,6 +3602,7 @@ class NemoChonkEngine:
         )
         mem = self.memory_budget_breakdown()
         suf_st = dataclasses.asdict(self.suffix_spec.stats()) if self.suffix_spec is not None else {}
+        dm_st = self.draft_minmax.stats() if self.draft_minmax is not None else {}
         return {
             "status": "ok",
             "backend": self.backend,
@@ -3540,8 +3610,10 @@ class NemoChonkEngine:
             "nc16_version": self.archive.version if self.archive is not None else 0,
             "sublayers": self.cfg.n_sublayers,
             "k_decode": self.vk_max_k if self.enable_suffix_spec else 1,
+            "draft_mode": self.draft_mode,
             "suffix_spec_enabled": self.enable_suffix_spec,
             "suffix_spec": suf_st,
+            "draft_minmax": dm_st,
             "mtp_enabled": False,
             "rss_gib": mem["live_total_gib"],
             "vm_rss_gib": mem["vm_rss_gib"],

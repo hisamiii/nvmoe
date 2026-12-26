@@ -458,6 +458,12 @@ typedef struct nc16_decode_perf_stats {
   uint64_t verify_k_tokens_accepted;
   uint64_t verify_k_mid_truncations;
   uint64_t verify_k_gdp_rollbacks;
+  uint64_t verify_k_dsa_rollbacks;
+  uint64_t verify_k_expert_requests;
+  uint64_t verify_k_unique_experts;
+  uint64_t verify_k_unique_cold_misses;
+  uint64_t verify_k_unbatched_cold_misses;
+  uint64_t verify_k_hopt_prefetches;
   uint64_t spec_prefetch_issued;
   uint64_t spec_prefetch_hits_ready;
   uint64_t spec_prefetch_hits_inflight;
@@ -553,9 +559,19 @@ int nc16_decode_verify_k(void* ctx, const int32_t* token_ids, uint32_t k_tokens,
                          float* out_argmax_logits,
                          int32_t* out_used_full_logits);
 
+// Extended Verify-K accepting optional per-position cumulative path_probs[k_tokens]
+// for OmniSuffix-2026 Cumulative SpecFit + HybridSpec mid-layer truncation.
+int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
+                            uint32_t k_tokens, int32_t token_pos_start,
+                            int32_t abliterate, int32_t mode, float cs_margin,
+                            uint32_t match_len, const float* path_probs,
+                            uint32_t* out_k_executed, int32_t* out_argmax_ids,
+                            float* out_argmax_logits,
+                            int32_t* out_used_full_logits);
+
 // Commits the first `n_accepted_inputs` (1..k_executed) tokens from the last
 // nc16_decode_verify_k call: commits DSA KV & RLS observations and performs
-// exact 0.0-ULP GDP state rollback (0.0 ms no-op when n_accepted == k_executed!).
+// exact 0.0-ULP GDP state rollback + 8-layer DSA hot-KV rollback.
 int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
                               int32_t token_pos_start);
 
@@ -590,6 +606,16 @@ int nc16_decode_read_taps_h(void* ctx, float* out_h_lat);
 // enabled (capture area appended at the aux tail): [5][3072] f32 + [8] i32
 // meta + [28][16] i32 host router mirror, 256-byte aligned.
 uint64_t nc16_decode_tap_capture_bytes(void);
+
+// Opt-in hook: attaches an external nc16::OmniSuffixEngine* for Cumulative
+// SpecFit + HybridSpec mid-layer truncation and live H-OPT M00..M05 updates.
+int nc16_decode_attach_omni_suffix(void* ctx, void* omni_suffix);
+
+// Opt-in 0-FLOP DFlash2 5-layer "block_readout" hidden-tap capture
+// (blk44_end = 1, 12, 21, 31, 43 -> 5 * 3072 FP32 per verified token).
+int nc16_decode_enable_dflash_taps(void* ctx, int enable);
+uint32_t nc16_decode_read_dflash_taps(void* ctx, float* out_taps,
+                                      uint32_t max_tokens);
 
 void nc16_decode_get_perf_stats(void* ctx, nc16_decode_perf_stats_t* out_stats);
 void nc16_decode_reset_perf_stats(void* ctx);

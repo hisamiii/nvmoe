@@ -409,6 +409,19 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=False,
         help="Opt-in 100%% bit-exact SuffixDecoding (#878) + K=4/8/16 GPU verify (#884)",
     )
+    ap.add_argument(
+        "--draft-mode",
+        type=str,
+        default="off",
+        choices=["off", "suffix", "omni_suffix", "hybrid_dflash2"],
+        help="Speculative drafting engine: off, suffix (#878), omni_suffix (2026), or hybrid_dflash2 (OmniSuffix+232MiB DFlash2+PEARL)",
+    )
+    ap.add_argument(
+        "--dflash2-bin",
+        type=Path,
+        default=None,
+        help="Optional path to packed 232 MiB dflash2_pruned.bin for --draft-mode=hybrid_dflash2",
+    )
     ap.add_argument("--suffix-max-draft", type=int, default=8, help="Max suffix draft length (1..15)")
     ap.add_argument("--suffix-repo-curve", action="store_true", default=False)
     ap.add_argument("--no-penumbra", action="store_true", default=False, help="Disable zero-dup Penumbra lm_head")
@@ -433,7 +446,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         device_uri=args.device,
         max_rss_gib=args.max_rss_gib,
         enable_penumbra_lm_head=(not args.no_penumbra),
-        enable_suffix_spec=bool(args.suffix_spec),
+        enable_suffix_spec=bool(args.suffix_spec or args.draft_mode != "off"),
+        draft_mode=(
+            args.draft_mode
+            if args.draft_mode != "off"
+            else ("suffix" if args.suffix_spec else "off")
+        ),
+        dflash2_bin_path=args.dflash2_bin,
         suffix_max_draft_len=int(args.suffix_max_draft),
         suffix_use_repo_curve=bool(args.suffix_repo_curve),
         enable_warm_prefill=(not args.no_warm_prefill),
