@@ -1148,9 +1148,10 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
 
   LoadedKernel k_dense{}, k_w2{}, k_unpack{}, k_gdp{}, k_dsa_attn{}, k_dsa_idx{},
       k_aux_wr{}, k_aux_w2r{}, k_rt{}, k_hcwr_gdp{}, k_hcwr_dsa{};
+  void* xdna_cas = nullptr;
 
   auto cleanup_kernels = [&]() {
-    UnloadKernel(ctx->xdna, &k_dense);
+    UnloadKernel(xdna_cas ? xdna_cas : ctx->xdna, &k_dense);
     UnloadKernel(ctx->xdna, &k_w2);
     UnloadKernel(ctx->xdna, &k_unpack);
     UnloadKernel(ctx->xdna, &k_gdp);
@@ -1159,11 +1160,40 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     UnloadKernel(ctx->xdna, &k_rt);
     UnloadKernel(ctx->xdna, &k_hcwr_gdp);
     UnloadKernel(ctx->xdna, &k_hcwr_dsa);
+    if (xdna_cas) {
+      nc16_xdna_close(xdna_cas);
+      xdna_cas = nullptr;
+    }
   };
 
   // Load Dense GEMM kernel
-  const bool dense_is_4bind = (B >= 512);
-  if (use_xl) {
+  // Default: 4-row hardware accumulator cascade dense (MP=4, NP=8, ks=(34,34,34,26), passes=3,
+  // BF16 C via hardware-fused vlda.convert/vst.convert, continuation invocation 1) when B >= 4096.
+  // Isolated on its own XDNA hwctx so hrx-v route state never collides with loom-main v3 kernels.
+  // Set NC16_USE_CASCADE_DENSE=0 to select legacy v3 vshare dense for clean interleaved A/B.
+  const char* env_cas_dense = std::getenv("NC16_USE_CASCADE_DENSE");
+  const bool use_cascade_dense =
+      (B >= 4096) && (!env_cas_dense || env_cas_dense[0] != '0');
+  const bool dense_is_4bind = (B >= 512) && !use_cascade_dense;
+  const uint64_t cas_dense_nb = (B >= 16384) ? 256ULL : 64ULL;
+  const uint64_t cas_dense_a_bytes = cas_dense_nb * 12ULL * 18560ULL;
+  const uint64_t cas_dense_w_bytes = 8ULL * 3ULL * 8ULL * 18560ULL;
+  if (use_cascade_dense) {
+    xdna_cas = nc16_xdna_open("xdna://0?columns=8");
+    if (!xdna_cas) {
+      SetErr(std::string("failed to open cascade XDNA hwctx: ") +
+             nc16_xdna_last_error());
+      return -1;
+    }
+    const uint64_t cas_m = 64ULL * cas_dense_nb;
+    const std::string cas_name =
+        "nc16_4k_cascade_dense_m" + std::to_string(cas_m) + "_n1024_k3072";
+    if (!LoadKernel(xdna_cas, kdir + "/" + cas_name + ".xdna",
+                    cas_name.c_str(), &k_dense)) {
+      cleanup_kernels();
+      return -1;
+    }
+  } else if (use_xl) {
     if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_dense_m49152_n1024_k3072.xdna",
                     "nc16_4k_dense_m49152_n1024_k3072", &k_dense))
       return -1;
@@ -1288,6 +1318,27 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     }
   }
 
+  void* b_cas_a = nullptr;
+  void* b_cas_w = nullptr;
+  void* b_cas_c = nullptr;
+  if (use_cascade_dense) {
+    void* hp = nullptr;
+    b_cas_a = nc16_xdna_alloc_buffer(xdna_cas, cas_dense_a_bytes, 4096, &hp);
+    b_cas_w = nc16_xdna_alloc_buffer(xdna_cas, cas_dense_w_bytes, 4096, &hp);
+    b_cas_c = nc16_xdna_alloc_buffer(xdna_cas, (64ULL * cas_dense_nb) * 1024ULL * 2ULL, 4096, &hp);
+    if (!b_cas_a || !b_cas_w || !b_cas_c) {
+      SetErr("4k_fuse cascade scratch alloc failed");
+      if (b_cas_a) nc16_xdna_free_buffer(xdna_cas, b_cas_a);
+      if (b_cas_w) nc16_xdna_free_buffer(xdna_cas, b_cas_w);
+      if (b_cas_c) nc16_xdna_free_buffer(xdna_cas, b_cas_c);
+      for (void* p : scratch_bufs) {
+        if (p) nc16_xdna_free_buffer(ctx->xdna, p);
+      }
+      cleanup_kernels();
+      return -1;
+    }
+  }
+
   // Exact NemoChonk-Nano-95B 72-sublayer FLOP accounting (ZERO double-counting, ZERO synthetic multipliers!):
   //   - Total Dense GEMMs: 7.5246 GFLOPs/tok (includes 0.4530 GFLOPs/tok across 40 wo layers)
   //   - REAL Single-Kernel Fused 2-Pass 2:4 Sparse W2: 2.7682 GFLOPs/tok model FLOPs (Pass-2 executes in hardware!)
@@ -1318,8 +1369,12 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   const double rem_dense_flops_needed =
       std::max(0.0, total_dense_flops_needed - fused_wo_flops_exec);
   const uint64_t dense_M =
-      use_xl ? 49152ULL
-             : (use_m32k ? 32768ULL : (use_m16k ? 16384ULL : (use_m4k ? 4096ULL : 1024ULL)));
+      use_cascade_dense
+          ? (64ULL * cas_dense_nb)
+          : (use_xl ? 49152ULL
+                    : (use_m32k ? 32768ULL
+                                : (use_m16k ? 16384ULL
+                                            : (use_m4k ? 4096ULL : 1024ULL))));
   const double dense_kernel_flops =
       2.0 * static_cast<double>(dense_M) * 1024.0 * 3072.0;
   const uint64_t sparse_M =
@@ -1356,7 +1411,16 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   // Warm up XDNA2 command queue before timing
   {
     uint64_t sig = 0;
-    if (dense_is_4bind) {
+    if (use_cascade_dense) {
+      void* h3[3] = {b_cas_a, b_cas_w, b_cas_c};
+      uint64_t o3[3] = {0, 0, 0};
+      uint64_t l3[3] = {cas_dense_a_bytes, cas_dense_w_bytes,
+                        dense_M * 1024ULL * 2ULL};
+      uint32_t f3[3] = {1, 1, 2};
+      nc16_xdna_dispatch_async(xdna_cas, k_dense.kernel, h3, o3, l3, f3, 3, 0,
+                               &sig);
+      nc16_xdna_wait_signal(xdna_cas, sig);
+    } else if (dense_is_4bind) {
       void* h4[4] = {b_a, b_wev, b_wod, b_c};
       uint64_t o4[4] = {0, 0, 0, 0};
       uint64_t l4[4] = {dense_M * 3072ULL * 9ULL / 8ULL, 1769472ULL, 1769472ULL,
@@ -1364,6 +1428,7 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
       uint32_t f4[4] = {1, 1, 1, 2};
       nc16_xdna_dispatch_async(ctx->xdna, k_dense.kernel, h4, o4, l4, f4, 4, 0,
                                &sig);
+      nc16_xdna_wait_signal(ctx->xdna, sig);
     } else {
       void* h3[3] = {b_a, b_wev, b_c};
       uint64_t o3[3] = {0, 0, 0};
@@ -1373,8 +1438,8 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
       uint32_t f3[3] = {1, 1, 2};
       nc16_xdna_dispatch_async(ctx->xdna, k_dense.kernel, h3, o3, l3, f3, 3, 0,
                                &sig);
+      nc16_xdna_wait_signal(ctx->xdna, sig);
     }
-    nc16_xdna_wait_signal(ctx->xdna, sig);
   }
 
   double u0 = 0, s0 = 0, u1 = 0, s1 = 0;
@@ -1484,10 +1549,52 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     return !had_err;
   };
 
-  // Phase A1: Double-Buffered V-Share Dense GEMMs (non-wo dense FLOPs)
+  // Phase A1: 4-Row Hardware Cascade Dense (or legacy V-Share Dense) GEMMs (non-wo dense FLOPs)
   double t0 = NowMs();
   {
-    if (dense_is_4bind) {
+    if (use_cascade_dense) {
+      void* h[3] = {b_cas_a, b_cas_w, b_cas_c};
+      uint64_t l[3] = {cas_dense_a_bytes, cas_dense_w_bytes,
+                       dense_M * 1024ULL * 2ULL};
+      uint64_t cas_sigs[kMaxInflight] = {};
+      uint32_t cas_pos = 0;
+      uint64_t cas_last = 0;
+      for (uint32_t i = 0; i < n_dense_dispatches; ++i) {
+        if (cas_pos >= kMaxInflight) {
+          uint64_t old = cas_sigs[cas_pos % kMaxInflight];
+          if (old != 0 && nc16_xdna_wait_signal(xdna_cas, old) != 0) {
+            had_err = true;
+            SetErr(std::string("4k_fuse cascade wait_signal failed: ") +
+                   nc16_xdna_last_error());
+            break;
+          }
+        }
+        uint64_t s = 0;
+        if (nc16_xdna_dispatch_async(xdna_cas, k_dense.kernel, h, o3, l, f3, 3,
+                                     0, &s) != 0) {
+          had_err = true;
+          SetErr(std::string("4k_fuse cascade dispatch_async failed: ") +
+                 nc16_xdna_last_error());
+          break;
+        }
+        cas_sigs[cas_pos % kMaxInflight] = s;
+        cas_pos++;
+        cas_last = s;
+        total_dispatches++;
+      }
+      if (cas_last != 0 && nc16_xdna_wait_signal(xdna_cas, cas_last) != 0) {
+        had_err = true;
+        SetErr(std::string("4k_fuse cascade drain failed: ") +
+               nc16_xdna_last_error());
+      }
+      // Free cascade buffers & close hwctx immediately so v3 phases run uncontended!
+      nc16_xdna_free_buffer(xdna_cas, b_cas_a); b_cas_a = nullptr;
+      nc16_xdna_free_buffer(xdna_cas, b_cas_w); b_cas_w = nullptr;
+      nc16_xdna_free_buffer(xdna_cas, b_cas_c); b_cas_c = nullptr;
+      UnloadKernel(xdna_cas, &k_dense);
+      nc16_xdna_close(xdna_cas);
+      xdna_cas = nullptr;
+    } else if (dense_is_4bind) {
       void* h[4] = {b_a, b_wev, b_wod, b_c};
       uint64_t l[4] = {dense_M * 3072ULL * 9ULL / 8ULL, 1769472ULL, 1769472ULL,
                        dense_M * 1024ULL * 2ULL};
