@@ -232,7 +232,9 @@ def _extract_combine_kernels_as_vk() -> str:
 
 
 def bench_bf16_direct(
-    n: int, k: int, n_copies: int, k_vals: list[int], act_mode: int = 0, kern_suffix: str = ""
+    n: int, k: int, n_copies: int, k_vals: list[int], act_mode: int = 0, kern_suffix: str = "",
+    kern_override: str = "",
+    kern16: str = "",
 ) -> dict[int, tuple[float, float]]:
     """Cold-DRAM sweep (>= 156 MB) of direct BF16 tANS GEMM at K=1,4,8,16."""
     avg_bits = 2.625
@@ -252,7 +254,8 @@ def bench_bf16_direct(
         else:
             base_src = VERIFY_LOOM.read_text()
             tgt = "@nc16_vk_w64"
-            kname = f"nc16_tans_bf16_verify_k{kv}{kern_suffix}"
+            kname = (kern16 if (kv == 16 and kern16) else "") or kern_override or (
+                f"nc16_tans_bf16_verify_k{kv}{kern_suffix}")
 
         decls, launches = [], []
         decls.append(f"  %m_sh = check.generate.fill value(0) : tensor<{n}x3xi32>")
@@ -1069,6 +1072,11 @@ def main() -> int:
         default="",
         help="free-form label echoed into the log for A/B provenance",
     )
+    ap.add_argument(
+        "--kern16",
+        default="",
+        help="force the K=16 direct-variant kernel symbol (token-block A/B)",
+    )
     args, _unknown = ap.parse_known_args()
     dpm = check_gpu_ready()
     k_vals = [int(v) for v in args.k_vals.split(",") if v.strip()]
@@ -1081,7 +1089,8 @@ def main() -> int:
     )
 
     # 1. 32L GDP: in_proj (18528x3072, 3 cold=228MB) + wo (3072x1536, ks=4, 28 cold=176MB) + step
-    gdp_in = bench_bf16_direct(18528, 3072, n_copies=3, k_vals=k_vals, act_mode=0)
+    gdp_in = bench_bf16_direct(18528, 3072, n_copies=3, k_vals=k_vals, act_mode=0,
+                               kern16=args.kern16)
     gdp_wo = bench_bf16_ksplit(3072, 1536, ks=4, n_copies=28, k_vals=k_vals, combine_mode="hc_write")
     gdp_step, hc_read = bench_gdp_32l_and_hc_read(k_vals)
     print(
@@ -1101,7 +1110,8 @@ def main() -> int:
     )
 
     # 2. Dense FFN (4L) + Shared FFN (28L) + Router/Down/Up (28L) + DSA (8L)
-    dw1 = bench_bf16_direct(12288, 3072, n_copies=4, k_vals=k_vals, act_mode=1)
+    dw1 = bench_bf16_direct(12288, 3072, n_copies=4, k_vals=k_vals, act_mode=1,
+                            kern16=args.kern16)
     dw2 = bench_bf16_w2_zskip(3072, 12288, n_copies=8, k_vals=k_vals)
     sw1 = bench_bf16_ksplit(4096, 3072, ks=4, n_copies=10, k_vals=k_vals, combine_mode="relu2")
     sw2 = bench_bf16_w2_zskip(3072, 4096, n_copies=16, k_vals=k_vals)

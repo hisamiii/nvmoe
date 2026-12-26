@@ -61,6 +61,7 @@ def main() -> int:
     ap.add_argument("--tag", default="")
     ap.add_argument("--suffix", default="", help="direct-variant kernel name suffix, e.g. w")
     ap.add_argument("--act", type=int, default=-1, help="override act_mode")
+    ap.add_argument("--kern", default="", help="force a direct-variant kernel symbol")
     args = ap.parse_args()
 
     dpm = B.check_gpu_ready()
@@ -73,7 +74,8 @@ def main() -> int:
     if kind == "direct":
         if args.act >= 0:
             kw = dict(kw, act_mode=args.act)
-        res = B.bench_bf16_direct(k_vals=k_vals, kern_suffix=args.suffix, **kw)
+        res = B.bench_bf16_direct(k_vals=k_vals, kern_suffix=args.suffix,
+                                  kern_override=args.kern, **kw)
         for k in k_vals:
             us, mb = res[k]
             print(

@@ -100,6 +100,7 @@ def gen_case(
     ynew_fill: float,
     extra_lut_check: bool,
     dump: bool = False,
+    new_kernel: str = "nc16_tans_bf16_verify_k16w",
 ) -> str:
     head = (
         B._init_meta_k(TGT)
@@ -132,7 +133,7 @@ def gen_case(
         )
     if only in ("new", "both"):
         body += (
-            "  kernel.launch @nc16_tans_bf16_verify_k16w[%nd, %tk](%nd, %kd, %tk, %sl, %am, %x, %lut, %meta, %stream, %sm, %ynew) "
+            f"  kernel.launch @{new_kernel}[%nd, %tk](%nd, %kd, %tk, %sl, %am, %x, %lut, %meta, %stream, %sm, %ynew) "
             f": [index, index](index, index, index, index, i32, {ty})\n"
         )
     body += (
@@ -166,6 +167,8 @@ def main() -> int:
     ap.add_argument("--lutcheck", action="store_true", help="prove dispatch by expecting lut!=fill")
     ap.add_argument("--keep", default="", help="copy the generated module here")
     ap.add_argument("--dump", action="store_true", help="write yref/ynew npy and keep the module dir")
+    ap.add_argument("--new-kernel", default="nc16_tans_bf16_verify_k16w",
+                    help="candidate kernel symbol compared against the shipped K=16 one")
     args = ap.parse_args()
 
     B.check_gpu_ready()
@@ -175,6 +178,7 @@ def main() -> int:
     case = gen_case(
         args.n, args.k, args.tokens, args.atol, args.rtol, args.only,
         info["slen"], info["sm_len"], args.ynew_fill, args.lutcheck, args.dump,
+        args.new_kernel,
     )
     src = VERIFY_LOOM.read_text() + "\n" + case
     lp = tmp / "par.loom"

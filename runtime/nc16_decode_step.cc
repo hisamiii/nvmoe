@@ -2395,12 +2395,28 @@ struct DecodeContext {
         return Dispatch(kernels.tans_bf16_gemv, gx, 1, 1, sc, 4, bufs, offs,
                         lens, 6, barrier_after);
       }
+      // Token block for the verify GEMV. The 16-token kernel lands at 0.9-1.8
+      // waves per SIMD slot on gfx1151 and measures 1.24-2.3x slower than the
+      // 8-token block at 16 tokens: two 8-token blocks read the same weights,
+      // and the duplicate stream is absorbed by L2/MALL while doubling the
+      // memory-level parallelism. NC16_VK_TOKBLK=16 restores the old choice.
+      static const uint32_t vk_tokblk = []() -> uint32_t {
+        const char* ev = std::getenv("NC16_VK_TOKBLK");
+        const int v = ev ? std::atoi(ev) : 0;
+        return (v == 4 || v == 8 || v == 16) ? static_cast<uint32_t>(v) : 8u;
+      }();
       void* vk_k = nullptr;
       uint32_t kt = 4u;
       if (n_tokens <= 4u && kernels.vk_bf16_k4) {
         vk_k = kernels.vk_bf16_k4;
         kt = 4u;
       } else if (n_tokens <= 8u && kernels.vk_bf16_k8) {
+        vk_k = kernels.vk_bf16_k8;
+        kt = 8u;
+      } else if (vk_tokblk >= 16u && kernels.vk_bf16_k16) {
+        vk_k = kernels.vk_bf16_k16;
+        kt = 16u;
+      } else if (kernels.vk_bf16_k8) {
         vk_k = kernels.vk_bf16_k8;
         kt = 8u;
       } else if (kernels.vk_bf16_k16) {
