@@ -16,6 +16,7 @@ Measures full 72-sublayer NemoChonk-Nano-95B-A7B GPU compute time across K = 1, 
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -1055,9 +1056,27 @@ kernel.def target({tgt}) @b_init_lmh(%n_s: index) {{
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument(
+        "--k-vals",
+        default="1,4,8,16",
+        help="comma-separated token batch sizes to sweep (subset of 1,4,8,16)",
+    )
+    ap.add_argument(
+        "--tag",
+        default="",
+        help="free-form label echoed into the log for A/B provenance",
+    )
+    args, _unknown = ap.parse_known_args()
     dpm = check_gpu_ready()
-    k_vals = [1, 4, 8, 16]
-    print(f"=== NemoChonk-Nano-95B-A7B 72L Cold-DRAM Verify-K Scaling Benchmark (gfx1151, DPM={dpm}) ===", flush=True)
+    k_vals = [int(v) for v in args.k_vals.split(",") if v.strip()]
+    if not k_vals or any(v not in (1, 4, 8, 16) for v in k_vals):
+        raise SystemExit(f"bad --k-vals {args.k_vals!r}")
+    print(
+        f"=== NemoChonk-Nano-95B-A7B 72L Cold-DRAM Verify-K Scaling Benchmark "
+        f"(gfx1151, DPM={dpm}, K={k_vals}{', tag=' + args.tag if args.tag else ''}) ===",
+        flush=True,
+    )
 
     # 1. 32L GDP: in_proj (18528x3072, 3 cold=228MB) + wo (3072x1536, ks=4, 28 cold=176MB) + step
     gdp_in = bench_bf16_direct(18528, 3072, n_copies=3, k_vals=k_vals, act_mode=0)
@@ -1112,13 +1131,17 @@ def main() -> int:
     # 3. 28L Routed MoE MXFP4 (real-trace decode_cot_code U=10,29,48,78 + warm code-edit U=20,28,40)
     moe = bench_moe_mxfp4_verify_k(
         [
-            (1, 10, "cot"),
-            (4, 29, "cot"),
-            (8, 48, "cot"),
-            (16, 78, "cot"),
-            (4, 20, "edit"),
-            (8, 28, "edit"),
-            (16, 40, "edit"),
+            (kc, uu, rr)
+            for (kc, uu, rr) in [
+                (1, 10, "cot"),
+                (4, 29, "cot"),
+                (8, 48, "cot"),
+                (16, 78, "cot"),
+                (4, 20, "edit"),
+                (8, 28, "edit"),
+                (16, 40, "edit"),
+            ]
+            if kc in k_vals
         ]
     )
     print(
@@ -1128,7 +1151,7 @@ def main() -> int:
     )
     print(
         "    28L Routed MoE (Edit U=20/28/40)  : "
-        + " | ".join(f"K={k}:{moe[(k,'edit')][0]/1e3:.2f}+{moe[(k,'edit')][1]/1e3:.2f}={moe[(k,'edit')][2]/1e3:.2f}ms" for k in [4, 8, 16]),
+        + " | ".join(f"K={k}:{moe[(k,'edit')][0]/1e3:.2f}+{moe[(k,'edit')][1]/1e3:.2f}={moe[(k,'edit')][2]/1e3:.2f}ms" for k in [4, 8, 16] if k in k_vals),
         flush=True,
     )
 
@@ -1178,6 +1201,8 @@ def main() -> int:
 
     print("\n--- Warm Code-Edit Shared-Expert Regime (U=20/28/40 for K=4/8/16) ---", flush=True)
     for k in [4, 8, 16]:
+        if k not in k_vals:
+            continue
         gdp_ms = (32.0 * gdp_in[k][0] + 32.0 * gdp_wo[k][0] + gdp_step[k]) / 1e3
         dense_ms = (
             4.0 * dw1[k][0]
