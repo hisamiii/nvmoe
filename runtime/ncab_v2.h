@@ -115,7 +115,7 @@ static_assert(offsetof(ncab_v2_header_t, file_crc32) == 48, "crc32 offset");
 // CRC32 (identical to zlib.crc32 chaining semantics)
 // ---------------------------------------------------------------------------
 
-static uint32_t ncab_v2_crc32_update(uint32_t crc, const void* data,
+[[maybe_unused]] static uint32_t ncab_v2_crc32_update(uint32_t crc, const void* data,
                                      size_t len) {
   const uint8_t* p = (const uint8_t*)data;
   uint32_t c = crc ^ 0xFFFFFFFFu;

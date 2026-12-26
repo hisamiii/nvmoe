@@ -103,7 +103,29 @@ def expect_raises(exc_type, fn, contain=None):
 # A. static source audits
 # ---------------------------------------------------------------------------
 
-CC = (REPO_ROOT / "runtime" / "nc16_decode_step.cc").read_text()
+_RUNTIME = REPO_ROOT / "runtime"
+# modular decode-step split (replaces the monolithic runtime/nc16_decode_step.cc):
+# member decls live in nc16_decode_internal.h, definitions in the per-TU .cc files.
+# CC = header + all TUs (declaration checks); CC_IMPL = TUs only (definition and
+# call-site counts, where header decls would add extra textual occurrences).
+DECODE_SPLIT_TUS = [
+    "nc16_decode_core.cc",
+    "nc16_k1_fast.cc",
+    "nc16_v6_moe.cc",
+    "nc16_v6_dense.cc",
+    "nc16_gdp_dsa.cc",
+    "nc16_block_record.cc",
+    "nc16_verify_k.cc",
+    "nc16_penumbra.cc",
+    "nc16_probe.cc",
+]
+CC = (_RUNTIME / "nc16_decode_internal.h").read_text() + "\n" + "\n".join(
+    (_RUNTIME / n).read_text() for n in DECODE_SPLIT_TUS
+)
+CC_IMPL = "\n".join((_RUNTIME / n).read_text() for n in DECODE_SPLIT_TUS)
+V6_DENSE_CC = (_RUNTIME / "nc16_v6_dense.cc").read_text()
+BLOCK_RECORD_CC = (_RUNTIME / "nc16_block_record.cc").read_text()
+VERIFY_K_CC = (_RUNTIME / "nc16_verify_k.cc").read_text()
 LOOM_DIR = REPO_ROOT / "kernels" / "gpu"
 
 
@@ -115,7 +137,8 @@ def _window(start_marker, end_marker, text=CC):
 
 def test_tap_guard_order_zero_overhead():
     """MaybeCaptureTap early-returns before any Dispatch when disabled."""
-    body = _window("int MaybeCaptureTap(int32_t tap_slot", "// Maps a block's sub_idx")
+    body = _window("int DecodeContext::MaybeCaptureTap(int32_t tap_slot",
+                   "int32_t DecodeContext::TapSlotForSubIdx", text=V6_DENSE_CC)
     guard1 = "if (!tap_capture_enabled || tap_slot < 0 || tap_slot > 4) return 0;"
     guard2 = "if (!kernels.tap_copy || gpu_tap_xnorm_off == 0) return 0;"
     dispatch = "return Dispatch(kernels.tap_copy"
@@ -129,7 +152,8 @@ def test_tap_guard_order_zero_overhead():
 
 
 def test_tap_slot_mapping():
-    body = _window("static int32_t TapSlotForSubIdx", "int DispatchWriteStreams")
+    body = _window("int32_t DecodeContext::TapSlotForSubIdx",
+                   "int DecodeContext::DispatchWriteStreams", text=V6_DENSE_CC)
     for sub, slot in ((5, 0), (21, 1), (39, 2), (57, 3)):
         assert f"case {sub}: return {slot};" in body, f"missing case {sub}"
     assert "default: return -1;" in body
@@ -137,20 +161,20 @@ def test_tap_slot_mapping():
 
 def test_slot4_capture_site():
     """Slot 4 = final readout (target layer 72), skipped for NO_LOGITS."""
-    assert CC.count("MaybeCaptureTap(4, 1)") == 1
-    i = CC.index("MaybeCaptureTap(4, 1)")
-    fn_start = CC.rindex("int DispatchWriteStreams", 0, i)
-    head = CC[fn_start:i]
+    assert BLOCK_RECORD_CC.count("MaybeCaptureTap(4, 1)") == 1
+    i = BLOCK_RECORD_CC.index("MaybeCaptureTap(4, 1)")
+    fn_start = BLOCK_RECORD_CC.rindex("int DecodeContext::RecordFinalReadoutAndLmHead", 0, i)
+    head = BLOCK_RECORD_CC[fn_start:i]
     assert "if (mode == NC16_DECODE_NO_LOGITS) return 0;" in head
     assert "slot 4 = final readout (target layer 72)" in head
 
 
 def test_tap_call_sites_count():
     """6 capture call sites + 1 definition = 7 textual occurrences."""
-    assert CC.count("MaybeCaptureTap(") == 7, CC.count("MaybeCaptureTap(")
+    assert CC_IMPL.count("MaybeCaptureTap(") == 7, CC_IMPL.count("MaybeCaptureTap(")
     # the chained 1-CB recording loop site lives inside nc16_decode_step_token
-    i = CC.index("c->MaybeCaptureTap(DecodeContext::TapSlotForSubIdx(b.sub_idx), 1)")
-    fn_start = CC.rindex("nc16_decode_step_token", 0, i)
+    i = VERIFY_K_CC.index("c->MaybeCaptureTap(DecodeContext::TapSlotForSubIdx(b.sub_idx), 1)")
+    fn_start = VERIFY_K_CC.rindex("int nc16_decode_step_token(", 0, i)
     assert fn_start < i
     # sub_idx-mapped sites: 4 unqualified + 1 qualified
     assert CC.count("MaybeCaptureTap(TapSlotForSubIdx(b.sub_idx), 1)") == 4
@@ -254,9 +278,9 @@ def test_v6_verify_kernels_missing():
     # VkDispatchUniqueExpertsW1W2 dispatches both slab families natively:
     # IsV5Slab (v5) and IsV6Slab (native v6 verify, added by the #1046/#1048
     # line; the pre-unification tree had no IsV6Slab branch here).
-    i = CC.index("int VkDispatchUniqueExpertsW1W2")
-    j = CC.index("\n  int ", i + 10)
-    body = CC[i:j]
+    i = VERIFY_K_CC.index("int DecodeContext::VkDispatchUniqueExpertsW1W2")
+    j = VERIFY_K_CC.index("\nint DecodeContext::", i + 10)
+    body = VERIFY_K_CC[i:j]
     assert "IsV5Slab" in body
     assert "IsV6Slab" in body
     # audit table covers LEGACY dispatch names only (engine/tlwu_spec.py);

@@ -5,7 +5,7 @@ proves, with zero gpu/npu access:
   1. ctypes abi mirrors in engine/runtime_bridge.py match the compiled c++
      structs (sizes + key field offsets, cross-checked against a g++ offsetof
      program during the static audit)
-  2. the probe workspace geometry fix in runtime/nc16_decode_step.cc: the
+  2. the probe workspace geometry fix in the decode-step split (runtime/nc16_decode_internal.h + TUs): the
      k-split combine mode>=2 streams write range fits inside the probe ws
      allocation (regression gate for the 2ecace42 amdgpu wedge, where the
      probe ctx gave streams a 12,288 B slice but the combine writes 36,864 B)
@@ -80,6 +80,33 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 def al(x: int, a: int) -> int:
     return (x + a - 1) & ~(a - 1)
+
+
+# modular decode-step split (replaces the monolithic runtime/nc16_decode_step.cc)
+DECODE_SPLIT_SOURCES = [
+    "nc16_decode_internal.h",
+    "nc16_decode_core.cc",
+    "nc16_k1_fast.cc",
+    "nc16_v6_moe.cc",
+    "nc16_v6_dense.cc",
+    "nc16_gdp_dsa.cc",
+    "nc16_block_record.cc",
+    "nc16_verify_k.cc",
+    "nc16_penumbra.cc",
+    "nc16_probe.cc",
+]
+
+
+def _read_decode_source() -> str:
+    """Concatenate the modular decode-step split (internal header + TUs).
+
+    runtime/nc16_decode_step.cc was split into these cohesive translation units
+    sharing nc16_decode_internal.h; the source-level parity checks below track
+    the real code across the split (behavior-identical refactor).
+    """
+    return "\n".join(
+        (REPO / "runtime" / name).read_text() for name in DECODE_SPLIT_SOURCES
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -166,7 +193,7 @@ def _parse_moe_constants(src: str) -> dict:
 
 def test_probe_geometry() -> None:
     print("\n=== 2. probe ws geometry regression (2ecace42 wedge gate) ===", flush=True)
-    src = (REPO / "runtime" / "nc16_decode_step.cc").read_text()
+    src = _read_decode_source()
     c = _parse_probe_constants(src)
     need = {"kV6ProbeKs", "kV6ProbeNOut", "kV6ProbePartialLen", "kV6ProbeStreamsLen",
             "kV6ProbeUpdLen", "kV6ProbeYCap", "kV6ProbeYOff"}
@@ -521,7 +548,7 @@ def _simulate_gpu_xpose(raw: bytes, n_slots: int, grid_x: int) -> bytes:
 
 def test_v6_moe_geometry() -> None:
     print("\n=== 5. v6 HUF_PAIR MoE geometry (kV6Moe* vs .loom signatures) ===", flush=True)
-    cc_src = (REPO / "runtime" / "nc16_decode_step.cc").read_text()
+    cc_src = _read_decode_source()
     loom_src = (REPO / "kernels" / "gpu" / "nc16_sfc_mxfp4.loom").read_text()
     c = _parse_moe_constants(cc_src)
 
@@ -608,7 +635,7 @@ def test_v6_moe_geometry() -> None:
 
     # --- zero-sync regression gate: the v6 w2 dispatch must stay 100% single-cb
     # (no host submit_and_wait, no batch_begin reopen, no cpu transpose call) ---
-    w2_body = _extract_fn(cc_src, "int DispatchMoeV6HufPairW2(")
+    w2_body = _extract_fn(cc_src, "int DecodeContext::DispatchMoeV6HufPairW2(")
     check("DispatchMoeV6HufPairW2 body extracted",
           "want_z" in w2_body and "DispatchMoeV6E8m0Scales" in w2_body,
           f"len={len(w2_body)}")
@@ -747,7 +774,7 @@ def test_v6_moe_file_parity(arc: Nc16Archive, sfc, tans, idx) -> None:
         if len(picks) == 3:
             break
     check("picked 3 experts in distinct moe layers", len(picks) == 3, f"items={picks}")
-    c6 = _parse_moe_constants((REPO / "runtime" / "nc16_decode_step.cc").read_text())
+    c6 = _parse_moe_constants(_read_decode_source())
 
     for i in picks:
         ed = arc.expert_toc[i]

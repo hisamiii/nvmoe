@@ -230,8 +230,18 @@ if(NC16_BUILD_LOOM_HAL AND EXISTS "${LOOM_BUILD_DIR}/libamdf/libamdf_static.a")
   )
 
   # Full C++ 72-sublayer decode token step (zero-copy io_uring + GPU overlap + lm_head_cs + SHK2_4W)
+  # Modular split of the former monolithic nc16_decode_step.cc into cohesive TUs
+  # sharing the internal header nc16_decode_internal.h (DecodeContext layout bit-exact).
   add_library(nc16_decode SHARED
-    nc16_decode_step.cc
+    nc16_decode_core.cc
+    nc16_k1_fast.cc
+    nc16_v6_moe.cc
+    nc16_v6_dense.cc
+    nc16_gdp_dsa.cc
+    nc16_block_record.cc
+    nc16_verify_k.cc
+    nc16_penumbra.cc
+    nc16_probe.cc
     k1_repack.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/../packer/tans_codec.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../packer/shannon_fast_codec.c

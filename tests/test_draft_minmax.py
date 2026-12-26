@@ -160,8 +160,12 @@ def _load_real_6_workloads() -> List[Dict[str, object]]:
         }
     )
 
-    # 2. Rename refactor (runtime/nc16_decode_step.cc slice)
-    dec_txt = (REPO_ROOT / "runtime" / "nc16_decode_step.cc").read_text(encoding="utf-8")[:18000]
+    # 2. Rename refactor (decode-step split slice; formerly runtime/nc16_decode_step.cc)
+    dec_txt = "\n".join(
+        (REPO_ROOT / "runtime" / n).read_text(encoding="utf-8")
+        for n in ("nc16_decode_internal.h", "nc16_decode_core.cc", "nc16_k1_fast.cc",
+                  "nc16_v6_moe.cc", "nc16_v6_dense.cc", "nc16_verify_k.cc")
+    )[:18000]
     p_dec = tok.encode_text(dec_txt)
     r_dec = tok.encode_text(
         dec_txt.replace("nc16_buf_slice_t", "nc16_arena_view_t")
