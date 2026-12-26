@@ -3439,8 +3439,13 @@ struct DecodeContext {
   }
 
   // Stages one expert's compacted top_ids/top_w entry and validates the
-  // router slot. Returns the global expert id or UINT32_MAX on error.
-  uint32_t V6StageTopEntry(const SlotDispatchInfo& si, uint32_t idx) {
+  // router slot. `phys` is the compacted physical slot (base + subset index),
+  // NOT the subset-local index: hit and miss subsets of one layer get disjoint
+  // bases, and their dispatches are submitted separately while still in flight,
+  // so subset-local staging lets the miss subset overwrite the top_ids rows the
+  // hit w1/w2 dispatches read (the host stages the whole CB before submit).
+  // Returns the global expert id or UINT32_MAX on error.
+  uint32_t V6StageTopEntry(const SlotDispatchInfo& si, uint32_t phys) {
     const int32_t iid = si.item_id;
     if (iid < 0 || static_cast<size_t>(iid) >= expert_toc.size() ||
         si.slot_k < 0 || static_cast<uint32_t>(si.slot_k) >= topk) {
@@ -3452,9 +3457,9 @@ struct DecodeContext {
       SetDecodeError("v6 moe expert id out of range");
       return UINT32_MAX;
     }
-    *reinterpret_cast<int32_t*>(ws_host + ws.v6_top_ids.off + (uint64_t)idx * 4ULL) =
+    *reinterpret_cast<int32_t*>(ws_host + ws.v6_top_ids.off + (uint64_t)phys * 4ULL) =
         static_cast<int32_t>(eid);
-    *reinterpret_cast<float*>(ws_host + ws.v6_top_w.off + (uint64_t)idx * 4ULL) =
+    *reinterpret_cast<float*>(ws_host + ws.v6_top_w.off + (uint64_t)phys * 4ULL) =
         WsF32(ws.top_w)[si.slot_k];
     return eid;
   }
@@ -3468,8 +3473,8 @@ struct DecodeContext {
     }
     if (ws.h_lat.len < 768ULL * 4ULL ||
         ws.h_act.len < (uint64_t)(base + count) * kV6MoeHActBytesPerSlot ||
-        ws.v6_top_ids.len < (uint64_t)count * 4ULL ||
-        ws.v6_top_w.len < (uint64_t)count * 4ULL ||
+        ws.v6_top_ids.len < (uint64_t)(base + count) * 4ULL ||
+        ws.v6_top_w.len < (uint64_t)(base + count) * 4ULL ||
         ws.v6_huf_desc.len < (uint64_t)n_experts * 32ULL ||
         ws.v5_w1_scales.len < (uint64_t)(base + count) * kV6MoeW1ScalesBytes) {
       SetDecodeError("v6 moe w1 workspace slices too small");
@@ -3477,9 +3482,11 @@ struct DecodeContext {
     }
     // The w1 kernel stores only alive rows (row < n_alive, scattered through
     // orig_col when desc flags bit0 is set); w2_zskip later reads ALL 4096
-    // h_in columns and tests hv != 0, so stale bytes must never look alive.
-    // Zero the compacted h_act region first (test_shannon_fast_gpu.py
-    // zero-initializes h_out for the same reason).
+    // h_in columns and tests hv != 0 (AND col_len != 0), so stale bytes must
+    // never look alive. Zero only this subset's own compacted slots
+    // [base, base+count): hit and miss subsets get disjoint bases, and the
+    // previous layer's dispatches are complete before the host stages here
+    // (RunMoeBodyAndChainTail runs only after WaitSignal(pending_sig)).
     std::memset(ws_host + ws.h_act.off + (uint64_t)base * kV6MoeHActBytesPerSlot,
                 0, (uint64_t)count * kV6MoeHActBytesPerSlot);
 
@@ -3487,7 +3494,7 @@ struct DecodeContext {
     for (uint32_t idx = 0; idx < count; ++idx) {
       const auto& si = subset[idx];
       const uint32_t phys = base + idx;
-      const uint32_t eid = V6StageTopEntry(si, idx);
+      const uint32_t eid = V6StageTopEntry(si, phys);
       if (eid == UINT32_MAX) return -1;
       const uint16_t tbl = si.hdr.tbl_w1_nib;
       if (tbl >= NC16_DECODE_MAX_TABLES || !lut_valid[tbl] ||
@@ -3557,7 +3564,7 @@ struct DecodeContext {
                              slab_pool_buf, slab_pool_buf, ws_buf, ws_buf};
       const uint64_t offs[9] = {
           ws.h_lat.off,
-          ws.v6_top_ids.off + (uint64_t)idx * 4ULL,
+          ws.v6_top_ids.off + (uint64_t)phys * 4ULL,
           ws.v6_huf_desc.off,
           lut_offs[tbl],
           s_base + si.hdr.w1_orig_col_off,
@@ -3624,8 +3631,8 @@ struct DecodeContext {
       return -1;
     }
     if (ws.h_act.len < (uint64_t)(base + count) * kV6MoeHActBytesPerSlot ||
-        ws.v6_top_ids.len < (uint64_t)count * 4ULL ||
-        ws.v6_top_w.len < (uint64_t)count * 4ULL ||
+        ws.v6_top_ids.len < (uint64_t)(base + count) * 4ULL ||
+        ws.v6_top_w.len < (uint64_t)(base + count) * 4ULL ||
         ws.v6_huf_desc_w2.len < (uint64_t)n_experts * 32ULL ||
         ws.v5_w2_scales.len < (uint64_t)(base + count) * kV6MoeW2ScalesBytes ||
         ws.slot_out.len < (uint64_t)(base + count) * kV6MoeMaxKSplit *
@@ -3679,7 +3686,7 @@ struct DecodeContext {
     for (uint32_t idx = 0; idx < count; ++idx) {
       const auto& si = subset[idx];
       const uint32_t phys = base + idx;
-      const uint32_t eid = V6StageTopEntry(si, idx);
+      const uint32_t eid = V6StageTopEntry(si, phys);
       if (eid == UINT32_MAX) return -1;
       const uint16_t tbl = si.hdr.tbl_w2_nib;
       if (tbl >= NC16_DECODE_MAX_TABLES || !lut_valid[tbl] ||
@@ -3745,8 +3752,8 @@ struct DecodeContext {
                                 slab_pool_buf, ws_buf};
         const uint64_t offs[10] = {
             ws.h_act.off + (uint64_t)phys * kV6MoeHActBytesPerSlot,
-            ws.v6_top_ids.off + (uint64_t)idx * 4ULL,
-            ws.v6_top_w.off + (uint64_t)idx * 4ULL,
+            ws.v6_top_ids.off + (uint64_t)phys * 4ULL,
+            ws.v6_top_w.off + (uint64_t)phys * 4ULL,
             ws.v6_huf_desc_w2.off,
             lut_offs[tbl],
             ws.v6_w2_xpose.off + (uint64_t)phys * kV6MoeW2ScalesBytes,
@@ -3841,8 +3848,8 @@ struct DecodeContext {
                               ws_buf, ws_buf, ws_buf};
       const uint64_t offs[11] = {
           ws.h_act.off + (uint64_t)phys * kV6MoeHActBytesPerSlot,
-          ws.v6_top_ids.off + (uint64_t)idx * 4ULL,
-          ws.v6_top_w.off + (uint64_t)idx * 4ULL,
+          ws.v6_top_ids.off + (uint64_t)phys * 4ULL,
+          ws.v6_top_w.off + (uint64_t)phys * 4ULL,
           ws.v6_huf_desc_w2.off,
           lut_offs[tbl],
           w2_base + w2h.col_dir_off,
