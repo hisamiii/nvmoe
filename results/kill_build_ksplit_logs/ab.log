@@ -1,0 +1,53 @@
+# interleaved A/B vs a612f84, 2026-12-26T08:03:58+01:00, DPM=auto, gfx1151 40CU
+# arm base = a612f84 runtime, arm new = branch runtime (HAL: spin wait + profile fix)
+=== k1 pair 1 arm base ===
+=== [2] REAL 72L K=1 GPU-ONLY (k1=True, spec_prefetch=True) ===
+GPU-ONLY K=1: p50=36.161 ms (27.65 tok/s) | mean=36.254 ms (27.58 tok/s) | min=35.121 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 36.229, 'embed': 0.002, 'cpu_route': 1.194, 'uring_wait': 0.0, 'gpu_wait': 34.842, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+=== k1 pair 1 arm new ===
+=== [2] REAL 72L K=1 GPU-ONLY (k1=True, spec_prefetch=True) ===
+GPU-ONLY K=1: p50=35.635 ms (28.06 tok/s) | mean=35.867 ms (27.88 tok/s) | min=35.207 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 35.882, 'embed': 0.002, 'cpu_route': 1.124, 'uring_wait': 0.0, 'gpu_wait': 34.591, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+=== k1 pair 2 arm base ===
+=== [2] REAL 72L K=1 GPU-ONLY (k1=True, spec_prefetch=True) ===
+GPU-ONLY K=1: p50=36.195 ms (27.63 tok/s) | mean=36.943 ms (27.07 tok/s) | min=35.627 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 36.805, 'embed': 0.002, 'cpu_route': 1.741, 'uring_wait': 0.0, 'gpu_wait': 34.85, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+=== k1 pair 2 arm new ===
+=== [2] REAL 72L K=1 GPU-ONLY (k1=True, spec_prefetch=True) ===
+GPU-ONLY K=1: p50=36.622 ms (27.31 tok/s) | mean=36.940 ms (27.07 tok/s) | min=35.549 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 36.918, 'embed': 0.002, 'cpu_route': 1.091, 'uring_wait': 0.0, 'gpu_wait': 35.67, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+=== k1 pair 3 arm base ===
+=== [2] REAL 72L K=1 GPU-ONLY (k1=True, spec_prefetch=True) ===
+GPU-ONLY K=1: p50=36.237 ms (27.60 tok/s) | mean=37.044 ms (27.00 tok/s) | min=35.294 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 36.995, 'embed': 0.002, 'cpu_route': 1.072, 'uring_wait': 0.0, 'gpu_wait': 35.773, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+=== k1 pair 3 arm new ===
+=== [2] REAL 72L K=1 GPU-ONLY (k1=True, spec_prefetch=True) ===
+GPU-ONLY K=1: p50=35.596 ms (28.09 tok/s) | mean=35.745 ms (27.98 tok/s) | min=35.374 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 35.664, 'embed': 0.002, 'cpu_route': 1.011, 'uring_wait': 0.0, 'gpu_wait': 34.458, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+=== vk pair 1 arm base ===
+RuntimeError: Refusing to open gfx1151 GPU: GPU busy is 19% (another workload active)
+=== vk pair 1 arm new ===
+RuntimeError: Refusing to open gfx1151 GPU: GPU busy is 17% (another workload active)
+=== vk pair 2 arm base ===
+RuntimeError: Refusing to open gfx1151 GPU: GPU busy is 14% (another workload active)
+=== vk pair 2 arm new ===
+RuntimeError: Refusing to open gfx1151 GPU: GPU busy is 13% (another workload active)
+=== vk pair 3 arm base ===
+RuntimeError: Refusing to open gfx1151 GPU: GPU busy is 11% (another workload active)
+=== vk pair 3 arm new ===
+RuntimeError: Refusing to open gfx1151 GPU: GPU busy is 10% (another workload active)
+=== vk pair 4 arm base ===
+RuntimeError: Refusing to open gfx1151 GPU: GPU busy is 9% (another workload active)
+=== vk pair 4 arm new ===
+RuntimeError: Refusing to open gfx1151 GPU: GPU busy is 8% (another workload active)
+=== vk pair 5 arm base ===
+RuntimeError: Refusing to open gfx1151 GPU: GPU busy is 7% (another workload active)
+=== vk pair 5 arm new ===
+RuntimeError: Refusing to open gfx1151 GPU: GPU busy is 6% (another workload active)
+# done 2026-12-26T08:05:34+01:00

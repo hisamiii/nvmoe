@@ -5,6 +5,8 @@
 
 #include <sys/mman.h>
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -62,6 +64,11 @@ struct HalKernel {
   uint32_t constant_byte_length = 0;
   uint16_t binding_count = 0;
   std::vector<ConstParamDesc> const_params;
+  // NC16_DISPATCH_TALLY diagnostics: export name + IREE executable-local
+  // function ordinal, so a host-side dispatch count can be compared against
+  // NC16_HAL_PROFILE's (executable_id, ordinal) attribution.
+  std::string dbg_name;
+  uint32_t dbg_ordinal = 0;
 };
 
 struct HalExecutable {
@@ -76,6 +83,69 @@ struct Nc16ProfileSink {
   std::map<std::pair<uint64_t, uint32_t>, std::string> fn_names;
   std::vector<iree_hal_profile_dispatch_event_t> events;
 };
+
+// NC16_DISPATCH_TALLY: host-side dispatch count keyed by the export name the
+// runtime loaded, plus the IREE function ordinal. Independent of the device
+// profiler, so it can confirm or refute an NC16_HAL_PROFILE attribution.
+bool DispatchTallyEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("NC16_DISPATCH_TALLY");
+    return v && v[0] != '\0' && v[0] != '0';
+  }();
+  return on;
+}
+
+std::map<std::string, uint64_t>& DispatchTally() {
+  static std::map<std::string, uint64_t> t;
+  return t;
+}
+
+// Ring of the last few host dispatches, in order, so the device profile's
+// name attribution can be checked positionally against what the runtime
+// actually requested.
+std::vector<std::string>& DispatchTail() {
+  static std::vector<std::string> t;
+  return t;
+}
+
+uint64_t HostNowUs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+// Host-side submit/wait cost, so a submission-bound loop is separable from GPU
+// time without a profiler. Printed at close under NC16_HAL_IO_TIMING=1.
+struct IoCounters {
+  uint64_t submit_us = 0;
+  uint64_t submits = 0;
+  uint64_t wait_us = 0;
+  uint64_t waits = 0;
+};
+IoCounters g_io;
+
+// Bounded poll budget before falling back to the blocking semaphore wait.
+// Measured, not assumed: a 2 ms budget is worth -0.76% on warm K=1 p50 (3/3
+// interleaved pairs) and is neutral on the 16-token verify_k loop, whose 2.9 ms
+// waits turned out to be real GPU time rather than wakeup latency (raising the
+// budget there changed nothing). NC16_HAL_SPIN_US=0 restores pure blocking.
+uint64_t SpinBudgetUs() {
+  static const uint64_t us = [] {
+    const char* v = std::getenv("NC16_HAL_SPIN_US");
+    if (!v || v[0] == '\0') return uint64_t{2000};
+    return static_cast<uint64_t>(std::strtoull(v, nullptr, 10));
+  }();
+  return us;
+}
+
+bool IoTimingEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("NC16_HAL_IO_TIMING");
+    return v && v[0] != '\0' && v[0] != '0';
+  }();
+  return on;
+}
 
 static void Nc16ProfileSinkDestroy(iree_hal_profile_sink_t* base) {
   delete reinterpret_cast<Nc16ProfileSink*>(base);
@@ -166,6 +236,7 @@ struct HalContext {
   uint64_t total_allocated_bytes = 0;
   uint64_t total_imported_bytes = 0;
   bool profile_enabled = false;
+  bool profile_all_subs = false;  // NC16_HAL_PROFILE=2: whole-run aggregate
   Nc16ProfileSink* profile_sink = nullptr;
 };
 
@@ -277,7 +348,7 @@ void* nc16_hal_open(const char* device_uri) {
   }
 
   if (const char* hp = std::getenv("NC16_HAL_PROFILE")) {
-    if (hp[0] == '1') {
+    if (hp[0] == '1' || hp[0] == '2') {
       auto* sink = new Nc16ProfileSink();
       iree_hal_resource_initialize(&kNc16ProfileSinkVtable, &sink->resource);
       iree_hal_device_profiling_options_t popts = {};
@@ -289,6 +360,7 @@ void* nc16_hal_open(const char* device_uri) {
           iree_hal_device_profiling_begin(ctx->rt.device, &popts);
       if (iree_status_is_ok(pst)) {
         ctx->profile_enabled = true;
+        ctx->profile_all_subs = (hp[0] == '2');
         ctx->profile_sink = sink;
       } else {
         iree_status_ignore(pst);
@@ -330,6 +402,18 @@ void nc16_hal_close(void* handle) {
     if (best_sub != 0 && s->ts_freq_hz > 0) {
       // Average across last up to 8 steady 1-CB submissions!
       size_t start_si = big_subs.size() > 8 ? (big_subs.size() - 8) : 0;
+      // The FIRST big submission of the process is model load, not decode:
+      // InitV5Ksplit uploads one k-split coefficient build per dense tensor
+      // (372 dispatches at 48.25 MiB on the 72L v5 model) in a single blocking
+      // batch, and warm-up repack/upload batches look the same. Folding that
+      // batch into a 4-5 token average invents ~20 ms/tok of work that only
+      // happens once, and blames it on whichever kernel the load batch runs.
+      // Drop it whenever a real steady submission exists to compare against.
+      size_t load_subs_skipped = 0;
+      if (big_subs.size() >= 2 && start_si == 0) {
+        start_si = 1;
+        load_subs_skipped = 1;
+      }
       const size_t n_subs = big_subs.size() - start_si;
       const double tick_to_ms = 1000.0 / static_cast<double>(s->ts_freq_hz);
       struct Agg {
@@ -366,17 +450,71 @@ void nc16_hal_close(void* handle) {
           tot_span_ms += static_cast<double>(max_t - min_t) * tick_to_ms;
         }
       }
+      if (c->profile_all_subs) {
+        // NC16_HAL_PROFILE=2: every submission after the model-load batch, summed.
+        // A host-driven loop (16-token verify_k submits once per MoE layer) has
+        // dozens of batches, so the per-batch average above only shows the one
+        // batch big enough to clear the dispatch filter.
+        struct TotAgg {
+          uint64_t count = 0;
+          double sum_ms = 0.0;
+        };
+        std::map<std::string, TotAgg> tot;
+        double tot_ms = 0.0;
+        uint64_t tot_disp = 0;
+        std::vector<uint64_t> all_subs;
+        for (const auto& kv : by_sub) all_subs.push_back(kv.first);
+        // by_sub is ordered by submission id, so front() is the model-load batch.
+        const size_t first = all_subs.size() >= 2 ? 1 : 0;
+        for (size_t si = first; si < all_subs.size(); ++si) {
+          for (size_t idx : by_sub[all_subs[si]]) {
+            const auto& ev = s->events[idx];
+            if (ev.end_tick < ev.start_tick) continue;
+            const double dms = static_cast<double>(ev.end_tick - ev.start_tick) *
+                               tick_to_ms;
+            const auto it = s->fn_names.find({ev.executable_id, ev.function_ordinal});
+            const std::string nm = (it != s->fn_names.end()) ? it->second : "unknown";
+            char key[160];
+            std::snprintf(key, sizeof(key), "%s [%ux%u]", nm.c_str(),
+                          ev.workgroup_count[0], ev.workgroup_count[1]);
+            auto& a = tot[key];
+            a.count++;
+            a.sum_ms += dms;
+            tot_ms += dms;
+            tot_disp++;
+          }
+        }
+        std::vector<std::pair<std::string, TotAgg>> trows(tot.begin(), tot.end());
+        std::sort(trows.begin(), trows.end(), [](const auto& a, const auto& b) {
+          return a.second.sum_ms > b.second.sum_ms;
+        });
+        std::fprintf(stderr,
+                     "\n=== NC16_HAL_PROFILE=2 whole-run (all submissions after "
+                     "load): %zu subs, %llu dispatches, %.3f ms GPU total ===\n",
+                     all_subs.size() - first,
+                     static_cast<unsigned long long>(tot_disp), tot_ms);
+        size_t shown = 0;
+        for (const auto& r : trows) {
+          if (shown++ >= 24) break;
+          std::fprintf(stderr, "  %-52s n=%5llu %8.3f ms %5.1f%%\n",
+                       r.first.c_str(),
+                       static_cast<unsigned long long>(r.second.count),
+                       r.second.sum_ms,
+                       tot_ms > 0.0 ? 100.0 * r.second.sum_ms / tot_ms : 0.0);
+        }
+      }
       std::vector<std::pair<std::string, Agg>> rows(agg.begin(), agg.end());
       std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
         return a.second.sum_ms > b.second.sum_ms;
       });
       std::fprintf(stderr,
                    "\n=== NC16_HAL_PROFILE (freq=%llu Hz, %zu steady 1-CB subs, "
-                   "dropped=%llu, %zu dispatches/tok) ===\n"
+                   "dropped=%llu, %zu dispatches/tok, load_subs_skipped=%zu) ===\n"
                    "  Span (last_end - first_start): %.3f ms/tok | Sum(dispatches): %.3f ms/tok | Gaps/barriers: %.3f ms/tok\n",
                    static_cast<unsigned long long>(s->ts_freq_hz), n_subs,
                    static_cast<unsigned long long>(s->dropped),
-                   by_sub[best_sub].size(), tot_span_ms / n_subs,
+                   by_sub[best_sub].size(), load_subs_skipped,
+                   tot_span_ms / n_subs,
                    tot_busy_ms / n_subs, (tot_span_ms - tot_busy_ms) / n_subs);
       for (const auto& r : rows) {
         const double ms_tok = r.second.sum_ms / n_subs;
@@ -406,6 +544,39 @@ void nc16_hal_close(void* handle) {
         reinterpret_cast<iree_hal_profile_sink_t*>(c->profile_sink));
     c->profile_sink = nullptr;
     c->profile_enabled = false;
+  }
+  if (IoTimingEnabled()) {
+    std::fprintf(stderr,
+                 "\n=== NC16_HAL_IO_TIMING ===\n"
+                 "  submits=%llu host_submit_ms=%.1f (avg %.3f ms)\n"
+                 "  waits=%llu host_wait_ms=%.1f (avg %.3f ms)\n",
+                 static_cast<unsigned long long>(g_io.submits),
+                 static_cast<double>(g_io.submit_us) / 1000.0,
+                 g_io.submits ? static_cast<double>(g_io.submit_us) / 1000.0 /
+                                    static_cast<double>(g_io.submits)
+                              : 0.0,
+                 static_cast<unsigned long long>(g_io.waits),
+                 static_cast<double>(g_io.wait_us) / 1000.0,
+                 g_io.waits ? static_cast<double>(g_io.wait_us) / 1000.0 /
+                                  static_cast<double>(g_io.waits)
+                            : 0.0);
+  }
+  if (DispatchTallyEnabled()) {
+    auto& t = DispatchTally();
+    std::vector<std::pair<std::string, uint64_t>> rows(t.begin(), t.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+      return a.second > b.second;
+    });
+    std::fprintf(stderr, "\n=== NC16_DISPATCH_TALLY (host-side, by export name) ===\n");
+    for (const auto& r : rows) {
+      std::fprintf(stderr, "  %-64s %8llu\n", r.first.c_str(),
+                   static_cast<unsigned long long>(r.second));
+    }
+    const auto& tail = DispatchTail();
+    std::fprintf(stderr, "  --- last %zu host dispatches ---\n", tail.size());
+    for (size_t i = 0; i < tail.size(); ++i) {
+      std::fprintf(stderr, "    [%3zu] %s\n", i, tail[i].c_str());
+    }
   }
   if (c->active_cb) {
     iree_hal_command_buffer_release(c->active_cb);
@@ -702,6 +873,8 @@ void* nc16_hal_lookup_kernel(void* ctx, void* exec_handle,
   k->function = fn;
   k->constant_byte_length = info.constant_byte_length;
   k->binding_count = info.binding_count;
+  k->dbg_name = export_name;
+  k->dbg_ordinal = static_cast<uint32_t>(fn.value);
 
   if (info.parameter_count > 0) {
     std::vector<iree_hal_executable_function_parameter_t> params(
@@ -890,6 +1063,15 @@ int nc16_hal_batch_dispatch(void* ctx, void* kernel_handle, uint32_t gx,
   iree_status_t st = iree_hal_command_buffer_dispatch(
       c->active_cb, k->executable, k->function, cfg, cspan, blist,
       IREE_HAL_DISPATCH_FLAG_NONE);
+  if (DispatchTallyEnabled()) {
+    char key[192];
+    std::snprintf(key, sizeof(key), "%s ord=%u [%ux%u]", k->dbg_name.c_str(),
+                  k->dbg_ordinal, gx, gy);
+    DispatchTally()[key]++;
+    auto& tail = DispatchTail();
+    if (tail.size() >= 24) tail.erase(tail.begin());
+    tail.push_back(key);
+  }
   if (!iree_status_is_ok(st)) {
     SetStatusError("iree_hal_command_buffer_dispatch", st);
     return -1;
@@ -969,28 +1151,54 @@ static int SubmitActiveBatch(HalContext* c, bool host_visible,
 
 int nc16_hal_batch_submit_async(void* ctx, uint64_t* out_signal_val) {
   if (!ctx) return -1;
-  return SubmitActiveBatch(static_cast<HalContext*>(ctx), /*host_visible=*/true,
-                           out_signal_val);
+  const uint64_t t0 = HostNowUs();
+  const int rc = SubmitActiveBatch(static_cast<HalContext*>(ctx),
+                                   /*host_visible=*/true, out_signal_val);
+  g_io.submit_us += HostNowUs() - t0;
+  g_io.submits++;
+  return rc;
 }
 
 int nc16_hal_batch_submit_device_only(void* ctx, uint64_t* out_signal_val) {
   if (!ctx) return -1;
-  return SubmitActiveBatch(static_cast<HalContext*>(ctx),
-                           /*host_visible=*/false, out_signal_val);
+  const uint64_t t0 = HostNowUs();
+  const int rc = SubmitActiveBatch(static_cast<HalContext*>(ctx),
+                                   /*host_visible=*/false, out_signal_val);
+  g_io.submit_us += HostNowUs() - t0;
+  g_io.submits++;
+  return rc;
 }
 
 int nc16_hal_wait(void* ctx, uint64_t signal_val) {
   if (!ctx) return -1;
   auto* c = static_cast<HalContext*>(ctx);
   if (signal_val <= c->completed_signal) return 0;
-  // Strictly event-driven blocking wait (ZERO busy-spin!).
-  iree_status_t st = loom_run_hal_semaphore_wait(
-      c->timeline_sem, signal_val, iree_infinite_timeout(),
-      IREE_ASYNC_WAIT_FLAG_NONE);
-  if (!iree_status_is_ok(st)) {
-    SetStatusError("loom_run_hal_semaphore_wait", st);
-    return -1;
+  const uint64_t t_wait0 = HostNowUs();
+  bool reached = false;
+  const uint64_t spin_us = SpinBudgetUs();
+  if (spin_us > 0) {
+    for (;;) {
+      uint64_t v = 0;
+      if (iree_status_is_ok(iree_hal_semaphore_query(c->timeline_sem, &v)) &&
+          v >= signal_val) {
+        reached = true;
+        break;
+      }
+      if (HostNowUs() - t_wait0 >= spin_us) break;
+      std::this_thread::yield();
+    }
   }
+  if (!reached) {
+    iree_status_t st = loom_run_hal_semaphore_wait(
+        c->timeline_sem, signal_val, iree_infinite_timeout(),
+        IREE_ASYNC_WAIT_FLAG_NONE);
+    if (!iree_status_is_ok(st)) {
+      SetStatusError("loom_run_hal_semaphore_wait", st);
+      return -1;
+    }
+  }
+  g_io.wait_us += HostNowUs() - t_wait0;
+  g_io.waits++;
   c->completed_signal = signal_val;
   if (c->completed_signal >= c->next_signal) {
     ReleaseInflightCbs(c);

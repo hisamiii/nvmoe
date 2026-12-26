@@ -1,0 +1,54 @@
+
+=== NC16_HAL_PROFILE (freq=99810000 Hz, 1 steady 1-CB subs, dropped=0, 343 dispatches/tok, load_subs_skipped=1) ===
+  Span (last_end - first_start): 33.164 ms/tok | Sum(dispatches): 32.984 ms/tok | Gaps/barriers: 0.180 ms/tok
+  nc16_lm_head_verify_k16_screen_q4 [256x1]                n=  1.0   11.122 ms/tok  avg=11122.4 us  max=11122.4 us
+  nc16_penumbra_eval_ids [1024x16]                         n=  1.0    8.209 ms/tok  avg= 8208.7 us  max= 8208.7 us
+  nc16_tans_bf16_v5_verify_ksplit_k16 [192x4]              n=  2.0    3.083 ms/tok  avg= 1541.7 us  max= 2403.3 us
+  nc16_tans_bf16_v5_verify_ksplit_k16 [144x4]              n=  3.0    2.548 ms/tok  avg=  849.5 us  max= 1667.4 us
+  nc16_tans_bf16_v5_verify_ksplit_k16 [48x8]               n=  7.0    1.942 ms/tok  avg=  277.4 us  max=  646.5 us
+  nc16_tans_bf16_v5_verify_ksplit_k16 [72x4]               n=  3.0    0.856 ms/tok  avg=  285.2 us  max=  292.2 us
+  nc16_tans_bf16_v5_verify_ksplit_k16 [48x4]               n=  3.0    0.715 ms/tok  avg=  238.2 us  max=  244.5 us
+  nc16_read_streams_rmsnorm [1x1]                          n=112.0    0.698 ms/tok  avg=    6.2 us  max=   12.0 us
+  nc16_mxfp4_v5_w2_zskip_verify_k_batch [8x10]             n=  1.0    0.650 ms/tok  avg=  650.2 us  max=  650.2 us
+  nc16_mxfp4_v5_w2_zskip_verify_k_batch [8x3]              n=  1.0    0.388 ms/tok  avg=  387.9 us  max=  387.9 us
+  nc16_penumbra_collect [64x16]                            n=  1.0    0.354 ms/tok  avg=  354.4 us  max=  354.4 us
+  nc16_tans_bf16_v5_verify_ksplit_k16 [24x8]               n=  3.0    0.324 ms/tok  avg=  107.9 us  max=  108.6 us
+  nc16_gdp_step [24x1]                                     n= 48.0    0.304 ms/tok  avg=    6.3 us  max=   38.0 us
+  nc16_mxfp4_v5_w1_verify_k_batch [32x10]                  n=  1.0    0.244 ms/tok  avg=  244.2 us  max=  244.2 us
+  nc16_penumbra_eval_tau [64x16]                           n=  1.0    0.233 ms/tok  avg=  233.4 us  max=  233.4 us
+  nc16_tans_bf16_v5_verify_ksplit_k16 [64x8]               n=  1.0    0.185 ms/tok  avg=  184.8 us  max=  184.8 us
+  nc16_tans_e8m0_v5_decode_batch [10x1]                    n=  2.0    0.170 ms/tok  avg=   85.2 us  max=   95.1 us
+  nc16_tans_e8m0_v5_decode_batch [3x1]                     n=  2.0    0.165 ms/tok  avg=   82.5 us  max=   90.7 us
+  nc16_tans_bf16_v5_verify_ksplit_k16 [1x16]               n=  3.0    0.139 ms/tok  avg=   46.2 us  max=   51.0 us
+  nc16_mxfp4_v5_w1_verify_k_batch [32x3]                   n=  1.0    0.138 ms/tok  avg=  137.5 us  max=  137.5 us
+  nc16_tans_bf16_v5_verify_ksplit_k16 [2x16]               n=  3.0    0.134 ms/tok  avg=   44.6 us  max=   45.2 us
+  nc16_write_streams [12x1]                                n= 96.0    0.118 ms/tok  avg=    1.2 us  max=    2.5 us
+  nc16_tans_bf16_v5_ksplit_combine [48x16]                 n= 10.0    0.045 ms/tok  avg=    4.5 us  max=   18.7 us
+  nc16_tans_bf16_v5_ksplit_combine [72x16]                 n=  3.0    0.039 ms/tok  avg=   13.1 us  max=   27.8 us
+  nc16_tans_mxfp4_v5_w2_combine_rmsnorm [1x16]             n=  1.0    0.038 ms/tok  avg=   37.8 us  max=   37.8 us
+  nc16_tans_bf16_v5_ksplit_combine [24x16]                 n=  3.0    0.029 ms/tok  avg=    9.7 us  max=   20.5 us
+  nc16_tans_bf16_v5_ksplit_combine [144x16]                n=  3.0    0.024 ms/tok  avg=    8.1 us  max=   15.3 us
+  nc16_penumbra_argmax [16x1]                              n=  1.0    0.020 ms/tok  avg=   20.2 us  max=   20.2 us
+  nc16_tans_bf16_v5_ksplit_combine [2x16]                  n=  3.0    0.020 ms/tok  avg=    6.6 us  max=    8.7 us
+  nc16_tans_bf16_v5_ksplit_combine [1x16]                  n=  3.0    0.017 ms/tok  avg=    5.7 us  max=    7.3 us
+  nc16_vec_add_f32 [12x1]                                  n= 16.0    0.013 ms/tok  avg=    0.8 us  max=    1.4 us
+  nc16_tans_bf16_v5_ksplit_combine [192x16]                n=  2.0    0.013 ms/tok  avg=    6.5 us  max=    6.5 us
+  nc16_tans_bf16_v5_ksplit_combine [64x16]                 n=  1.0    0.003 ms/tok  avg=    3.2 us  max=    3.2 us
+  nc16_penumbra_fallback_scan [256x16]                     n=  1.0    0.003 ms/tok  avg=    2.8 us  max=    2.8 us
+  --- Last 15 dispatches (trailing + Penumbra) ---
+    [328] nc16_read_streams_rmsnorm            [   1x1 ] dur=    5.4 us  gap=  +0.0 us
+    [329] nc16_read_streams_rmsnorm            [   1x1 ] dur=    5.4 us  gap=  +0.4 us
+    [330] nc16_read_streams_rmsnorm            [   1x1 ] dur=    5.3 us  gap=  +0.4 us
+    [331] nc16_read_streams_rmsnorm            [   1x1 ] dur=    5.0 us  gap=  +0.4 us
+    [332] nc16_read_streams_rmsnorm            [   1x1 ] dur=    5.1 us  gap=  +0.4 us
+    [333] nc16_read_streams_rmsnorm            [   1x1 ] dur=    5.1 us  gap=  +0.4 us
+    [334] nc16_read_streams_rmsnorm            [   1x1 ] dur=    5.4 us  gap=  +0.4 us
+    [335] nc16_read_streams_rmsnorm            [   1x1 ] dur=    5.2 us  gap=  +0.4 us
+    [336] nc16_read_streams_rmsnorm            [   1x1 ] dur=    5.3 us  gap=  +0.4 us
+    [337] nc16_lm_head_verify_k16_screen_q4    [ 256x1 ] dur=11122.4 us  gap=  +0.6 us
+    [338] nc16_penumbra_eval_tau               [  64x16] dur=  233.4 us  gap= +11.8 us
+    [339] nc16_penumbra_collect                [  64x16] dur=  354.4 us  gap=  +0.8 us
+    [340] nc16_penumbra_eval_ids               [1024x16] dur= 8208.7 us  gap=  +0.7 us
+    [341] nc16_penumbra_fallback_scan          [ 256x16] dur=    2.8 us  gap=  +0.6 us
+    [342] nc16_penumbra_argmax                 [  16x1 ] dur=   20.2 us  gap=  +0.7 us
+{"tokblk": "(default)", "ms": [234.546, 206.289], "ms_min": 206.289, "ms_p50": 234.546, "ms_mean": 220.417, "ms_tok_min": 12.893, "gpu_submits_per_tok": 82.167, "ids_first_call": [2731, 2731, 2731, 2731, 2731, 2731, 2731, 2731, 2731, 2731, 2731, 2731, 1073, 2731, 1073, 1073], "ids_last_call": [1073, 1073, 1073, 1073, 1073, 1073, 1073, 1073, 1073, 1073, 1073, 1073, 1073, 1073, 1073, 1073], "VmHWM": "10849284 kB", "VmSwap": "0 kB"}

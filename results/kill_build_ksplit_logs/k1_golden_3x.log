@@ -1,0 +1,25 @@
+=== run 1 ===
+=== [2] REAL 72L K=1 GPU-ONLY (k1=True, spec_prefetch=True) ===
+GPU-ONLY K=1: p50=35.992 ms (27.78 tok/s) | mean=36.007 ms (27.77 tok/s) | min=35.332 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 35.992, 'embed': 0.002, 'cpu_route': 0.996, 'uring_wait': 0.0, 'gpu_wait': 34.816, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+=== run 2 ===
+=== [2] REAL 72L K=1 GPU-ONLY (k1=True, spec_prefetch=True) ===
+GPU-ONLY K=1: p50=36.222 ms (27.61 tok/s) | mean=36.664 ms (27.27 tok/s) | min=35.397 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 36.667, 'embed': 0.002, 'cpu_route': 1.389, 'uring_wait': 0.0, 'gpu_wait': 35.107, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+=== run 3 ===
+=== [2] REAL 72L K=1 GPU-ONLY (k1=True, spec_prefetch=True) ===
+GPU-ONLY K=1: p50=36.179 ms (27.64 tok/s) | mean=36.181 ms (27.64 tok/s) | min=35.545 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 36.191, 'embed': 0.002, 'cpu_route': 1.053, 'uring_wait': 0.0, 'gpu_wait': 34.949, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+
+=== [2] REAL 72L K=1 GPU-ONLY (k1=True, spec_prefetch=True) ===
+GPU-ONLY K=1: p50=34.795 ms (28.74 tok/s) | mean=35.474 ms (28.19 tok/s) | min=34.475 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 35.478, 'embed': 0.002, 'cpu_route': 0.86, 'uring_wait': 0.0, 'gpu_wait': 34.464, 'lmh': 0.0, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]
+
+=== [2] REAL 72L K=1 GPU-ONLY (k1=True, spec_prefetch=True) ===
+GPU-ONLY K=1: p50=36.673 ms (27.27 tok/s) | mean=36.534 ms (27.37 tok/s) | min=35.941 ms | ssd_misses=0 | slots=3590 | peak=15.90 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 36.591, 'embed': 0.002, 'cpu_route': 1.076, 'uring_wait': 0.0, 'gpu_wait': 35.324, 'lmh': 0.001, 'gpu_submits': 1.0, 'gpu_waits': 1.0, 'penumbra_hits': 12, 'penumbra_fallbacks': 0, 'zero_copy_slab_reads': 0}
+  greedy_tokens: [13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]

@@ -2103,6 +2103,13 @@ struct DecodeContext {
     }
     if (list.empty()) return 0;
 
+    if (std::getenv("NC16_V5_KSPLIT_TRACE")) {
+      std::fprintf(stderr,
+                   "[InitV5Ksplit] tensors=%zu total_bytes=%llu (%.3f MiB)\n",
+                   list.size(), static_cast<unsigned long long>(cur),
+                   static_cast<double>(cur) / (1024.0 * 1024.0));
+    }
+
     const uint64_t total_bytes = nc16_align_up(cur, NC16_PAGE_ALIGN);
     void* dummy_host = nullptr;
     v5_ks_buf = nc16_hal_alloc_buffer(hal, total_bytes, 4096ULL, &dummy_host);
