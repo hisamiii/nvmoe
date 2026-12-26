@@ -858,9 +858,11 @@ def main() -> None:
         ("nc16_4k_dense_m4096_n1024_k3072", generate_4k_dense_vshare(4096, 1024, 3072, 2, 512, "nc16_4k_dense_m4096_n1024_k3072")),
         ("nc16_4k_dense_m16384_n1024_k3072", generate_4k_dense_vshare(16384, 1024, 3072, 2, 512, "nc16_4k_dense_m16384_n1024_k3072")),
         ("nc16_4k_dense_m32768_n1024_k3072", generate_4k_dense_vshare(32768, 1024, 3072, 2, 512, "nc16_4k_dense_m32768_n1024_k3072")),
+        ("nc16_4k_dense_m49152_n1024_k3072", generate_4k_dense_vshare(49152, 1024, 3072, 2, 512, "nc16_4k_dense_m49152_n1024_k3072")),
         ("nc16_4k_w2_m3840_n768_k4096", generate_4k_sparse_w2_vshare(3840, 768, 4096, 3, 512, "nc16_4k_w2_m3840_n768_k4096")),
         ("nc16_4k_w2_m15360_n768_k4096", generate_4k_sparse_w2_vshare(15360, 768, 4096, 3, 512, "nc16_4k_w2_m15360_n768_k4096")),
         ("nc16_4k_w2_m30720_n768_k4096", generate_4k_sparse_w2_vshare(30720, 768, 4096, 3, 512, "nc16_4k_w2_m30720_n768_k4096")),
+        ("nc16_4k_w2_m61440_n768_k4096", generate_4k_sparse_w2_vshare(61440, 768, 4096, 3, 512, "nc16_4k_w2_m61440_n768_k4096")),
     ]
     for name, src in specs:
         p = args.out_dir / f"{name}.loom"

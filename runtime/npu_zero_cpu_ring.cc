@@ -1138,7 +1138,8 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   const std::string kdir(cfg->kernel_dir);
   const uint32_t B = cfg->batch_tokens;
 
-  const bool use_m32k = (B >= 16384);
+  const bool use_xl = (B >= 32768);
+  const bool use_m32k = (B >= 16384 && B < 32768);
   const bool use_m16k = (B >= 4096 && B < 16384);
   const bool use_m4k = (B >= 512 && B < 4096);
   const bool use_seq2048 = (B >= 2048);
@@ -1162,7 +1163,11 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
 
   // Load Dense GEMM kernel
   const bool dense_is_4bind = (B >= 512);
-  if (use_m32k) {
+  if (use_xl) {
+    if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_dense_m49152_n1024_k3072.xdna",
+                    "nc16_4k_dense_m49152_n1024_k3072", &k_dense))
+      return -1;
+  } else if (use_m32k) {
     if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_dense_m32768_n1024_k3072.xdna",
                     "nc16_4k_dense_m32768_n1024_k3072", &k_dense))
       return -1;
@@ -1182,7 +1187,13 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
 
   // Load 2:4 Sparse W2 kernel (100% bit-exact 2-pass, 0.0% drop!)
   const bool w2_is_4bind = (B >= 512);
-  if (use_m32k) {
+  if (use_xl) {
+    if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_w2_m61440_n768_k4096.xdna",
+                    "nc16_4k_w2_m61440_n768_k4096", &k_w2)) {
+      cleanup_kernels();
+      return -1;
+    }
+  } else if (use_m32k) {
     if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_w2_m30720_n768_k4096.xdna",
                     "nc16_4k_w2_m30720_n768_k4096", &k_w2)) {
       cleanup_kernels();
@@ -1262,14 +1273,16 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     return -1;
   }
 
-  // Reusable scratch buffers (288 MiB total -> keeps RSS << 1.0 GiB <= 4.0 GiB cap!)
+  // Reusable scratch buffers (360 MiB total -> keeps RSS << 1.0 GiB <= 4.0 GiB cap!)
+  // b_a sized for the XL tier: sparse QEX A @ M=61440 = 165 MiB, dense A @ M=49152 = 162 MiB.
+  // b_c sized for the XL tier: dense C @ M=49152 = 96 MiB, sparse C @ M=61440 = 90 MiB.
   auto alloc_buf = [&](uint64_t bytes) -> void* {
     void* hp = nullptr;
     return nc16_xdna_alloc_buffer(ctx->xdna, bytes, 64, &hp);
   };
-  void* b_a = alloc_buf(114ULL * 1024 * 1024);   // Dense A / Sparse QEX / GDP in / DSA0 / Aux0
-  void* b_s = alloc_buf(76ULL * 1024 * 1024);    // HCWR S_in / DSA1 / Aux1
-  void* b_c = alloc_buf(90ULL * 1024 * 1024);    // HCWR out / Dense C / Sparse C / GDP out / DSA2 / Aux2
+  void* b_a = alloc_buf(176ULL * 1024 * 1024);  // Dense A / Sparse QEX / GDP in / DSA0 / Aux0
+  void* b_s = alloc_buf(76ULL * 1024 * 1024);   // HCWR S_in / DSA1 / Aux1
+  void* b_c = alloc_buf(100ULL * 1024 * 1024);  // HCWR out / Dense C / Sparse C / GDP out / DSA2 / Aux2
   void* b_wev = alloc_buf(4ULL * 1024 * 1024);   // Dense bev / Sparse wev / HCWR B / Unpack out
   void* b_wod = alloc_buf(4ULL * 1024 * 1024);   // Dense bod / Sparse wod
   std::vector<void*> scratch_bufs = {b_a, b_s, b_c, b_wev, b_wod};
@@ -1315,11 +1328,13 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   const double rem_dense_flops_needed =
       std::max(0.0, total_dense_flops_needed - fused_wo_flops_exec);
   const uint64_t dense_M =
-      use_m32k ? 32768ULL : (use_m16k ? 16384ULL : (use_m4k ? 4096ULL : 1024ULL));
+      use_xl ? 49152ULL
+             : (use_m32k ? 32768ULL : (use_m16k ? 16384ULL : (use_m4k ? 4096ULL : 1024ULL)));
   const double dense_kernel_flops =
       2.0 * static_cast<double>(dense_M) * 1024.0 * 3072.0;
   const uint64_t sparse_M =
-      use_m32k ? 30720ULL : (use_m16k ? 15360ULL : (use_m4k ? 3840ULL : 256ULL));
+      use_xl ? 61440ULL
+             : (use_m32k ? 30720ULL : (use_m16k ? 15360ULL : (use_m4k ? 3840ULL : 256ULL)));
   const double sparse_kernel_flops =
       2.0 * static_cast<double>(sparse_M) * 768.0 * 4096.0;
 
