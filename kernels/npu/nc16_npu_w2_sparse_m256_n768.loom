@@ -1,0 +1,2492 @@
+// Auto-generated 32-core AIE2P high-reuse 2:4 sparse W2 (M=256, N=768, K=4096, k_chunk=512, n_kc=8, m_blk=4, n_m_outer=1, s_grp=6, n_sg=1)
+aie2p.target<core> @tile
+aie2p.target<array> @array_8col
+
+low.func.def noinline target<amd.xdna.aie2p.core>(@tile) @w2_sparse_mma_m16(%a_ptr: reg<aie2p.ep>, %b_base: reg<aie2p.ep>, %b_off: reg<aie2p.er>, %c_base: reg<aie2p.ep>, %c_off: reg<aie2p.er>, %zflag: reg<aie2p.er>) asm {
+  %b_mod = mov.modifier %b_off
+  %b_ptr = padda.modifier %b_base, %b_mod
+  %c_mod = mov.modifier %c_off
+  %c_ptr = padda.modifier %c_base, %c_mod
+  %ctrl = mova.i32 940
+  %ctrl0 = add.rr %ctrl, %zflag
+  %m256 = mova.modifier 256
+  %c_ld0 = copy %c_ptr : reg<aie2p.ep> -> reg<aie2p.ep>
+  %c0_q0 = vlda.acc %c_ld0, 0
+  %c0_q1 = vlda.acc %c_ld0, 64
+  %c0_q2 = vlda.acc %c_ld0, 128
+  %c0_q3 = vlda.acc %c_ld0, 192
+  %c0_init = concat(%c0_q0, %c0_q1, %c0_q2, %c0_q3) : (reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>) -> reg<aie2p.mbms x4>
+  %c_ld1 = padda.modifier %c_ld0, %m256
+  %c1_q0 = vlda.acc %c_ld1, 0
+  %c1_q1 = vlda.acc %c_ld1, 64
+  %c1_q2 = vlda.acc %c_ld1, 128
+  %c1_q3 = vlda.acc %c_ld1, 192
+  %c1_init = concat(%c1_q0, %c1_q1, %c1_q2, %c1_q3) : (reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>) -> reg<aie2p.mbms x4>
+  %c_ld2 = padda.modifier %c_ld1, %m256
+  %c2_q0 = vlda.acc %c_ld2, 0
+  %c2_q1 = vlda.acc %c_ld2, 64
+  %c2_q2 = vlda.acc %c_ld2, 128
+  %c2_q3 = vlda.acc %c_ld2, 192
+  %c2_init = concat(%c2_q0, %c2_q1, %c2_q2, %c2_q3) : (reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>) -> reg<aie2p.mbms x4>
+  %c_ld3 = padda.modifier %c_ld2, %m256
+  %c3_q0 = vlda.acc %c_ld3, 0
+  %c3_q1 = vlda.acc %c_ld3, 64
+  %c3_q2 = vlda.acc %c_ld3, 128
+  %c3_q3 = vlda.acc %c_ld3, 192
+  %c3_init = concat(%c3_q0, %c3_q1, %c3_q2, %c3_q3) : (reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>) -> reg<aie2p.mbms x4>
+  %bpr_i = mov.load-fifo.pointer %b_ptr
+  %bposr_i = mova.fifo.position 0
+  %bpr_0, %bfr_0, %bposr_0 = vldb.fill.512.empty %bpr_i, %bposr_i
+  %bv_b0, %bp_b0, %bf_b0, %bpos_b0 = vldb.pop.bfp16ebs8.sparse.buffered64 %bpr_0, %bfr_0, %bposr_0
+  %bv_b1, %bp_b1, %bf_b1, %bpos_b1 = vldb.pop.bfp16ebs8.sparse %bp_b0, %bf_b0, %bpos_b0
+  %bfp_b2, %bff_b2, %bfpos_b2 = vldb.fill.512 %bp_b1, %bf_b1, %bpos_b1
+  %bv_b2, %bp_b2, %bf_b2, %bpos_b2 = vldb.pop.bfp16ebs8.sparse %bfp_b2, %bff_b2, %bfpos_b2
+  %bv_b3, %bp_b3, %bf_b3, %bpos_b3 = vldb.pop.bfp16ebs8.sparse %bp_b2, %bf_b2, %bpos_b2
+  %apr_i = mov.load-fifo.pointer %a_ptr
+  %aposr_i = mova.fifo.position 0
+  %apr_0, %afr_0, %aposr_0 = vlda.fill.512.empty %apr_i, %aposr_i
+  %av_a0_0, %ap_a0_0, %af_a0_0, %apos_a0_0 = vlda.pop.bfp16ebs16.buffered64 %apr_0, %afr_0, %aposr_0
+  %av_a0_1, %ap_a0_1, %af_a0_1, %apos_a0_1 = vlda.pop.bfp16ebs16 %ap_a0_0, %af_a0_0, %apos_a0_0
+  %ey_a0 = concat(%av_a0_0, %av_a0_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %av_a1_0, %ap_a1_0, %af_a1_0, %apos_a1_0 = vlda.pop.bfp16ebs16 %ap_a0_1, %af_a0_1, %apos_a0_1
+  %av_a1_1, %ap_a1_1, %af_a1_1, %apos_a1_1 = vlda.pop.bfp16ebs16 %ap_a1_0, %af_a1_0, %apos_a1_0
+  %ey_a1 = concat(%av_a1_0, %av_a1_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_0 = mma.bfp16ebs8.sparse.ey_qex %c0_init, %ey_a0, %bv_b0, %ctrl0
+  %c10_0 = mma.bfp16ebs8.sparse.ey_qex %c2_init, %ey_a1, %bv_b0, %ctrl0
+  %bv_b4, %bp_b4, %bf_b4, %bpos_b4 = vldb.pop.bfp16ebs8.sparse %bp_b3, %bf_b3, %bpos_b3
+  %c01_0 = mma.bfp16ebs8.sparse.ey_qex %c1_init, %ey_a0, %bv_b1, %ctrl0
+  %av_a2_0, %ap_a2_0, %af_a2_0, %apos_a2_0 = vlda.pop.bfp16ebs16 %ap_a1_1, %af_a1_1, %apos_a1_1
+  %av_a2_1, %ap_a2_1, %af_a2_1, %apos_a2_1 = vlda.pop.bfp16ebs16 %ap_a2_0, %af_a2_0, %apos_a2_0
+  %ey_a2 = concat(%av_a2_0, %av_a2_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_0 = mma.bfp16ebs8.sparse.ey_qex %c3_init, %ey_a1, %bv_b1, %ctrl0
+  %bfp_b5, %bff_b5, %bfpos_b5 = vldb.fill.512 %bp_b4, %bf_b4, %bpos_b4
+  %bv_b5, %bp_b5, %bf_b5, %bpos_b5 = vldb.pop.bfp16ebs8.sparse %bfp_b5, %bff_b5, %bfpos_b5
+  %av_a3_0, %ap_a3_0, %af_a3_0, %apos_a3_0 = vlda.pop.bfp16ebs16 %ap_a2_1, %af_a2_1, %apos_a2_1
+  %av_a3_1, %ap_a3_1, %af_a3_1, %apos_a3_1 = vlda.pop.bfp16ebs16 %ap_a3_0, %af_a3_0, %apos_a3_0
+  %ey_a3 = concat(%av_a3_0, %av_a3_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_1 = mma.bfp16ebs8.sparse.ey_qex %c00_0, %ey_a2, %bv_b2, %ctrl
+  %c10_1 = mma.bfp16ebs8.sparse.ey_qex %c10_0, %ey_a3, %bv_b2, %ctrl
+  %bv_b6, %bp_b6, %bf_b6, %bpos_b6 = vldb.pop.bfp16ebs8.sparse %bp_b5, %bf_b5, %bpos_b5
+  %c01_1 = mma.bfp16ebs8.sparse.ey_qex %c01_0, %ey_a2, %bv_b3, %ctrl
+  %av_a4_0, %ap_a4_0, %af_a4_0, %apos_a4_0 = vlda.pop.bfp16ebs16 %ap_a3_1, %af_a3_1, %apos_a3_1
+  %av_a4_1, %ap_a4_1, %af_a4_1, %apos_a4_1 = vlda.pop.bfp16ebs16 %ap_a4_0, %af_a4_0, %apos_a4_0
+  %ey_a4 = concat(%av_a4_0, %av_a4_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_1 = mma.bfp16ebs8.sparse.ey_qex %c11_0, %ey_a3, %bv_b3, %ctrl
+  %bv_b7, %bp_b7, %bf_b7, %bpos_b7 = vldb.pop.bfp16ebs8.sparse %bp_b6, %bf_b6, %bpos_b6
+  %av_a5_0, %ap_a5_0, %af_a5_0, %apos_a5_0 = vlda.pop.bfp16ebs16 %ap_a4_1, %af_a4_1, %apos_a4_1
+  %av_a5_1, %ap_a5_1, %af_a5_1, %apos_a5_1 = vlda.pop.bfp16ebs16 %ap_a5_0, %af_a5_0, %apos_a5_0
+  %ey_a5 = concat(%av_a5_0, %av_a5_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_2 = mma.bfp16ebs8.sparse.ey_qex %c00_1, %ey_a4, %bv_b4, %ctrl
+  %c10_2 = mma.bfp16ebs8.sparse.ey_qex %c10_1, %ey_a5, %bv_b4, %ctrl
+  %bfp_b8, %bff_b8, %bfpos_b8 = vldb.fill.512 %bp_b7, %bf_b7, %bpos_b7
+  %bv_b8, %bp_b8, %bf_b8, %bpos_b8 = vldb.pop.bfp16ebs8.sparse %bfp_b8, %bff_b8, %bfpos_b8
+  %c01_2 = mma.bfp16ebs8.sparse.ey_qex %c01_1, %ey_a4, %bv_b5, %ctrl
+  %av_a6_0, %ap_a6_0, %af_a6_0, %apos_a6_0 = vlda.pop.bfp16ebs16 %ap_a5_1, %af_a5_1, %apos_a5_1
+  %av_a6_1, %ap_a6_1, %af_a6_1, %apos_a6_1 = vlda.pop.bfp16ebs16 %ap_a6_0, %af_a6_0, %apos_a6_0
+  %ey_a6 = concat(%av_a6_0, %av_a6_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_2 = mma.bfp16ebs8.sparse.ey_qex %c11_1, %ey_a5, %bv_b5, %ctrl
+  %bv_b9, %bp_b9, %bf_b9, %bpos_b9 = vldb.pop.bfp16ebs8.sparse %bp_b8, %bf_b8, %bpos_b8
+  %av_a7_0, %ap_a7_0, %af_a7_0, %apos_a7_0 = vlda.pop.bfp16ebs16 %ap_a6_1, %af_a6_1, %apos_a6_1
+  %av_a7_1, %ap_a7_1, %af_a7_1, %apos_a7_1 = vlda.pop.bfp16ebs16 %ap_a7_0, %af_a7_0, %apos_a7_0
+  %ey_a7 = concat(%av_a7_0, %av_a7_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_3 = mma.bfp16ebs8.sparse.ey_qex %c00_2, %ey_a6, %bv_b6, %ctrl
+  %c10_3 = mma.bfp16ebs8.sparse.ey_qex %c10_2, %ey_a7, %bv_b6, %ctrl
+  %bfp_b10, %bff_b10, %bfpos_b10 = vldb.fill.512 %bp_b9, %bf_b9, %bpos_b9
+  %bv_b10, %bp_b10, %bf_b10, %bpos_b10 = vldb.pop.bfp16ebs8.sparse %bfp_b10, %bff_b10, %bfpos_b10
+  %c01_3 = mma.bfp16ebs8.sparse.ey_qex %c01_2, %ey_a6, %bv_b7, %ctrl
+  %afp_a8_0, %aff_a8_0, %afpos_a8_0 = vlda.fill.512 %ap_a7_1, %af_a7_1, %apos_a7_1
+  %av_a8_0, %ap_a8_0, %af_a8_0, %apos_a8_0 = vlda.pop.bfp16ebs16 %afp_a8_0, %aff_a8_0, %afpos_a8_0
+  %av_a8_1, %ap_a8_1, %af_a8_1, %apos_a8_1 = vlda.pop.bfp16ebs16 %ap_a8_0, %af_a8_0, %apos_a8_0
+  %ey_a8 = concat(%av_a8_0, %av_a8_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_3 = mma.bfp16ebs8.sparse.ey_qex %c11_2, %ey_a7, %bv_b7, %ctrl
+  %bv_b11, %bp_b11, %bf_b11, %bpos_b11 = vldb.pop.bfp16ebs8.sparse %bp_b10, %bf_b10, %bpos_b10
+  %av_a9_0, %ap_a9_0, %af_a9_0, %apos_a9_0 = vlda.pop.bfp16ebs16 %ap_a8_1, %af_a8_1, %apos_a8_1
+  %av_a9_1, %ap_a9_1, %af_a9_1, %apos_a9_1 = vlda.pop.bfp16ebs16 %ap_a9_0, %af_a9_0, %apos_a9_0
+  %ey_a9 = concat(%av_a9_0, %av_a9_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_4 = mma.bfp16ebs8.sparse.ey_qex %c00_3, %ey_a8, %bv_b8, %ctrl
+  %c10_4 = mma.bfp16ebs8.sparse.ey_qex %c10_3, %ey_a9, %bv_b8, %ctrl
+  %bv_b12, %bp_b12, %bf_b12, %bpos_b12 = vldb.pop.bfp16ebs8.sparse %bp_b11, %bf_b11, %bpos_b11
+  %c01_4 = mma.bfp16ebs8.sparse.ey_qex %c01_3, %ey_a8, %bv_b9, %ctrl
+  %av_a10_0, %ap_a10_0, %af_a10_0, %apos_a10_0 = vlda.pop.bfp16ebs16 %ap_a9_1, %af_a9_1, %apos_a9_1
+  %av_a10_1, %ap_a10_1, %af_a10_1, %apos_a10_1 = vlda.pop.bfp16ebs16 %ap_a10_0, %af_a10_0, %apos_a10_0
+  %ey_a10 = concat(%av_a10_0, %av_a10_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_4 = mma.bfp16ebs8.sparse.ey_qex %c11_3, %ey_a9, %bv_b9, %ctrl
+  %bfp_b13, %bff_b13, %bfpos_b13 = vldb.fill.512 %bp_b12, %bf_b12, %bpos_b12
+  %bv_b13, %bp_b13, %bf_b13, %bpos_b13 = vldb.pop.bfp16ebs8.sparse %bfp_b13, %bff_b13, %bfpos_b13
+  %av_a11_0, %ap_a11_0, %af_a11_0, %apos_a11_0 = vlda.pop.bfp16ebs16 %ap_a10_1, %af_a10_1, %apos_a10_1
+  %av_a11_1, %ap_a11_1, %af_a11_1, %apos_a11_1 = vlda.pop.bfp16ebs16 %ap_a11_0, %af_a11_0, %apos_a11_0
+  %ey_a11 = concat(%av_a11_0, %av_a11_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_5 = mma.bfp16ebs8.sparse.ey_qex %c00_4, %ey_a10, %bv_b10, %ctrl
+  %c10_5 = mma.bfp16ebs8.sparse.ey_qex %c10_4, %ey_a11, %bv_b10, %ctrl
+  %bv_b14, %bp_b14, %bf_b14, %bpos_b14 = vldb.pop.bfp16ebs8.sparse %bp_b13, %bf_b13, %bpos_b13
+  %c01_5 = mma.bfp16ebs8.sparse.ey_qex %c01_4, %ey_a10, %bv_b11, %ctrl
+  %av_a12_0, %ap_a12_0, %af_a12_0, %apos_a12_0 = vlda.pop.bfp16ebs16 %ap_a11_1, %af_a11_1, %apos_a11_1
+  %av_a12_1, %ap_a12_1, %af_a12_1, %apos_a12_1 = vlda.pop.bfp16ebs16 %ap_a12_0, %af_a12_0, %apos_a12_0
+  %ey_a12 = concat(%av_a12_0, %av_a12_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_5 = mma.bfp16ebs8.sparse.ey_qex %c11_4, %ey_a11, %bv_b11, %ctrl
+  %bv_b15, %bp_b15, %bf_b15, %bpos_b15 = vldb.pop.bfp16ebs8.sparse %bp_b14, %bf_b14, %bpos_b14
+  %av_a13_0, %ap_a13_0, %af_a13_0, %apos_a13_0 = vlda.pop.bfp16ebs16 %ap_a12_1, %af_a12_1, %apos_a12_1
+  %av_a13_1, %ap_a13_1, %af_a13_1, %apos_a13_1 = vlda.pop.bfp16ebs16 %ap_a13_0, %af_a13_0, %apos_a13_0
+  %ey_a13 = concat(%av_a13_0, %av_a13_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_6 = mma.bfp16ebs8.sparse.ey_qex %c00_5, %ey_a12, %bv_b12, %ctrl
+  %c10_6 = mma.bfp16ebs8.sparse.ey_qex %c10_5, %ey_a13, %bv_b12, %ctrl
+  %bfp_b16, %bff_b16, %bfpos_b16 = vldb.fill.512 %bp_b15, %bf_b15, %bpos_b15
+  %bv_b16, %bp_b16, %bf_b16, %bpos_b16 = vldb.pop.bfp16ebs8.sparse %bfp_b16, %bff_b16, %bfpos_b16
+  %c01_6 = mma.bfp16ebs8.sparse.ey_qex %c01_5, %ey_a12, %bv_b13, %ctrl
+  %av_a14_0, %ap_a14_0, %af_a14_0, %apos_a14_0 = vlda.pop.bfp16ebs16 %ap_a13_1, %af_a13_1, %apos_a13_1
+  %av_a14_1, %ap_a14_1, %af_a14_1, %apos_a14_1 = vlda.pop.bfp16ebs16 %ap_a14_0, %af_a14_0, %apos_a14_0
+  %ey_a14 = concat(%av_a14_0, %av_a14_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_6 = mma.bfp16ebs8.sparse.ey_qex %c11_5, %ey_a13, %bv_b13, %ctrl
+  %bv_b17, %bp_b17, %bf_b17, %bpos_b17 = vldb.pop.bfp16ebs8.sparse %bp_b16, %bf_b16, %bpos_b16
+  %av_a15_0, %ap_a15_0, %af_a15_0, %apos_a15_0 = vlda.pop.bfp16ebs16 %ap_a14_1, %af_a14_1, %apos_a14_1
+  %av_a15_1, %ap_a15_1, %af_a15_1, %apos_a15_1 = vlda.pop.bfp16ebs16 %ap_a15_0, %af_a15_0, %apos_a15_0
+  %ey_a15 = concat(%av_a15_0, %av_a15_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_7 = mma.bfp16ebs8.sparse.ey_qex %c00_6, %ey_a14, %bv_b14, %ctrl
+  %c10_7 = mma.bfp16ebs8.sparse.ey_qex %c10_6, %ey_a15, %bv_b14, %ctrl
+  %bfp_b18, %bff_b18, %bfpos_b18 = vldb.fill.512 %bp_b17, %bf_b17, %bpos_b17
+  %bv_b18, %bp_b18, %bf_b18, %bpos_b18 = vldb.pop.bfp16ebs8.sparse %bfp_b18, %bff_b18, %bfpos_b18
+  %c01_7 = mma.bfp16ebs8.sparse.ey_qex %c01_6, %ey_a14, %bv_b15, %ctrl
+  %afp_a16_0, %aff_a16_0, %afpos_a16_0 = vlda.fill.512 %ap_a15_1, %af_a15_1, %apos_a15_1
+  %av_a16_0, %ap_a16_0, %af_a16_0, %apos_a16_0 = vlda.pop.bfp16ebs16 %afp_a16_0, %aff_a16_0, %afpos_a16_0
+  %av_a16_1, %ap_a16_1, %af_a16_1, %apos_a16_1 = vlda.pop.bfp16ebs16 %ap_a16_0, %af_a16_0, %apos_a16_0
+  %ey_a16 = concat(%av_a16_0, %av_a16_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_7 = mma.bfp16ebs8.sparse.ey_qex %c11_6, %ey_a15, %bv_b15, %ctrl
+  %bv_b19, %bp_b19, %bf_b19, %bpos_b19 = vldb.pop.bfp16ebs8.sparse %bp_b18, %bf_b18, %bpos_b18
+  %av_a17_0, %ap_a17_0, %af_a17_0, %apos_a17_0 = vlda.pop.bfp16ebs16 %ap_a16_1, %af_a16_1, %apos_a16_1
+  %av_a17_1, %ap_a17_1, %af_a17_1, %apos_a17_1 = vlda.pop.bfp16ebs16 %ap_a17_0, %af_a17_0, %apos_a17_0
+  %ey_a17 = concat(%av_a17_0, %av_a17_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_8 = mma.bfp16ebs8.sparse.ey_qex %c00_7, %ey_a16, %bv_b16, %ctrl
+  %c10_8 = mma.bfp16ebs8.sparse.ey_qex %c10_7, %ey_a17, %bv_b16, %ctrl
+  %bv_b20, %bp_b20, %bf_b20, %bpos_b20 = vldb.pop.bfp16ebs8.sparse %bp_b19, %bf_b19, %bpos_b19
+  %c01_8 = mma.bfp16ebs8.sparse.ey_qex %c01_7, %ey_a16, %bv_b17, %ctrl
+  %av_a18_0, %ap_a18_0, %af_a18_0, %apos_a18_0 = vlda.pop.bfp16ebs16 %ap_a17_1, %af_a17_1, %apos_a17_1
+  %av_a18_1, %ap_a18_1, %af_a18_1, %apos_a18_1 = vlda.pop.bfp16ebs16 %ap_a18_0, %af_a18_0, %apos_a18_0
+  %ey_a18 = concat(%av_a18_0, %av_a18_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_8 = mma.bfp16ebs8.sparse.ey_qex %c11_7, %ey_a17, %bv_b17, %ctrl
+  %bfp_b21, %bff_b21, %bfpos_b21 = vldb.fill.512 %bp_b20, %bf_b20, %bpos_b20
+  %bv_b21, %bp_b21, %bf_b21, %bpos_b21 = vldb.pop.bfp16ebs8.sparse %bfp_b21, %bff_b21, %bfpos_b21
+  %av_a19_0, %ap_a19_0, %af_a19_0, %apos_a19_0 = vlda.pop.bfp16ebs16 %ap_a18_1, %af_a18_1, %apos_a18_1
+  %av_a19_1, %ap_a19_1, %af_a19_1, %apos_a19_1 = vlda.pop.bfp16ebs16 %ap_a19_0, %af_a19_0, %apos_a19_0
+  %ey_a19 = concat(%av_a19_0, %av_a19_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_9 = mma.bfp16ebs8.sparse.ey_qex %c00_8, %ey_a18, %bv_b18, %ctrl
+  %c10_9 = mma.bfp16ebs8.sparse.ey_qex %c10_8, %ey_a19, %bv_b18, %ctrl
+  %bv_b22, %bp_b22, %bf_b22, %bpos_b22 = vldb.pop.bfp16ebs8.sparse %bp_b21, %bf_b21, %bpos_b21
+  %c01_9 = mma.bfp16ebs8.sparse.ey_qex %c01_8, %ey_a18, %bv_b19, %ctrl
+  %av_a20_0, %ap_a20_0, %af_a20_0, %apos_a20_0 = vlda.pop.bfp16ebs16 %ap_a19_1, %af_a19_1, %apos_a19_1
+  %av_a20_1, %ap_a20_1, %af_a20_1, %apos_a20_1 = vlda.pop.bfp16ebs16 %ap_a20_0, %af_a20_0, %apos_a20_0
+  %ey_a20 = concat(%av_a20_0, %av_a20_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_9 = mma.bfp16ebs8.sparse.ey_qex %c11_8, %ey_a19, %bv_b19, %ctrl
+  %bv_b23, %bp_b23, %bf_b23, %bpos_b23 = vldb.pop.bfp16ebs8.sparse %bp_b22, %bf_b22, %bpos_b22
+  %av_a21_0, %ap_a21_0, %af_a21_0, %apos_a21_0 = vlda.pop.bfp16ebs16 %ap_a20_1, %af_a20_1, %apos_a20_1
+  %av_a21_1, %ap_a21_1, %af_a21_1, %apos_a21_1 = vlda.pop.bfp16ebs16 %ap_a21_0, %af_a21_0, %apos_a21_0
+  %ey_a21 = concat(%av_a21_0, %av_a21_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_10 = mma.bfp16ebs8.sparse.ey_qex %c00_9, %ey_a20, %bv_b20, %ctrl
+  %c10_10 = mma.bfp16ebs8.sparse.ey_qex %c10_9, %ey_a21, %bv_b20, %ctrl
+  %bfp_b24, %bff_b24, %bfpos_b24 = vldb.fill.512 %bp_b23, %bf_b23, %bpos_b23
+  %bv_b24, %bp_b24, %bf_b24, %bpos_b24 = vldb.pop.bfp16ebs8.sparse %bfp_b24, %bff_b24, %bfpos_b24
+  %c01_10 = mma.bfp16ebs8.sparse.ey_qex %c01_9, %ey_a20, %bv_b21, %ctrl
+  %av_a22_0, %ap_a22_0, %af_a22_0, %apos_a22_0 = vlda.pop.bfp16ebs16 %ap_a21_1, %af_a21_1, %apos_a21_1
+  %av_a22_1, %ap_a22_1, %af_a22_1, %apos_a22_1 = vlda.pop.bfp16ebs16 %ap_a22_0, %af_a22_0, %apos_a22_0
+  %ey_a22 = concat(%av_a22_0, %av_a22_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_10 = mma.bfp16ebs8.sparse.ey_qex %c11_9, %ey_a21, %bv_b21, %ctrl
+  %bv_b25, %bp_b25, %bf_b25, %bpos_b25 = vldb.pop.bfp16ebs8.sparse %bp_b24, %bf_b24, %bpos_b24
+  %av_a23_0, %ap_a23_0, %af_a23_0, %apos_a23_0 = vlda.pop.bfp16ebs16 %ap_a22_1, %af_a22_1, %apos_a22_1
+  %av_a23_1, %ap_a23_1, %af_a23_1, %apos_a23_1 = vlda.pop.bfp16ebs16 %ap_a23_0, %af_a23_0, %apos_a23_0
+  %ey_a23 = concat(%av_a23_0, %av_a23_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_11 = mma.bfp16ebs8.sparse.ey_qex %c00_10, %ey_a22, %bv_b22, %ctrl
+  %c10_11 = mma.bfp16ebs8.sparse.ey_qex %c10_10, %ey_a23, %bv_b22, %ctrl
+  %bfp_b26, %bff_b26, %bfpos_b26 = vldb.fill.512 %bp_b25, %bf_b25, %bpos_b25
+  %bv_b26, %bp_b26, %bf_b26, %bpos_b26 = vldb.pop.bfp16ebs8.sparse %bfp_b26, %bff_b26, %bfpos_b26
+  %c01_11 = mma.bfp16ebs8.sparse.ey_qex %c01_10, %ey_a22, %bv_b23, %ctrl
+  %afp_a24_0, %aff_a24_0, %afpos_a24_0 = vlda.fill.512 %ap_a23_1, %af_a23_1, %apos_a23_1
+  %av_a24_0, %ap_a24_0, %af_a24_0, %apos_a24_0 = vlda.pop.bfp16ebs16 %afp_a24_0, %aff_a24_0, %afpos_a24_0
+  %av_a24_1, %ap_a24_1, %af_a24_1, %apos_a24_1 = vlda.pop.bfp16ebs16 %ap_a24_0, %af_a24_0, %apos_a24_0
+  %ey_a24 = concat(%av_a24_0, %av_a24_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_11 = mma.bfp16ebs8.sparse.ey_qex %c11_10, %ey_a23, %bv_b23, %ctrl
+  %bv_b27, %bp_b27, %bf_b27, %bpos_b27 = vldb.pop.bfp16ebs8.sparse %bp_b26, %bf_b26, %bpos_b26
+  %av_a25_0, %ap_a25_0, %af_a25_0, %apos_a25_0 = vlda.pop.bfp16ebs16 %ap_a24_1, %af_a24_1, %apos_a24_1
+  %av_a25_1, %ap_a25_1, %af_a25_1, %apos_a25_1 = vlda.pop.bfp16ebs16 %ap_a25_0, %af_a25_0, %apos_a25_0
+  %ey_a25 = concat(%av_a25_0, %av_a25_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_12 = mma.bfp16ebs8.sparse.ey_qex %c00_11, %ey_a24, %bv_b24, %ctrl
+  %c10_12 = mma.bfp16ebs8.sparse.ey_qex %c10_11, %ey_a25, %bv_b24, %ctrl
+  %bv_b28, %bp_b28, %bf_b28, %bpos_b28 = vldb.pop.bfp16ebs8.sparse %bp_b27, %bf_b27, %bpos_b27
+  %c01_12 = mma.bfp16ebs8.sparse.ey_qex %c01_11, %ey_a24, %bv_b25, %ctrl
+  %av_a26_0, %ap_a26_0, %af_a26_0, %apos_a26_0 = vlda.pop.bfp16ebs16 %ap_a25_1, %af_a25_1, %apos_a25_1
+  %av_a26_1, %ap_a26_1, %af_a26_1, %apos_a26_1 = vlda.pop.bfp16ebs16 %ap_a26_0, %af_a26_0, %apos_a26_0
+  %ey_a26 = concat(%av_a26_0, %av_a26_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_12 = mma.bfp16ebs8.sparse.ey_qex %c11_11, %ey_a25, %bv_b25, %ctrl
+  %bfp_b29, %bff_b29, %bfpos_b29 = vldb.fill.512 %bp_b28, %bf_b28, %bpos_b28
+  %bv_b29, %bp_b29, %bf_b29, %bpos_b29 = vldb.pop.bfp16ebs8.sparse %bfp_b29, %bff_b29, %bfpos_b29
+  %av_a27_0, %ap_a27_0, %af_a27_0, %apos_a27_0 = vlda.pop.bfp16ebs16 %ap_a26_1, %af_a26_1, %apos_a26_1
+  %av_a27_1, %ap_a27_1, %af_a27_1, %apos_a27_1 = vlda.pop.bfp16ebs16 %ap_a27_0, %af_a27_0, %apos_a27_0
+  %ey_a27 = concat(%av_a27_0, %av_a27_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_13 = mma.bfp16ebs8.sparse.ey_qex %c00_12, %ey_a26, %bv_b26, %ctrl
+  %c10_13 = mma.bfp16ebs8.sparse.ey_qex %c10_12, %ey_a27, %bv_b26, %ctrl
+  %bv_b30, %bp_b30, %bf_b30, %bpos_b30 = vldb.pop.bfp16ebs8.sparse %bp_b29, %bf_b29, %bpos_b29
+  %c01_13 = mma.bfp16ebs8.sparse.ey_qex %c01_12, %ey_a26, %bv_b27, %ctrl
+  %av_a28_0, %ap_a28_0, %af_a28_0, %apos_a28_0 = vlda.pop.bfp16ebs16 %ap_a27_1, %af_a27_1, %apos_a27_1
+  %av_a28_1, %ap_a28_1, %af_a28_1, %apos_a28_1 = vlda.pop.bfp16ebs16 %ap_a28_0, %af_a28_0, %apos_a28_0
+  %ey_a28 = concat(%av_a28_0, %av_a28_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_13 = mma.bfp16ebs8.sparse.ey_qex %c11_12, %ey_a27, %bv_b27, %ctrl
+  %bv_b31, %bp_b31, %bf_b31, %bpos_b31 = vldb.pop.bfp16ebs8.sparse %bp_b30, %bf_b30, %bpos_b30
+  %av_a29_0, %ap_a29_0, %af_a29_0, %apos_a29_0 = vlda.pop.bfp16ebs16 %ap_a28_1, %af_a28_1, %apos_a28_1
+  %av_a29_1, %ap_a29_1, %af_a29_1, %apos_a29_1 = vlda.pop.bfp16ebs16 %ap_a29_0, %af_a29_0, %apos_a29_0
+  %ey_a29 = concat(%av_a29_0, %av_a29_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_14 = mma.bfp16ebs8.sparse.ey_qex %c00_13, %ey_a28, %bv_b28, %ctrl
+  %c10_14 = mma.bfp16ebs8.sparse.ey_qex %c10_13, %ey_a29, %bv_b28, %ctrl
+  %bfp_b32, %bff_b32, %bfpos_b32 = vldb.fill.512 %bp_b31, %bf_b31, %bpos_b31
+  %bv_b32, %bp_b32, %bf_b32, %bpos_b32 = vldb.pop.bfp16ebs8.sparse %bfp_b32, %bff_b32, %bfpos_b32
+  %c01_14 = mma.bfp16ebs8.sparse.ey_qex %c01_13, %ey_a28, %bv_b29, %ctrl
+  %av_a30_0, %ap_a30_0, %af_a30_0, %apos_a30_0 = vlda.pop.bfp16ebs16 %ap_a29_1, %af_a29_1, %apos_a29_1
+  %av_a30_1, %ap_a30_1, %af_a30_1, %apos_a30_1 = vlda.pop.bfp16ebs16 %ap_a30_0, %af_a30_0, %apos_a30_0
+  %ey_a30 = concat(%av_a30_0, %av_a30_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_14 = mma.bfp16ebs8.sparse.ey_qex %c11_13, %ey_a29, %bv_b29, %ctrl
+  %bv_b33, %bp_b33, %bf_b33, %bpos_b33 = vldb.pop.bfp16ebs8.sparse %bp_b32, %bf_b32, %bpos_b32
+  %av_a31_0, %ap_a31_0, %af_a31_0, %apos_a31_0 = vlda.pop.bfp16ebs16 %ap_a30_1, %af_a30_1, %apos_a30_1
+  %av_a31_1, %ap_a31_1, %af_a31_1, %apos_a31_1 = vlda.pop.bfp16ebs16 %ap_a31_0, %af_a31_0, %apos_a31_0
+  %ey_a31 = concat(%av_a31_0, %av_a31_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_15 = mma.bfp16ebs8.sparse.ey_qex %c00_14, %ey_a30, %bv_b30, %ctrl
+  %c10_15 = mma.bfp16ebs8.sparse.ey_qex %c10_14, %ey_a31, %bv_b30, %ctrl
+  %bfp_b34, %bff_b34, %bfpos_b34 = vldb.fill.512 %bp_b33, %bf_b33, %bpos_b33
+  %bv_b34, %bp_b34, %bf_b34, %bpos_b34 = vldb.pop.bfp16ebs8.sparse %bfp_b34, %bff_b34, %bfpos_b34
+  %c01_15 = mma.bfp16ebs8.sparse.ey_qex %c01_14, %ey_a30, %bv_b31, %ctrl
+  %afp_a32_0, %aff_a32_0, %afpos_a32_0 = vlda.fill.512 %ap_a31_1, %af_a31_1, %apos_a31_1
+  %av_a32_0, %ap_a32_0, %af_a32_0, %apos_a32_0 = vlda.pop.bfp16ebs16 %afp_a32_0, %aff_a32_0, %afpos_a32_0
+  %av_a32_1, %ap_a32_1, %af_a32_1, %apos_a32_1 = vlda.pop.bfp16ebs16 %ap_a32_0, %af_a32_0, %apos_a32_0
+  %ey_a32 = concat(%av_a32_0, %av_a32_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_15 = mma.bfp16ebs8.sparse.ey_qex %c11_14, %ey_a31, %bv_b31, %ctrl
+  %bv_b35, %bp_b35, %bf_b35, %bpos_b35 = vldb.pop.bfp16ebs8.sparse %bp_b34, %bf_b34, %bpos_b34
+  %av_a33_0, %ap_a33_0, %af_a33_0, %apos_a33_0 = vlda.pop.bfp16ebs16 %ap_a32_1, %af_a32_1, %apos_a32_1
+  %av_a33_1, %ap_a33_1, %af_a33_1, %apos_a33_1 = vlda.pop.bfp16ebs16 %ap_a33_0, %af_a33_0, %apos_a33_0
+  %ey_a33 = concat(%av_a33_0, %av_a33_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_16 = mma.bfp16ebs8.sparse.ey_qex %c00_15, %ey_a32, %bv_b32, %ctrl
+  %c10_16 = mma.bfp16ebs8.sparse.ey_qex %c10_15, %ey_a33, %bv_b32, %ctrl
+  %bv_b36, %bp_b36, %bf_b36, %bpos_b36 = vldb.pop.bfp16ebs8.sparse %bp_b35, %bf_b35, %bpos_b35
+  %c01_16 = mma.bfp16ebs8.sparse.ey_qex %c01_15, %ey_a32, %bv_b33, %ctrl
+  %av_a34_0, %ap_a34_0, %af_a34_0, %apos_a34_0 = vlda.pop.bfp16ebs16 %ap_a33_1, %af_a33_1, %apos_a33_1
+  %av_a34_1, %ap_a34_1, %af_a34_1, %apos_a34_1 = vlda.pop.bfp16ebs16 %ap_a34_0, %af_a34_0, %apos_a34_0
+  %ey_a34 = concat(%av_a34_0, %av_a34_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_16 = mma.bfp16ebs8.sparse.ey_qex %c11_15, %ey_a33, %bv_b33, %ctrl
+  %bfp_b37, %bff_b37, %bfpos_b37 = vldb.fill.512 %bp_b36, %bf_b36, %bpos_b36
+  %bv_b37, %bp_b37, %bf_b37, %bpos_b37 = vldb.pop.bfp16ebs8.sparse %bfp_b37, %bff_b37, %bfpos_b37
+  %av_a35_0, %ap_a35_0, %af_a35_0, %apos_a35_0 = vlda.pop.bfp16ebs16 %ap_a34_1, %af_a34_1, %apos_a34_1
+  %av_a35_1, %ap_a35_1, %af_a35_1, %apos_a35_1 = vlda.pop.bfp16ebs16 %ap_a35_0, %af_a35_0, %apos_a35_0
+  %ey_a35 = concat(%av_a35_0, %av_a35_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_17 = mma.bfp16ebs8.sparse.ey_qex %c00_16, %ey_a34, %bv_b34, %ctrl
+  %c10_17 = mma.bfp16ebs8.sparse.ey_qex %c10_16, %ey_a35, %bv_b34, %ctrl
+  %bv_b38, %bp_b38, %bf_b38, %bpos_b38 = vldb.pop.bfp16ebs8.sparse %bp_b37, %bf_b37, %bpos_b37
+  %c01_17 = mma.bfp16ebs8.sparse.ey_qex %c01_16, %ey_a34, %bv_b35, %ctrl
+  %av_a36_0, %ap_a36_0, %af_a36_0, %apos_a36_0 = vlda.pop.bfp16ebs16 %ap_a35_1, %af_a35_1, %apos_a35_1
+  %av_a36_1, %ap_a36_1, %af_a36_1, %apos_a36_1 = vlda.pop.bfp16ebs16 %ap_a36_0, %af_a36_0, %apos_a36_0
+  %ey_a36 = concat(%av_a36_0, %av_a36_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_17 = mma.bfp16ebs8.sparse.ey_qex %c11_16, %ey_a35, %bv_b35, %ctrl
+  %bv_b39, %bp_b39, %bf_b39, %bpos_b39 = vldb.pop.bfp16ebs8.sparse %bp_b38, %bf_b38, %bpos_b38
+  %av_a37_0, %ap_a37_0, %af_a37_0, %apos_a37_0 = vlda.pop.bfp16ebs16 %ap_a36_1, %af_a36_1, %apos_a36_1
+  %av_a37_1, %ap_a37_1, %af_a37_1, %apos_a37_1 = vlda.pop.bfp16ebs16 %ap_a37_0, %af_a37_0, %apos_a37_0
+  %ey_a37 = concat(%av_a37_0, %av_a37_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_18 = mma.bfp16ebs8.sparse.ey_qex %c00_17, %ey_a36, %bv_b36, %ctrl
+  %c10_18 = mma.bfp16ebs8.sparse.ey_qex %c10_17, %ey_a37, %bv_b36, %ctrl
+  %bfp_b40, %bff_b40, %bfpos_b40 = vldb.fill.512 %bp_b39, %bf_b39, %bpos_b39
+  %bv_b40, %bp_b40, %bf_b40, %bpos_b40 = vldb.pop.bfp16ebs8.sparse %bfp_b40, %bff_b40, %bfpos_b40
+  %c01_18 = mma.bfp16ebs8.sparse.ey_qex %c01_17, %ey_a36, %bv_b37, %ctrl
+  %av_a38_0, %ap_a38_0, %af_a38_0, %apos_a38_0 = vlda.pop.bfp16ebs16 %ap_a37_1, %af_a37_1, %apos_a37_1
+  %av_a38_1, %ap_a38_1, %af_a38_1, %apos_a38_1 = vlda.pop.bfp16ebs16 %ap_a38_0, %af_a38_0, %apos_a38_0
+  %ey_a38 = concat(%av_a38_0, %av_a38_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_18 = mma.bfp16ebs8.sparse.ey_qex %c11_17, %ey_a37, %bv_b37, %ctrl
+  %bv_b41, %bp_b41, %bf_b41, %bpos_b41 = vldb.pop.bfp16ebs8.sparse %bp_b40, %bf_b40, %bpos_b40
+  %av_a39_0, %ap_a39_0, %af_a39_0, %apos_a39_0 = vlda.pop.bfp16ebs16 %ap_a38_1, %af_a38_1, %apos_a38_1
+  %av_a39_1, %ap_a39_1, %af_a39_1, %apos_a39_1 = vlda.pop.bfp16ebs16 %ap_a39_0, %af_a39_0, %apos_a39_0
+  %ey_a39 = concat(%av_a39_0, %av_a39_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_19 = mma.bfp16ebs8.sparse.ey_qex %c00_18, %ey_a38, %bv_b38, %ctrl
+  %c10_19 = mma.bfp16ebs8.sparse.ey_qex %c10_18, %ey_a39, %bv_b38, %ctrl
+  %bfp_b42, %bff_b42, %bfpos_b42 = vldb.fill.512 %bp_b41, %bf_b41, %bpos_b41
+  %bv_b42, %bp_b42, %bf_b42, %bpos_b42 = vldb.pop.bfp16ebs8.sparse %bfp_b42, %bff_b42, %bfpos_b42
+  %c01_19 = mma.bfp16ebs8.sparse.ey_qex %c01_18, %ey_a38, %bv_b39, %ctrl
+  %afp_a40_0, %aff_a40_0, %afpos_a40_0 = vlda.fill.512 %ap_a39_1, %af_a39_1, %apos_a39_1
+  %av_a40_0, %ap_a40_0, %af_a40_0, %apos_a40_0 = vlda.pop.bfp16ebs16 %afp_a40_0, %aff_a40_0, %afpos_a40_0
+  %av_a40_1, %ap_a40_1, %af_a40_1, %apos_a40_1 = vlda.pop.bfp16ebs16 %ap_a40_0, %af_a40_0, %apos_a40_0
+  %ey_a40 = concat(%av_a40_0, %av_a40_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_19 = mma.bfp16ebs8.sparse.ey_qex %c11_18, %ey_a39, %bv_b39, %ctrl
+  %bv_b43, %bp_b43, %bf_b43, %bpos_b43 = vldb.pop.bfp16ebs8.sparse %bp_b42, %bf_b42, %bpos_b42
+  %av_a41_0, %ap_a41_0, %af_a41_0, %apos_a41_0 = vlda.pop.bfp16ebs16 %ap_a40_1, %af_a40_1, %apos_a40_1
+  %av_a41_1, %ap_a41_1, %af_a41_1, %apos_a41_1 = vlda.pop.bfp16ebs16 %ap_a41_0, %af_a41_0, %apos_a41_0
+  %ey_a41 = concat(%av_a41_0, %av_a41_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_20 = mma.bfp16ebs8.sparse.ey_qex %c00_19, %ey_a40, %bv_b40, %ctrl
+  %c10_20 = mma.bfp16ebs8.sparse.ey_qex %c10_19, %ey_a41, %bv_b40, %ctrl
+  %bv_b44, %bp_b44, %bf_b44, %bpos_b44 = vldb.pop.bfp16ebs8.sparse %bp_b43, %bf_b43, %bpos_b43
+  %c01_20 = mma.bfp16ebs8.sparse.ey_qex %c01_19, %ey_a40, %bv_b41, %ctrl
+  %av_a42_0, %ap_a42_0, %af_a42_0, %apos_a42_0 = vlda.pop.bfp16ebs16 %ap_a41_1, %af_a41_1, %apos_a41_1
+  %av_a42_1, %ap_a42_1, %af_a42_1, %apos_a42_1 = vlda.pop.bfp16ebs16 %ap_a42_0, %af_a42_0, %apos_a42_0
+  %ey_a42 = concat(%av_a42_0, %av_a42_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_20 = mma.bfp16ebs8.sparse.ey_qex %c11_19, %ey_a41, %bv_b41, %ctrl
+  %bfp_b45, %bff_b45, %bfpos_b45 = vldb.fill.512 %bp_b44, %bf_b44, %bpos_b44
+  %bv_b45, %bp_b45, %bf_b45, %bpos_b45 = vldb.pop.bfp16ebs8.sparse %bfp_b45, %bff_b45, %bfpos_b45
+  %av_a43_0, %ap_a43_0, %af_a43_0, %apos_a43_0 = vlda.pop.bfp16ebs16 %ap_a42_1, %af_a42_1, %apos_a42_1
+  %av_a43_1, %ap_a43_1, %af_a43_1, %apos_a43_1 = vlda.pop.bfp16ebs16 %ap_a43_0, %af_a43_0, %apos_a43_0
+  %ey_a43 = concat(%av_a43_0, %av_a43_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_21 = mma.bfp16ebs8.sparse.ey_qex %c00_20, %ey_a42, %bv_b42, %ctrl
+  %c10_21 = mma.bfp16ebs8.sparse.ey_qex %c10_20, %ey_a43, %bv_b42, %ctrl
+  %bv_b46, %bp_b46, %bf_b46, %bpos_b46 = vldb.pop.bfp16ebs8.sparse %bp_b45, %bf_b45, %bpos_b45
+  %c01_21 = mma.bfp16ebs8.sparse.ey_qex %c01_20, %ey_a42, %bv_b43, %ctrl
+  %av_a44_0, %ap_a44_0, %af_a44_0, %apos_a44_0 = vlda.pop.bfp16ebs16 %ap_a43_1, %af_a43_1, %apos_a43_1
+  %av_a44_1, %ap_a44_1, %af_a44_1, %apos_a44_1 = vlda.pop.bfp16ebs16 %ap_a44_0, %af_a44_0, %apos_a44_0
+  %ey_a44 = concat(%av_a44_0, %av_a44_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_21 = mma.bfp16ebs8.sparse.ey_qex %c11_20, %ey_a43, %bv_b43, %ctrl
+  %bv_b47, %bp_b47, %bf_b47, %bpos_b47 = vldb.pop.bfp16ebs8.sparse %bp_b46, %bf_b46, %bpos_b46
+  %av_a45_0, %ap_a45_0, %af_a45_0, %apos_a45_0 = vlda.pop.bfp16ebs16 %ap_a44_1, %af_a44_1, %apos_a44_1
+  %av_a45_1, %ap_a45_1, %af_a45_1, %apos_a45_1 = vlda.pop.bfp16ebs16 %ap_a45_0, %af_a45_0, %apos_a45_0
+  %ey_a45 = concat(%av_a45_0, %av_a45_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_22 = mma.bfp16ebs8.sparse.ey_qex %c00_21, %ey_a44, %bv_b44, %ctrl
+  %c10_22 = mma.bfp16ebs8.sparse.ey_qex %c10_21, %ey_a45, %bv_b44, %ctrl
+  %bfp_b48, %bff_b48, %bfpos_b48 = vldb.fill.512 %bp_b47, %bf_b47, %bpos_b47
+  %bv_b48, %bp_b48, %bf_b48, %bpos_b48 = vldb.pop.bfp16ebs8.sparse %bfp_b48, %bff_b48, %bfpos_b48
+  %c01_22 = mma.bfp16ebs8.sparse.ey_qex %c01_21, %ey_a44, %bv_b45, %ctrl
+  %av_a46_0, %ap_a46_0, %af_a46_0, %apos_a46_0 = vlda.pop.bfp16ebs16 %ap_a45_1, %af_a45_1, %apos_a45_1
+  %av_a46_1, %ap_a46_1, %af_a46_1, %apos_a46_1 = vlda.pop.bfp16ebs16 %ap_a46_0, %af_a46_0, %apos_a46_0
+  %ey_a46 = concat(%av_a46_0, %av_a46_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_22 = mma.bfp16ebs8.sparse.ey_qex %c11_21, %ey_a45, %bv_b45, %ctrl
+  %bv_b49, %bp_b49, %bf_b49, %bpos_b49 = vldb.pop.bfp16ebs8.sparse %bp_b48, %bf_b48, %bpos_b48
+  %av_a47_0, %ap_a47_0, %af_a47_0, %apos_a47_0 = vlda.pop.bfp16ebs16 %ap_a46_1, %af_a46_1, %apos_a46_1
+  %av_a47_1, %ap_a47_1, %af_a47_1, %apos_a47_1 = vlda.pop.bfp16ebs16 %ap_a47_0, %af_a47_0, %apos_a47_0
+  %ey_a47 = concat(%av_a47_0, %av_a47_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_23 = mma.bfp16ebs8.sparse.ey_qex %c00_22, %ey_a46, %bv_b46, %ctrl
+  %c10_23 = mma.bfp16ebs8.sparse.ey_qex %c10_22, %ey_a47, %bv_b46, %ctrl
+  %bfp_b50, %bff_b50, %bfpos_b50 = vldb.fill.512 %bp_b49, %bf_b49, %bpos_b49
+  %bv_b50, %bp_b50, %bf_b50, %bpos_b50 = vldb.pop.bfp16ebs8.sparse %bfp_b50, %bff_b50, %bfpos_b50
+  %c01_23 = mma.bfp16ebs8.sparse.ey_qex %c01_22, %ey_a46, %bv_b47, %ctrl
+  %afp_a48_0, %aff_a48_0, %afpos_a48_0 = vlda.fill.512 %ap_a47_1, %af_a47_1, %apos_a47_1
+  %av_a48_0, %ap_a48_0, %af_a48_0, %apos_a48_0 = vlda.pop.bfp16ebs16 %afp_a48_0, %aff_a48_0, %afpos_a48_0
+  %av_a48_1, %ap_a48_1, %af_a48_1, %apos_a48_1 = vlda.pop.bfp16ebs16 %ap_a48_0, %af_a48_0, %apos_a48_0
+  %ey_a48 = concat(%av_a48_0, %av_a48_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_23 = mma.bfp16ebs8.sparse.ey_qex %c11_22, %ey_a47, %bv_b47, %ctrl
+  %bv_b51, %bp_b51, %bf_b51, %bpos_b51 = vldb.pop.bfp16ebs8.sparse %bp_b50, %bf_b50, %bpos_b50
+  %av_a49_0, %ap_a49_0, %af_a49_0, %apos_a49_0 = vlda.pop.bfp16ebs16 %ap_a48_1, %af_a48_1, %apos_a48_1
+  %av_a49_1, %ap_a49_1, %af_a49_1, %apos_a49_1 = vlda.pop.bfp16ebs16 %ap_a49_0, %af_a49_0, %apos_a49_0
+  %ey_a49 = concat(%av_a49_0, %av_a49_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_24 = mma.bfp16ebs8.sparse.ey_qex %c00_23, %ey_a48, %bv_b48, %ctrl
+  %c10_24 = mma.bfp16ebs8.sparse.ey_qex %c10_23, %ey_a49, %bv_b48, %ctrl
+  %bv_b52, %bp_b52, %bf_b52, %bpos_b52 = vldb.pop.bfp16ebs8.sparse %bp_b51, %bf_b51, %bpos_b51
+  %c01_24 = mma.bfp16ebs8.sparse.ey_qex %c01_23, %ey_a48, %bv_b49, %ctrl
+  %av_a50_0, %ap_a50_0, %af_a50_0, %apos_a50_0 = vlda.pop.bfp16ebs16 %ap_a49_1, %af_a49_1, %apos_a49_1
+  %av_a50_1, %ap_a50_1, %af_a50_1, %apos_a50_1 = vlda.pop.bfp16ebs16 %ap_a50_0, %af_a50_0, %apos_a50_0
+  %ey_a50 = concat(%av_a50_0, %av_a50_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_24 = mma.bfp16ebs8.sparse.ey_qex %c11_23, %ey_a49, %bv_b49, %ctrl
+  %bfp_b53, %bff_b53, %bfpos_b53 = vldb.fill.512 %bp_b52, %bf_b52, %bpos_b52
+  %bv_b53, %bp_b53, %bf_b53, %bpos_b53 = vldb.pop.bfp16ebs8.sparse %bfp_b53, %bff_b53, %bfpos_b53
+  %av_a51_0, %ap_a51_0, %af_a51_0, %apos_a51_0 = vlda.pop.bfp16ebs16 %ap_a50_1, %af_a50_1, %apos_a50_1
+  %av_a51_1, %ap_a51_1, %af_a51_1, %apos_a51_1 = vlda.pop.bfp16ebs16 %ap_a51_0, %af_a51_0, %apos_a51_0
+  %ey_a51 = concat(%av_a51_0, %av_a51_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_25 = mma.bfp16ebs8.sparse.ey_qex %c00_24, %ey_a50, %bv_b50, %ctrl
+  %c10_25 = mma.bfp16ebs8.sparse.ey_qex %c10_24, %ey_a51, %bv_b50, %ctrl
+  %bv_b54, %bp_b54, %bf_b54, %bpos_b54 = vldb.pop.bfp16ebs8.sparse %bp_b53, %bf_b53, %bpos_b53
+  %c01_25 = mma.bfp16ebs8.sparse.ey_qex %c01_24, %ey_a50, %bv_b51, %ctrl
+  %av_a52_0, %ap_a52_0, %af_a52_0, %apos_a52_0 = vlda.pop.bfp16ebs16 %ap_a51_1, %af_a51_1, %apos_a51_1
+  %av_a52_1, %ap_a52_1, %af_a52_1, %apos_a52_1 = vlda.pop.bfp16ebs16 %ap_a52_0, %af_a52_0, %apos_a52_0
+  %ey_a52 = concat(%av_a52_0, %av_a52_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_25 = mma.bfp16ebs8.sparse.ey_qex %c11_24, %ey_a51, %bv_b51, %ctrl
+  %bv_b55, %bp_b55, %bf_b55, %bpos_b55 = vldb.pop.bfp16ebs8.sparse %bp_b54, %bf_b54, %bpos_b54
+  %av_a53_0, %ap_a53_0, %af_a53_0, %apos_a53_0 = vlda.pop.bfp16ebs16 %ap_a52_1, %af_a52_1, %apos_a52_1
+  %av_a53_1, %ap_a53_1, %af_a53_1, %apos_a53_1 = vlda.pop.bfp16ebs16 %ap_a53_0, %af_a53_0, %apos_a53_0
+  %ey_a53 = concat(%av_a53_0, %av_a53_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_26 = mma.bfp16ebs8.sparse.ey_qex %c00_25, %ey_a52, %bv_b52, %ctrl
+  %c10_26 = mma.bfp16ebs8.sparse.ey_qex %c10_25, %ey_a53, %bv_b52, %ctrl
+  %bfp_b56, %bff_b56, %bfpos_b56 = vldb.fill.512 %bp_b55, %bf_b55, %bpos_b55
+  %bv_b56, %bp_b56, %bf_b56, %bpos_b56 = vldb.pop.bfp16ebs8.sparse %bfp_b56, %bff_b56, %bfpos_b56
+  %c01_26 = mma.bfp16ebs8.sparse.ey_qex %c01_25, %ey_a52, %bv_b53, %ctrl
+  %av_a54_0, %ap_a54_0, %af_a54_0, %apos_a54_0 = vlda.pop.bfp16ebs16 %ap_a53_1, %af_a53_1, %apos_a53_1
+  %av_a54_1, %ap_a54_1, %af_a54_1, %apos_a54_1 = vlda.pop.bfp16ebs16 %ap_a54_0, %af_a54_0, %apos_a54_0
+  %ey_a54 = concat(%av_a54_0, %av_a54_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_26 = mma.bfp16ebs8.sparse.ey_qex %c11_25, %ey_a53, %bv_b53, %ctrl
+  %bv_b57, %bp_b57, %bf_b57, %bpos_b57 = vldb.pop.bfp16ebs8.sparse %bp_b56, %bf_b56, %bpos_b56
+  %av_a55_0, %ap_a55_0, %af_a55_0, %apos_a55_0 = vlda.pop.bfp16ebs16 %ap_a54_1, %af_a54_1, %apos_a54_1
+  %av_a55_1, %ap_a55_1, %af_a55_1, %apos_a55_1 = vlda.pop.bfp16ebs16 %ap_a55_0, %af_a55_0, %apos_a55_0
+  %ey_a55 = concat(%av_a55_0, %av_a55_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_27 = mma.bfp16ebs8.sparse.ey_qex %c00_26, %ey_a54, %bv_b54, %ctrl
+  %c10_27 = mma.bfp16ebs8.sparse.ey_qex %c10_26, %ey_a55, %bv_b54, %ctrl
+  %bfp_b58, %bff_b58, %bfpos_b58 = vldb.fill.512 %bp_b57, %bf_b57, %bpos_b57
+  %bv_b58, %bp_b58, %bf_b58, %bpos_b58 = vldb.pop.bfp16ebs8.sparse %bfp_b58, %bff_b58, %bfpos_b58
+  %c01_27 = mma.bfp16ebs8.sparse.ey_qex %c01_26, %ey_a54, %bv_b55, %ctrl
+  %afp_a56_0, %aff_a56_0, %afpos_a56_0 = vlda.fill.512 %ap_a55_1, %af_a55_1, %apos_a55_1
+  %av_a56_0, %ap_a56_0, %af_a56_0, %apos_a56_0 = vlda.pop.bfp16ebs16 %afp_a56_0, %aff_a56_0, %afpos_a56_0
+  %av_a56_1, %ap_a56_1, %af_a56_1, %apos_a56_1 = vlda.pop.bfp16ebs16 %ap_a56_0, %af_a56_0, %apos_a56_0
+  %ey_a56 = concat(%av_a56_0, %av_a56_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_27 = mma.bfp16ebs8.sparse.ey_qex %c11_26, %ey_a55, %bv_b55, %ctrl
+  %bv_b59, %bp_b59, %bf_b59, %bpos_b59 = vldb.pop.bfp16ebs8.sparse %bp_b58, %bf_b58, %bpos_b58
+  %av_a57_0, %ap_a57_0, %af_a57_0, %apos_a57_0 = vlda.pop.bfp16ebs16 %ap_a56_1, %af_a56_1, %apos_a56_1
+  %av_a57_1, %ap_a57_1, %af_a57_1, %apos_a57_1 = vlda.pop.bfp16ebs16 %ap_a57_0, %af_a57_0, %apos_a57_0
+  %ey_a57 = concat(%av_a57_0, %av_a57_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_28 = mma.bfp16ebs8.sparse.ey_qex %c00_27, %ey_a56, %bv_b56, %ctrl
+  %c10_28 = mma.bfp16ebs8.sparse.ey_qex %c10_27, %ey_a57, %bv_b56, %ctrl
+  %bv_b60, %bp_b60, %bf_b60, %bpos_b60 = vldb.pop.bfp16ebs8.sparse %bp_b59, %bf_b59, %bpos_b59
+  %c01_28 = mma.bfp16ebs8.sparse.ey_qex %c01_27, %ey_a56, %bv_b57, %ctrl
+  %av_a58_0, %ap_a58_0, %af_a58_0, %apos_a58_0 = vlda.pop.bfp16ebs16 %ap_a57_1, %af_a57_1, %apos_a57_1
+  %av_a58_1, %ap_a58_1, %af_a58_1, %apos_a58_1 = vlda.pop.bfp16ebs16 %ap_a58_0, %af_a58_0, %apos_a58_0
+  %ey_a58 = concat(%av_a58_0, %av_a58_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_28 = mma.bfp16ebs8.sparse.ey_qex %c11_27, %ey_a57, %bv_b57, %ctrl
+  %bfp_b61, %bff_b61, %bfpos_b61 = vldb.fill.512 %bp_b60, %bf_b60, %bpos_b60
+  %bv_b61, %bp_b61, %bf_b61, %bpos_b61 = vldb.pop.bfp16ebs8.sparse %bfp_b61, %bff_b61, %bfpos_b61
+  %av_a59_0, %ap_a59_0, %af_a59_0, %apos_a59_0 = vlda.pop.bfp16ebs16 %ap_a58_1, %af_a58_1, %apos_a58_1
+  %av_a59_1, %ap_a59_1, %af_a59_1, %apos_a59_1 = vlda.pop.bfp16ebs16 %ap_a59_0, %af_a59_0, %apos_a59_0
+  %ey_a59 = concat(%av_a59_0, %av_a59_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_29 = mma.bfp16ebs8.sparse.ey_qex %c00_28, %ey_a58, %bv_b58, %ctrl
+  %c10_29 = mma.bfp16ebs8.sparse.ey_qex %c10_28, %ey_a59, %bv_b58, %ctrl
+  %bv_b62, %bp_b62, %bf_b62, %bpos_b62 = vldb.pop.bfp16ebs8.sparse %bp_b61, %bf_b61, %bpos_b61
+  %c01_29 = mma.bfp16ebs8.sparse.ey_qex %c01_28, %ey_a58, %bv_b59, %ctrl
+  %av_a60_0, %ap_a60_0, %af_a60_0, %apos_a60_0 = vlda.pop.bfp16ebs16 %ap_a59_1, %af_a59_1, %apos_a59_1
+  %av_a60_1, %ap_a60_1, %af_a60_1, %apos_a60_1 = vlda.pop.bfp16ebs16 %ap_a60_0, %af_a60_0, %apos_a60_0
+  %ey_a60 = concat(%av_a60_0, %av_a60_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_29 = mma.bfp16ebs8.sparse.ey_qex %c11_28, %ey_a59, %bv_b59, %ctrl
+  %bv_b63, %bp_b63, %bf_b63, %bpos_b63 = vldb.pop.bfp16ebs8.sparse %bp_b62, %bf_b62, %bpos_b62
+  %av_a61_0, %ap_a61_0, %af_a61_0, %apos_a61_0 = vlda.pop.bfp16ebs16 %ap_a60_1, %af_a60_1, %apos_a60_1
+  %av_a61_1, %ap_a61_1, %af_a61_1, %apos_a61_1 = vlda.pop.bfp16ebs16 %ap_a61_0, %af_a61_0, %apos_a61_0
+  %ey_a61 = concat(%av_a61_0, %av_a61_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_30 = mma.bfp16ebs8.sparse.ey_qex %c00_29, %ey_a60, %bv_b60, %ctrl
+  %c10_30 = mma.bfp16ebs8.sparse.ey_qex %c10_29, %ey_a61, %bv_b60, %ctrl
+  %c01_30 = mma.bfp16ebs8.sparse.ey_qex %c01_29, %ey_a60, %bv_b61, %ctrl
+  %av_a62_0, %ap_a62_0, %af_a62_0, %apos_a62_0 = vlda.pop.bfp16ebs16 %ap_a61_1, %af_a61_1, %apos_a61_1
+  %av_a62_1, %ap_a62_1, %af_a62_1, %apos_a62_1 = vlda.pop.bfp16ebs16 %ap_a62_0, %af_a62_0, %apos_a62_0
+  %ey_a62 = concat(%av_a62_0, %av_a62_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c11_30 = mma.bfp16ebs8.sparse.ey_qex %c11_29, %ey_a61, %bv_b61, %ctrl
+  %av_a63_0, %ap_a63_0, %af_a63_0, %apos_a63_0 = vlda.pop.bfp16ebs16 %ap_a62_1, %af_a62_1, %apos_a62_1
+  %av_a63_1, %ap_a63_1, %af_a63_1, %apos_a63_1 = vlda.pop.bfp16ebs16 %ap_a63_0, %af_a63_0, %apos_a63_0
+  %ey_a63 = concat(%av_a63_0, %av_a63_1) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>
+  %c00_31 = mma.bfp16ebs8.sparse.ey_qex %c00_30, %ey_a62, %bv_b62, %ctrl
+  %c10_31 = mma.bfp16ebs8.sparse.ey_qex %c10_30, %ey_a63, %bv_b62, %ctrl
+  %c01_31 = mma.bfp16ebs8.sparse.ey_qex %c01_30, %ey_a62, %bv_b63, %ctrl
+  %c11_31 = mma.bfp16ebs8.sparse.ey_qex %c11_30, %ey_a63, %bv_b63, %ctrl
+  %c_st0 = copy %c_ptr : reg<aie2p.ep> -> reg<aie2p.ep>
+  %cs0_q0 = slice %c00_31[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs0_q0, %c_st0, 0
+  %cs0_q1 = slice %c00_31[1] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs0_q1, %c_st0, 64
+  %cs0_q2 = slice %c00_31[2] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs0_q2, %c_st0, 128
+  %cs0_q3 = slice %c00_31[3] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs0_q3, %c_st0, 192
+  %c_st1 = padda.modifier %c_st0, %m256
+  %cs1_q0 = slice %c01_31[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs1_q0, %c_st1, 0
+  %cs1_q1 = slice %c01_31[1] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs1_q1, %c_st1, 64
+  %cs1_q2 = slice %c01_31[2] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs1_q2, %c_st1, 128
+  %cs1_q3 = slice %c01_31[3] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs1_q3, %c_st1, 192
+  %c_st2 = padda.modifier %c_st1, %m256
+  %cs2_q0 = slice %c10_31[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs2_q0, %c_st2, 0
+  %cs2_q1 = slice %c10_31[1] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs2_q1, %c_st2, 64
+  %cs2_q2 = slice %c10_31[2] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs2_q2, %c_st2, 128
+  %cs2_q3 = slice %c10_31[3] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs2_q3, %c_st2, 192
+  %c_st3 = padda.modifier %c_st2, %m256
+  %cs3_q0 = slice %c11_31[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs3_q0, %c_st3, 0
+  %cs3_q1 = slice %c11_31[1] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs3_q1, %c_st3, 64
+  %cs3_q2 = slice %c11_31[2] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs3_q2, %c_st3, 128
+  %cs3_q3 = slice %c11_31[3] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %cs3_q3, %c_st3, 192
+  return
+}
+
+func.def inline @w2s_b_ing(%src: buffer, %base: offset, %dst: channel<tile<5632xi32>>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %cn = index.constant 8 : index
+  %step = index.constant 22528 : offset
+  scf.for %p = [%c0 to %cn step %c1] {
+    %rel = index.scale %p, %step : index, offset -> offset
+    %off = index.add %base, %rel : offset
+    %ext = buffer.view %src[%off] : buffer -> view<5632xi32>
+    %w, %d = channel.reserve %dst : channel<tile<5632xi32>> -> (write<tile<5632xi32>>, view<5632xi32>)
+    %t = kernel.async.copy %ext to %d {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<5632xi32> to view<5632xi32> -> kernel.async.token
+    %g = kernel.async.group %t : kernel.async.token -> kernel.async.group
+    kernel.async.wait %g {newer_groups = 0} : kernel.async.group
+    channel.publish %w : write<tile<5632xi32>>
+  }
+  func.return
+}
+func.def inline @w2s_w_ing(%src: buffer, %base: offset, %dst: channel<tile<2176xi32>>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %cn = index.constant 48 : index
+  %step = index.constant 8704 : offset
+  scf.for %p = [%c0 to %cn step %c1] {
+    %rel = index.scale %p, %step : index, offset -> offset
+    %off = index.add %base, %rel : offset
+    %ext = buffer.view %src[%off] : buffer -> view<2176xi32>
+    %w, %d = channel.reserve %dst : channel<tile<2176xi32>> -> (write<tile<2176xi32>>, view<2176xi32>)
+    %t = kernel.async.copy %ext to %d {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<2176xi32> to view<2176xi32> -> kernel.async.token
+    %g = kernel.async.group %t : kernel.async.token -> kernel.async.group
+    kernel.async.wait %g {newer_groups = 0} : kernel.async.group
+    channel.publish %w : write<tile<2176xi32>>
+  }
+  func.return
+}
+func.def inline @w2s_b_dist4(%src: channel<tile<5632xi32>>, %d0: channel<tile<5632xi32>>, %d1: channel<tile<5632xi32>>, %d2: channel<tile<5632xi32>>, %d3: channel<tile<5632xi32>>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %cn = index.constant 8 : index
+  scf.for %it = [%c0 to %cn step %c1] {
+    %r, %v = channel.acquire %src : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+    %r0, %r1, %r2, %r3 = channel.fanout %r : read<tile<5632xi32>> -> (read<tile<5632xi32>>, read<tile<5632xi32>>, read<tile<5632xi32>>, read<tile<5632xi32>>)
+    %w0, %dv0 = channel.reserve %d0 : channel<tile<5632xi32>> -> (write<tile<5632xi32>>, view<5632xi32>)
+    %w1, %dv1 = channel.reserve %d1 : channel<tile<5632xi32>> -> (write<tile<5632xi32>>, view<5632xi32>)
+    %w2, %dv2 = channel.reserve %d2 : channel<tile<5632xi32>> -> (write<tile<5632xi32>>, view<5632xi32>)
+    %w3, %dv3 = channel.reserve %d3 : channel<tile<5632xi32>> -> (write<tile<5632xi32>>, view<5632xi32>)
+    channel.copy %r0 -> %w0 : read<tile<5632xi32>>, write<tile<5632xi32>>
+    channel.copy %r1 -> %w1 : read<tile<5632xi32>>, write<tile<5632xi32>>
+    channel.copy %r2 -> %w2 : read<tile<5632xi32>>, write<tile<5632xi32>>
+    channel.copy %r3 -> %w3 : read<tile<5632xi32>>, write<tile<5632xi32>>
+  }
+  func.return
+}
+func.def inline @w2s_w_dist4(%src: channel<tile<2176xi32>>, %d0: channel<tile<2176xi32>>, %d1: channel<tile<2176xi32>>, %d2: channel<tile<2176xi32>>, %d3: channel<tile<2176xi32>>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %cn = index.constant 48 : index
+  scf.for %it = [%c0 to %cn step %c1] {
+    %r, %v = channel.acquire %src : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+    %r0, %r1, %r2, %r3 = channel.fanout %r : read<tile<2176xi32>> -> (read<tile<2176xi32>>, read<tile<2176xi32>>, read<tile<2176xi32>>, read<tile<2176xi32>>)
+    %w0, %dv0 = channel.reserve %d0 : channel<tile<2176xi32>> -> (write<tile<2176xi32>>, view<2176xi32>)
+    %w1, %dv1 = channel.reserve %d1 : channel<tile<2176xi32>> -> (write<tile<2176xi32>>, view<2176xi32>)
+    %w2, %dv2 = channel.reserve %d2 : channel<tile<2176xi32>> -> (write<tile<2176xi32>>, view<2176xi32>)
+    %w3, %dv3 = channel.reserve %d3 : channel<tile<2176xi32>> -> (write<tile<2176xi32>>, view<2176xi32>)
+    channel.copy %r0 -> %w0 : read<tile<2176xi32>>, write<tile<2176xi32>>
+    channel.copy %r1 -> %w1 : read<tile<2176xi32>>, write<tile<2176xi32>>
+    channel.copy %r2 -> %w2 : read<tile<2176xi32>>, write<tile<2176xi32>>
+    channel.copy %r3 -> %w3 : read<tile<2176xi32>>, write<tile<2176xi32>>
+  }
+  func.return
+}
+func.def inline @w2s_y_fwd1(%src: channel<tile<6144xi32>>, %dst: channel<tile<6144xi32>>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %cn = index.constant 1 : index
+  scf.for %it = [%c0 to %cn step %c1] {
+    %r, %v = channel.acquire %src : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %w, %d = channel.reserve %dst : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+    channel.copy %r -> %w : read<tile<6144xi32>>, write<tile<6144xi32>>
+  }
+  func.return
+}
+
+pipeline.def<kernel> public retain target(@array_8col) @nc16_w2_sparse_m256_n768_32core() run(%w2_in: buffer, %qex_in: buffer, %y_out: buffer) {
+  %wu, %bu, %yu = buffer.assume.noalias %w2_in, %qex_in, %y_out : buffer, buffer, buffer
+  %wg, %bg, %yg = buffer.assume.alignment %wu, %bu, %yu {minimum_alignment = 64} : buffer, buffer, buffer
+  %o = index.constant 0 : offset
+  %cap1 = index.constant 1 : index
+  %cap2 = index.constant 2 : index
+  %szw = index.constant 8704 : offset
+  %szw2 = index.constant 17408 : offset
+  %szb = index.constant 22528 : offset
+  %szb2 = index.constant 45056 : offset
+  %szy = index.constant 24576 : offset
+  %szp = index.constant 7680 : offset
+  %mt_p_0 = pipeline.memory<workgroup>[0, 1] : pool
+  %mt_w_0 = buffer.alloca<workgroup> pool(%mt_p_0) align(64) %szw2 : buffer
+  %mt_b_0 = buffer.alloca<workgroup> pool(%mt_p_0) align(64) %szb2 : buffer
+  %mt_wv_0 = buffer.view %mt_w_0[%o] : buffer -> view<2x2176xi32>
+  %mt_bv_0 = buffer.view %mt_b_0[%o] : buffer -> view<2x5632xi32>
+  %mt_wch_0 = channel.bind<fifo> %mt_wv_0, %cap2 : view<2x2176xi32>, index -> channel<tile<2176xi32>>
+  %mt_bch_0 = channel.bind<fifo> %mt_bv_0, %cap2 : view<2x5632xi32>, index -> channel<tile<5632xi32>>
+  %mt_y_0 = buffer.alloca<workgroup> pool(%mt_p_0) align(64) %szy : buffer
+  %mt_yv_0 = buffer.view %mt_y_0[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_0 = channel.bind<fifo> %mt_yv_0, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_0 = pipeline.memory<workgroup>[0, 2] : pool
+  %wl_0 = buffer.alloca<workgroup> pool(%pool_0) align(64) %szw : buffer
+  %pl_0 = buffer.alloca<workgroup> pool(%pool_0) align(64) %szp : buffer
+  %bl_0 = buffer.alloca<workgroup> pool(%pool_0) align(64) %szb : buffer
+  %yl_0 = buffer.alloca<workgroup> pool(%pool_0) align(64) %szy : buffer
+  %wv_0 = buffer.view %wl_0[%o] : buffer -> view<1x2176xi32>
+  %bv_0 = buffer.view %bl_0[%o] : buffer -> view<1x5632xi32>
+  %yv_0 = buffer.view %yl_0[%o] : buffer -> view<1x6144xi32>
+  %wch_0 = channel.bind<fifo> %wv_0, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_0 = channel.bind<fifo> %bv_0, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_0 = channel.bind<fifo> %yv_0, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_1 = buffer.alloca<workgroup> pool(%mt_p_0) align(64) %szy : buffer
+  %mt_yv_1 = buffer.view %mt_y_1[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_1 = channel.bind<fifo> %mt_yv_1, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_1 = pipeline.memory<workgroup>[0, 3] : pool
+  %wl_1 = buffer.alloca<workgroup> pool(%pool_1) align(64) %szw : buffer
+  %pl_1 = buffer.alloca<workgroup> pool(%pool_1) align(64) %szp : buffer
+  %bl_1 = buffer.alloca<workgroup> pool(%pool_1) align(64) %szb : buffer
+  %yl_1 = buffer.alloca<workgroup> pool(%pool_1) align(64) %szy : buffer
+  %wv_1 = buffer.view %wl_1[%o] : buffer -> view<1x2176xi32>
+  %bv_1 = buffer.view %bl_1[%o] : buffer -> view<1x5632xi32>
+  %yv_1 = buffer.view %yl_1[%o] : buffer -> view<1x6144xi32>
+  %wch_1 = channel.bind<fifo> %wv_1, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_1 = channel.bind<fifo> %bv_1, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_1 = channel.bind<fifo> %yv_1, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_2 = buffer.alloca<workgroup> pool(%mt_p_0) align(64) %szy : buffer
+  %mt_yv_2 = buffer.view %mt_y_2[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_2 = channel.bind<fifo> %mt_yv_2, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_2 = pipeline.memory<workgroup>[0, 4] : pool
+  %wl_2 = buffer.alloca<workgroup> pool(%pool_2) align(64) %szw : buffer
+  %pl_2 = buffer.alloca<workgroup> pool(%pool_2) align(64) %szp : buffer
+  %bl_2 = buffer.alloca<workgroup> pool(%pool_2) align(64) %szb : buffer
+  %yl_2 = buffer.alloca<workgroup> pool(%pool_2) align(64) %szy : buffer
+  %wv_2 = buffer.view %wl_2[%o] : buffer -> view<1x2176xi32>
+  %bv_2 = buffer.view %bl_2[%o] : buffer -> view<1x5632xi32>
+  %yv_2 = buffer.view %yl_2[%o] : buffer -> view<1x6144xi32>
+  %wch_2 = channel.bind<fifo> %wv_2, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_2 = channel.bind<fifo> %bv_2, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_2 = channel.bind<fifo> %yv_2, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_3 = buffer.alloca<workgroup> pool(%mt_p_0) align(64) %szy : buffer
+  %mt_yv_3 = buffer.view %mt_y_3[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_3 = channel.bind<fifo> %mt_yv_3, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_3 = pipeline.memory<workgroup>[0, 5] : pool
+  %wl_3 = buffer.alloca<workgroup> pool(%pool_3) align(64) %szw : buffer
+  %pl_3 = buffer.alloca<workgroup> pool(%pool_3) align(64) %szp : buffer
+  %bl_3 = buffer.alloca<workgroup> pool(%pool_3) align(64) %szb : buffer
+  %yl_3 = buffer.alloca<workgroup> pool(%pool_3) align(64) %szy : buffer
+  %wv_3 = buffer.view %wl_3[%o] : buffer -> view<1x2176xi32>
+  %bv_3 = buffer.view %bl_3[%o] : buffer -> view<1x5632xi32>
+  %yv_3 = buffer.view %yl_3[%o] : buffer -> view<1x6144xi32>
+  %wch_3 = channel.bind<fifo> %wv_3, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_3 = channel.bind<fifo> %bv_3, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_3 = channel.bind<fifo> %yv_3, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_p_1 = pipeline.memory<workgroup>[1, 1] : pool
+  %mt_w_1 = buffer.alloca<workgroup> pool(%mt_p_1) align(64) %szw2 : buffer
+  %mt_b_1 = buffer.alloca<workgroup> pool(%mt_p_1) align(64) %szb2 : buffer
+  %mt_wv_1 = buffer.view %mt_w_1[%o] : buffer -> view<2x2176xi32>
+  %mt_bv_1 = buffer.view %mt_b_1[%o] : buffer -> view<2x5632xi32>
+  %mt_wch_1 = channel.bind<fifo> %mt_wv_1, %cap2 : view<2x2176xi32>, index -> channel<tile<2176xi32>>
+  %mt_bch_1 = channel.bind<fifo> %mt_bv_1, %cap2 : view<2x5632xi32>, index -> channel<tile<5632xi32>>
+  %mt_y_4 = buffer.alloca<workgroup> pool(%mt_p_1) align(64) %szy : buffer
+  %mt_yv_4 = buffer.view %mt_y_4[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_4 = channel.bind<fifo> %mt_yv_4, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_4 = pipeline.memory<workgroup>[1, 2] : pool
+  %wl_4 = buffer.alloca<workgroup> pool(%pool_4) align(64) %szw : buffer
+  %pl_4 = buffer.alloca<workgroup> pool(%pool_4) align(64) %szp : buffer
+  %bl_4 = buffer.alloca<workgroup> pool(%pool_4) align(64) %szb : buffer
+  %yl_4 = buffer.alloca<workgroup> pool(%pool_4) align(64) %szy : buffer
+  %wv_4 = buffer.view %wl_4[%o] : buffer -> view<1x2176xi32>
+  %bv_4 = buffer.view %bl_4[%o] : buffer -> view<1x5632xi32>
+  %yv_4 = buffer.view %yl_4[%o] : buffer -> view<1x6144xi32>
+  %wch_4 = channel.bind<fifo> %wv_4, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_4 = channel.bind<fifo> %bv_4, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_4 = channel.bind<fifo> %yv_4, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_5 = buffer.alloca<workgroup> pool(%mt_p_1) align(64) %szy : buffer
+  %mt_yv_5 = buffer.view %mt_y_5[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_5 = channel.bind<fifo> %mt_yv_5, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_5 = pipeline.memory<workgroup>[1, 3] : pool
+  %wl_5 = buffer.alloca<workgroup> pool(%pool_5) align(64) %szw : buffer
+  %pl_5 = buffer.alloca<workgroup> pool(%pool_5) align(64) %szp : buffer
+  %bl_5 = buffer.alloca<workgroup> pool(%pool_5) align(64) %szb : buffer
+  %yl_5 = buffer.alloca<workgroup> pool(%pool_5) align(64) %szy : buffer
+  %wv_5 = buffer.view %wl_5[%o] : buffer -> view<1x2176xi32>
+  %bv_5 = buffer.view %bl_5[%o] : buffer -> view<1x5632xi32>
+  %yv_5 = buffer.view %yl_5[%o] : buffer -> view<1x6144xi32>
+  %wch_5 = channel.bind<fifo> %wv_5, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_5 = channel.bind<fifo> %bv_5, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_5 = channel.bind<fifo> %yv_5, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_6 = buffer.alloca<workgroup> pool(%mt_p_1) align(64) %szy : buffer
+  %mt_yv_6 = buffer.view %mt_y_6[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_6 = channel.bind<fifo> %mt_yv_6, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_6 = pipeline.memory<workgroup>[1, 4] : pool
+  %wl_6 = buffer.alloca<workgroup> pool(%pool_6) align(64) %szw : buffer
+  %pl_6 = buffer.alloca<workgroup> pool(%pool_6) align(64) %szp : buffer
+  %bl_6 = buffer.alloca<workgroup> pool(%pool_6) align(64) %szb : buffer
+  %yl_6 = buffer.alloca<workgroup> pool(%pool_6) align(64) %szy : buffer
+  %wv_6 = buffer.view %wl_6[%o] : buffer -> view<1x2176xi32>
+  %bv_6 = buffer.view %bl_6[%o] : buffer -> view<1x5632xi32>
+  %yv_6 = buffer.view %yl_6[%o] : buffer -> view<1x6144xi32>
+  %wch_6 = channel.bind<fifo> %wv_6, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_6 = channel.bind<fifo> %bv_6, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_6 = channel.bind<fifo> %yv_6, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_7 = buffer.alloca<workgroup> pool(%mt_p_1) align(64) %szy : buffer
+  %mt_yv_7 = buffer.view %mt_y_7[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_7 = channel.bind<fifo> %mt_yv_7, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_7 = pipeline.memory<workgroup>[1, 5] : pool
+  %wl_7 = buffer.alloca<workgroup> pool(%pool_7) align(64) %szw : buffer
+  %pl_7 = buffer.alloca<workgroup> pool(%pool_7) align(64) %szp : buffer
+  %bl_7 = buffer.alloca<workgroup> pool(%pool_7) align(64) %szb : buffer
+  %yl_7 = buffer.alloca<workgroup> pool(%pool_7) align(64) %szy : buffer
+  %wv_7 = buffer.view %wl_7[%o] : buffer -> view<1x2176xi32>
+  %bv_7 = buffer.view %bl_7[%o] : buffer -> view<1x5632xi32>
+  %yv_7 = buffer.view %yl_7[%o] : buffer -> view<1x6144xi32>
+  %wch_7 = channel.bind<fifo> %wv_7, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_7 = channel.bind<fifo> %bv_7, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_7 = channel.bind<fifo> %yv_7, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_p_2 = pipeline.memory<workgroup>[2, 1] : pool
+  %mt_w_2 = buffer.alloca<workgroup> pool(%mt_p_2) align(64) %szw2 : buffer
+  %mt_b_2 = buffer.alloca<workgroup> pool(%mt_p_2) align(64) %szb2 : buffer
+  %mt_wv_2 = buffer.view %mt_w_2[%o] : buffer -> view<2x2176xi32>
+  %mt_bv_2 = buffer.view %mt_b_2[%o] : buffer -> view<2x5632xi32>
+  %mt_wch_2 = channel.bind<fifo> %mt_wv_2, %cap2 : view<2x2176xi32>, index -> channel<tile<2176xi32>>
+  %mt_bch_2 = channel.bind<fifo> %mt_bv_2, %cap2 : view<2x5632xi32>, index -> channel<tile<5632xi32>>
+  %mt_y_8 = buffer.alloca<workgroup> pool(%mt_p_2) align(64) %szy : buffer
+  %mt_yv_8 = buffer.view %mt_y_8[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_8 = channel.bind<fifo> %mt_yv_8, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_8 = pipeline.memory<workgroup>[2, 2] : pool
+  %wl_8 = buffer.alloca<workgroup> pool(%pool_8) align(64) %szw : buffer
+  %pl_8 = buffer.alloca<workgroup> pool(%pool_8) align(64) %szp : buffer
+  %bl_8 = buffer.alloca<workgroup> pool(%pool_8) align(64) %szb : buffer
+  %yl_8 = buffer.alloca<workgroup> pool(%pool_8) align(64) %szy : buffer
+  %wv_8 = buffer.view %wl_8[%o] : buffer -> view<1x2176xi32>
+  %bv_8 = buffer.view %bl_8[%o] : buffer -> view<1x5632xi32>
+  %yv_8 = buffer.view %yl_8[%o] : buffer -> view<1x6144xi32>
+  %wch_8 = channel.bind<fifo> %wv_8, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_8 = channel.bind<fifo> %bv_8, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_8 = channel.bind<fifo> %yv_8, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_9 = buffer.alloca<workgroup> pool(%mt_p_2) align(64) %szy : buffer
+  %mt_yv_9 = buffer.view %mt_y_9[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_9 = channel.bind<fifo> %mt_yv_9, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_9 = pipeline.memory<workgroup>[2, 3] : pool
+  %wl_9 = buffer.alloca<workgroup> pool(%pool_9) align(64) %szw : buffer
+  %pl_9 = buffer.alloca<workgroup> pool(%pool_9) align(64) %szp : buffer
+  %bl_9 = buffer.alloca<workgroup> pool(%pool_9) align(64) %szb : buffer
+  %yl_9 = buffer.alloca<workgroup> pool(%pool_9) align(64) %szy : buffer
+  %wv_9 = buffer.view %wl_9[%o] : buffer -> view<1x2176xi32>
+  %bv_9 = buffer.view %bl_9[%o] : buffer -> view<1x5632xi32>
+  %yv_9 = buffer.view %yl_9[%o] : buffer -> view<1x6144xi32>
+  %wch_9 = channel.bind<fifo> %wv_9, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_9 = channel.bind<fifo> %bv_9, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_9 = channel.bind<fifo> %yv_9, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_10 = buffer.alloca<workgroup> pool(%mt_p_2) align(64) %szy : buffer
+  %mt_yv_10 = buffer.view %mt_y_10[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_10 = channel.bind<fifo> %mt_yv_10, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_10 = pipeline.memory<workgroup>[2, 4] : pool
+  %wl_10 = buffer.alloca<workgroup> pool(%pool_10) align(64) %szw : buffer
+  %pl_10 = buffer.alloca<workgroup> pool(%pool_10) align(64) %szp : buffer
+  %bl_10 = buffer.alloca<workgroup> pool(%pool_10) align(64) %szb : buffer
+  %yl_10 = buffer.alloca<workgroup> pool(%pool_10) align(64) %szy : buffer
+  %wv_10 = buffer.view %wl_10[%o] : buffer -> view<1x2176xi32>
+  %bv_10 = buffer.view %bl_10[%o] : buffer -> view<1x5632xi32>
+  %yv_10 = buffer.view %yl_10[%o] : buffer -> view<1x6144xi32>
+  %wch_10 = channel.bind<fifo> %wv_10, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_10 = channel.bind<fifo> %bv_10, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_10 = channel.bind<fifo> %yv_10, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_11 = buffer.alloca<workgroup> pool(%mt_p_2) align(64) %szy : buffer
+  %mt_yv_11 = buffer.view %mt_y_11[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_11 = channel.bind<fifo> %mt_yv_11, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_11 = pipeline.memory<workgroup>[2, 5] : pool
+  %wl_11 = buffer.alloca<workgroup> pool(%pool_11) align(64) %szw : buffer
+  %pl_11 = buffer.alloca<workgroup> pool(%pool_11) align(64) %szp : buffer
+  %bl_11 = buffer.alloca<workgroup> pool(%pool_11) align(64) %szb : buffer
+  %yl_11 = buffer.alloca<workgroup> pool(%pool_11) align(64) %szy : buffer
+  %wv_11 = buffer.view %wl_11[%o] : buffer -> view<1x2176xi32>
+  %bv_11 = buffer.view %bl_11[%o] : buffer -> view<1x5632xi32>
+  %yv_11 = buffer.view %yl_11[%o] : buffer -> view<1x6144xi32>
+  %wch_11 = channel.bind<fifo> %wv_11, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_11 = channel.bind<fifo> %bv_11, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_11 = channel.bind<fifo> %yv_11, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_p_3 = pipeline.memory<workgroup>[3, 1] : pool
+  %mt_w_3 = buffer.alloca<workgroup> pool(%mt_p_3) align(64) %szw2 : buffer
+  %mt_b_3 = buffer.alloca<workgroup> pool(%mt_p_3) align(64) %szb2 : buffer
+  %mt_wv_3 = buffer.view %mt_w_3[%o] : buffer -> view<2x2176xi32>
+  %mt_bv_3 = buffer.view %mt_b_3[%o] : buffer -> view<2x5632xi32>
+  %mt_wch_3 = channel.bind<fifo> %mt_wv_3, %cap2 : view<2x2176xi32>, index -> channel<tile<2176xi32>>
+  %mt_bch_3 = channel.bind<fifo> %mt_bv_3, %cap2 : view<2x5632xi32>, index -> channel<tile<5632xi32>>
+  %mt_y_12 = buffer.alloca<workgroup> pool(%mt_p_3) align(64) %szy : buffer
+  %mt_yv_12 = buffer.view %mt_y_12[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_12 = channel.bind<fifo> %mt_yv_12, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_12 = pipeline.memory<workgroup>[3, 2] : pool
+  %wl_12 = buffer.alloca<workgroup> pool(%pool_12) align(64) %szw : buffer
+  %pl_12 = buffer.alloca<workgroup> pool(%pool_12) align(64) %szp : buffer
+  %bl_12 = buffer.alloca<workgroup> pool(%pool_12) align(64) %szb : buffer
+  %yl_12 = buffer.alloca<workgroup> pool(%pool_12) align(64) %szy : buffer
+  %wv_12 = buffer.view %wl_12[%o] : buffer -> view<1x2176xi32>
+  %bv_12 = buffer.view %bl_12[%o] : buffer -> view<1x5632xi32>
+  %yv_12 = buffer.view %yl_12[%o] : buffer -> view<1x6144xi32>
+  %wch_12 = channel.bind<fifo> %wv_12, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_12 = channel.bind<fifo> %bv_12, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_12 = channel.bind<fifo> %yv_12, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_13 = buffer.alloca<workgroup> pool(%mt_p_3) align(64) %szy : buffer
+  %mt_yv_13 = buffer.view %mt_y_13[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_13 = channel.bind<fifo> %mt_yv_13, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_13 = pipeline.memory<workgroup>[3, 3] : pool
+  %wl_13 = buffer.alloca<workgroup> pool(%pool_13) align(64) %szw : buffer
+  %pl_13 = buffer.alloca<workgroup> pool(%pool_13) align(64) %szp : buffer
+  %bl_13 = buffer.alloca<workgroup> pool(%pool_13) align(64) %szb : buffer
+  %yl_13 = buffer.alloca<workgroup> pool(%pool_13) align(64) %szy : buffer
+  %wv_13 = buffer.view %wl_13[%o] : buffer -> view<1x2176xi32>
+  %bv_13 = buffer.view %bl_13[%o] : buffer -> view<1x5632xi32>
+  %yv_13 = buffer.view %yl_13[%o] : buffer -> view<1x6144xi32>
+  %wch_13 = channel.bind<fifo> %wv_13, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_13 = channel.bind<fifo> %bv_13, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_13 = channel.bind<fifo> %yv_13, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_14 = buffer.alloca<workgroup> pool(%mt_p_3) align(64) %szy : buffer
+  %mt_yv_14 = buffer.view %mt_y_14[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_14 = channel.bind<fifo> %mt_yv_14, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_14 = pipeline.memory<workgroup>[3, 4] : pool
+  %wl_14 = buffer.alloca<workgroup> pool(%pool_14) align(64) %szw : buffer
+  %pl_14 = buffer.alloca<workgroup> pool(%pool_14) align(64) %szp : buffer
+  %bl_14 = buffer.alloca<workgroup> pool(%pool_14) align(64) %szb : buffer
+  %yl_14 = buffer.alloca<workgroup> pool(%pool_14) align(64) %szy : buffer
+  %wv_14 = buffer.view %wl_14[%o] : buffer -> view<1x2176xi32>
+  %bv_14 = buffer.view %bl_14[%o] : buffer -> view<1x5632xi32>
+  %yv_14 = buffer.view %yl_14[%o] : buffer -> view<1x6144xi32>
+  %wch_14 = channel.bind<fifo> %wv_14, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_14 = channel.bind<fifo> %bv_14, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_14 = channel.bind<fifo> %yv_14, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_15 = buffer.alloca<workgroup> pool(%mt_p_3) align(64) %szy : buffer
+  %mt_yv_15 = buffer.view %mt_y_15[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_15 = channel.bind<fifo> %mt_yv_15, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_15 = pipeline.memory<workgroup>[3, 5] : pool
+  %wl_15 = buffer.alloca<workgroup> pool(%pool_15) align(64) %szw : buffer
+  %pl_15 = buffer.alloca<workgroup> pool(%pool_15) align(64) %szp : buffer
+  %bl_15 = buffer.alloca<workgroup> pool(%pool_15) align(64) %szb : buffer
+  %yl_15 = buffer.alloca<workgroup> pool(%pool_15) align(64) %szy : buffer
+  %wv_15 = buffer.view %wl_15[%o] : buffer -> view<1x2176xi32>
+  %bv_15 = buffer.view %bl_15[%o] : buffer -> view<1x5632xi32>
+  %yv_15 = buffer.view %yl_15[%o] : buffer -> view<1x6144xi32>
+  %wch_15 = channel.bind<fifo> %wv_15, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_15 = channel.bind<fifo> %bv_15, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_15 = channel.bind<fifo> %yv_15, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_p_4 = pipeline.memory<workgroup>[4, 1] : pool
+  %mt_w_4 = buffer.alloca<workgroup> pool(%mt_p_4) align(64) %szw2 : buffer
+  %mt_b_4 = buffer.alloca<workgroup> pool(%mt_p_4) align(64) %szb2 : buffer
+  %mt_wv_4 = buffer.view %mt_w_4[%o] : buffer -> view<2x2176xi32>
+  %mt_bv_4 = buffer.view %mt_b_4[%o] : buffer -> view<2x5632xi32>
+  %mt_wch_4 = channel.bind<fifo> %mt_wv_4, %cap2 : view<2x2176xi32>, index -> channel<tile<2176xi32>>
+  %mt_bch_4 = channel.bind<fifo> %mt_bv_4, %cap2 : view<2x5632xi32>, index -> channel<tile<5632xi32>>
+  %mt_y_16 = buffer.alloca<workgroup> pool(%mt_p_4) align(64) %szy : buffer
+  %mt_yv_16 = buffer.view %mt_y_16[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_16 = channel.bind<fifo> %mt_yv_16, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_16 = pipeline.memory<workgroup>[4, 2] : pool
+  %wl_16 = buffer.alloca<workgroup> pool(%pool_16) align(64) %szw : buffer
+  %pl_16 = buffer.alloca<workgroup> pool(%pool_16) align(64) %szp : buffer
+  %bl_16 = buffer.alloca<workgroup> pool(%pool_16) align(64) %szb : buffer
+  %yl_16 = buffer.alloca<workgroup> pool(%pool_16) align(64) %szy : buffer
+  %wv_16 = buffer.view %wl_16[%o] : buffer -> view<1x2176xi32>
+  %bv_16 = buffer.view %bl_16[%o] : buffer -> view<1x5632xi32>
+  %yv_16 = buffer.view %yl_16[%o] : buffer -> view<1x6144xi32>
+  %wch_16 = channel.bind<fifo> %wv_16, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_16 = channel.bind<fifo> %bv_16, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_16 = channel.bind<fifo> %yv_16, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_17 = buffer.alloca<workgroup> pool(%mt_p_4) align(64) %szy : buffer
+  %mt_yv_17 = buffer.view %mt_y_17[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_17 = channel.bind<fifo> %mt_yv_17, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_17 = pipeline.memory<workgroup>[4, 3] : pool
+  %wl_17 = buffer.alloca<workgroup> pool(%pool_17) align(64) %szw : buffer
+  %pl_17 = buffer.alloca<workgroup> pool(%pool_17) align(64) %szp : buffer
+  %bl_17 = buffer.alloca<workgroup> pool(%pool_17) align(64) %szb : buffer
+  %yl_17 = buffer.alloca<workgroup> pool(%pool_17) align(64) %szy : buffer
+  %wv_17 = buffer.view %wl_17[%o] : buffer -> view<1x2176xi32>
+  %bv_17 = buffer.view %bl_17[%o] : buffer -> view<1x5632xi32>
+  %yv_17 = buffer.view %yl_17[%o] : buffer -> view<1x6144xi32>
+  %wch_17 = channel.bind<fifo> %wv_17, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_17 = channel.bind<fifo> %bv_17, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_17 = channel.bind<fifo> %yv_17, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_18 = buffer.alloca<workgroup> pool(%mt_p_4) align(64) %szy : buffer
+  %mt_yv_18 = buffer.view %mt_y_18[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_18 = channel.bind<fifo> %mt_yv_18, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_18 = pipeline.memory<workgroup>[4, 4] : pool
+  %wl_18 = buffer.alloca<workgroup> pool(%pool_18) align(64) %szw : buffer
+  %pl_18 = buffer.alloca<workgroup> pool(%pool_18) align(64) %szp : buffer
+  %bl_18 = buffer.alloca<workgroup> pool(%pool_18) align(64) %szb : buffer
+  %yl_18 = buffer.alloca<workgroup> pool(%pool_18) align(64) %szy : buffer
+  %wv_18 = buffer.view %wl_18[%o] : buffer -> view<1x2176xi32>
+  %bv_18 = buffer.view %bl_18[%o] : buffer -> view<1x5632xi32>
+  %yv_18 = buffer.view %yl_18[%o] : buffer -> view<1x6144xi32>
+  %wch_18 = channel.bind<fifo> %wv_18, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_18 = channel.bind<fifo> %bv_18, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_18 = channel.bind<fifo> %yv_18, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_19 = buffer.alloca<workgroup> pool(%mt_p_4) align(64) %szy : buffer
+  %mt_yv_19 = buffer.view %mt_y_19[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_19 = channel.bind<fifo> %mt_yv_19, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_19 = pipeline.memory<workgroup>[4, 5] : pool
+  %wl_19 = buffer.alloca<workgroup> pool(%pool_19) align(64) %szw : buffer
+  %pl_19 = buffer.alloca<workgroup> pool(%pool_19) align(64) %szp : buffer
+  %bl_19 = buffer.alloca<workgroup> pool(%pool_19) align(64) %szb : buffer
+  %yl_19 = buffer.alloca<workgroup> pool(%pool_19) align(64) %szy : buffer
+  %wv_19 = buffer.view %wl_19[%o] : buffer -> view<1x2176xi32>
+  %bv_19 = buffer.view %bl_19[%o] : buffer -> view<1x5632xi32>
+  %yv_19 = buffer.view %yl_19[%o] : buffer -> view<1x6144xi32>
+  %wch_19 = channel.bind<fifo> %wv_19, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_19 = channel.bind<fifo> %bv_19, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_19 = channel.bind<fifo> %yv_19, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_p_5 = pipeline.memory<workgroup>[5, 1] : pool
+  %mt_w_5 = buffer.alloca<workgroup> pool(%mt_p_5) align(64) %szw2 : buffer
+  %mt_b_5 = buffer.alloca<workgroup> pool(%mt_p_5) align(64) %szb2 : buffer
+  %mt_wv_5 = buffer.view %mt_w_5[%o] : buffer -> view<2x2176xi32>
+  %mt_bv_5 = buffer.view %mt_b_5[%o] : buffer -> view<2x5632xi32>
+  %mt_wch_5 = channel.bind<fifo> %mt_wv_5, %cap2 : view<2x2176xi32>, index -> channel<tile<2176xi32>>
+  %mt_bch_5 = channel.bind<fifo> %mt_bv_5, %cap2 : view<2x5632xi32>, index -> channel<tile<5632xi32>>
+  %mt_y_20 = buffer.alloca<workgroup> pool(%mt_p_5) align(64) %szy : buffer
+  %mt_yv_20 = buffer.view %mt_y_20[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_20 = channel.bind<fifo> %mt_yv_20, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_20 = pipeline.memory<workgroup>[5, 2] : pool
+  %wl_20 = buffer.alloca<workgroup> pool(%pool_20) align(64) %szw : buffer
+  %pl_20 = buffer.alloca<workgroup> pool(%pool_20) align(64) %szp : buffer
+  %bl_20 = buffer.alloca<workgroup> pool(%pool_20) align(64) %szb : buffer
+  %yl_20 = buffer.alloca<workgroup> pool(%pool_20) align(64) %szy : buffer
+  %wv_20 = buffer.view %wl_20[%o] : buffer -> view<1x2176xi32>
+  %bv_20 = buffer.view %bl_20[%o] : buffer -> view<1x5632xi32>
+  %yv_20 = buffer.view %yl_20[%o] : buffer -> view<1x6144xi32>
+  %wch_20 = channel.bind<fifo> %wv_20, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_20 = channel.bind<fifo> %bv_20, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_20 = channel.bind<fifo> %yv_20, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_21 = buffer.alloca<workgroup> pool(%mt_p_5) align(64) %szy : buffer
+  %mt_yv_21 = buffer.view %mt_y_21[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_21 = channel.bind<fifo> %mt_yv_21, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_21 = pipeline.memory<workgroup>[5, 3] : pool
+  %wl_21 = buffer.alloca<workgroup> pool(%pool_21) align(64) %szw : buffer
+  %pl_21 = buffer.alloca<workgroup> pool(%pool_21) align(64) %szp : buffer
+  %bl_21 = buffer.alloca<workgroup> pool(%pool_21) align(64) %szb : buffer
+  %yl_21 = buffer.alloca<workgroup> pool(%pool_21) align(64) %szy : buffer
+  %wv_21 = buffer.view %wl_21[%o] : buffer -> view<1x2176xi32>
+  %bv_21 = buffer.view %bl_21[%o] : buffer -> view<1x5632xi32>
+  %yv_21 = buffer.view %yl_21[%o] : buffer -> view<1x6144xi32>
+  %wch_21 = channel.bind<fifo> %wv_21, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_21 = channel.bind<fifo> %bv_21, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_21 = channel.bind<fifo> %yv_21, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_22 = buffer.alloca<workgroup> pool(%mt_p_5) align(64) %szy : buffer
+  %mt_yv_22 = buffer.view %mt_y_22[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_22 = channel.bind<fifo> %mt_yv_22, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_22 = pipeline.memory<workgroup>[5, 4] : pool
+  %wl_22 = buffer.alloca<workgroup> pool(%pool_22) align(64) %szw : buffer
+  %pl_22 = buffer.alloca<workgroup> pool(%pool_22) align(64) %szp : buffer
+  %bl_22 = buffer.alloca<workgroup> pool(%pool_22) align(64) %szb : buffer
+  %yl_22 = buffer.alloca<workgroup> pool(%pool_22) align(64) %szy : buffer
+  %wv_22 = buffer.view %wl_22[%o] : buffer -> view<1x2176xi32>
+  %bv_22 = buffer.view %bl_22[%o] : buffer -> view<1x5632xi32>
+  %yv_22 = buffer.view %yl_22[%o] : buffer -> view<1x6144xi32>
+  %wch_22 = channel.bind<fifo> %wv_22, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_22 = channel.bind<fifo> %bv_22, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_22 = channel.bind<fifo> %yv_22, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_23 = buffer.alloca<workgroup> pool(%mt_p_5) align(64) %szy : buffer
+  %mt_yv_23 = buffer.view %mt_y_23[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_23 = channel.bind<fifo> %mt_yv_23, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_23 = pipeline.memory<workgroup>[5, 5] : pool
+  %wl_23 = buffer.alloca<workgroup> pool(%pool_23) align(64) %szw : buffer
+  %pl_23 = buffer.alloca<workgroup> pool(%pool_23) align(64) %szp : buffer
+  %bl_23 = buffer.alloca<workgroup> pool(%pool_23) align(64) %szb : buffer
+  %yl_23 = buffer.alloca<workgroup> pool(%pool_23) align(64) %szy : buffer
+  %wv_23 = buffer.view %wl_23[%o] : buffer -> view<1x2176xi32>
+  %bv_23 = buffer.view %bl_23[%o] : buffer -> view<1x5632xi32>
+  %yv_23 = buffer.view %yl_23[%o] : buffer -> view<1x6144xi32>
+  %wch_23 = channel.bind<fifo> %wv_23, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_23 = channel.bind<fifo> %bv_23, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_23 = channel.bind<fifo> %yv_23, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_p_6 = pipeline.memory<workgroup>[6, 1] : pool
+  %mt_w_6 = buffer.alloca<workgroup> pool(%mt_p_6) align(64) %szw2 : buffer
+  %mt_b_6 = buffer.alloca<workgroup> pool(%mt_p_6) align(64) %szb2 : buffer
+  %mt_wv_6 = buffer.view %mt_w_6[%o] : buffer -> view<2x2176xi32>
+  %mt_bv_6 = buffer.view %mt_b_6[%o] : buffer -> view<2x5632xi32>
+  %mt_wch_6 = channel.bind<fifo> %mt_wv_6, %cap2 : view<2x2176xi32>, index -> channel<tile<2176xi32>>
+  %mt_bch_6 = channel.bind<fifo> %mt_bv_6, %cap2 : view<2x5632xi32>, index -> channel<tile<5632xi32>>
+  %mt_y_24 = buffer.alloca<workgroup> pool(%mt_p_6) align(64) %szy : buffer
+  %mt_yv_24 = buffer.view %mt_y_24[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_24 = channel.bind<fifo> %mt_yv_24, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_24 = pipeline.memory<workgroup>[6, 2] : pool
+  %wl_24 = buffer.alloca<workgroup> pool(%pool_24) align(64) %szw : buffer
+  %pl_24 = buffer.alloca<workgroup> pool(%pool_24) align(64) %szp : buffer
+  %bl_24 = buffer.alloca<workgroup> pool(%pool_24) align(64) %szb : buffer
+  %yl_24 = buffer.alloca<workgroup> pool(%pool_24) align(64) %szy : buffer
+  %wv_24 = buffer.view %wl_24[%o] : buffer -> view<1x2176xi32>
+  %bv_24 = buffer.view %bl_24[%o] : buffer -> view<1x5632xi32>
+  %yv_24 = buffer.view %yl_24[%o] : buffer -> view<1x6144xi32>
+  %wch_24 = channel.bind<fifo> %wv_24, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_24 = channel.bind<fifo> %bv_24, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_24 = channel.bind<fifo> %yv_24, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_25 = buffer.alloca<workgroup> pool(%mt_p_6) align(64) %szy : buffer
+  %mt_yv_25 = buffer.view %mt_y_25[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_25 = channel.bind<fifo> %mt_yv_25, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_25 = pipeline.memory<workgroup>[6, 3] : pool
+  %wl_25 = buffer.alloca<workgroup> pool(%pool_25) align(64) %szw : buffer
+  %pl_25 = buffer.alloca<workgroup> pool(%pool_25) align(64) %szp : buffer
+  %bl_25 = buffer.alloca<workgroup> pool(%pool_25) align(64) %szb : buffer
+  %yl_25 = buffer.alloca<workgroup> pool(%pool_25) align(64) %szy : buffer
+  %wv_25 = buffer.view %wl_25[%o] : buffer -> view<1x2176xi32>
+  %bv_25 = buffer.view %bl_25[%o] : buffer -> view<1x5632xi32>
+  %yv_25 = buffer.view %yl_25[%o] : buffer -> view<1x6144xi32>
+  %wch_25 = channel.bind<fifo> %wv_25, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_25 = channel.bind<fifo> %bv_25, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_25 = channel.bind<fifo> %yv_25, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_26 = buffer.alloca<workgroup> pool(%mt_p_6) align(64) %szy : buffer
+  %mt_yv_26 = buffer.view %mt_y_26[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_26 = channel.bind<fifo> %mt_yv_26, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_26 = pipeline.memory<workgroup>[6, 4] : pool
+  %wl_26 = buffer.alloca<workgroup> pool(%pool_26) align(64) %szw : buffer
+  %pl_26 = buffer.alloca<workgroup> pool(%pool_26) align(64) %szp : buffer
+  %bl_26 = buffer.alloca<workgroup> pool(%pool_26) align(64) %szb : buffer
+  %yl_26 = buffer.alloca<workgroup> pool(%pool_26) align(64) %szy : buffer
+  %wv_26 = buffer.view %wl_26[%o] : buffer -> view<1x2176xi32>
+  %bv_26 = buffer.view %bl_26[%o] : buffer -> view<1x5632xi32>
+  %yv_26 = buffer.view %yl_26[%o] : buffer -> view<1x6144xi32>
+  %wch_26 = channel.bind<fifo> %wv_26, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_26 = channel.bind<fifo> %bv_26, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_26 = channel.bind<fifo> %yv_26, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_27 = buffer.alloca<workgroup> pool(%mt_p_6) align(64) %szy : buffer
+  %mt_yv_27 = buffer.view %mt_y_27[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_27 = channel.bind<fifo> %mt_yv_27, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_27 = pipeline.memory<workgroup>[6, 5] : pool
+  %wl_27 = buffer.alloca<workgroup> pool(%pool_27) align(64) %szw : buffer
+  %pl_27 = buffer.alloca<workgroup> pool(%pool_27) align(64) %szp : buffer
+  %bl_27 = buffer.alloca<workgroup> pool(%pool_27) align(64) %szb : buffer
+  %yl_27 = buffer.alloca<workgroup> pool(%pool_27) align(64) %szy : buffer
+  %wv_27 = buffer.view %wl_27[%o] : buffer -> view<1x2176xi32>
+  %bv_27 = buffer.view %bl_27[%o] : buffer -> view<1x5632xi32>
+  %yv_27 = buffer.view %yl_27[%o] : buffer -> view<1x6144xi32>
+  %wch_27 = channel.bind<fifo> %wv_27, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_27 = channel.bind<fifo> %bv_27, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_27 = channel.bind<fifo> %yv_27, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_p_7 = pipeline.memory<workgroup>[7, 1] : pool
+  %mt_w_7 = buffer.alloca<workgroup> pool(%mt_p_7) align(64) %szw2 : buffer
+  %mt_b_7 = buffer.alloca<workgroup> pool(%mt_p_7) align(64) %szb2 : buffer
+  %mt_wv_7 = buffer.view %mt_w_7[%o] : buffer -> view<2x2176xi32>
+  %mt_bv_7 = buffer.view %mt_b_7[%o] : buffer -> view<2x5632xi32>
+  %mt_wch_7 = channel.bind<fifo> %mt_wv_7, %cap2 : view<2x2176xi32>, index -> channel<tile<2176xi32>>
+  %mt_bch_7 = channel.bind<fifo> %mt_bv_7, %cap2 : view<2x5632xi32>, index -> channel<tile<5632xi32>>
+  %mt_y_28 = buffer.alloca<workgroup> pool(%mt_p_7) align(64) %szy : buffer
+  %mt_yv_28 = buffer.view %mt_y_28[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_28 = channel.bind<fifo> %mt_yv_28, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_28 = pipeline.memory<workgroup>[7, 2] : pool
+  %wl_28 = buffer.alloca<workgroup> pool(%pool_28) align(64) %szw : buffer
+  %pl_28 = buffer.alloca<workgroup> pool(%pool_28) align(64) %szp : buffer
+  %bl_28 = buffer.alloca<workgroup> pool(%pool_28) align(64) %szb : buffer
+  %yl_28 = buffer.alloca<workgroup> pool(%pool_28) align(64) %szy : buffer
+  %wv_28 = buffer.view %wl_28[%o] : buffer -> view<1x2176xi32>
+  %bv_28 = buffer.view %bl_28[%o] : buffer -> view<1x5632xi32>
+  %yv_28 = buffer.view %yl_28[%o] : buffer -> view<1x6144xi32>
+  %wch_28 = channel.bind<fifo> %wv_28, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_28 = channel.bind<fifo> %bv_28, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_28 = channel.bind<fifo> %yv_28, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_29 = buffer.alloca<workgroup> pool(%mt_p_7) align(64) %szy : buffer
+  %mt_yv_29 = buffer.view %mt_y_29[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_29 = channel.bind<fifo> %mt_yv_29, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_29 = pipeline.memory<workgroup>[7, 3] : pool
+  %wl_29 = buffer.alloca<workgroup> pool(%pool_29) align(64) %szw : buffer
+  %pl_29 = buffer.alloca<workgroup> pool(%pool_29) align(64) %szp : buffer
+  %bl_29 = buffer.alloca<workgroup> pool(%pool_29) align(64) %szb : buffer
+  %yl_29 = buffer.alloca<workgroup> pool(%pool_29) align(64) %szy : buffer
+  %wv_29 = buffer.view %wl_29[%o] : buffer -> view<1x2176xi32>
+  %bv_29 = buffer.view %bl_29[%o] : buffer -> view<1x5632xi32>
+  %yv_29 = buffer.view %yl_29[%o] : buffer -> view<1x6144xi32>
+  %wch_29 = channel.bind<fifo> %wv_29, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_29 = channel.bind<fifo> %bv_29, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_29 = channel.bind<fifo> %yv_29, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_30 = buffer.alloca<workgroup> pool(%mt_p_7) align(64) %szy : buffer
+  %mt_yv_30 = buffer.view %mt_y_30[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_30 = channel.bind<fifo> %mt_yv_30, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_30 = pipeline.memory<workgroup>[7, 4] : pool
+  %wl_30 = buffer.alloca<workgroup> pool(%pool_30) align(64) %szw : buffer
+  %pl_30 = buffer.alloca<workgroup> pool(%pool_30) align(64) %szp : buffer
+  %bl_30 = buffer.alloca<workgroup> pool(%pool_30) align(64) %szb : buffer
+  %yl_30 = buffer.alloca<workgroup> pool(%pool_30) align(64) %szy : buffer
+  %wv_30 = buffer.view %wl_30[%o] : buffer -> view<1x2176xi32>
+  %bv_30 = buffer.view %bl_30[%o] : buffer -> view<1x5632xi32>
+  %yv_30 = buffer.view %yl_30[%o] : buffer -> view<1x6144xi32>
+  %wch_30 = channel.bind<fifo> %wv_30, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_30 = channel.bind<fifo> %bv_30, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_30 = channel.bind<fifo> %yv_30, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %mt_y_31 = buffer.alloca<workgroup> pool(%mt_p_7) align(64) %szy : buffer
+  %mt_yv_31 = buffer.view %mt_y_31[%o] : buffer -> view<1x6144xi32>
+  %mt_ych_31 = channel.bind<fifo> %mt_yv_31, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %pool_31 = pipeline.memory<workgroup>[7, 5] : pool
+  %wl_31 = buffer.alloca<workgroup> pool(%pool_31) align(64) %szw : buffer
+  %pl_31 = buffer.alloca<workgroup> pool(%pool_31) align(64) %szp : buffer
+  %bl_31 = buffer.alloca<workgroup> pool(%pool_31) align(64) %szb : buffer
+  %yl_31 = buffer.alloca<workgroup> pool(%pool_31) align(64) %szy : buffer
+  %wv_31 = buffer.view %wl_31[%o] : buffer -> view<1x2176xi32>
+  %bv_31 = buffer.view %bl_31[%o] : buffer -> view<1x5632xi32>
+  %yv_31 = buffer.view %yl_31[%o] : buffer -> view<1x6144xi32>
+  %wch_31 = channel.bind<fifo> %wv_31, %cap1 : view<1x2176xi32>, index -> channel<tile<2176xi32>>
+  %bch_31 = channel.bind<fifo> %bv_31, %cap1 : view<1x5632xi32>, index -> channel<tile<5632xi32>>
+  %ych_31 = channel.bind<fifo> %yv_31, %cap1 : view<1x6144xi32>, index -> channel<tile<6144xi32>>
+  %bo_0 = index.constant 0 : offset
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) { func.call @w2s_b_ing(%bg, %bo_0, %mt_bch_0) : (buffer, offset, channel<tile<5632xi32>>) }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) { func.call @w2s_b_dist4(%mt_bch_0, %bch_0, %bch_4, %bch_8, %bch_12) : (channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>) }
+  %wo_0 = index.constant 0 : offset
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) { func.call @w2s_w_ing(%wg, %wo_0, %mt_wch_0) : (buffer, offset, channel<tile<2176xi32>>) }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) { func.call @w2s_w_dist4(%mt_wch_0, %wch_0, %wch_1, %wch_2, %wch_3) : (channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>) }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_0, %mt_ych_0) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_1, %mt_ych_1) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_2, %mt_ych_2) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_3, %mt_ych_3) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  %bo_1 = index.constant 180224 : offset
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) { func.call @w2s_b_ing(%bg, %bo_1, %mt_bch_1) : (buffer, offset, channel<tile<5632xi32>>) }
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) { func.call @w2s_b_dist4(%mt_bch_1, %bch_1, %bch_5, %bch_9, %bch_13) : (channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>) }
+  %wo_1 = index.constant 417792 : offset
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) { func.call @w2s_w_ing(%wg, %wo_1, %mt_wch_1) : (buffer, offset, channel<tile<2176xi32>>) }
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) { func.call @w2s_w_dist4(%mt_wch_1, %wch_4, %wch_5, %wch_6, %wch_7) : (channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>) }
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_4, %mt_ych_4) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_5, %mt_ych_5) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_6, %mt_ych_6) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_7, %mt_ych_7) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  %bo_2 = index.constant 360448 : offset
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) { func.call @w2s_b_ing(%bg, %bo_2, %mt_bch_2) : (buffer, offset, channel<tile<5632xi32>>) }
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) { func.call @w2s_b_dist4(%mt_bch_2, %bch_2, %bch_6, %bch_10, %bch_14) : (channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>) }
+  %wo_2 = index.constant 835584 : offset
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) { func.call @w2s_w_ing(%wg, %wo_2, %mt_wch_2) : (buffer, offset, channel<tile<2176xi32>>) }
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) { func.call @w2s_w_dist4(%mt_wch_2, %wch_8, %wch_9, %wch_10, %wch_11) : (channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>) }
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_8, %mt_ych_8) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_9, %mt_ych_9) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_10, %mt_ych_10) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_11, %mt_ych_11) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  %bo_3 = index.constant 540672 : offset
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) { func.call @w2s_b_ing(%bg, %bo_3, %mt_bch_3) : (buffer, offset, channel<tile<5632xi32>>) }
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) { func.call @w2s_b_dist4(%mt_bch_3, %bch_3, %bch_7, %bch_11, %bch_15) : (channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>) }
+  %wo_3 = index.constant 1253376 : offset
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) { func.call @w2s_w_ing(%wg, %wo_3, %mt_wch_3) : (buffer, offset, channel<tile<2176xi32>>) }
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) { func.call @w2s_w_dist4(%mt_wch_3, %wch_12, %wch_13, %wch_14, %wch_15) : (channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>) }
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_12, %mt_ych_12) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_13, %mt_ych_13) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_14, %mt_ych_14) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_15, %mt_ych_15) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  %bo_4 = index.constant 0 : offset
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) { func.call @w2s_b_ing(%bg, %bo_4, %mt_bch_4) : (buffer, offset, channel<tile<5632xi32>>) }
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) { func.call @w2s_b_dist4(%mt_bch_4, %bch_16, %bch_20, %bch_24, %bch_28) : (channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>) }
+  %wo_4 = index.constant 1671168 : offset
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) { func.call @w2s_w_ing(%wg, %wo_4, %mt_wch_4) : (buffer, offset, channel<tile<2176xi32>>) }
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) { func.call @w2s_w_dist4(%mt_wch_4, %wch_16, %wch_17, %wch_18, %wch_19) : (channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>) }
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_16, %mt_ych_16) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_17, %mt_ych_17) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_18, %mt_ych_18) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_19, %mt_ych_19) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  %bo_5 = index.constant 180224 : offset
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) { func.call @w2s_b_ing(%bg, %bo_5, %mt_bch_5) : (buffer, offset, channel<tile<5632xi32>>) }
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) { func.call @w2s_b_dist4(%mt_bch_5, %bch_17, %bch_21, %bch_25, %bch_29) : (channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>) }
+  %wo_5 = index.constant 2088960 : offset
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) { func.call @w2s_w_ing(%wg, %wo_5, %mt_wch_5) : (buffer, offset, channel<tile<2176xi32>>) }
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) { func.call @w2s_w_dist4(%mt_wch_5, %wch_20, %wch_21, %wch_22, %wch_23) : (channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>) }
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_20, %mt_ych_20) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_21, %mt_ych_21) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_22, %mt_ych_22) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_23, %mt_ych_23) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  %bo_6 = index.constant 360448 : offset
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) { func.call @w2s_b_ing(%bg, %bo_6, %mt_bch_6) : (buffer, offset, channel<tile<5632xi32>>) }
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) { func.call @w2s_b_dist4(%mt_bch_6, %bch_18, %bch_22, %bch_26, %bch_30) : (channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>) }
+  %wo_6 = index.constant 2506752 : offset
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) { func.call @w2s_w_ing(%wg, %wo_6, %mt_wch_6) : (buffer, offset, channel<tile<2176xi32>>) }
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) { func.call @w2s_w_dist4(%mt_wch_6, %wch_24, %wch_25, %wch_26, %wch_27) : (channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>) }
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_24, %mt_ych_24) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_25, %mt_ych_25) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_26, %mt_ych_26) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_27, %mt_ych_27) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  %bo_7 = index.constant 540672 : offset
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) { func.call @w2s_b_ing(%bg, %bo_7, %mt_bch_7) : (buffer, offset, channel<tile<5632xi32>>) }
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) { func.call @w2s_b_dist4(%mt_bch_7, %bch_19, %bch_23, %bch_27, %bch_31) : (channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>, channel<tile<5632xi32>>) }
+  %wo_7 = index.constant 2924544 : offset
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) { func.call @w2s_w_ing(%wg, %wo_7, %mt_wch_7) : (buffer, offset, channel<tile<2176xi32>>) }
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) { func.call @w2s_w_dist4(%mt_wch_7, %wch_28, %wch_29, %wch_30, %wch_31) : (channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>, channel<tile<2176xi32>>) }
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_28, %mt_ych_28) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_29, %mt_ych_29) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_30, %mt_ych_30) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) { func.call @w2s_y_fwd1(%ych_31, %mt_ych_31) : (channel<tile<6144xi32>>, channel<tile<6144xi32>>) }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    %yoff_0_0 = index.constant 0 : offset
+    %yext_0_0 = buffer.view %yg[%yoff_0_0] : buffer -> view<6144xi32>
+    %yr_0_0, %yv_0_0 = channel.acquire %mt_ych_0 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_0 = kernel.async.copy %yv_0_0 to %yext_0_0 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_4 = index.constant 24576 : offset
+    %yext_0_4 = buffer.view %yg[%yoff_0_4] : buffer -> view<6144xi32>
+    %yr_0_4, %yv_0_4 = channel.acquire %mt_ych_4 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_4 = kernel.async.copy %yv_0_4 to %yext_0_4 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_8 = index.constant 49152 : offset
+    %yext_0_8 = buffer.view %yg[%yoff_0_8] : buffer -> view<6144xi32>
+    %yr_0_8, %yv_0_8 = channel.acquire %mt_ych_8 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_8 = kernel.async.copy %yv_0_8 to %yext_0_8 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_12 = index.constant 73728 : offset
+    %yext_0_12 = buffer.view %yg[%yoff_0_12] : buffer -> view<6144xi32>
+    %yr_0_12, %yv_0_12 = channel.acquire %mt_ych_12 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_12 = kernel.async.copy %yv_0_12 to %yext_0_12 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_16 = index.constant 98304 : offset
+    %yext_0_16 = buffer.view %yg[%yoff_0_16] : buffer -> view<6144xi32>
+    %yr_0_16, %yv_0_16 = channel.acquire %mt_ych_16 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_16 = kernel.async.copy %yv_0_16 to %yext_0_16 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_20 = index.constant 122880 : offset
+    %yext_0_20 = buffer.view %yg[%yoff_0_20] : buffer -> view<6144xi32>
+    %yr_0_20, %yv_0_20 = channel.acquire %mt_ych_20 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_20 = kernel.async.copy %yv_0_20 to %yext_0_20 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_24 = index.constant 147456 : offset
+    %yext_0_24 = buffer.view %yg[%yoff_0_24] : buffer -> view<6144xi32>
+    %yr_0_24, %yv_0_24 = channel.acquire %mt_ych_24 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_24 = kernel.async.copy %yv_0_24 to %yext_0_24 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_28 = index.constant 172032 : offset
+    %yext_0_28 = buffer.view %yg[%yoff_0_28] : buffer -> view<6144xi32>
+    %yr_0_28, %yv_0_28 = channel.acquire %mt_ych_28 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_28 = kernel.async.copy %yv_0_28 to %yext_0_28 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_1 = index.constant 196608 : offset
+    %yext_0_1 = buffer.view %yg[%yoff_0_1] : buffer -> view<6144xi32>
+    %yr_0_1, %yv_0_1 = channel.acquire %mt_ych_1 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_1 = kernel.async.copy %yv_0_1 to %yext_0_1 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_5 = index.constant 221184 : offset
+    %yext_0_5 = buffer.view %yg[%yoff_0_5] : buffer -> view<6144xi32>
+    %yr_0_5, %yv_0_5 = channel.acquire %mt_ych_5 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_5 = kernel.async.copy %yv_0_5 to %yext_0_5 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_9 = index.constant 245760 : offset
+    %yext_0_9 = buffer.view %yg[%yoff_0_9] : buffer -> view<6144xi32>
+    %yr_0_9, %yv_0_9 = channel.acquire %mt_ych_9 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_9 = kernel.async.copy %yv_0_9 to %yext_0_9 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_13 = index.constant 270336 : offset
+    %yext_0_13 = buffer.view %yg[%yoff_0_13] : buffer -> view<6144xi32>
+    %yr_0_13, %yv_0_13 = channel.acquire %mt_ych_13 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_13 = kernel.async.copy %yv_0_13 to %yext_0_13 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_17 = index.constant 294912 : offset
+    %yext_0_17 = buffer.view %yg[%yoff_0_17] : buffer -> view<6144xi32>
+    %yr_0_17, %yv_0_17 = channel.acquire %mt_ych_17 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_17 = kernel.async.copy %yv_0_17 to %yext_0_17 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_21 = index.constant 319488 : offset
+    %yext_0_21 = buffer.view %yg[%yoff_0_21] : buffer -> view<6144xi32>
+    %yr_0_21, %yv_0_21 = channel.acquire %mt_ych_21 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_21 = kernel.async.copy %yv_0_21 to %yext_0_21 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_25 = index.constant 344064 : offset
+    %yext_0_25 = buffer.view %yg[%yoff_0_25] : buffer -> view<6144xi32>
+    %yr_0_25, %yv_0_25 = channel.acquire %mt_ych_25 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_25 = kernel.async.copy %yv_0_25 to %yext_0_25 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_29 = index.constant 368640 : offset
+    %yext_0_29 = buffer.view %yg[%yoff_0_29] : buffer -> view<6144xi32>
+    %yr_0_29, %yv_0_29 = channel.acquire %mt_ych_29 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_29 = kernel.async.copy %yv_0_29 to %yext_0_29 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %ygp_0_0 = kernel.async.group %yt_0_0, %yt_0_4, %yt_0_8, %yt_0_12, %yt_0_16, %yt_0_20, %yt_0_24, %yt_0_28, %yt_0_1, %yt_0_5, %yt_0_9, %yt_0_13, %yt_0_17, %yt_0_21, %yt_0_25, %yt_0_29 : kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token -> kernel.async.group
+    kernel.async.wait %ygp_0_0 {newer_groups = 0} : kernel.async.group
+    channel.release %yr_0_0 : read<tile<6144xi32>>
+    channel.release %yr_0_4 : read<tile<6144xi32>>
+    channel.release %yr_0_8 : read<tile<6144xi32>>
+    channel.release %yr_0_12 : read<tile<6144xi32>>
+    channel.release %yr_0_16 : read<tile<6144xi32>>
+    channel.release %yr_0_20 : read<tile<6144xi32>>
+    channel.release %yr_0_24 : read<tile<6144xi32>>
+    channel.release %yr_0_28 : read<tile<6144xi32>>
+    channel.release %yr_0_1 : read<tile<6144xi32>>
+    channel.release %yr_0_5 : read<tile<6144xi32>>
+    channel.release %yr_0_9 : read<tile<6144xi32>>
+    channel.release %yr_0_13 : read<tile<6144xi32>>
+    channel.release %yr_0_17 : read<tile<6144xi32>>
+    channel.release %yr_0_21 : read<tile<6144xi32>>
+    channel.release %yr_0_25 : read<tile<6144xi32>>
+    channel.release %yr_0_29 : read<tile<6144xi32>>
+    %yoff_0_2 = index.constant 393216 : offset
+    %yext_0_2 = buffer.view %yg[%yoff_0_2] : buffer -> view<6144xi32>
+    %yr_0_2, %yv_0_2 = channel.acquire %mt_ych_2 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_2 = kernel.async.copy %yv_0_2 to %yext_0_2 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_6 = index.constant 417792 : offset
+    %yext_0_6 = buffer.view %yg[%yoff_0_6] : buffer -> view<6144xi32>
+    %yr_0_6, %yv_0_6 = channel.acquire %mt_ych_6 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_6 = kernel.async.copy %yv_0_6 to %yext_0_6 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_10 = index.constant 442368 : offset
+    %yext_0_10 = buffer.view %yg[%yoff_0_10] : buffer -> view<6144xi32>
+    %yr_0_10, %yv_0_10 = channel.acquire %mt_ych_10 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_10 = kernel.async.copy %yv_0_10 to %yext_0_10 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_14 = index.constant 466944 : offset
+    %yext_0_14 = buffer.view %yg[%yoff_0_14] : buffer -> view<6144xi32>
+    %yr_0_14, %yv_0_14 = channel.acquire %mt_ych_14 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_14 = kernel.async.copy %yv_0_14 to %yext_0_14 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_18 = index.constant 491520 : offset
+    %yext_0_18 = buffer.view %yg[%yoff_0_18] : buffer -> view<6144xi32>
+    %yr_0_18, %yv_0_18 = channel.acquire %mt_ych_18 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_18 = kernel.async.copy %yv_0_18 to %yext_0_18 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_22 = index.constant 516096 : offset
+    %yext_0_22 = buffer.view %yg[%yoff_0_22] : buffer -> view<6144xi32>
+    %yr_0_22, %yv_0_22 = channel.acquire %mt_ych_22 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_22 = kernel.async.copy %yv_0_22 to %yext_0_22 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_26 = index.constant 540672 : offset
+    %yext_0_26 = buffer.view %yg[%yoff_0_26] : buffer -> view<6144xi32>
+    %yr_0_26, %yv_0_26 = channel.acquire %mt_ych_26 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_26 = kernel.async.copy %yv_0_26 to %yext_0_26 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_30 = index.constant 565248 : offset
+    %yext_0_30 = buffer.view %yg[%yoff_0_30] : buffer -> view<6144xi32>
+    %yr_0_30, %yv_0_30 = channel.acquire %mt_ych_30 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_30 = kernel.async.copy %yv_0_30 to %yext_0_30 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_3 = index.constant 589824 : offset
+    %yext_0_3 = buffer.view %yg[%yoff_0_3] : buffer -> view<6144xi32>
+    %yr_0_3, %yv_0_3 = channel.acquire %mt_ych_3 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_3 = kernel.async.copy %yv_0_3 to %yext_0_3 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_7 = index.constant 614400 : offset
+    %yext_0_7 = buffer.view %yg[%yoff_0_7] : buffer -> view<6144xi32>
+    %yr_0_7, %yv_0_7 = channel.acquire %mt_ych_7 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_7 = kernel.async.copy %yv_0_7 to %yext_0_7 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_11 = index.constant 638976 : offset
+    %yext_0_11 = buffer.view %yg[%yoff_0_11] : buffer -> view<6144xi32>
+    %yr_0_11, %yv_0_11 = channel.acquire %mt_ych_11 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_11 = kernel.async.copy %yv_0_11 to %yext_0_11 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_15 = index.constant 663552 : offset
+    %yext_0_15 = buffer.view %yg[%yoff_0_15] : buffer -> view<6144xi32>
+    %yr_0_15, %yv_0_15 = channel.acquire %mt_ych_15 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_15 = kernel.async.copy %yv_0_15 to %yext_0_15 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_19 = index.constant 688128 : offset
+    %yext_0_19 = buffer.view %yg[%yoff_0_19] : buffer -> view<6144xi32>
+    %yr_0_19, %yv_0_19 = channel.acquire %mt_ych_19 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_19 = kernel.async.copy %yv_0_19 to %yext_0_19 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_23 = index.constant 712704 : offset
+    %yext_0_23 = buffer.view %yg[%yoff_0_23] : buffer -> view<6144xi32>
+    %yr_0_23, %yv_0_23 = channel.acquire %mt_ych_23 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_23 = kernel.async.copy %yv_0_23 to %yext_0_23 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_27 = index.constant 737280 : offset
+    %yext_0_27 = buffer.view %yg[%yoff_0_27] : buffer -> view<6144xi32>
+    %yr_0_27, %yv_0_27 = channel.acquire %mt_ych_27 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_27 = kernel.async.copy %yv_0_27 to %yext_0_27 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %yoff_0_31 = index.constant 761856 : offset
+    %yext_0_31 = buffer.view %yg[%yoff_0_31] : buffer -> view<6144xi32>
+    %yr_0_31, %yv_0_31 = channel.acquire %mt_ych_31 : channel<tile<6144xi32>> -> (read<tile<6144xi32>>, view<6144xi32>)
+    %yt_0_31 = kernel.async.copy %yv_0_31 to %yext_0_31 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<6144xi32> to view<6144xi32> -> kernel.async.token
+    %ygp_0_1 = kernel.async.group %yt_0_2, %yt_0_6, %yt_0_10, %yt_0_14, %yt_0_18, %yt_0_22, %yt_0_26, %yt_0_30, %yt_0_3, %yt_0_7, %yt_0_11, %yt_0_15, %yt_0_19, %yt_0_23, %yt_0_27, %yt_0_31 : kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token -> kernel.async.group
+    kernel.async.wait %ygp_0_1 {newer_groups = 0} : kernel.async.group
+    channel.release %yr_0_2 : read<tile<6144xi32>>
+    channel.release %yr_0_6 : read<tile<6144xi32>>
+    channel.release %yr_0_10 : read<tile<6144xi32>>
+    channel.release %yr_0_14 : read<tile<6144xi32>>
+    channel.release %yr_0_18 : read<tile<6144xi32>>
+    channel.release %yr_0_22 : read<tile<6144xi32>>
+    channel.release %yr_0_26 : read<tile<6144xi32>>
+    channel.release %yr_0_30 : read<tile<6144xi32>>
+    channel.release %yr_0_3 : read<tile<6144xi32>>
+    channel.release %yr_0_7 : read<tile<6144xi32>>
+    channel.release %yr_0_11 : read<tile<6144xi32>>
+    channel.release %yr_0_15 : read<tile<6144xi32>>
+    channel.release %yr_0_19 : read<tile<6144xi32>>
+    channel.release %yr_0_23 : read<tile<6144xi32>>
+    channel.release %yr_0_27 : read<tile<6144xi32>>
+    channel.release %yr_0_31 : read<tile<6144xi32>>
+  }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_0 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_0 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_0 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_0, %bl_0, %boff, %yl_0, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([0, 3], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_1 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_1 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_1 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_1, %bl_1, %boff, %yl_1, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([0, 4], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_2 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_2 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_2 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_2, %bl_2, %boff, %yl_2, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([0, 5], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_3 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_3 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_3 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_3, %bl_3, %boff, %yl_3, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_4 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_4 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_4 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_4, %bl_4, %boff, %yl_4, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([1, 3], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_5 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_5 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_5 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_5, %bl_5, %boff, %yl_5, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([1, 4], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_6 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_6 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_6 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_6, %bl_6, %boff, %yl_6, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([1, 5], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_7 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_7 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_7 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_7, %bl_7, %boff, %yl_7, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_8 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_8 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_8 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_8, %bl_8, %boff, %yl_8, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([2, 3], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_9 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_9 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_9 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_9, %bl_9, %boff, %yl_9, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([2, 4], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_10 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_10 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_10 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_10, %bl_10, %boff, %yl_10, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([2, 5], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_11 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_11 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_11 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_11, %bl_11, %boff, %yl_11, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_12 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_12 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_12 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_12, %bl_12, %boff, %yl_12, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([3, 3], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_13 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_13 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_13 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_13, %bl_13, %boff, %yl_13, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([3, 4], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_14 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_14 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_14 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_14, %bl_14, %boff, %yl_14, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([3, 5], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_15 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_15 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_15 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_15, %bl_15, %boff, %yl_15, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_16 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_16 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_16 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_16, %bl_16, %boff, %yl_16, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([4, 3], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_17 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_17 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_17 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_17, %bl_17, %boff, %yl_17, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([4, 4], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_18 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_18 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_18 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_18, %bl_18, %boff, %yl_18, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([4, 5], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_19 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_19 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_19 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_19, %bl_19, %boff, %yl_19, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_20 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_20 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_20 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_20, %bl_20, %boff, %yl_20, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([5, 3], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_21 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_21 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_21 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_21, %bl_21, %boff, %yl_21, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([5, 4], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_22 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_22 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_22 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_22, %bl_22, %boff, %yl_22, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([5, 5], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_23 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_23 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_23 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_23, %bl_23, %boff, %yl_23, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_24 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_24 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_24 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_24, %bl_24, %boff, %yl_24, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([6, 3], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_25 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_25 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_25 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_25, %bl_25, %boff, %yl_25, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([6, 4], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_26 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_26 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_26 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_26, %bl_26, %boff, %yl_26, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([6, 5], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_27 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_27 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_27 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_27, %bl_27, %boff, %yl_27, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_28 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_28 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_28 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_28, %bl_28, %boff, %yl_28, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([7, 3], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_29 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_29 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_29 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_29, %bl_29, %boff, %yl_29, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([7, 4], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_30 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_30 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_30 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_30, %bl_30, %boff, %yl_30, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+  pipeline.strand workers([7, 5], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %nout = index.constant 1 : index
+    %nkc = index.constant 8 : index
+    %ns = index.constant 6 : index
+    %nm = index.constant 4 : index
+    %z0 = scalar.constant 0 : i32
+    %z1 = scalar.constant 1 : i32
+    %bst = scalar.constant 5632 : i32
+    %yst = scalar.constant 4096 : i32
+    %c1024 = scalar.constant 1024 : i32
+    scf.for %ot = [%c0 to %nout step %c1] {
+      %yw, %yv = channel.reserve %ych_31 : channel<tile<6144xi32>> -> (write<tile<6144xi32>>, view<6144xi32>)
+      scf.for %kc = [%c0 to %nkc step %c1] {
+        %is_f = index.cmp eq, %kc, %c0 : index
+        %zf = scf.select %is_f, %z1, %z0 : i32
+        %br, %bv = channel.acquire %bch_31 : channel<tile<5632xi32>> -> (read<tile<5632xi32>>, view<5632xi32>)
+        scf.for %rs = [%c0 to %ns step %c1] {
+          %rs32 = index.cast %rs : index to i32
+          %yr_off = scalar.muli %rs32, %yst : i32
+          %wr, %wv = channel.acquire %wch_31 : channel<tile<2176xi32>> -> (read<tile<2176xi32>>, view<2176xi32>)
+          scf.for %ms = [%c0 to %nm step %c1] {
+            %ms32 = index.cast %ms : index to i32
+            %boff = scalar.muli %ms32, %bst : i32
+            %ym_off = scalar.muli %ms32, %c1024 : i32
+            %yoff = scalar.addi %yr_off, %ym_off : i32
+            low.invoke @w2_sparse_mma_m16(%wl_31, %bl_31, %boff, %yl_31, %yoff, %zf) : (buffer, buffer, i32, buffer, i32, i32)
+          }
+          channel.release %wr : read<tile<2176xi32>>
+        }
+        channel.release %br : read<tile<5632xi32>>
+      }
+      channel.publish %yw : write<tile<6144xi32>>
+    }
+  }
+}

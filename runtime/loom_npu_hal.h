@@ -67,11 +67,44 @@ int nc16_xdna_dispatch_sync(void* ctx, void* kernel_handle,
                             uint32_t n_bufs, int auto_cache_sync,
                             uint64_t* out_exec_ns);
 
+// Asynchronous pipelined dispatch onto the XDNA timeline semaphore (0 host wait
+// bubbles between consecutive kernels!). Returns 0 on success and writes the
+// timeline semaphore signal value to *out_signal_value.
+int nc16_xdna_dispatch_async(void* ctx, void* kernel_handle,
+                             void* const* buf_handles,
+                             const uint64_t* buf_offsets,
+                             const uint64_t* buf_lengths,
+                             const uint32_t* buf_access_flags,
+                             uint32_t n_bufs, int auto_flush_inputs,
+                             uint64_t* out_signal_value);
+
+// Blocks until the XDNA timeline semaphore reaches target_signal_value (or
+// the latest submitted signal when target_signal_value == 0).
+int nc16_xdna_wait_signal(void* ctx, uint64_t target_signal_value);
+
 // Telemetry counters (real hardware dispatches on /dev/accel/accel0).
 void nc16_xdna_stats(void* ctx, uint64_t* out_dispatches,
                      uint64_t* out_total_exec_ns,
                      uint64_t* out_allocated_bytes,
                      uint64_t* out_imported_bytes);
+
+// Live /dev/accel/accel0 power mode and clock metadata via AMDXDNA DRM ioctls.
+// power_mode: 0=DEFAULT, 1=LOW, 2=MEDIUM, 3=HIGH, 4=TURBO (1800 MHz max DPM).
+// Setting power_mode requires CAP_SYS_ADMIN (DRM_ROOT_ONLY) and TURBO requires
+// 0 active hwctx; pass -1 to query only. Never touches GPU /dev/kfd or GPU DPM.
+typedef struct nc16_xdna_clock_info_c {
+  uint32_t power_mode;
+  uint32_t mp_npu_mhz;
+  uint32_t h_clock_mhz;
+  uint64_t clk_max_mhz;
+  uint64_t tops_max;
+  uint64_t tops_curr;
+  uint64_t task_curr;
+} nc16_xdna_clock_info_c_t;
+
+int nc16_xdna_get_clock_info(const char* accel_path,
+                             nc16_xdna_clock_info_c_t* out_info);
+int nc16_xdna_set_power_mode(const char* accel_path, uint32_t power_mode);
 
 // ---------------------------------------------------------------------------
 // Zero-copy dmabuf / UnifiedThpPool bridge C ABI (runtime/dmabuf_bridge.{h,cc})

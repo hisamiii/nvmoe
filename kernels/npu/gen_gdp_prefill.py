@@ -717,7 +717,7 @@ def _emit_low_ops(L: list[str], core_sym: str) -> None:
     e("")
 
 
-def _emit_vector_math_helpers(L: list[str]) -> None:
+def _emit_vector_math_helpers(L: list[str], fast_silu: bool = False) -> None:
     e = L.append
 
     # Compact 64-lane sigmoid (called 1x/chunk for beta_in): uses @vtanh_64_low (keeps tile code <= 16 KB!)
@@ -732,40 +732,56 @@ def _emit_vector_math_helpers(L: list[str]) -> None:
     e("}")
     e("")
 
-    # Single-call fused SiLU using BF16 clamp + low-IR @poly7_tanh_64_low!
-    e("func.def noinline @vsilu_64_bf16(%x: vector<64xf32>) -> (vector<64xbf16>) {")
-    e("  %half_b = vector.splatf 0.5 : vector<64xbf16>")
-    e("  %half_f = vector.splatf 0.5 : vector<64xf32>")
-    e("  %z64f = vector.splatf 0.0 : vector<64xf32>")
-    e("  %lim_p = vector.splatf 1.6 : vector<64xbf16>")
-    e("  %lim_n = vector.splatf -1.6 : vector<64xbf16>")
-    e("  %th_c = vector.splatf 0.9217 : vector<64xf32>")
-    e("  %k3 = vector.splatf -0.010063 : vector<64xbf16>")
-    e("  %k2 = vector.splatf 0.080658 : vector<64xf32>")
-    e("  %k1 = vector.splatf -0.304537 : vector<64xf32>")
-    e("  %k0 = vector.splatf 0.995427 : vector<64xf32>")
-    e("  %xb = low.invoke @vtrunc_f32x64_bf16(%x) : (vector<64xf32>) -> (vector<64xbf16>)")
-    e("  %t = low.invoke @vmul_bf16x64_f32(%xb, %half_b) : (vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
-    e("  %th_hw = low.invoke @vtanh_64_low(%t) : (vector<64xf32>) -> (vector<64xbf16>)")
-    e("  %tb = low.invoke @vtrunc_f32x64_bf16(%t) : (vector<64xf32>) -> (vector<64xbf16>)")
-    e("  %tc0 = vector.minnumf<nnan|ninf|nsz> %tb, %lim_p : vector<64xbf16>")
-    e("  %tcb = vector.maxnumf<nnan|ninf|nsz> %tc0, %lim_n : vector<64xbf16>")
-    e("  %pf = low.invoke @poly7_tanh_64_low(%tcb, %k0, %k1, %k2, %k3) : (vector<64xbf16>, vector<64xf32>, vector<64xf32>, vector<64xf32>, vector<64xbf16>) -> (vector<64xf32>)")
-    e("  %th_f = low.invoke @vext_bf16x64_f32(%th_hw) : (vector<64xbf16>) -> (vector<64xf32>)")
-    e("  %hi_p0 = vector.subf %th_f, %th_c : vector<64xf32>")
-    e("  %hi_p = vector.maxnumf<nnan|ninf|nsz> %hi_p0, %z64f : vector<64xf32>")
-    e("  %hi_n0 = vector.addf %th_f, %th_c : vector<64xf32>")
-    e("  %hi_n = vector.minnumf<nnan|ninf|nsz> %hi_n0, %z64f : vector<64xf32>")
-    e("  %th0 = vector.addf %pf, %hi_p : vector<64xf32>")
-    e("  %th1 = vector.addf %th0, %hi_n : vector<64xf32>")
-    e("  %th = low.invoke @vtrunc_f32x64_bf16(%th1) : (vector<64xf32>) -> (vector<64xbf16>)")
-    e("  %sig = low.invoke @vmac_bf16x64_f32(%half_f, %th, %half_b) : (vector<64xf32>, vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
-    e("  %sb = low.invoke @vtrunc_f32x64_bf16(%sig) : (vector<64xf32>) -> (vector<64xbf16>)")
-    e("  %r = low.invoke @vmul_bf16x64_f32(%xb, %sb) : (vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
-    e("  %rb = low.invoke @vtrunc_f32x64_bf16(%r) : (vector<64xf32>) -> (vector<64xbf16>)")
-    e("  func.return %rb : vector<64xbf16>")
-    e("}")
-    e("")
+    if fast_silu:
+        # Pure hardware 4-cycle vtanh SiLU (eliminates 80-cycle poly7 hybrid called 96x/chunk!)
+        e("func.def noinline @vsilu_64_bf16(%x: vector<64xf32>) -> (vector<64xbf16>) {")
+        e("  %half_b = vector.splatf 0.5 : vector<64xbf16>")
+        e("  %half_f = vector.splatf 0.5 : vector<64xf32>")
+        e("  %xb = low.invoke @vtrunc_f32x64_bf16(%x) : (vector<64xf32>) -> (vector<64xbf16>)")
+        e("  %t = low.invoke @vmul_bf16x64_f32(%xb, %half_b) : (vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
+        e("  %th = low.invoke @vtanh_64_low(%t) : (vector<64xf32>) -> (vector<64xbf16>)")
+        e("  %sig = low.invoke @vmac_bf16x64_f32(%half_f, %th, %half_b) : (vector<64xf32>, vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
+        e("  %sb = low.invoke @vtrunc_f32x64_bf16(%sig) : (vector<64xf32>) -> (vector<64xbf16>)")
+        e("  %r = low.invoke @vmul_bf16x64_f32(%xb, %sb) : (vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
+        e("  %rb = low.invoke @vtrunc_f32x64_bf16(%r) : (vector<64xf32>) -> (vector<64xbf16>)")
+        e("  func.return %rb : vector<64xbf16>")
+        e("}")
+        e("")
+    else:
+        # Single-call fused SiLU using BF16 clamp + low-IR @poly7_tanh_64_low!
+        e("func.def noinline @vsilu_64_bf16(%x: vector<64xf32>) -> (vector<64xbf16>) {")
+        e("  %half_b = vector.splatf 0.5 : vector<64xbf16>")
+        e("  %half_f = vector.splatf 0.5 : vector<64xf32>")
+        e("  %z64f = vector.splatf 0.0 : vector<64xf32>")
+        e("  %lim_p = vector.splatf 1.6 : vector<64xbf16>")
+        e("  %lim_n = vector.splatf -1.6 : vector<64xbf16>")
+        e("  %th_c = vector.splatf 0.9217 : vector<64xf32>")
+        e("  %k3 = vector.splatf -0.010063 : vector<64xbf16>")
+        e("  %k2 = vector.splatf 0.080658 : vector<64xf32>")
+        e("  %k1 = vector.splatf -0.304537 : vector<64xf32>")
+        e("  %k0 = vector.splatf 0.995427 : vector<64xf32>")
+        e("  %xb = low.invoke @vtrunc_f32x64_bf16(%x) : (vector<64xf32>) -> (vector<64xbf16>)")
+        e("  %t = low.invoke @vmul_bf16x64_f32(%xb, %half_b) : (vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
+        e("  %th_hw = low.invoke @vtanh_64_low(%t) : (vector<64xf32>) -> (vector<64xbf16>)")
+        e("  %tb = low.invoke @vtrunc_f32x64_bf16(%t) : (vector<64xf32>) -> (vector<64xbf16>)")
+        e("  %tc0 = vector.minnumf<nnan|ninf|nsz> %tb, %lim_p : vector<64xbf16>")
+        e("  %tcb = vector.maxnumf<nnan|ninf|nsz> %tc0, %lim_n : vector<64xbf16>")
+        e("  %pf = low.invoke @poly7_tanh_64_low(%tcb, %k0, %k1, %k2, %k3) : (vector<64xbf16>, vector<64xf32>, vector<64xf32>, vector<64xf32>, vector<64xbf16>) -> (vector<64xf32>)")
+        e("  %th_f = low.invoke @vext_bf16x64_f32(%th_hw) : (vector<64xbf16>) -> (vector<64xf32>)")
+        e("  %hi_p0 = vector.subf %th_f, %th_c : vector<64xf32>")
+        e("  %hi_p = vector.maxnumf<nnan|ninf|nsz> %hi_p0, %z64f : vector<64xf32>")
+        e("  %hi_n0 = vector.addf %th_f, %th_c : vector<64xf32>")
+        e("  %hi_n = vector.minnumf<nnan|ninf|nsz> %hi_n0, %z64f : vector<64xf32>")
+        e("  %th0 = vector.addf %pf, %hi_p : vector<64xf32>")
+        e("  %th1 = vector.addf %th0, %hi_n : vector<64xf32>")
+        e("  %th = low.invoke @vtrunc_f32x64_bf16(%th1) : (vector<64xf32>) -> (vector<64xbf16>)")
+        e("  %sig = low.invoke @vmac_bf16x64_f32(%half_f, %th, %half_b) : (vector<64xf32>, vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
+        e("  %sb = low.invoke @vtrunc_f32x64_bf16(%sig) : (vector<64xf32>) -> (vector<64xbf16>)")
+        e("  %r = low.invoke @vmul_bf16x64_f32(%xb, %sb) : (vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
+        e("  %rb = low.invoke @vtrunc_f32x64_bf16(%r) : (vector<64xf32>) -> (vector<64xbf16>)")
+        e("  func.return %rb : vector<64xbf16>")
+        e("}")
+        e("")
 
     # Fast high-accuracy 64-lane exp(x) using IEEE-754 exact 16-lane bit-hack 2^m + degree-3 Horner 2^f!
     e("func.def inline @vexp_64(%x: vector<64xf32>, %scr: view<64xf32>) -> (vector<64xf32>) {")
@@ -2023,17 +2039,17 @@ def _emit_fused_gdp_kernel(L: list[str], seq_len: int, kernel_name: str) -> None
     e("")
 
 
-def generate_gdp_prefill_module(seq_len: int = 512) -> str:
+def generate_gdp_prefill_module(seq_len: int = 512, fast_silu: bool = False) -> str:
     """Generate complete fused 24-tile AIE2P GDP prefill Loom module."""
     assert seq_len % (GDP_CHUNK * OUT_CHUNKS_PER_PKT) == 0 and seq_len >= GDP_CHUNK * OUT_CHUNKS_PER_PKT
     L: list[str] = []
     e = L.append
-    e(f"// Auto-generated ALL-MMA FUSED 24-tile (8-col x 3-row) AIE2P Chunkwise WY GDP Prefill (L={seq_len}, C={GDP_CHUNK}, T={GDP_T})")
+    e(f"// Auto-generated ALL-MMA FUSED 24-tile (8-col x 3-row) AIE2P Chunkwise WY GDP Prefill (L={seq_len}, C={GDP_CHUNK}, T={GDP_T}, fast_silu={fast_silu})")
     e("aie2p.target<core> @tile")
     e("aie2p.target<array> @array_8col")
     e("")
     _emit_low_ops(L, "tile")
-    _emit_vector_math_helpers(L)
+    _emit_vector_math_helpers(L, fast_silu=fast_silu)
     _emit_fused_chunk_helpers(L)
     _emit_fused_gdp_kernel(L, seq_len, "nc16_gdp_fused_24core")
     return "\n".join(L)
@@ -2043,12 +2059,14 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parent)
     ap.add_argument("--seq-len", type=int, default=512)
+    ap.add_argument("--fast-silu", action="store_true")
+    ap.add_argument("--out-name", type=str, default="nc16_npu_gdp_prefill.loom")
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    src = generate_gdp_prefill_module(seq_len=args.seq_len)
-    out_path = args.out_dir / "nc16_npu_gdp_prefill.loom"
+    src = generate_gdp_prefill_module(seq_len=args.seq_len, fast_silu=args.fast_silu)
+    out_path = args.out_dir / args.out_name
     out_path.write_text(src)
-    print(f"Wrote {out_path} ({len(src)} B, L={args.seq_len})")
+    print(f"Wrote {out_path} ({len(src)} B, L={args.seq_len}, fast_silu={args.fast_silu})")
 
 
 if __name__ == "__main__":
