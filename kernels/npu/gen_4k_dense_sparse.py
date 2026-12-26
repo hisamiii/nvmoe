@@ -162,8 +162,9 @@ def _emit_unrolled_dense_uk(
     c_m_row_stride: int,
     is_mmul: bool,
 ) -> None:
-    """Unrolled m_blk x 1-B-strip dense microkernel (38.5 cyc/tile overhead, 0 loop branches!)."""
+    """Unrolled m_blk x 1-B-strip dense microkernel (continuous A FIFO + split VLDA/VLDB C loads)."""
     assert k_steps % 4 == 0 and k_steps >= 4
+    cont_a_fifo = (strip_bytes % 64 == 0)
     e = lines.append
     e(
         f"low.func.def noinline target<amd.xdna.aie2p.core>(@{core_sym}) @{fn_name}("
@@ -179,23 +180,35 @@ def _emit_unrolled_dense_uk(
     e("  %cm = mov.modifier %c_st_off")
     e("  %cp_cur0 = padda.modifier %c_base, %cm")
     e("  %ctrl = mova.i32 780")
-    e(f"  %r_sb = mov.i32 {strip_bytes}")
-    e("  %m_sb = mov.modifier %r_sb")
+    if not cont_a_fifo:
+        e(f"  %r_sb = mov.i32 {strip_bytes}")
+        e("  %m_sb = mov.modifier %r_sb")
     e(f"  %rc_m = mov.i32 {c_m_row_stride}")
     e("  %mc_m = mov.modifier %rc_m")
     for m in range(m_blk):
-        e(f"  %ap_sv{m} = copy %ap_cur{m} : reg<aie2p.ep> -> reg<aie2p.ep>")
+        if not cont_a_fifo:
+            e(f"  %ap_sv{m} = copy %ap_cur{m} : reg<aie2p.ep> -> reg<aie2p.ep>")
         e(f"  %cp_sv{m} = copy %cp_cur{m} : reg<aie2p.ep> -> reg<aie2p.ep>")
         if m + 1 < m_blk:
-            e(f"  %ap_cur{m+1} = padda.modifier %ap_cur{m}, %m_sb")
+            if not cont_a_fifo:
+                e(f"  %ap_cur{m+1} = padda.modifier %ap_cur{m}, %m_sb")
             e(f"  %cp_cur{m+1} = padda.modifier %cp_cur{m}, %mc_m")
 
+    cap = caf = capos = ""
+    if cont_a_fifo:
+        e("  %ap_i = mov.load-fifo.pointer %ap_cur0")
+        e("  %apos_i = mova.fifo.position 0")
+        e("  %ap_g, %af_g, %apos_g = vlda.fill.512.empty %ap_i, %apos_i")
+        cap, caf, capos = "%ap_g", "%af_g", "%apos_g"
+
     for m in range(m_blk):
-        e(f"  %a_u{m} = copy %ap_sv{m} : reg<aie2p.ep> -> reg<aie2p.ep>")
+        if not cont_a_fifo:
+            e(f"  %a_u{m} = copy %ap_sv{m} : reg<aie2p.ep> -> reg<aie2p.ep>")
+            e(f"  %ap_i{m} = mov.load-fifo.pointer %a_u{m}")
+            e(f"  %apos_i{m} = mova.fifo.position 0")
+            e(f"  %ap_{m}_0, %af_{m}_0, %apos_{m}_0 = vlda.fill.512.empty %ap_i{m}, %apos_i{m}")
+            cap, caf, capos = f"%ap_{m}_0", f"%af_{m}_0", f"%apos_{m}_0"
         e(f"  %b_u{m} = copy %b_ptr : reg<aie2p.ep> -> reg<aie2p.ep>")
-        e(f"  %ap_i{m} = mov.load-fifo.pointer %a_u{m}")
-        e(f"  %apos_i{m} = mova.fifo.position 0")
-        e(f"  %ap_{m}_0, %af_{m}_0, %apos_{m}_0 = vlda.fill.512.empty %ap_i{m}, %apos_i{m}")
         e(f"  %bp_i{m} = mov.load-fifo.pointer %b_u{m}")
         e(f"  %bpos_i{m} = mova.fifo.position 0")
         e(f"  %bp_{m}_0, %bf_{m}_0, %bpos_{m}_0 = vldb.fill.512.empty %bp_i{m}, %bpos_i{m}")
@@ -203,12 +216,11 @@ def _emit_unrolled_dense_uk(
             for ti in range(4):
                 o0 = ti * 128
                 e(f"  %cb_{m}_{ti}_lo = vlda.512.bf16x32 %cp_sv{m}, {o0}")
-                e(f"  %cb_{m}_{ti}_hi = vlda.512.bf16x32 %cp_sv{m}, {o0 + 64}")
+                e(f"  %cb_{m}_{ti}_hi = vldb.512.bf16x32 %cp_sv{m}, {o0 + 64}")
                 e(f"  %cf_{m}_{ti}_lo = vconv.fp32.bf16 %cb_{m}_{ti}_lo")
                 e(f"  %cf_{m}_{ti}_hi = vconv.fp32.bf16 %cb_{m}_{ti}_hi")
                 e(f"  %c_{m}_{ti}_init = concat(%cf_{m}_{ti}_lo, %cf_{m}_{ti}_hi) : (reg<aie2p.mbms x2>, reg<aie2p.mbms x2>) -> reg<aie2p.mbms x4>")
 
-        cap, caf, capos = f"%ap_{m}_0", f"%af_{m}_0", f"%apos_{m}_0"
         cbp, cbf, cbpos = f"%bp_{m}_0", f"%bf_{m}_0", f"%bpos_{m}_0"
 
         def pop_s(s: int):
@@ -222,11 +234,13 @@ def _emit_unrolled_dense_uk(
             e(f"  %b1_{t}, %bp1_{t}, %bf1_{t}, %bpos1_{t} = vldb.pop.bfp16ebs8 %bp0_{t}, %bf0_{t}, %bpos0_{t}")
             cap, caf, capos = f"%ap1_{t}", f"%af1_{t}", f"%apos1_{t}"
             cbp, cbf, cbpos = f"%bp1_{t}", f"%bf1_{t}", f"%bpos1_{t}"
-            if s % 4 == 3 and s + 1 < k_steps:
-                e(f"  %afp_{t}, %aff_{t}, %afpos_{t} = vlda.fill.512 {cap}, {caf}, {capos}")
-                e(f"  %bfp_{t}, %bff_{t}, %bfpos_{t} = vldb.fill.512 {cbp}, {cbf}, {cbpos}")
-                cap, caf, capos = f"%afp_{t}", f"%aff_{t}", f"%afpos_{t}"
-                cbp, cbf, cbpos = f"%bfp_{t}", f"%bff_{t}", f"%bfpos_{t}"
+            if s % 4 == 3:
+                if s + 1 < k_steps or (cont_a_fifo and m + 1 < m_blk):
+                    e(f"  %afp_{t}, %aff_{t}, %afpos_{t} = vlda.fill.512 {cap}, {caf}, {capos}")
+                    cap, caf, capos = f"%afp_{t}", f"%aff_{t}", f"%afpos_{t}"
+                if s + 1 < k_steps:
+                    e(f"  %bfp_{t}, %bff_{t}, %bfpos_{t} = vldb.fill.512 {cbp}, {cbf}, {cbpos}")
+                    cbp, cbf, cbpos = f"%bfp_{t}", f"%bff_{t}", f"%bfpos_{t}"
             return f"%a0_{t}", f"%a1_{t}", f"%b0_{t}", f"%b1_{t}"
 
         buf = {0: pop_s(0), 1: pop_s(1)}
@@ -282,21 +296,15 @@ def _emit_unrolled_sparse_w2_uk(
     e("  %em = mov.modifier %ey_slot_off")
     e("  %ey_ptr = padda.modifier %ey_base, %em")
     e("  %qm = mov.modifier %qex_slot_off")
-    e("  %qp_cur0 = padda.modifier %qex_base, %qm")
+    e("  %qp_sv0 = padda.modifier %qex_base, %qm")
     e("  %cm = mov.modifier %c_st_off")
-    e("  %cp_cur0 = padda.modifier %c_base, %cm")
+    e("  %cp_sv0 = padda.modifier %c_base, %cm")
     e(f"  %ctrl = mova.i32 940")
     e(f"  %ctrl0 = mova.i32 {941 if is_mmul else 940}")
     e(f"  %rq_s = mov.i32 {qex_strip_bytes}")
     e("  %mq_s = mov.modifier %rq_s")
     e(f"  %rc_m = mov.i32 {c_m_row_stride}")
     e("  %mc_m = mov.modifier %rc_m")
-    for m in range(m_blk):
-        e(f"  %qp_sv{m} = copy %qp_cur{m} : reg<aie2p.ep> -> reg<aie2p.ep>")
-        e(f"  %cp_sv{m} = copy %cp_cur{m} : reg<aie2p.ep> -> reg<aie2p.ep>")
-        if m + 1 < m_blk:
-            e(f"  %qp_cur{m+1} = padda.modifier %qp_cur{m}, %mq_s")
-            e(f"  %cp_cur{m+1} = padda.modifier %cp_cur{m}, %mc_m")
 
     total_ey = k_steps * 2
     total_qex = k_steps * 2
@@ -309,7 +317,7 @@ def _emit_unrolled_sparse_w2_uk(
             for ti in range(4):
                 o0 = ti * 128
                 e(f"  %cb_{m}_{ti}_lo = vlda.512.bf16x32 %cp_sv{m}, {o0}")
-                e(f"  %cb_{m}_{ti}_hi = vlda.512.bf16x32 %cp_sv{m}, {o0 + 64}")
+                e(f"  %cb_{m}_{ti}_hi = vldb.512.bf16x32 %cp_sv{m}, {o0 + 64}")
                 e(f"  %cf_{m}_{ti}_lo = vconv.fp32.bf16 %cb_{m}_{ti}_lo")
                 e(f"  %cf_{m}_{ti}_hi = vconv.fp32.bf16 %cb_{m}_{ti}_hi")
                 e(f"  %c_{m}_{ti}_init = concat(%cf_{m}_{ti}_lo, %cf_{m}_{ti}_hi) : (reg<aie2p.mbms x2>, reg<aie2p.mbms x2>) -> reg<aie2p.mbms x4>")
@@ -397,6 +405,9 @@ def _emit_unrolled_sparse_w2_uk(
             e(f"  %bo_{m}_{ti}_hi = vconv.bf16.fp32 %co_{m}_{ti}_hi")
             e(f"  vst.512.bf16x32 %bo_{m}_{ti}_lo, %cp_sv{m}, {o0}")
             e(f"  vst.512.bf16x32 %bo_{m}_{ti}_hi, %cp_sv{m}, {o0 + 64}")
+        if m + 1 < m_blk:
+            e(f"  %qp_sv{m+1} = padda.modifier %qp_sv{m}, %mq_s")
+            e(f"  %cp_sv{m+1} = padda.modifier %cp_sv{m}, %mc_m")
     e("  return")
     e("}")
     e("")
@@ -736,73 +747,62 @@ def _generate_vshare_gemm_common(
             if is_ev:
                 e(f"      %cw0, %cv0 = channel.reserve %cch_{tid} : channel<{tc}> -> (write<{tc}>, view<{c_i32}xi32>)")
             e("      %a_base_idx = index.mul %mo, %nk : index")
-            e("      scf.for %ki = [%c0 to %nk step %c1] {")
-            e("        %is_k0 = index.cmp eq, %ki, %c0 : index")
-            e(f"        %ar, %av = channel.acquire %ach_{tid} : channel<{ta}> -> (read<{ta}>, view<{a_i32}xi32>)")
-            e("        %a_tot = index.add %a_base_idx, %ki : index")
-            if a_core_cap == 2:
-                e("        %a_sl = index.rem %a_tot, %c2 : index")
-                e("        %a_sl_i = index.cast %a_sl : index to i32")
-                e("        %a_slot_off = scalar.muli %a_sl_i, %i_apkt : i32")
-            else:
-                e("        %a_slot_off = scalar.constant 0 : i32")
-            # Synchronize vertical neighbor A_ev / A_od ONCE per ki (not per gi!)
-            e(f"        %ws, %wsv = channel.reserve %srch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
-            e("        channel.publish %ws : write<tile<1xi32>>")
-            e(f"        %rs, %rsv = channel.acquire %srch_{peer_tid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-            e("        %b_k_base = index.mul %a_tot, %nh : index")
-            e("        scf.for %gi = [%c0 to %nh step %c1] {")
-            e(f"          %br, %bv = channel.acquire %bch_{tid} : channel<{tb}> -> (read<{tb}>, view<{b_i32}xi32>)")
-            if b_core_cap == 2:
-                e("          %b_tot = index.add %b_k_base, %gi : index")
-                e("          %b_sl = index.rem %b_tot, %c2 : index")
-                e("          %b_sl_i = index.cast %b_sl : index to i32")
-                e("          %b_slot_off = scalar.muli %b_sl_i, %i_bpkt : i32")
-            else:
-                e("          %b_slot_off = scalar.constant 0 : i32")
-            e("          %gi_i = index.cast %gi : index to i32")
-            e("          %c_m0 = scalar.muli %gi_i, %i_512 : i32")
-            e("          %c_m1 = scalar.addi %c_m0, %i_cmh : i32")
-            e("          scf.if %is_k0 {")
-            if mode == "dense":
-                if is_ev:
-                    e(f"            low.invoke @v3_uk_mmul(%al_{ev_tid}, %a_slot_off, %bl_{tid}, %b_slot_off, %cl_{tid}, %c_m0) : (buffer, i32, buffer, i32, buffer, i32)")
-                    e(f"            low.invoke @v3_uk_mmul(%al_{od_tid}, %a_slot_off, %bl_{tid}, %b_slot_off, %cl_{tid}, %c_m1) : (buffer, i32, buffer, i32, buffer, i32)")
+
+            def _emit_ki_body(ind: str, tag: str, ki_expr: str, is_k0_static: bool) -> None:
+                uk = "@v3_uk_mmul" if is_k0_static else "@v3_uk_acc"
+                e(f"{ind}%ar_{tag}, %av_{tag} = channel.acquire %ach_{tid} : channel<{ta}> -> (read<{ta}>, view<{a_i32}xi32>)")
+                e(f"{ind}%a_tot_{tag} = index.add %a_base_idx, {ki_expr} : index")
+                if a_core_cap == 2:
+                    e(f"{ind}%a_sl_{tag} = index.rem %a_tot_{tag}, %c2 : index")
+                    e(f"{ind}%a_sl_i_{tag} = index.cast %a_sl_{tag} : index to i32")
+                    e(f"{ind}%a_slot_off_{tag} = scalar.muli %a_sl_i_{tag}, %i_apkt : i32")
                 else:
-                    e(f"            low.invoke @v3_uk_mmul(%al_{od_tid}, %a_slot_off, %bl_{tid}, %b_slot_off, %cl_{tid}, %c_m1) : (buffer, i32, buffer, i32, buffer, i32)")
-                    e(f"            low.invoke @v3_uk_mmul(%al_{ev_tid}, %a_slot_off, %bl_{tid}, %b_slot_off, %cl_{tid}, %c_m0) : (buffer, i32, buffer, i32, buffer, i32)")
-            else:
-                if is_ev:
-                    e(f"            low.invoke @v3_uk_mmul(%bl_{tid}, %b_slot_off, %al_{ev_tid}, %a_slot_off, %cl_{tid}, %c_m0) : (buffer, i32, buffer, i32, buffer, i32)")
-                    e(f"            low.invoke @v3_uk_mmul(%bl_{tid}, %b_slot_off, %al_{od_tid}, %a_slot_off, %cl_{tid}, %c_m1) : (buffer, i32, buffer, i32, buffer, i32)")
+                    e(f"{ind}%a_slot_off_{tag} = scalar.constant 0 : i32")
+                e(f"{ind}%ws_{tag}, %wsv_{tag} = channel.reserve %srch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                e(f"{ind}channel.publish %ws_{tag} : write<tile<1xi32>>")
+                e(f"{ind}%rs_{tag}, %rsv_{tag} = channel.acquire %srch_{peer_tid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                e(f"{ind}%b_k_base_{tag} = index.mul %a_tot_{tag}, %nh : index")
+                e(f"{ind}scf.for %gi_{tag} = [%c0 to %nh step %c1] {{")
+                e(f"{ind}  %br_{tag}, %bv_{tag} = channel.acquire %bch_{tid} : channel<{tb}> -> (read<{tb}>, view<{b_i32}xi32>)")
+                if b_core_cap == 2:
+                    e(f"{ind}  %b_tot_{tag} = index.add %b_k_base_{tag}, %gi_{tag} : index")
+                    e(f"{ind}  %b_sl_{tag} = index.rem %b_tot_{tag}, %c2 : index")
+                    e(f"{ind}  %b_sl_i_{tag} = index.cast %b_sl_{tag} : index to i32")
+                    e(f"{ind}  %b_slot_off_{tag} = scalar.muli %b_sl_i_{tag}, %i_bpkt : i32")
                 else:
-                    e(f"            low.invoke @v3_uk_mmul(%bl_{tid}, %b_slot_off, %al_{od_tid}, %a_slot_off, %cl_{tid}, %c_m1) : (buffer, i32, buffer, i32, buffer, i32)")
-                    e(f"            low.invoke @v3_uk_mmul(%bl_{tid}, %b_slot_off, %al_{ev_tid}, %a_slot_off, %cl_{tid}, %c_m0) : (buffer, i32, buffer, i32, buffer, i32)")
-            e("          } else {")
-            if mode == "dense":
-                if is_ev:
-                    e(f"            low.invoke @v3_uk_acc(%al_{ev_tid}, %a_slot_off, %bl_{tid}, %b_slot_off, %cl_{tid}, %c_m0) : (buffer, i32, buffer, i32, buffer, i32)")
-                    e(f"            low.invoke @v3_uk_acc(%al_{od_tid}, %a_slot_off, %bl_{tid}, %b_slot_off, %cl_{tid}, %c_m1) : (buffer, i32, buffer, i32, buffer, i32)")
+                    e(f"{ind}  %b_slot_off_{tag} = scalar.constant 0 : i32")
+                e(f"{ind}  %gi_i_{tag} = index.cast %gi_{tag} : index to i32")
+                e(f"{ind}  %c_m0_{tag} = scalar.muli %gi_i_{tag}, %i_512 : i32")
+                e(f"{ind}  %c_m1_{tag} = scalar.addi %c_m0_{tag}, %i_cmh : i32")
+                if mode == "dense":
+                    if is_ev:
+                        e(f"{ind}  low.invoke {uk}(%al_{ev_tid}, %a_slot_off_{tag}, %bl_{tid}, %b_slot_off_{tag}, %cl_{tid}, %c_m0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        e(f"{ind}  low.invoke {uk}(%al_{od_tid}, %a_slot_off_{tag}, %bl_{tid}, %b_slot_off_{tag}, %cl_{tid}, %c_m1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                    else:
+                        e(f"{ind}  low.invoke {uk}(%al_{od_tid}, %a_slot_off_{tag}, %bl_{tid}, %b_slot_off_{tag}, %cl_{tid}, %c_m1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        e(f"{ind}  low.invoke {uk}(%al_{ev_tid}, %a_slot_off_{tag}, %bl_{tid}, %b_slot_off_{tag}, %cl_{tid}, %c_m0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
                 else:
-                    e(f"            low.invoke @v3_uk_acc(%al_{od_tid}, %a_slot_off, %bl_{tid}, %b_slot_off, %cl_{tid}, %c_m1) : (buffer, i32, buffer, i32, buffer, i32)")
-                    e(f"            low.invoke @v3_uk_acc(%al_{ev_tid}, %a_slot_off, %bl_{tid}, %b_slot_off, %cl_{tid}, %c_m0) : (buffer, i32, buffer, i32, buffer, i32)")
-            else:
-                if is_ev:
-                    e(f"            low.invoke @v3_uk_acc(%bl_{tid}, %b_slot_off, %al_{ev_tid}, %a_slot_off, %cl_{tid}, %c_m0) : (buffer, i32, buffer, i32, buffer, i32)")
-                    e(f"            low.invoke @v3_uk_acc(%bl_{tid}, %b_slot_off, %al_{od_tid}, %a_slot_off, %cl_{tid}, %c_m1) : (buffer, i32, buffer, i32, buffer, i32)")
-                else:
-                    e(f"            low.invoke @v3_uk_acc(%bl_{tid}, %b_slot_off, %al_{od_tid}, %a_slot_off, %cl_{tid}, %c_m1) : (buffer, i32, buffer, i32, buffer, i32)")
-                    e(f"            low.invoke @v3_uk_acc(%bl_{tid}, %b_slot_off, %al_{ev_tid}, %a_slot_off, %cl_{tid}, %c_m0) : (buffer, i32, buffer, i32, buffer, i32)")
-            e("          }")
-            e(f"          channel.release %br : read<{tb}>")
-            e("        }")
-            e("        channel.release %rs : read<tile<1xi32>>")
-            e(f"        %wd, %wdv = channel.reserve %sdch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
-            e("        channel.publish %wd : write<tile<1xi32>>")
-            e(f"        %rd, %rdv = channel.acquire %sdch_{peer_tid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-            e("        channel.release %rd : read<tile<1xi32>>")
-            e(f"        channel.release %ar : read<{ta}>")
-            e("      }")
+                    if is_ev:
+                        e(f"{ind}  low.invoke {uk}(%bl_{tid}, %b_slot_off_{tag}, %al_{ev_tid}, %a_slot_off_{tag}, %cl_{tid}, %c_m0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        e(f"{ind}  low.invoke {uk}(%bl_{tid}, %b_slot_off_{tag}, %al_{od_tid}, %a_slot_off_{tag}, %cl_{tid}, %c_m1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                    else:
+                        e(f"{ind}  low.invoke {uk}(%bl_{tid}, %b_slot_off_{tag}, %al_{od_tid}, %a_slot_off_{tag}, %cl_{tid}, %c_m1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        e(f"{ind}  low.invoke {uk}(%bl_{tid}, %b_slot_off_{tag}, %al_{ev_tid}, %a_slot_off_{tag}, %cl_{tid}, %c_m0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                e(f"{ind}  channel.release %br_{tag} : read<{tb}>")
+                e(f"{ind}}}")
+                e(f"{ind}channel.release %rs_{tag} : read<tile<1xi32>>")
+                e(f"{ind}%wd_{tag}, %wdv_{tag} = channel.reserve %sdch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                e(f"{ind}channel.publish %wd_{tag} : write<tile<1xi32>>")
+                e(f"{ind}%rd_{tag}, %rdv_{tag} = channel.acquire %sdch_{peer_tid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                e(f"{ind}channel.release %rd_{tag} : read<tile<1xi32>>")
+                e(f"{ind}channel.release %ar_{tag} : read<{ta}>")
+
+            # Peel ki == 0 to eliminate scf.if %is_k0 inside the inner gi loop!
+            _emit_ki_body("      ", "k0", "%c0", True)
+            if n_k > 1:
+                e("      scf.for %ki = [%c1 to %nk step %c1] {")
+                _emit_ki_body("        ", "kn", "%ki", False)
+                e("      }")
             # Coalesced pair C egress: with c_core_cap=2, slot 0 = C_ev, slot 1 = C_od (0 stall before copy!)
             if is_ev:
                 e(f"      %i_c_copy_off = scalar.constant {c_bf16_bytes if c_core_cap == 2 else 0} : i32")

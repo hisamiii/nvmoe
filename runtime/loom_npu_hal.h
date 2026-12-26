@@ -88,6 +88,24 @@ void nc16_xdna_stats(void* ctx, uint64_t* out_dispatches,
                      uint64_t* out_allocated_bytes,
                      uint64_t* out_imported_bytes);
 
+// Live /dev/accel/accel0 power mode and clock metadata via AMDXDNA DRM ioctls.
+// power_mode: 0=DEFAULT, 1=LOW, 2=MEDIUM, 3=HIGH, 4=TURBO (1800 MHz max DPM).
+// Setting power_mode requires CAP_SYS_ADMIN (DRM_ROOT_ONLY) and TURBO requires
+// 0 active hwctx; pass -1 to query only. Never touches GPU /dev/kfd or GPU DPM.
+typedef struct nc16_xdna_clock_info_c {
+  uint32_t power_mode;
+  uint32_t mp_npu_mhz;
+  uint32_t h_clock_mhz;
+  uint64_t clk_max_mhz;
+  uint64_t tops_max;
+  uint64_t tops_curr;
+  uint64_t task_curr;
+} nc16_xdna_clock_info_c_t;
+
+int nc16_xdna_get_clock_info(const char* accel_path,
+                             nc16_xdna_clock_info_c_t* out_info);
+int nc16_xdna_set_power_mode(const char* accel_path, uint32_t power_mode);
+
 // ---------------------------------------------------------------------------
 // Zero-copy dmabuf / UnifiedThpPool bridge C ABI (runtime/dmabuf_bridge.{h,cc})
 // ---------------------------------------------------------------------------

@@ -4,8 +4,12 @@
 
 #include "loom_npu_hal.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -737,6 +741,101 @@ void nc16_xdna_stats(void* ctx, uint64_t* out_dispatches,
   if (out_total_exec_ns) *out_total_exec_ns = c->total_exec_ns;
   if (out_allocated_bytes) *out_allocated_bytes = c->total_allocated_bytes;
   if (out_imported_bytes) *out_imported_bytes = c->total_imported_bytes;
+}
+
+int nc16_xdna_get_clock_info(const char* accel_path,
+                             nc16_xdna_clock_info_c_t* out_info) {
+  if (!out_info) return -1;
+  std::memset(out_info, 0, sizeof(*out_info));
+  const char* path =
+      (accel_path && accel_path[0]) ? accel_path : "/dev/accel/accel0";
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  if (fd < 0) {
+    SetError(std::string("nc16_xdna_get_clock_info open failed: ") +
+             std::strerror(errno));
+    return -1;
+  }
+  struct XdnaGetInfo {
+    uint32_t param;
+    uint32_t buffer_size;
+    uint64_t buffer;
+  };
+  constexpr unsigned long kIoctlGetInfo = _IOWR('d', 0x40 + 7, XdnaGetInfo);
+
+  // 1. Power mode (DRM_AMDXDNA_GET_POWER_MODE = 9)
+  uint8_t pm_buf[8] = {};
+  XdnaGetInfo gi = {9u, sizeof(pm_buf), reinterpret_cast<uint64_t>(pm_buf)};
+  if (ioctl(fd, kIoctlGetInfo, &gi) == 0) {
+    out_info->power_mode = pm_buf[0];
+  }
+
+  // 2. Clock metadata (DRM_AMDXDNA_QUERY_CLOCK_METADATA = 3)
+  struct XdnaClock {
+    char name[16];
+    uint32_t freq_mhz;
+    uint32_t pad;
+  };
+  struct XdnaClockMeta {
+    XdnaClock mp_npu;
+    XdnaClock h_clk;
+  } cm = {};
+  gi = {3u, sizeof(cm), reinterpret_cast<uint64_t>(&cm)};
+  if (ioctl(fd, kIoctlGetInfo, &gi) == 0) {
+    out_info->mp_npu_mhz = cm.mp_npu.freq_mhz;
+    out_info->h_clock_mhz = cm.h_clk.freq_mhz;
+  }
+
+  // 3. Resource info (DRM_AMDXDNA_QUERY_RESOURCE_INFO = 12)
+  struct XdnaResInfo {
+    uint64_t clk_max;
+    uint64_t tops_max;
+    uint64_t task_max;
+    uint64_t tops_curr;
+    uint64_t task_curr;
+  } ri = {};
+  gi = {12u, sizeof(ri), reinterpret_cast<uint64_t>(&ri)};
+  if (ioctl(fd, kIoctlGetInfo, &gi) == 0) {
+    out_info->clk_max_mhz = ri.clk_max;
+    out_info->tops_max = ri.tops_max;
+    out_info->tops_curr = ri.tops_curr;
+    out_info->task_curr = ri.task_curr;
+  }
+
+  close(fd);
+  return 0;
+}
+
+int nc16_xdna_set_power_mode(const char* accel_path, uint32_t power_mode) {
+  if (power_mode > 4u) {
+    SetError("nc16_xdna_set_power_mode: power_mode must be in [0..4]");
+    return -1;
+  }
+  const char* path =
+      (accel_path && accel_path[0]) ? accel_path : "/dev/accel/accel0";
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  if (fd < 0) {
+    SetError(std::string("nc16_xdna_set_power_mode open failed: ") +
+             std::strerror(errno));
+    return -1;
+  }
+  struct XdnaSetState {
+    uint32_t param;
+    uint32_t buffer_size;
+    uint64_t buffer;
+  };
+  constexpr unsigned long kIoctlSetState = _IOWR('d', 0x40 + 8, XdnaSetState);
+  uint8_t pm_buf[8] = {};
+  pm_buf[0] = static_cast<uint8_t>(power_mode);
+  XdnaSetState ss = {0u, sizeof(pm_buf), reinterpret_cast<uint64_t>(pm_buf)};
+  int rc = ioctl(fd, kIoctlSetState, &ss);
+  int saved_err = errno;
+  close(fd);
+  if (rc != 0) {
+    SetError(std::string("nc16_xdna_set_power_mode ioctl failed: ") +
+             std::strerror(saved_err));
+    return -1;
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------

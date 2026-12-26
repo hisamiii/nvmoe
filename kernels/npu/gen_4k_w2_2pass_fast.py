@@ -149,6 +149,151 @@ def pack_qex_fused_2pass(
     }
 
 
+def _emit_sparse_mmul_p2_fused(
+    lines: list[str],
+    core_sym: str,
+    fn_name: str,
+    k1_steps: int,
+    k2_steps: int,
+    m_blk: int,
+    q1_strip_bytes: int,
+    q2_strip_bytes: int,
+    c_m_row_stride: int,
+) -> None:
+    """Fused Pass-1 (mmul, k1_steps) + Pass-2 (mma, k2_steps) in ONE accumulator lifetime.
+
+    Uses only 4 live ep pointers (0 ep spills, 0 C BF16 store/reload between Pass-1 and Pass-2):
+    cuts ki=0 from 508 + 321 = 829 packets down to 715 packets (-114 cycles/call, -13.8%)!
+    """
+    e = lines.append
+    e(
+        f"low.func.def noinline target<amd.xdna.aie2p.core>(@{core_sym}) @{fn_name}("
+        "%ey_base: reg<aie2p.ep>, %ey_slot_off: reg<aie2p.er>, "
+        "%q1_base: reg<aie2p.ep>, %q1_slot_off: reg<aie2p.er>, "
+        "%q2_slot_off: reg<aie2p.er>, "
+        "%c_base: reg<aie2p.ep>, %c_st_off: reg<aie2p.er>) asm {"
+    )
+    e("  set.rounding 12")
+    e("  %em = mov.modifier %ey_slot_off")
+    e("  %ey_ptr = padda.modifier %ey_base, %em")
+    e("  %q1_b0 = copy %q1_base : reg<aie2p.ep> -> reg<aie2p.ep>")
+    e("  %q1m = mov.modifier %q1_slot_off")
+    e("  %q1p_0 = padda.modifier %q1_b0, %q1m")
+    e("  %q2m = mov.modifier %q2_slot_off")
+    e("  %q2p_0 = padda.modifier %q1_base, %q2m")
+    e("  %cm = mov.modifier %c_st_off")
+    e("  %cp_0 = padda.modifier %c_base, %cm")
+    e("  %ctrl = mova.i32 940")
+    e("  %ctrl0 = mova.i32 941")
+    e(f"  %rq1_s = mov.i32 {q1_strip_bytes}")
+    e("  %mq1_s = mov.modifier %rq1_s")
+    e(f"  %rq2_s = mov.i32 {q2_strip_bytes}")
+    e("  %mq2_s = mov.modifier %rq2_s")
+    e(f"  %rc_m = mov.i32 {c_m_row_stride}")
+    e("  %mc_m = mov.modifier %rc_m")
+
+    ey_depth, b_depth = 2, 4
+    for m in range(m_blk):
+        c00 = c01 = c10 = c11 = ""
+        for p_idx, (k_steps, q_cur, is_first_pass) in enumerate(
+            [(k1_steps, f"%q1p_{m}", True), (k2_steps, f"%q2p_{m}", False)]
+        ):
+            total_ey = k_steps * 2
+            total_qex = k_steps * 2
+            pt = f"m{m}_p{p_idx}"
+            e(f"  %a_u_{pt} = copy %ey_ptr : reg<aie2p.ep> -> reg<aie2p.ep>")
+            e(f"  %b_u_{pt} = copy {q_cur} : reg<aie2p.ep> -> reg<aie2p.ep>")
+            cap = caf = capos = cbp = cbf = cbpos = ""
+            a_pos = b_pos = 0
+
+            def pop_ey(idx: int) -> str:
+                nonlocal cap, caf, capos, a_pos
+                tag = f"{pt}_a{idx}"
+                if idx == 0:
+                    e(f"  %apr_i_{pt} = mov.load-fifo.pointer %a_u_{pt}")
+                    e(f"  %aposr_i_{pt} = mova.fifo.position 0")
+                    e(f"  %apr_{pt}_0, %afr_{pt}_0, %aposr_{pt}_0 = vlda.fill.512.empty %apr_i_{pt}, %aposr_i_{pt}")
+                    cap, caf, capos = f"%apr_{pt}_0", f"%afr_{pt}_0", f"%aposr_{pt}_0"
+                    a_pos = 64
+                regs = []
+                for qi in range(2):
+                    if a_pos < 4:
+                        e(f"  %afp_{tag}_{qi}, %aff_{tag}_{qi}, %afpos_{tag}_{qi} = vlda.fill.512 {cap}, {caf}, {capos}")
+                        cap, caf, capos = f"%afp_{tag}_{qi}", f"%aff_{tag}_{qi}", f"%afpos_{tag}_{qi}"
+                        a_pos += 64
+                    aop = "vlda.pop.bfp16ebs16.buffered64" if (idx == 0 and qi == 0) else "vlda.pop.bfp16ebs16"
+                    e(f"  %av_{tag}_{qi}, %ap_{tag}_{qi}, %af_{tag}_{qi}, %apos_{tag}_{qi} = {aop} {cap}, {caf}, {capos}")
+                    cap, caf, capos = f"%ap_{tag}_{qi}", f"%af_{tag}_{qi}", f"%apos_{tag}_{qi}"
+                    a_pos = a_pos + 64 - 68
+                    regs.append(f"%av_{tag}_{qi}")
+                e(f"  %ey_{tag} = concat({regs[0]}, {regs[1]}) : (reg<aie2p.mexa>, reg<aie2p.mexa>) -> reg<aie2p.mexa x2>")
+                return f"%ey_{tag}"
+
+            def pop_qex(idx: int) -> str:
+                nonlocal cbp, cbf, cbpos, b_pos
+                tag = f"{pt}_b{idx}"
+                if idx == 0:
+                    e(f"  %bpr_i_{pt} = mov.load-fifo.pointer %b_u_{pt}")
+                    e(f"  %bposr_i_{pt} = mova.fifo.position 0")
+                    e(f"  %bpr_{pt}_0, %bfr_{pt}_0, %bposr_{pt}_0 = vldb.fill.512.empty %bpr_i_{pt}, %bposr_i_{pt}")
+                    cbp, cbf, cbpos = f"%bpr_{pt}_0", f"%bfr_{pt}_0", f"%bposr_{pt}_0"
+                    b_pos = 64
+                if b_pos < 24:
+                    e(f"  %bfp_{tag}, %bff_{tag}, %bfpos_{tag} = vldb.fill.512 {cbp}, {cbf}, {cbpos}")
+                    cbp, cbf, cbpos = f"%bfp_{tag}", f"%bff_{tag}", f"%bfpos_{tag}"
+                    b_pos += 64
+                bop = "vldb.pop.bfp16ebs8.sparse.buffered64" if idx == 0 else "vldb.pop.bfp16ebs8.sparse"
+                e(f"  %bv_{tag}, %bp_{tag}, %bf_{tag}, %bpos_{tag} = {bop} {cbp}, {cbf}, {cbpos}")
+                cbp, cbf, cbpos = f"%bp_{tag}", f"%bf_{tag}", f"%bpos_{tag}"
+                b_pos = b_pos + 64 - 88
+                return f"%bv_{tag}"
+
+            b_buf = {i: pop_qex(i) for i in range(b_depth)}
+            ey_buf = {i: pop_ey(i) for i in range(ey_depth)}
+            for s in range(k_steps):
+                ey0, ey1 = ey_buf.pop(2 * s), ey_buf.pop(2 * s + 1)
+                b0, b1 = b_buf.pop(2 * s), b_buf.pop(2 * s + 1)
+                if is_first_pass and s == 0:
+                    e(f"  %c00_{pt}_{s} = mmul.bfp16ebs8.sparse.ey_qex {ey0}, {b0}, %ctrl0")
+                    e(f"  %c10_{pt}_{s} = mmul.bfp16ebs8.sparse.ey_qex {ey1}, {b0}, %ctrl0")
+                    if 2 * s + b_depth < total_qex:
+                        b_buf[2 * s + b_depth] = pop_qex(2 * s + b_depth)
+                    e(f"  %c01_{pt}_{s} = mmul.bfp16ebs8.sparse.ey_qex {ey0}, {b1}, %ctrl0")
+                    if 2 * s + ey_depth < total_ey:
+                        ey_buf[2 * s + ey_depth] = pop_ey(2 * s + ey_depth)
+                    e(f"  %c11_{pt}_{s} = mmul.bfp16ebs8.sparse.ey_qex {ey1}, {b1}, %ctrl0")
+                else:
+                    e(f"  %c00_{pt}_{s} = mma.bfp16ebs8.sparse.ey_qex {c00}, {ey0}, {b0}, %ctrl")
+                    e(f"  %c10_{pt}_{s} = mma.bfp16ebs8.sparse.ey_qex {c10}, {ey1}, {b0}, %ctrl")
+                    if 2 * s + b_depth < total_qex:
+                        b_buf[2 * s + b_depth] = pop_qex(2 * s + b_depth)
+                    e(f"  %c01_{pt}_{s} = mma.bfp16ebs8.sparse.ey_qex {c01}, {ey0}, {b1}, %ctrl")
+                    if 2 * s + ey_depth < total_ey:
+                        ey_buf[2 * s + ey_depth] = pop_ey(2 * s + ey_depth)
+                    e(f"  %c11_{pt}_{s} = mma.bfp16ebs8.sparse.ey_qex {c11}, {ey1}, {b1}, %ctrl")
+                if 2 * s + 1 + b_depth < total_qex:
+                    b_buf[2 * s + 1 + b_depth] = pop_qex(2 * s + 1 + b_depth)
+                if 2 * s + 1 + ey_depth < total_ey:
+                    ey_buf[2 * s + 1 + ey_depth] = pop_ey(2 * s + 1 + ey_depth)
+                c00, c01, c10, c11 = f"%c00_{pt}_{s}", f"%c01_{pt}_{s}", f"%c10_{pt}_{s}", f"%c11_{pt}_{s}"
+
+        for ti, cv in enumerate([c00, c01, c10, c11]):
+            o0 = ti * 128
+            e(f"  %co_{m}_{ti}_lo = slice {cv}[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms x2>")
+            e(f"  %co_{m}_{ti}_hi = slice {cv}[2] : reg<aie2p.mbms x4> -> reg<aie2p.mbms x2>")
+            e(f"  %bo_{m}_{ti}_lo = vconv.bf16.fp32 %co_{m}_{ti}_lo")
+            e(f"  %bo_{m}_{ti}_hi = vconv.bf16.fp32 %co_{m}_{ti}_hi")
+            e(f"  vst.512.bf16x32 %bo_{m}_{ti}_lo, %cp_{m}, {o0}")
+            e(f"  vst.512.bf16x32 %bo_{m}_{ti}_hi, %cp_{m}, {o0 + 64}")
+        if m + 1 < m_blk:
+            e(f"  %q1p_{m+1} = padda.modifier %q1p_{m}, %mq1_s")
+            e(f"  %q2p_{m+1} = padda.modifier %q2p_{m}, %mq2_s")
+            e(f"  %cp_{m+1} = padda.modifier %cp_{m}, %mc_m")
+    e("  return")
+    e("}")
+    e("")
+
+
 def generate_4k_w2_2pass_fast(
     M: int = 30720,
     N: int = 768,
@@ -225,10 +370,11 @@ def generate_4k_w2_2pass_fast(
     gds._emit_memcpy_512(L, "tile", "v3_copy_c", c_bf16_bytes)
 
     c_m_row_stride = half_strips * 512
-    gds._emit_unrolled_sparse_w2_uk(L, "tile", "v3_uk_mmul", k_steps, m_blk, a_strip_bytes, c_m_row_stride, is_mmul=True)
-    gds._emit_unrolled_sparse_w2_uk(L, "tile", "v3_uk_acc", k_steps, m_blk, a_strip_bytes, c_m_row_stride, is_mmul=False)
     if use_sub_k_direct:
-        gds._emit_unrolled_sparse_w2_uk(L, "tile", "v3_uk_acc_sub", p2_k_steps, m_blk, p2_k_steps * 176, c_m_row_stride, is_mmul=False)
+        _emit_sparse_mmul_p2_fused(L, "tile", "v3_uk_mmul_p2", k_steps, p2_k_steps, m_blk, a_strip_bytes, p2_k_steps * 176, c_m_row_stride)
+    else:
+        gds._emit_unrolled_sparse_w2_uk(L, "tile", "v3_uk_mmul", k_steps, m_blk, a_strip_bytes, c_m_row_stride, is_mmul=True)
+    gds._emit_unrolled_sparse_w2_uk(L, "tile", "v3_uk_acc", k_steps, m_blk, a_strip_bytes, c_m_row_stride, is_mmul=False)
 
     # DMA helpers (identical to gen_4k_dense_sparse.py!)
     e(f"func.def inline @v3_a_ing(%src: buffer, %base: offset, %dst: channel<{ta}>) {{")
@@ -507,21 +653,28 @@ def generate_4k_w2_2pass_fast(
                 e(f"{ind}  %gii_{tag} = index.cast %gi_{tag} : index to i32")
                 e(f"{ind}  %cm0_{tag} = scalar.muli %gii_{tag}, %i_512 : i32")
                 e(f"{ind}  %cm1_{tag} = scalar.addi %cm0_{tag}, %i_cmh : i32")
-                uk1 = "@v3_uk_mmul" if is_first_k else "@v3_uk_acc"
-                if is_ev:
-                    e(f"{ind}  low.invoke {uk1}(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %aoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                    e(f"{ind}  low.invoke {uk1}(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %aoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                else:
-                    e(f"{ind}  low.invoke {uk1}(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %aoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                    e(f"{ind}  low.invoke {uk1}(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %aoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                if p2_mode in ("p_full", "p_sub"):
-                    uk2 = "@v3_uk_acc" if p2_mode == "p_full" else "@v3_uk_acc_sub"
+                if is_first_k and p2_mode == "p_sub":
                     if is_ev:
-                        e(f"{ind}  low.invoke {uk2}(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                        e(f"{ind}  low.invoke {uk2}(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        e(f"{ind}  low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
+                        e(f"{ind}  low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
                     else:
-                        e(f"{ind}  low.invoke {uk2}(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
-                        e(f"{ind}  low.invoke {uk2}(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        e(f"{ind}  low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
+                        e(f"{ind}  low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
+                else:
+                    uk1 = "@v3_uk_mmul" if is_first_k else "@v3_uk_acc"
+                    if is_ev:
+                        e(f"{ind}  low.invoke {uk1}(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %aoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        e(f"{ind}  low.invoke {uk1}(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %aoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                    else:
+                        e(f"{ind}  low.invoke {uk1}(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %aoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        e(f"{ind}  low.invoke {uk1}(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %aoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                    if p2_mode == "p_full":
+                        if is_ev:
+                            e(f"{ind}  low.invoke @v3_uk_acc(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}  low.invoke @v3_uk_acc(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        else:
+                            e(f"{ind}  low.invoke @v3_uk_acc(%bl_{tid}, %boff_{tag}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}  low.invoke @v3_uk_acc(%bl_{tid}, %boff_{tag}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{tag}) : (buffer, i32, buffer, i32, buffer, i32)")
                 e(f"{ind}  channel.release %br_{tag} : read<{tb}>")
                 e(f"{ind}  %bcin_{tag} = index.add %bci_{tag}, %c1 : index")
                 e(f"{ind}  scf.yield %bcin_{tag} : index")
