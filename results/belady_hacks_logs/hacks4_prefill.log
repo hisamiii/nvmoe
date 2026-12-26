@@ -1,0 +1,286 @@
+=== [load trace=prefill model=/home/q/Development/Projects/nemochonk-16g/models/nemochonk-nano-95b-mxfp4-v5.nc16] ===
+  [pred cache hit] /tmp/hopt_replay/pred_prefill_flat.f32
+  [pred cache hit] /tmp/hopt_replay/pred_prefill_prog.f32
+  toc items=14336 mean_slab=2.8222 MiB peak_rss=623.3 MiB
+
+=== [part 6: belady-gap hack shootout trace slots=3596 cap=9.91 GiB] ===
+  REF V5DualEmaRls baseline                            | eval2k: 87.85% ( 95.3M) |  163.6 us/tok | gate_byp=0 hf_byp=0 ev=145572
+  -- H3 stage 1: key_mode x default_tok x allow_bypass (alpha=0.3) --
+  H3 hawkeye km=0 dt=8 bypass=0                        | eval2k: 74.22% (201.6M) |   35.5 us/tok | gate_byp=0 hf_byp=0 ev=334403
+  H3 hawkeye km=0 dt=8 bypass=1                        | eval2k: 74.22% (201.5M) |   34.3 us/tok | gate_byp=0 hf_byp=243969 ev=90196
+  H3 hawkeye km=0 dt=16 bypass=0                       | eval2k: 74.56% (198.9M) |   35.4 us/tok | gate_byp=0 hf_byp=0 ev=322535
+  H3 hawkeye km=0 dt=16 bypass=1                       | eval2k: 74.57% (198.8M) |   34.0 us/tok | gate_byp=0 hf_byp=235986 ev=86411
+  H3 hawkeye km=0 dt=32 bypass=0                       | eval2k: 76.86% (181.0M) |   33.1 us/tok | gate_byp=0 hf_byp=0 ev=285129
+  H3 hawkeye km=0 dt=32 bypass=1                       | eval2k: 76.86% (181.0M) |   31.8 us/tok | gate_byp=0 hf_byp=207073 ev=78005
+  H3 hawkeye km=0 dt=64 bypass=0                       | eval2k: 79.14% (163.3M) |   31.3 us/tok | gate_byp=0 hf_byp=0 ev=265310
+  H3 hawkeye km=0 dt=64 bypass=1                       | eval2k: 79.16% (163.1M) |   30.3 us/tok | gate_byp=0 hf_byp=192245 ev=72807
+  H3 hawkeye km=0 dt=128 bypass=0                      | eval2k: 79.79% (158.2M) |   30.5 us/tok | gate_byp=0 hf_byp=0 ev=254950
+  H3 hawkeye km=0 dt=128 bypass=1                      | eval2k: 79.81% (158.1M) |   29.3 us/tok | gate_byp=0 hf_byp=184240 ev=70599
+  H3 hawkeye km=1 dt=8 bypass=0                        | eval2k: 75.38% (192.5M) |    7.8 us/tok | gate_byp=0 hf_byp=0 ev=320332
+  H3 hawkeye km=1 dt=8 bypass=1                        | eval2k: 75.22% (193.8M) |    6.3 us/tok | gate_byp=0 hf_byp=233309 ev=88280
+  H3 hawkeye km=1 dt=16 bypass=0                       | eval2k: 75.77% (189.5M) |    7.3 us/tok | gate_byp=0 hf_byp=0 ev=306487
+  H3 hawkeye km=1 dt=16 bypass=1                       | eval2k: 75.77% (189.5M) |    5.9 us/tok | gate_byp=0 hf_byp=223364 ev=83608
+  H3 hawkeye km=1 dt=32 bypass=0                       | eval2k: 77.68% (174.6M) |    6.8 us/tok | gate_byp=0 hf_byp=0 ev=267797
+  H3 hawkeye km=1 dt=32 bypass=1                       | eval2k: 77.68% (174.6M) |    5.6 us/tok | gate_byp=0 hf_byp=194251 ev=74191
+  H3 hawkeye km=1 dt=64 bypass=0                       | eval2k: 80.19% (155.1M) |    6.7 us/tok | gate_byp=0 hf_byp=0 ev=248554
+  H3 hawkeye km=1 dt=64 bypass=1                       | eval2k: 80.19% (155.0M) |    5.6 us/tok | gate_byp=0 hf_byp=180560 ev=68541
+  H3 hawkeye km=1 dt=128 bypass=0                      | eval2k: 80.19% (155.1M) |    6.7 us/tok | gate_byp=0 hf_byp=0 ev=248555
+  H3 hawkeye km=1 dt=128 bypass=1                      | eval2k: 80.19% (155.0M) |    5.6 us/tok | gate_byp=0 hf_byp=180755 ev=68343
+  -- H3 stage1 best: H3 hawkeye km=1 dt=64 bypass=1 -> 80.19% --
+  -- H3 stage 2: alpha x size_aware x rls_blend --
+  H3 s2 a=0.15 size=0 rlsb=1.0                         | eval2k: 80.58% (152.1M) |    4.8 us/tok | gate_byp=0 hf_byp=204327 ev=45056
+  H3 s2 a=0.15 size=0 rlsb=0.5                         | eval2k: 80.63% (151.6M) |   53.2 us/tok | gate_byp=0 hf_byp=203069 ev=45271
+  H3 s2 a=0.15 size=1 rlsb=1.0                         | eval2k: 80.66% (152.1M) |    4.8 us/tok | gate_byp=0 hf_byp=203036 ev=44962
+  H3 s2 a=0.15 size=1 rlsb=0.5                         | eval2k: 80.76% (151.5M) |   58.2 us/tok | gate_byp=0 hf_byp=201296 ev=45347
+  H3 s2 a=0.30 size=0 rlsb=1.0                         | eval2k: 80.19% (155.0M) |    5.4 us/tok | gate_byp=0 hf_byp=180560 ev=68541
+  H3 s2 a=0.30 size=0 rlsb=0.5                         | eval2k: 80.32% (154.1M) |   54.9 us/tok | gate_byp=0 hf_byp=179568 ev=67823
+  H3 s2 a=0.30 size=1 rlsb=1.0                         | eval2k: 80.29% (154.9M) |    5.5 us/tok | gate_byp=0 hf_byp=179310 ev=68822
+  H3 s2 a=0.30 size=1 rlsb=0.5                         | eval2k: 80.44% (153.9M) |   59.7 us/tok | gate_byp=0 hf_byp=177980 ev=67997
+  H3 s2 a=0.50 size=0 rlsb=1.0                         | eval2k: 79.05% (163.9M) |    6.4 us/tok | gate_byp=0 hf_byp=161583 ev=97483
+  H3 s2 a=0.50 size=0 rlsb=0.5                         | eval2k: 79.27% (162.1M) |   56.7 us/tok | gate_byp=0 hf_byp=160769 ev=95332
+  H3 s2 a=0.50 size=1 rlsb=1.0                         | eval2k: 79.15% (163.7M) |    6.5 us/tok | gate_byp=0 hf_byp=160318 ev=97439
+  H3 s2 a=0.50 size=1 rlsb=0.5                         | eval2k: 79.43% (161.6M) |   61.1 us/tok | gate_byp=0 hf_byp=159028 ev=95096
+  H3 s2 a=0.70 size=0 rlsb=1.0                         | eval2k: 77.43% (176.4M) |    7.3 us/tok | gate_byp=0 hf_byp=147569 ev=126081
+  H3 s2 a=0.70 size=0 rlsb=0.5                         | eval2k: 77.83% (173.2M) |   58.6 us/tok | gate_byp=0 hf_byp=146346 ev=122280
+  H3 s2 a=0.70 size=1 rlsb=1.0                         | eval2k: 77.52% (176.3M) |    7.8 us/tok | gate_byp=0 hf_byp=146341 ev=126105
+  H3 s2 a=0.70 size=1 rlsb=0.5                         | eval2k: 77.97% (172.9M) |   65.4 us/tok | gate_byp=0 hf_byp=144583 ev=122121
+  -- H3 stage2 best: H3 s2 a=0.15 size=1 rlsb=0.5 -> 80.76% --
+  -- H1: admission gates on V5DualEmaRls --
+  H1 dual+freq th=1.5 hl=16                            | eval2k: 85.48% (113.8M) |  139.9 us/tok | gate_byp=134972 hf_byp=0 ev=42791
+  H1 dual+freq th=1.5 hl=32                            | eval2k: 85.95% (110.2M) |  135.9 us/tok | gate_byp=115355 hf_byp=0 ev=55889
+  H1 dual+freq th=1.5 hl=64                            | eval2k: 86.96% (102.3M) |  136.4 us/tok | gate_byp=73763 hf_byp=0 ev=85822
+  H1 dual+freq th=2.0 hl=16                            | eval2k: 84.37% (122.4M) |  133.8 us/tok | gate_byp=175698 hf_byp=0 ev=21989
+  H1 dual+freq th=2.0 hl=32                            | eval2k: 85.07% (117.0M) |  138.5 us/tok | gate_byp=155025 hf_byp=0 ev=31842
+  H1 dual+freq th=2.0 hl=64                            | eval2k: 86.05% (109.4M) |  136.4 us/tok | gate_byp=120023 hf_byp=0 ev=53583
+  H1 dual+freq th=3.0 hl=16                            | eval2k: 82.56% (135.8M) |   90.3 us/tok | gate_byp=225601 hf_byp=0 ev=8032
+  H1 dual+freq th=3.0 hl=32                            | eval2k: 83.71% (127.4M) |  116.7 us/tok | gate_byp=197986 hf_byp=0 ev=13793
+  H1 dual+freq th=3.0 hl=64                            | eval2k: 84.57% (121.0M) |  131.0 us/tok | gate_byp=175032 hf_byp=0 ev=22525
+  H1 dual+ghost2hit w=64                               | eval2k: 86.01% (109.7M) |  159.0 us/tok | gate_byp=111041 hf_byp=0 ev=59396
+  H1 dual+ghost2hit w=128                              | eval2k: 86.15% (108.7M) |  163.7 us/tok | gate_byp=101361 hf_byp=0 ev=67316
+  H1 dual+ghost2hit w=256                              | eval2k: 86.26% (107.8M) |  147.8 us/tok | gate_byp=94262 hf_byp=0 ev=73312
+  H4 hawkeye+freq th=1.5                               | eval2k: 80.78% (151.3M) |   64.8 us/tok | gate_byp=103332 hf_byp=106560 ev=39408
+  H4 hawkeye+freq th=2.0                               | eval2k: 81.50% (145.6M) |   65.2 us/tok | gate_byp=155301 hf_byp=54273 ev=29559
+  H4 hawkeye+freq th=3.0                               | eval2k: 81.52% (145.2M) |   62.0 us/tok | gate_byp=211548 hf_byp=13920 ev=14894
+  -- H2: per-layer slot budgeting controller (w=128) --
+  H2 dual+perlayer sig=0 eta=0.5                       | eval2k: 85.32% (113.2M) | 1896.1 us/tok | gate_byp=0 hf_byp=0 ev=173455
+  H4 hawkeye+perlayer sig=0 eta=0.5                    | eval2k: 80.54% (151.0M) |  169.8 us/tok | gate_byp=223335 hf_byp=1030 ev=26634
+  H2 dual+perlayer sig=0 eta=1.0                       | eval2k: 84.85% (116.6M) | 2222.3 us/tok | gate_byp=0 hf_byp=0 ev=178973
+  H4 hawkeye+perlayer sig=0 eta=1.0                    | eval2k: 80.12% (154.0M) |  203.4 us/tok | gate_byp=228048 hf_byp=500 ev=29167
+  H2 dual+perlayer sig=1 eta=0.5                       | eval2k: 87.11% (100.5M) |  629.3 us/tok | gate_byp=0 hf_byp=0 ev=154795
+  H4 hawkeye+perlayer sig=1 eta=0.5                    | eval2k: 81.46% (145.0M) |   83.1 us/tok | gate_byp=215958 hf_byp=889 ev=23448
+  H2 dual+perlayer sig=1 eta=1.0                       | eval2k: 85.69% (112.0M) | 1275.2 us/tok | gate_byp=0 hf_byp=0 ev=172780
+  H4 hawkeye+perlayer sig=1 eta=1.0                    | eval2k: 80.33% (154.3M) |  119.4 us/tok | gate_byp=224690 hf_byp=290 ev=27892
+  -- shootout best so far: H4 hawkeye+freq th=3.0 -> 81.52% (baseline 83.72%, belady 91.59%) --
+  -- stage 3: dual-ema timescale / guard / layer-mult tuning --
+  s3 REF baseline                                      | eval2k: 87.85% ( 95.3M) |  141.1 us/tok | gate_byp=0 hf_byp=0 ev=145572
+  s3 slow_mult=12 w_slow=1                             | eval2k: 87.76% ( 96.1M) |  170.8 us/tok | gate_byp=0 hf_byp=0 ev=147477
+  s3 slow_mult=12 w_slow=2                             | eval2k: 87.57% ( 97.7M) |  183.2 us/tok | gate_byp=0 hf_byp=0 ev=149252
+  s3 slow_mult=12 w_slow=4                             | eval2k: 87.32% ( 99.6M) |  189.6 us/tok | gate_byp=0 hf_byp=0 ev=151418
+  s3 slow_mult=24 w_slow=1                             | eval2k: 87.39% ( 99.1M) |  216.0 us/tok | gate_byp=0 hf_byp=0 ev=152511
+  s3 slow_mult=24 w_slow=2                             | eval2k: 87.16% (100.9M) |  240.1 us/tok | gate_byp=0 hf_byp=0 ev=154729
+  s3 slow_mult=24 w_slow=4                             | eval2k: 86.97% (102.4M) |  254.3 us/tok | gate_byp=0 hf_byp=0 ev=156491
+  s3 slow_mult=32 w_slow=1                             | eval2k: 87.19% (100.7M) |  237.6 us/tok | gate_byp=0 hf_byp=0 ev=155341
+  s3 slow_mult=32 w_slow=2                             | eval2k: 86.96% (102.6M) |  262.0 us/tok | gate_byp=0 hf_byp=0 ev=157646
+  s3 slow_mult=32 w_slow=4                             | eval2k: 86.78% (104.0M) |  274.8 us/tok | gate_byp=0 hf_byp=0 ev=159323
+  s3 slow_mult=48 w_slow=1                             | eval2k: 86.85% (103.4M) |  264.4 us/tok | gate_byp=0 hf_byp=0 ev=159833
+  s3 slow_mult=48 w_slow=2                             | eval2k: 86.64% (105.1M) |  284.5 us/tok | gate_byp=0 hf_byp=0 ev=162096
+  s3 slow_mult=48 w_slow=4                             | eval2k: 86.52% (106.0M) |  291.4 us/tok | gate_byp=0 hf_byp=0 ev=163488
+  s3 fast_hl=8                                         | eval2k: 87.77% ( 96.0M) |  163.0 us/tok | gate_byp=0 hf_byp=0 ev=147063
+  s3 fast_hl=16                                        | eval2k: 87.48% ( 98.4M) |  218.0 us/tok | gate_byp=0 hf_byp=0 ev=150788
+  s3 alpha=24                                          | eval2k: 87.62% ( 97.1M) |  141.4 us/tok | gate_byp=0 hf_byp=0 ev=147342
+  s3 alpha=32                                          | eval2k: 87.73% ( 96.3M) |  142.7 us/tok | gate_byp=0 hf_byp=0 ev=146434
+  s3 alpha=64                                          | eval2k: 87.91% ( 94.8M) |  149.5 us/tok | gate_byp=0 hf_byp=0 ev=145244
+  s3 alpha=96                                          | eval2k: 87.94% ( 94.6M) |  166.3 us/tok | gate_byp=0 hf_byp=0 ev=145367
+  s3 guard=0                                           | eval2k: 87.84% ( 95.4M) |  153.9 us/tok | gate_byp=0 hf_byp=0 ev=145685
+  s3 guard=4480                                        | eval2k: 87.64% ( 96.9M) |  269.0 us/tok | gate_byp=0 hf_byp=0 ev=147459
+  s3 guard=8960                                        | eval2k: 86.83% (103.2M) |  775.5 us/tok | gate_byp=0 hf_byp=0 ev=154483
+  s3 guard=17920                                       | eval2k: 83.32% (130.6M) | 5086.3 us/tok | gate_byp=0 hf_byp=0 ev=191299
+  s3 sz_beta=0.5                                       | eval2k: 87.83% ( 95.4M) |  144.7 us/tok | gate_byp=0 hf_byp=0 ev=145849
+  s3 sz_beta=0.0                                       | eval2k: 87.79% ( 95.5M) |  144.9 us/tok | gate_byp=0 hf_byp=0 ev=146236
+  -- stage3 single-factor best: s3 alpha=96 -> 87.94% --
+  s3 layermult m=1.15 band=5                           | eval2k: 87.85% ( 95.3M) |  144.3 us/tok | gate_byp=0 hf_byp=0 ev=145572
+  s3 layermult m=1.15 band=8                           | eval2k: 87.84% ( 95.4M) |  144.5 us/tok | gate_byp=0 hf_byp=0 ev=145654
+  s3 layermult m=1.15 band=12                          | eval2k: 87.83% ( 95.5M) |  144.6 us/tok | gate_byp=0 hf_byp=0 ev=145829
+  s3 layermult m=1.30 band=5                           | eval2k: 87.88% ( 95.2M) |  145.0 us/tok | gate_byp=0 hf_byp=0 ev=145163
+  s3 layermult m=1.30 band=8                           | eval2k: 87.88% ( 95.2M) |  145.9 us/tok | gate_byp=0 hf_byp=0 ev=145257
+  s3 layermult m=1.30 band=12                          | eval2k: 87.85% ( 95.4M) |  146.1 us/tok | gate_byp=0 hf_byp=0 ev=145553
+  s3 layermult m=1.50 band=5                           | eval2k: 87.91% ( 95.1M) |  147.2 us/tok | gate_byp=0 hf_byp=0 ev=144862
+  s3 layermult m=1.50 band=8                           | eval2k: 87.88% ( 95.3M) |  150.7 us/tok | gate_byp=0 hf_byp=0 ev=145310
+  s3 layermult m=1.50 band=12                          | eval2k: 87.83% ( 95.7M) |  151.3 us/tok | gate_byp=0 hf_byp=0 ev=145729
+  s3 layermult m=2.00 band=5                           | eval2k: 87.89% ( 95.5M) |  153.1 us/tok | gate_byp=0 hf_byp=0 ev=145154
+  s3 layermult m=2.00 band=8                           | eval2k: 87.83% ( 96.0M) |  156.4 us/tok | gate_byp=0 hf_byp=0 ev=145787
+  s3 layermult m=2.00 band=12                          | eval2k: 87.72% ( 96.7M) |  159.4 us/tok | gate_byp=0 hf_byp=0 ev=146780
+  -- stage 3b: protect-due overlay (reuse-EMA imminence shield) --
+  s3b protect_due=8 a=0.15                             | eval2k: 87.85% ( 95.3M) |  163.4 us/tok | gate_byp=0 hf_byp=0 ev=145562
+  s3b protect_due=8 a=0.30                             | eval2k: 87.85% ( 95.3M) |  160.9 us/tok | gate_byp=0 hf_byp=0 ev=145573
+  s3b protect_due=8 a=0.50                             | eval2k: 87.85% ( 95.3M) |  159.4 us/tok | gate_byp=0 hf_byp=0 ev=145584
+  s3b protect_due=16 a=0.15                            | eval2k: 87.85% ( 95.3M) |  153.4 us/tok | gate_byp=0 hf_byp=0 ev=145594
+  s3b protect_due=16 a=0.30                            | eval2k: 87.84% ( 95.4M) |  153.3 us/tok | gate_byp=0 hf_byp=0 ev=145664
+  s3b protect_due=16 a=0.50                            | eval2k: 87.85% ( 95.3M) |  153.5 us/tok | gate_byp=0 hf_byp=0 ev=145621
+  s3b protect_due=32 a=0.15                            | eval2k: 87.82% ( 95.6M) |  143.8 us/tok | gate_byp=0 hf_byp=0 ev=146054
+  s3b protect_due=32 a=0.30                            | eval2k: 87.82% ( 95.5M) |  144.8 us/tok | gate_byp=0 hf_byp=0 ev=146024
+  s3b protect_due=32 a=0.50                            | eval2k: 87.81% ( 95.6M) |  145.6 us/tok | gate_byp=0 hf_byp=0 ev=145969
+  s3b protect_due=64 a=0.15                            | eval2k: 87.56% ( 97.6M) |  136.1 us/tok | gate_byp=0 hf_byp=0 ev=148878
+  s3b protect_due=64 a=0.30                            | eval2k: 87.58% ( 97.4M) |  138.2 us/tok | gate_byp=0 hf_byp=0 ev=148484
+  s3b protect_due=64 a=0.50                            | eval2k: 87.59% ( 97.4M) |  139.9 us/tok | gate_byp=0 hf_byp=0 ev=148216
+  -- stage3 overall best: s3 alpha=96 -> 87.94% --
+  -- stage 4: guard 2240/3360, pred_lag, classic refs, combos --
+  s4 guard=2240                                        | eval2k: 87.82% ( 95.5M) |  162.2 us/tok | gate_byp=0 hf_byp=0 ev=145763
+  s4 guard=3360                                        | eval2k: 87.76% ( 96.0M) |  201.6 us/tok | gate_byp=0 hf_byp=0 ev=146311
+  s4 pred_lag=1                                        | eval2k: 87.85% ( 95.3M) |  146.2 us/tok | gate_byp=0 hf_byp=0 ev=145572
+  s4 REF U-S3-FIFO                                     | eval2k: 86.11% (108.6M) |    2.9 us/tok | gate_byp=0 hf_byp=0 ev=162686
+  s4 REF SIEVE+guard                                   | eval2k: 85.84% (110.7M) |    1.6 us/tok | gate_byp=0 hf_byp=0 ev=165324
+  s4 combo lm=1.3/b5 guard=1120                        | eval2k: 87.88% ( 95.2M) |  148.4 us/tok | gate_byp=0 hf_byp=0 ev=145163
+  s4 combo lm=1.3/b5 guard=2240                        | eval2k: 87.85% ( 95.4M) |  166.6 us/tok | gate_byp=0 hf_byp=0 ev=145392
+  s4 combo lm=1.5/b5 guard=1120                        | eval2k: 87.91% ( 95.1M) |  148.9 us/tok | gate_byp=0 hf_byp=0 ev=144862
+  s4 combo lm=1.5/b5 guard=2240                        | eval2k: 87.88% ( 95.3M) |  170.2 us/tok | gate_byp=0 hf_byp=0 ev=145151
+  s4 combo lm=1.5/b5 protect=8                         | eval2k: 87.92% ( 95.0M) |  163.7 us/tok | gate_byp=0 hf_byp=0 ev=144855
+  s4 combo lm=1.5/b5 protect=16                        | eval2k: 87.91% ( 95.1M) |  155.7 us/tok | gate_byp=0 hf_byp=0 ev=145007
+  -- stage4 best: s3 alpha=96 -> 87.94% --
+  -- H1c: rejected-draft pollution (p_rej=0.40, K-draft tail) --
+  H1c dual baseline (polluted admitted)                | real hit: 86.11% (108.9M/tok) | polluted reqs=107 miss=229.5M/tok
+  H1c dual + zero-admit polluted                       | real hit: 87.87% ( 95.1M/tok) | polluted reqs=107 miss=227.0M/tok (zero-admit)
+  H1c best-hack baseline (polluted admitted)           | real hit: 82.81% (135.2M/tok) | polluted reqs=107 miss=227.3M/tok
+  H1c best-hack + zero-admit polluted                  | real hit: 81.37% (146.3M/tok) | polluted reqs=107 miss=227.4M/tok (zero-admit)
+
+=== [part 6: belady-gap hack shootout trace slots=4000 cap=11.02 GiB] ===
+  REF V5DualEmaRls baseline                            | eval2k: 89.54% ( 82.1M) |  150.3 us/tok | gate_byp=0 hf_byp=0 ev=125379
+  -- H3 stage 1: key_mode x default_tok x allow_bypass (alpha=0.3) --
+  H3 hawkeye km=0 dt=8 bypass=0                        | eval2k: 77.56% (175.5M) |   44.6 us/tok | gate_byp=0 hf_byp=0 ev=293325
+  H3 hawkeye km=0 dt=8 bypass=1                        | eval2k: 77.61% (175.1M) |   42.5 us/tok | gate_byp=0 hf_byp=207056 ev=85543
+  H3 hawkeye km=0 dt=16 bypass=0                       | eval2k: 77.70% (174.4M) |   43.6 us/tok | gate_byp=0 hf_byp=0 ev=286090
+  H3 hawkeye km=0 dt=16 bypass=1                       | eval2k: 77.71% (174.4M) |   42.7 us/tok | gate_byp=0 hf_byp=203414 ev=82767
+  H3 hawkeye km=0 dt=32 bypass=0                       | eval2k: 79.11% (163.5M) |   41.2 us/tok | gate_byp=0 hf_byp=0 ev=257302
+  H3 hawkeye km=0 dt=32 bypass=1                       | eval2k: 79.07% (163.8M) |   39.4 us/tok | gate_byp=0 hf_byp=182466 ev=75053
+  H3 hawkeye km=0 dt=64 bypass=0                       | eval2k: 81.65% (143.7M) |   38.1 us/tok | gate_byp=0 hf_byp=0 ev=234538
+  H3 hawkeye km=0 dt=64 bypass=1                       | eval2k: 81.66% (143.6M) |   36.9 us/tok | gate_byp=0 hf_byp=166065 ev=68382
+  H3 hawkeye km=0 dt=128 bypass=0                      | eval2k: 82.37% (138.1M) |   36.4 us/tok | gate_byp=0 hf_byp=0 ev=223011
+  H3 hawkeye km=0 dt=128 bypass=1                      | eval2k: 82.41% (137.8M) |   35.3 us/tok | gate_byp=0 hf_byp=157491 ev=65278
+  H3 hawkeye km=1 dt=8 bypass=0                        | eval2k: 78.29% (169.9M) |    8.3 us/tok | gate_byp=0 hf_byp=0 ev=284989
+  H3 hawkeye km=1 dt=8 bypass=1                        | eval2k: 77.99% (172.2M) |    6.9 us/tok | gate_byp=0 hf_byp=203431 ev=84987
+  H3 hawkeye km=1 dt=16 bypass=0                       | eval2k: 78.86% (165.4M) |    7.9 us/tok | gate_byp=0 hf_byp=0 ev=270653
+  H3 hawkeye km=1 dt=16 bypass=1                       | eval2k: 78.85% (165.5M) |    6.5 us/tok | gate_byp=0 hf_byp=191040 ev=79882
+  H3 hawkeye km=1 dt=32 bypass=0                       | eval2k: 80.26% (154.5M) |    7.4 us/tok | gate_byp=0 hf_byp=0 ev=238581
+  H3 hawkeye km=1 dt=32 bypass=1                       | eval2k: 80.26% (154.5M) |    6.2 us/tok | gate_byp=0 hf_byp=169334 ev=70160
+  H3 hawkeye km=1 dt=64 bypass=0                       | eval2k: 82.79% (134.8M) |    7.2 us/tok | gate_byp=0 hf_byp=0 ev=216713
+  H3 hawkeye km=1 dt=64 bypass=1                       | eval2k: 82.79% (134.8M) |    6.0 us/tok | gate_byp=0 hf_byp=153948 ev=63407
+  H3 hawkeye km=1 dt=128 bypass=0                      | eval2k: 82.79% (134.8M) |    7.1 us/tok | gate_byp=0 hf_byp=0 ev=216697
+  H3 hawkeye km=1 dt=128 bypass=1                      | eval2k: 82.79% (134.8M) |    6.1 us/tok | gate_byp=0 hf_byp=154231 ev=63106
+  -- H3 stage1 best: H3 hawkeye km=1 dt=128 bypass=1 -> 82.79% --
+  -- H3 stage 2: alpha x size_aware x rls_blend --
+  H3 s2 a=0.15 size=0 rlsb=1.0                         | eval2k: 83.15% (132.0M) |    5.3 us/tok | gate_byp=0 hf_byp=176049 ev=41394
+  H3 s2 a=0.15 size=0 rlsb=0.5                         | eval2k: 83.19% (131.8M) |   54.0 us/tok | gate_byp=0 hf_byp=175412 ev=41430
+  H3 s2 a=0.15 size=1 rlsb=1.0                         | eval2k: 83.22% (132.1M) |    5.4 us/tok | gate_byp=0 hf_byp=174659 ev=41722
+  H3 s2 a=0.15 size=1 rlsb=0.5                         | eval2k: 83.27% (131.8M) |   60.1 us/tok | gate_byp=0 hf_byp=173812 ev=41713
+  H3 s2 a=0.30 size=0 rlsb=1.0                         | eval2k: 82.79% (134.8M) |    6.1 us/tok | gate_byp=0 hf_byp=154231 ev=63106
+  H3 s2 a=0.30 size=0 rlsb=0.5                         | eval2k: 82.87% (134.2M) |   57.2 us/tok | gate_byp=0 hf_byp=153783 ev=62576
+  H3 s2 a=0.30 size=1 rlsb=1.0                         | eval2k: 82.84% (135.0M) |    5.9 us/tok | gate_byp=0 hf_byp=152991 ev=63513
+  H3 s2 a=0.30 size=1 rlsb=0.5                         | eval2k: 82.95% (134.2M) |   64.1 us/tok | gate_byp=0 hf_byp=152345 ev=62780
+  H3 s2 a=0.50 size=0 rlsb=1.0                         | eval2k: 81.67% (143.5M) |    6.7 us/tok | gate_byp=0 hf_byp=137015 ev=89683
+  H3 s2 a=0.50 size=0 rlsb=0.5                         | eval2k: 81.79% (142.5M) |   59.5 us/tok | gate_byp=0 hf_byp=136442 ev=88491
+  H3 s2 a=0.50 size=1 rlsb=1.0                         | eval2k: 81.75% (143.4M) |    7.3 us/tok | gate_byp=0 hf_byp=136053 ev=89894
+  H3 s2 a=0.50 size=1 rlsb=0.5                         | eval2k: 81.93% (142.1M) |   63.3 us/tok | gate_byp=0 hf_byp=135138 ev=88430
+  H3 s2 a=0.70 size=0 rlsb=1.0                         | eval2k: 80.28% (154.2M) |    8.1 us/tok | gate_byp=0 hf_byp=124043 ev=115365
+  H3 s2 a=0.70 size=0 rlsb=0.5                         | eval2k: 80.53% (152.2M) |   59.9 us/tok | gate_byp=0 hf_byp=123485 ev=112854
+  H3 s2 a=0.70 size=1 rlsb=1.0                         | eval2k: 80.35% (154.2M) |    8.3 us/tok | gate_byp=0 hf_byp=122726 ev=115741
+  H3 s2 a=0.70 size=1 rlsb=0.5                         | eval2k: 80.67% (151.8M) |   64.8 us/tok | gate_byp=0 hf_byp=121951 ev=112716
+  -- H3 stage2 best: H3 s2 a=0.15 size=1 rlsb=0.5 -> 83.27% --
+  -- H1: admission gates on V5DualEmaRls --
+  H1 dual+freq th=1.5 hl=16                            | eval2k: 87.36% ( 99.1M) |  144.1 us/tok | gate_byp=120420 hf_byp=0 ev=36433
+  H1 dual+freq th=1.5 hl=32                            | eval2k: 87.71% ( 96.5M) |  147.5 us/tok | gate_byp=105420 hf_byp=0 ev=45830
+  H1 dual+freq th=1.5 hl=64                            | eval2k: 88.55% ( 89.9M) |  149.8 us/tok | gate_byp=72882 hf_byp=0 ev=68171
+  H1 dual+freq th=2.0 hl=16                            | eval2k: 86.34% (107.0M) |  129.9 us/tok | gate_byp=158060 hf_byp=0 ev=18454
+  H1 dual+freq th=2.0 hl=32                            | eval2k: 86.95% (102.3M) |  140.3 us/tok | gate_byp=139825 hf_byp=0 ev=26304
+  H1 dual+freq th=2.0 hl=64                            | eval2k: 87.71% ( 96.4M) |  145.3 us/tok | gate_byp=113833 hf_byp=0 ev=41415
+  H1 dual+freq th=3.0 hl=16                            | eval2k: 84.60% (119.9M) |   89.2 us/tok | gate_byp=207441 hf_byp=0 ev=6357
+  H1 dual+freq th=3.0 hl=32                            | eval2k: 85.71% (111.8M) |  113.2 us/tok | gate_byp=179660 hf_byp=0 ev=11328
+  H1 dual+freq th=3.0 hl=64                            | eval2k: 86.46% (106.2M) |  129.8 us/tok | gate_byp=159022 hf_byp=0 ev=18119
+  H1 dual+ghost2hit w=64                               | eval2k: 87.84% ( 95.5M) |  148.2 us/tok | gate_byp=98776 hf_byp=0 ev=50680
+  H1 dual+ghost2hit w=128                              | eval2k: 87.98% ( 94.4M) |  149.2 us/tok | gate_byp=89915 hf_byp=0 ev=57527
+  H1 dual+ghost2hit w=256                              | eval2k: 88.08% ( 93.6M) |  148.8 us/tok | gate_byp=83450 hf_byp=0 ev=62946
+  H4 hawkeye+freq th=1.5                               | eval2k: 83.31% (131.5M) |   60.1 us/tok | gate_byp=96388 hf_byp=86663 ev=35347
+  H4 hawkeye+freq th=2.0                               | eval2k: 83.93% (126.6M) |   58.8 us/tok | gate_byp=142811 hf_byp=41980 ev=25146
+  H4 hawkeye+freq th=3.0                               | eval2k: 83.98% (125.9M) |   53.1 us/tok | gate_byp=191709 hf_byp=9793 ev=12108
+  -- H2: per-layer slot budgeting controller (w=128) --
+  H2 dual+perlayer sig=0 eta=0.5                       | eval2k: 87.02% (100.0M) | 2100.0 us/tok | gate_byp=0 hf_byp=0 ev=153341
+  H4 hawkeye+perlayer sig=0 eta=0.5                    | eval2k: 82.63% (134.6M) |  191.9 us/tok | gate_byp=205989 hf_byp=642 ev=20950
+  H2 dual+perlayer sig=0 eta=1.0                       | eval2k: 86.61% (103.0M) | 2566.6 us/tok | gate_byp=0 hf_byp=0 ev=158329
+  H4 hawkeye+perlayer sig=0 eta=1.0                    | eval2k: 82.26% (137.3M) |  221.0 us/tok | gate_byp=211015 hf_byp=401 ev=23018
+  H2 dual+perlayer sig=1 eta=0.5                       | eval2k: 88.74% ( 87.8M) |  711.0 us/tok | gate_byp=0 hf_byp=0 ev=135354
+  H4 hawkeye+perlayer sig=1 eta=0.5                    | eval2k: 83.55% (128.6M) |   82.1 us/tok | gate_byp=198564 hf_byp=371 ev=18262
+  H2 dual+perlayer sig=1 eta=1.0                       | eval2k: 87.49% ( 97.9M) | 1295.5 us/tok | gate_byp=0 hf_byp=0 ev=152913
+  H4 hawkeye+perlayer sig=1 eta=1.0                    | eval2k: 82.19% (139.8M) |  120.1 us/tok | gate_byp=210467 hf_byp=158 ev=22876
+  -- shootout best so far: H4 hawkeye+freq th=3.0 -> 83.98% (baseline 83.72%, belady 91.59%) --
+  -- stage 3: dual-ema timescale / guard / layer-mult tuning --
+  s3 REF baseline                                      | eval2k: 89.54% ( 82.1M) |  152.3 us/tok | gate_byp=0 hf_byp=0 ev=125379
+  s3 slow_mult=12 w_slow=1                             | eval2k: 89.52% ( 82.3M) |  162.7 us/tok | gate_byp=0 hf_byp=0 ev=126439
+  s3 slow_mult=12 w_slow=2                             | eval2k: 89.33% ( 83.9M) |  164.1 us/tok | gate_byp=0 hf_byp=0 ev=128165
+  s3 slow_mult=12 w_slow=4                             | eval2k: 89.11% ( 85.6M) |  167.5 us/tok | gate_byp=0 hf_byp=0 ev=130216
+  s3 slow_mult=24 w_slow=1                             | eval2k: 89.27% ( 84.4M) |  200.5 us/tok | gate_byp=0 hf_byp=0 ev=130291
+  s3 slow_mult=24 w_slow=2                             | eval2k: 89.08% ( 85.9M) |  219.1 us/tok | gate_byp=0 hf_byp=0 ev=132101
+  s3 slow_mult=24 w_slow=4                             | eval2k: 88.90% ( 87.4M) |  232.2 us/tok | gate_byp=0 hf_byp=0 ev=133800
+  s3 slow_mult=32 w_slow=1                             | eval2k: 89.11% ( 85.7M) |  220.1 us/tok | gate_byp=0 hf_byp=0 ev=132604
+  s3 slow_mult=32 w_slow=2                             | eval2k: 88.90% ( 87.4M) |  239.2 us/tok | gate_byp=0 hf_byp=0 ev=134734
+  s3 slow_mult=32 w_slow=4                             | eval2k: 88.74% ( 88.6M) |  262.1 us/tok | gate_byp=0 hf_byp=0 ev=136180
+  s3 slow_mult=48 w_slow=1                             | eval2k: 88.83% ( 87.9M) |  247.7 us/tok | gate_byp=0 hf_byp=0 ev=136473
+  s3 slow_mult=48 w_slow=2                             | eval2k: 88.63% ( 89.5M) |  266.9 us/tok | gate_byp=0 hf_byp=0 ev=138519
+  s3 slow_mult=48 w_slow=4                             | eval2k: 88.50% ( 90.6M) |  300.3 us/tok | gate_byp=0 hf_byp=0 ev=139897
+  s3 fast_hl=8                                         | eval2k: 89.51% ( 82.4M) |  164.6 us/tok | gate_byp=0 hf_byp=0 ev=126310
+  s3 fast_hl=16                                        | eval2k: 89.32% ( 84.0M) |  210.4 us/tok | gate_byp=0 hf_byp=0 ev=129017
+  s3 alpha=24                                          | eval2k: 89.34% ( 83.7M) |  168.5 us/tok | gate_byp=0 hf_byp=0 ev=126945
+  s3 alpha=32                                          | eval2k: 89.44% ( 82.9M) |  161.2 us/tok | gate_byp=0 hf_byp=0 ev=126190
+  s3 alpha=64                                          | eval2k: 89.61% ( 81.5M) |  155.7 us/tok | gate_byp=0 hf_byp=0 ev=124888
+  s3 alpha=96                                          | eval2k: 89.65% ( 81.2M) |  160.1 us/tok | gate_byp=0 hf_byp=0 ev=124762
+  s3 guard=0                                           | eval2k: 89.54% ( 82.1M) |  154.1 us/tok | gate_byp=0 hf_byp=0 ev=125386
+  s3 guard=4480                                        | eval2k: 89.45% ( 82.8M) |  202.1 us/tok | gate_byp=0 hf_byp=0 ev=126118
+  s3 guard=8960                                        | eval2k: 89.00% ( 86.3M) |  446.6 us/tok | gate_byp=0 hf_byp=0 ev=130046
+  s3 guard=17920                                       | eval2k: 86.73% (103.9M) | 2754.3 us/tok | gate_byp=0 hf_byp=0 ev=152602
+  s3 sz_beta=0.5                                       | eval2k: 89.53% ( 82.1M) |  147.7 us/tok | gate_byp=0 hf_byp=0 ev=125577
+  s3 sz_beta=0.0                                       | eval2k: 89.50% ( 82.2M) |  147.7 us/tok | gate_byp=0 hf_byp=0 ev=125886
+  -- stage3 single-factor best: s3 alpha=96 -> 89.65% --
+  s3 layermult m=1.15 band=5                           | eval2k: 89.54% ( 82.1M) |  148.4 us/tok | gate_byp=0 hf_byp=0 ev=125379
+  s3 layermult m=1.15 band=8                           | eval2k: 89.55% ( 82.0M) |  147.0 us/tok | gate_byp=0 hf_byp=0 ev=125343
+  s3 layermult m=1.15 band=12                          | eval2k: 89.53% ( 82.2M) |  147.1 us/tok | gate_byp=0 hf_byp=0 ev=125511
+  s3 layermult m=1.30 band=5                           | eval2k: 89.58% ( 81.8M) |  147.1 us/tok | gate_byp=0 hf_byp=0 ev=124907
+  s3 layermult m=1.30 band=8                           | eval2k: 89.57% ( 81.9M) |  147.2 us/tok | gate_byp=0 hf_byp=0 ev=125035
+  s3 layermult m=1.30 band=12                          | eval2k: 89.55% ( 82.1M) |  147.4 us/tok | gate_byp=0 hf_byp=0 ev=125303
+  s3 layermult m=1.50 band=5                           | eval2k: 89.62% ( 81.7M) |  150.2 us/tok | gate_byp=0 hf_byp=0 ev=124547
+  s3 layermult m=1.50 band=8                           | eval2k: 89.60% ( 81.8M) |  156.2 us/tok | gate_byp=0 hf_byp=0 ev=124768
+  s3 layermult m=1.50 band=12                          | eval2k: 89.55% ( 82.2M) |  156.2 us/tok | gate_byp=0 hf_byp=0 ev=125272
+  s3 layermult m=2.00 band=5                           | eval2k: 89.62% ( 81.9M) |  158.3 us/tok | gate_byp=0 hf_byp=0 ev=124425
+  s3 layermult m=2.00 band=8                           | eval2k: 89.60% ( 82.1M) |  166.8 us/tok | gate_byp=0 hf_byp=0 ev=124837
+  s3 layermult m=2.00 band=12                          | eval2k: 89.50% ( 82.8M) |  170.6 us/tok | gate_byp=0 hf_byp=0 ev=125823
+  -- stage 3b: protect-due overlay (reuse-EMA imminence shield) --
+  s3b protect_due=8 a=0.15                             | eval2k: 89.55% ( 82.0M) |  182.8 us/tok | gate_byp=0 hf_byp=0 ev=125312
+  s3b protect_due=8 a=0.30                             | eval2k: 89.55% ( 82.0M) |  184.4 us/tok | gate_byp=0 hf_byp=0 ev=125330
+  s3b protect_due=8 a=0.50                             | eval2k: 89.55% ( 82.0M) |  184.4 us/tok | gate_byp=0 hf_byp=0 ev=125306
+  s3b protect_due=16 a=0.15                            | eval2k: 89.56% ( 82.0M) |  178.4 us/tok | gate_byp=0 hf_byp=0 ev=125340
+  s3b protect_due=16 a=0.30                            | eval2k: 89.55% ( 82.0M) |  176.8 us/tok | gate_byp=0 hf_byp=0 ev=125392
+  s3b protect_due=16 a=0.50                            | eval2k: 89.55% ( 82.0M) |  177.1 us/tok | gate_byp=0 hf_byp=0 ev=125386
+  s3b protect_due=32 a=0.15                            | eval2k: 89.53% ( 82.2M) |  164.4 us/tok | gate_byp=0 hf_byp=0 ev=125624
+  s3b protect_due=32 a=0.30                            | eval2k: 89.53% ( 82.2M) |  165.4 us/tok | gate_byp=0 hf_byp=0 ev=125600
+  s3b protect_due=32 a=0.50                            | eval2k: 89.52% ( 82.2M) |  167.2 us/tok | gate_byp=0 hf_byp=0 ev=125637
+  s3b protect_due=64 a=0.15                            | eval2k: 89.39% ( 83.3M) |  151.3 us/tok | gate_byp=0 hf_byp=0 ev=127205
+  s3b protect_due=64 a=0.30                            | eval2k: 89.42% ( 83.1M) |  154.8 us/tok | gate_byp=0 hf_byp=0 ev=126856
+  s3b protect_due=64 a=0.50                            | eval2k: 89.41% ( 83.1M) |  156.4 us/tok | gate_byp=0 hf_byp=0 ev=126710
+  -- stage3 overall best: s3 alpha=96 -> 89.65% --
+  -- stage 4: guard 2240/3360, pred_lag, classic refs, combos --
+  s4 guard=2240                                        | eval2k: 89.54% ( 82.1M) |  171.5 us/tok | gate_byp=0 hf_byp=0 ev=125387
+  s4 guard=3360                                        | eval2k: 89.51% ( 82.3M) |  185.4 us/tok | gate_byp=0 hf_byp=0 ev=125613
+  s4 pred_lag=1                                        | eval2k: 89.54% ( 82.1M) |  166.2 us/tok | gate_byp=0 hf_byp=0 ev=125379
+  s4 REF U-S3-FIFO                                     | eval2k: 88.09% ( 93.2M) |    2.8 us/tok | gate_byp=0 hf_byp=0 ev=139922
+  s4 REF SIEVE+guard                                   | eval2k: 87.93% ( 94.5M) |    1.4 us/tok | gate_byp=0 hf_byp=0 ev=141534
+  s4 combo lm=1.3/b5 guard=1120                        | eval2k: 89.58% ( 81.8M) |  167.2 us/tok | gate_byp=0 hf_byp=0 ev=124907
+  s4 combo lm=1.3/b5 guard=2240                        | eval2k: 89.58% ( 81.9M) |  171.6 us/tok | gate_byp=0 hf_byp=0 ev=124925
+  s4 combo lm=1.5/b5 guard=1120                        | eval2k: 89.62% ( 81.7M) |  167.4 us/tok | gate_byp=0 hf_byp=0 ev=124547
+  s4 combo lm=1.5/b5 guard=2240                        | eval2k: 89.61% ( 81.8M) |  173.5 us/tok | gate_byp=0 hf_byp=0 ev=124618
+  s4 combo lm=1.5/b5 protect=8                         | eval2k: 89.61% ( 81.7M) |  184.5 us/tok | gate_byp=0 hf_byp=0 ev=124556
+  s4 combo lm=1.5/b5 protect=16                        | eval2k: 89.61% ( 81.7M) |  177.1 us/tok | gate_byp=0 hf_byp=0 ev=124636
+  -- stage4 best: s3 alpha=96 -> 89.65% --
+  -- H1c: rejected-draft pollution (p_rej=0.40, K-draft tail) --
+  H1c dual baseline (polluted admitted)                | real hit: 87.88% ( 95.1M/tok) | polluted reqs=107 miss=220.9M/tok
+  H1c dual + zero-admit polluted                       | real hit: 89.56% ( 81.9M/tok) | polluted reqs=107 miss=218.6M/tok (zero-admit)
+  H1c best-hack baseline (polluted admitted)           | real hit: 85.10% (117.2M/tok) | polluted reqs=107 miss=218.7M/tok
+  H1c best-hack + zero-admit polluted                  | real hit: 83.80% (127.2M/tok) | polluted reqs=107 miss=218.8M/tok (zero-admit)
+
+DONE peak_rss=639.9 MiB (<= 2048 MiB cap)

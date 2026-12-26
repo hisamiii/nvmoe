@@ -892,7 +892,64 @@ void UringPriorityQueue::SetHwQdTarget(uint32_t qd) {
 }
 
 void UringPriorityQueue::StagePrefetch(const StagedIoRequest& item) {
+  if (item.priority == IoPriority::kPrefetchDraft) {
+    // B3 budget gate: staged + in-flight draft bytes must fit the slack
+    // budget; over-budget draft requests are dropped, never submitted.
+    if (draft_staged_bytes_ + DraftInFlightBytes() + item.req.length >
+        draft_byte_budget_) {
+      pstats_.draft_dropped_budget++;
+      return;
+    }
+    draft_staged_bytes_ += item.req.length;
+  }
   staged_.push_back(item);
+}
+
+uint64_t UringPriorityQueue::DraftInFlightBytes() const {
+  uint64_t sum = 0;
+  for (const auto& e : draft_inflight_) sum += e.second;
+  return sum;
+}
+
+void UringPriorityQueue::AccountDraftPromoted(const StagedIoRequest& item) {
+  if (item.priority != IoPriority::kPrefetchDraft) return;
+  draft_staged_bytes_ -= item.req.length;
+  draft_inflight_.push_back({item.req.user_tag, item.req.length});
+}
+
+void UringPriorityQueue::ReleaseDraftReaped(
+    const std::vector<SlabReadCompletion>* reaped) {
+  if (!reaped) return;
+  for (const auto& c : *reaped) {
+    for (size_t i = 0; i < draft_inflight_.size(); ++i) {
+      if (draft_inflight_[i].first == c.user_tag) {
+        draft_inflight_[i] = draft_inflight_.back();
+        draft_inflight_.pop_back();
+        break;
+      }
+    }
+  }
+}
+
+uint32_t UringPriorityQueue::CancelStaleEpoch(
+    uint64_t min_epoch,
+    const std::function<void(const StagedIoRequest&)>& on_cancel) {
+  uint32_t cancelled = 0;
+  size_t i = 0;
+  while (i < staged_.size()) {
+    if (staged_[i].priority == IoPriority::kPrefetchDraft &&
+        staged_[i].draft_epoch < min_epoch) {
+      if (on_cancel) on_cancel(staged_[i]);
+      draft_staged_bytes_ -= staged_[i].req.length;
+      staged_[i] = staged_.back();
+      staged_.pop_back();
+      cancelled++;
+      pstats_.cancelled_zero_io++;
+      continue;
+    }
+    ++i;
+  }
+  return cancelled;
 }
 
 int UringPriorityQueue::Pump(std::vector<SlabReadCompletion>* out_reaped,
@@ -924,11 +981,14 @@ int UringPriorityQueue::Pump(std::vector<SlabReadCompletion>* out_reaped,
   for (uint32_t i = 0; i < n_take; ++i) {
     batch.push_back(staged_[i].req);
     if (out_promoted_tags) out_promoted_tags->push_back(staged_[i].req.user_tag);
+    AccountDraftPromoted(staged_[i]);
     pstats_.prefetch_submitted++;
     pstats_.backfill_promotions++;
   }
   staged_.erase(staged_.begin(), staged_.begin() + n_take);
-  return prov_->SubmitAsync(batch, out_reaped);
+  const int rc = prov_->SubmitAsync(batch, out_reaped);
+  ReleaseDraftReaped(out_reaped);
+  return rc;
 }
 
 int UringPriorityQueue::SubmitDemand(
@@ -964,13 +1024,16 @@ int UringPriorityQueue::SubmitDemand(
     for (uint32_t i = 0; i < n_take; ++i) {
       batch.push_back(staged_[i].req);
       if (out_promoted_tags) out_promoted_tags->push_back(staged_[i].req.user_tag);
+      AccountDraftPromoted(staged_[i]);
       pstats_.prefetch_submitted++;
       pstats_.backfill_promotions++;
     }
     staged_.erase(staged_.begin(), staged_.begin() + n_take);
   }
   if (batch.empty()) return 0;
-  return prov_->SubmitAsync(batch, out_reaped);
+  const int rc = prov_->SubmitAsync(batch, out_reaped);
+  ReleaseDraftReaped(out_reaped);
+  return rc;
 }
 
 uint32_t UringPriorityQueue::CancelStale(
@@ -981,6 +1044,9 @@ uint32_t UringPriorityQueue::CancelStale(
   while (i < staged_.size()) {
     if (staged_[i].moe_layer <= max_layer_done) {
       if (on_cancel) on_cancel(staged_[i]);
+      if (staged_[i].priority == IoPriority::kPrefetchDraft) {
+        draft_staged_bytes_ -= staged_[i].req.length;
+      }
       staged_[i] = staged_.back();
       staged_.pop_back();
       cancelled++;
@@ -998,6 +1064,9 @@ bool UringPriorityQueue::CancelByTag(
   for (size_t i = 0; i < staged_.size(); ++i) {
     if (staged_[i].req.user_tag == user_tag) {
       if (on_cancel) on_cancel(staged_[i]);
+      if (staged_[i].priority == IoPriority::kPrefetchDraft) {
+        draft_staged_bytes_ -= staged_[i].req.length;
+      }
       staged_[i] = staged_.back();
       staged_.pop_back();
       pstats_.cancelled_zero_io++;
@@ -1013,6 +1082,7 @@ int UringPriorityQueue::WaitForDemandTags(
     std::vector<uint64_t>* out_promoted_tags) {
   if (!prov_ || !prov_->IsOpen()) return -EBADF;
   int rc = prov_->WaitForTags(tags, n_tags, out_completions);
+  ReleaseDraftReaped(out_completions);
   if (rc == 0 && !staged_.empty() && prov_->InFlight() < hw_qd_target_) {
     int prc = Pump(out_completions, out_promoted_tags);
     if (prc < 0) rc = prc;
@@ -1025,9 +1095,13 @@ int UringPriorityQueue::ClearAndDrain(
     std::vector<SlabReadCompletion>* out_completions) {
   for (const auto& s : staged_) {
     if (on_cancel) on_cancel(s);
+    if (s.priority == IoPriority::kPrefetchDraft) {
+      draft_staged_bytes_ -= s.req.length;
+    }
     pstats_.cancelled_zero_io++;
   }
   staged_.clear();
+  draft_staged_bytes_ = 0;
   if (!prov_ || !prov_->IsOpen() || prov_->InFlight() == 0) return 0;
   return prov_->DrainCompletions(out_completions);
 }
