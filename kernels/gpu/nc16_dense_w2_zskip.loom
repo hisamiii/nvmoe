@@ -603,6 +603,54 @@ func.def inline @k1_refill96_dir(
   func.return %r0, %r1, %r2, %ra, %rp : i32, i32, i32, i32, i32
 }
 
+// one thresholded refill lifts ba by at most 32, so a single call can come up short
+// (a pair needs 2 esc x 10 + 2 op x up to 9 = 38 bits). chaining two always lands ba in
+// [44,75]: wide enough for a whole pair, and < 96 so no staged word is shifted out.
+func.def inline @k1_top96_pair(
+    %b0: i32, %b1: i32, %b2: i32, %ba: i32, %pos: i32,
+    %sb: buffer, %slen_m1: i32) -> (i32, i32, i32, i32, i32) {
+  %c44 = scalar.constant 44 : i32
+  %a0, %a1, %a2, %aa, %ap = func.call @k1_refill96_dir(
+      %b0, %b1, %b2, %ba, %pos, %c44, %sb, %slen_m1)
+      : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+  %d0, %d1, %d2, %da, %dp = func.call @k1_refill96_dir(
+      %a0, %a1, %a2, %aa, %ap, %c44, %sb, %slen_m1)
+      : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+  func.return %d0, %d1, %d2, %da, %dp : i32, i32, i32, i32, i32
+}
+
+// escape lane: the caller guarantees >= 44 buffered bits before every pair, so the
+// 10-bit raw field is always resident and this helper never touches the stream.
+func.def inline @k1_esc_lane96_pres(
+    %l1: i32, %em_norm: i32, %bm_sh23: i32,
+    %b0: i32, %b1: i32, %b2: i32, %ba: i32) -> (i32, i32, i32, i32, i32) {
+  %z0 = scalar.constant 0 : i32
+  %c10 = scalar.constant 10 : i32
+  %c21 = scalar.constant 21 : i32
+  %p9_off = scalar.constant 75497472 : i32
+  %m1023 = scalar.constant 1023 : i32
+  %m_em = scalar.constant 2145386496 : i32
+
+  %is_esc = scalar.cmpi slt, %l1, %z0 : i32
+
+  %raw10 = scalar.andi %b0, %m1023 : i32
+  %raw_sh21 = scalar.shli %raw10, %c21 : i32
+  %base_sh23 = scalar.addi %bm_sh23, %p9_off : i32
+  %sum_em = scalar.addi %base_sh23, %raw_sh21 : i32
+  %em_esc = scalar.andi %sum_em, %m_em : i32
+
+  %s0, %s1, %s2 = func.call @k1_shr96_lt32(%b0, %b1, %b2, %c10)
+      : (i32, i32, i32, i32) -> (i32, i32, i32)
+  %sa = scalar.subi %ba, %c10 : i32
+
+  %em_out = scf.select %is_esc, %em_esc, %em_norm : i32
+  %o0 = scf.select %is_esc, %s0, %b0 : i32
+  %o1 = scf.select %is_esc, %s1, %b1 : i32
+  %o2 = scf.select %is_esc, %s2, %b2 : i32
+  %oa = scf.select %is_esc, %sa, %ba : i32
+  func.return %em_out, %o0, %o1, %o2, %oa : i32, i32, i32, i32, i32
+}
+
 func.def inline @k1_esc_lane96_dir(
     %l1: i32, %em_norm: i32, %bm_sh23: i32,
     %b0: i32, %b1: i32, %b2: i32, %ba: i32, %pos: i32,
@@ -1203,12 +1251,12 @@ func.def inline @k1_adv_pair96(
   func.return %st0, %st1, %n0, %n1, %n2, %nba : i32, i32, i32, i32, i32, i32
 }
 
+// decode one pair (2 chain steps) straight out of the reservoir. the caller staged
+// >= 44 bits, which is the whole pair worst case, so nothing refills in here.
 func.def inline @k1_zskip_dec_pair96(
-    %st0: i32, %st1: i32, %b0: i32, %b1: i32, %b2: i32, %ba: i32, %pos: i32, %bm: i32,
-    %lds_lut: view<1024xi32>, %stream_b: buffer, %slen_m1: i32)
-    -> (i32, i32, i32, i32, i32, i32, i32, i32, i32, i1) {
+    %st0: i32, %st1: i32, %b0: i32, %b1: i32, %b2: i32, %ba: i32, %bm: i32,
+    %lds_lut: view<1024xi32>) -> (i32, i32, i32, i32, i32, i32, i32, i32, i1) {
   %z0 = scalar.constant 0 : i32
-  %c18 = scalar.constant 18 : i32
 
   %i0 = index.cast %st0 : i32 to index
   %i1 = index.cast %st1 : i32 to index
@@ -1226,29 +1274,24 @@ func.def inline @k1_zskip_dec_pair96(
   %has_esc = scalar.cmpi slt, %or01, %z0 : i32
   %any_esc = kernel.subgroup.vote.any %has_esc : i1
 
-  %em0, %em1, %eb0, %eb1, %eb2, %eba, %epos = scf.if %any_esc
-      -> (i32, i32, i32, i32, i32, i32, i32) {
-    %x0, %t0, %t1, %t2, %ta, %tp = func.call @k1_esc_lane96_dir(
-        %e0, %em0_n, %bm, %b0, %b1, %b2, %ba, %pos, %stream_b, %slen_m1)
-        : (i32, i32, i32, i32, i32, i32, i32, i32, buffer, i32)
-        -> (i32, i32, i32, i32, i32, i32)
-    %x1, %u0, %u1, %u2, %ua, %up = func.call @k1_esc_lane96_dir(
-        %e1, %em1_n, %bm, %t0, %t1, %t2, %ta, %tp, %stream_b, %slen_m1)
-        : (i32, i32, i32, i32, i32, i32, i32, i32, buffer, i32)
-        -> (i32, i32, i32, i32, i32, i32)
-    %r0, %r1, %r2, %ra, %rp = func.call @k1_refill96_dir(
-        %u0, %u1, %u2, %ua, %up, %c18, %stream_b, %slen_m1)
-        : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
-    scf.yield %x0, %x1, %r0, %r1, %r2, %ra, %rp : i32, i32, i32, i32, i32, i32, i32
+  %em0, %em1, %eb0, %eb1, %eb2, %eba = scf.if %any_esc
+      -> (i32, i32, i32, i32, i32, i32) {
+    %x0, %t0, %t1, %t2, %ta = func.call @k1_esc_lane96_pres(
+        %e0, %em0_n, %bm, %b0, %b1, %b2, %ba)
+        : (i32, i32, i32, i32, i32, i32, i32) -> (i32, i32, i32, i32, i32)
+    %x1, %u0, %u1, %u2, %ua = func.call @k1_esc_lane96_pres(
+        %e1, %em1_n, %bm, %t0, %t1, %t2, %ta)
+        : (i32, i32, i32, i32, i32, i32, i32) -> (i32, i32, i32, i32, i32)
+    scf.yield %x0, %x1, %u0, %u1, %u2, %ua : i32, i32, i32, i32, i32, i32
   } else {
-    scf.yield %em0_n, %em1_n, %b0, %b1, %b2, %ba, %pos : i32, i32, i32, i32, i32, i32, i32
+    scf.yield %em0_n, %em1_n, %b0, %b1, %b2, %ba : i32, i32, i32, i32, i32, i32
   }
 
   %nst0, %nst1, %nb0, %nb1, %nb2, %nba = func.call @k1_adv_pair96(
       %e0, %e1, %eb0, %eb1, %eb2, %eba)
       : (i32, i32, i32, i32, i32, i32) -> (i32, i32, i32, i32, i32, i32)
-  func.return %em0, %em1, %nst0, %nst1, %nb0, %nb1, %nb2, %nba, %epos, %any_esc
-      : i32, i32, i32, i32, i32, i32, i32, i32, i32, i1
+  func.return %em0, %em1, %nst0, %nst1, %nb0, %nb1, %nb2, %nba, %any_esc
+      : i32, i32, i32, i32, i32, i32, i32, i32, i1
 }
 
 func.def inline @k1_zskip_quad_fma96(
@@ -1260,14 +1303,21 @@ func.def inline @k1_zskip_quad_fma96(
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
-  %em0, %em1, %s0, %s1, %t0, %t1, %t2, %ta, %tp, %esc0 = func.call @k1_zskip_dec_pair96(
-      %st0, %st1, %b0, %b1, %b2, %ba, %pos, %bm, %lds_lut, %stream_b, %slen_m1)
-      : (i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32)
-      -> (i32, i32, i32, i32, i32, i32, i32, i32, i32, i1)
-  %em2, %em3, %r0, %r1, %u0, %u1, %u2, %ua, %up, %esc1 = func.call @k1_zskip_dec_pair96(
-      %s0, %s1, %t0, %t1, %t2, %ta, %tp, %bm, %lds_lut, %stream_b, %slen_m1)
-      : (i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32)
-      -> (i32, i32, i32, i32, i32, i32, i32, i32, i32, i1)
+  // stage a full pair window before each pair so a pair never underflows mid-field
+  %hb0, %hb1, %hb2, %hba, %hpos = func.call @k1_top96_pair(
+      %b0, %b1, %b2, %ba, %pos, %stream_b, %slen_m1)
+      : (i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+  %em0, %em1, %s0, %s1, %p0, %p1, %p2, %pa, %esc0 = func.call @k1_zskip_dec_pair96(
+      %st0, %st1, %hb0, %hb1, %hb2, %hba, %bm, %lds_lut)
+      : (i32, i32, i32, i32, i32, i32, i32, view<1024xi32>)
+        -> (i32, i32, i32, i32, i32, i32, i32, i32, i1)
+  %jb0, %jb1, %jb2, %jba, %jpos = func.call @k1_top96_pair(
+      %p0, %p1, %p2, %pa, %hpos, %stream_b, %slen_m1)
+      : (i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+  %em2, %em3, %r0, %r1, %u0, %u1, %u2, %ua, %esc1 = func.call @k1_zskip_dec_pair96(
+      %s0, %s1, %jb0, %jb1, %jb2, %jba, %bm, %lds_lut)
+      : (i32, i32, i32, i32, i32, i32, i32, view<1024xi32>)
+        -> (i32, i32, i32, i32, i32, i32, i32, i32, i1)
   %w0, %w1, %w2, %w3 = func.call @k1_bfk2_mk4_fast(%em0, %em1, %em2, %em3, %q24)
       : (i32, i32, i32, i32, i32) -> (f32, f32, f32, f32)
   %a0 = vector.extract %acc_in[%c0] : vector<4xf32> -> f32
@@ -1281,7 +1331,7 @@ func.def inline @k1_zskip_quad_fma96(
   %acc_n = vector.from_elements %n0, %n1, %n2, %n3 : vector<4xf32>
   %esc_raw = scalar.ori %esc0, %esc1 : i1
   %esc_any = kernel.subgroup.vote.any %esc_raw : i1
-  func.return %acc_n, %r0, %r1, %u0, %u1, %u2, %ua, %up, %esc_any
+  func.return %acc_n, %r0, %r1, %u0, %u1, %u2, %ua, %jpos, %esc_any
       : vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1
 }
 
@@ -1412,54 +1462,42 @@ kernel.def target(@nc16_k1_w64) export("nc16_dwz48_w2_zskip") @nc16_dwz48_w2_zsk
         %s64_0 = index.cast %k3t0 : index to i64
         %sm_off0 = scalar.muli %s64_0, %c768_64 : i64
         %p0_0, %p1_0, %p2_0 = func.call @k1_ld_sm6_1(%sm6_b, %sm_off0, %lane) : (buffer, i64, index) -> (i32, i32, i32)
-        %rf0b0, %rf0b1, %rf0b2, %rf0ba, %rf0pos = func.call @k1_refill96_dir(%b0_0, %b1_0, %b2_0, %c76_i, %pos_w3, %c40_i, %stream_b, %slen_m1) : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
         %q0 = scalar.andi %p0_0, %cffffff : i32
-        %n0, %s0a, %s0b, %r0b0, %r0b1, %r0b2, %r0ba, %r0pos, %e0 = func.call @k1_zskip_quad_fma96(%a0, %xk, %q0, %st0_0, %st1_0, %rf0b0, %rf0b1, %rf0b2, %rf0ba, %rf0pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
-        %rf1b0, %rf1b1, %rf1b2, %rf1ba, %rf1pos = func.call @k1_refill96_dir(%r0b0, %r0b1, %r0b2, %r0ba, %r0pos, %c40_i, %stream_b, %slen_m1) : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+        %n0, %s0a, %s0b, %r0b0, %r0b1, %r0b2, %r0ba, %r0pos, %e0 = func.call @k1_zskip_quad_fma96(%a0, %xk, %q0, %st0_0, %st1_0, %b0_0, %b1_0, %b2_0, %c76_i, %pos_w3, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
         %q1 = func.call @k1_alignbit(%p1_0, %p0_0, %c24_i) : (i32, i32, i32) -> (i32)
-        %n1, %s1a, %s1b, %r1b0, %r1b1, %r1b2, %r1ba, %r1pos, %e1 = func.call @k1_zskip_quad_fma96(%a1, %xk, %q1, %s0a, %s0b, %rf1b0, %rf1b1, %rf1b2, %rf1ba, %rf1pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
-        %rf2b0, %rf2b1, %rf2b2, %rf2ba, %rf2pos = func.call @k1_refill96_dir(%r1b0, %r1b1, %r1b2, %r1ba, %r1pos, %c40_i, %stream_b, %slen_m1) : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+        %n1, %s1a, %s1b, %r1b0, %r1b1, %r1b2, %r1ba, %r1pos, %e1 = func.call @k1_zskip_quad_fma96(%a1, %xk, %q1, %s0a, %s0b, %r0b0, %r0b1, %r0b2, %r0ba, %r0pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
         %q2 = func.call @k1_alignbit(%p2_0, %p1_0, %c16_i) : (i32, i32, i32) -> (i32)
-        %n2, %s2a, %s2b, %r2b0, %r2b1, %r2b2, %r2ba, %r2pos, %e2 = func.call @k1_zskip_quad_fma96(%a2, %xk, %q2, %s1a, %s1b, %rf2b0, %rf2b1, %rf2b2, %rf2ba, %rf2pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
-        %rf3b0, %rf3b1, %rf3b2, %rf3ba, %rf3pos = func.call @k1_refill96_dir(%r2b0, %r2b1, %r2b2, %r2ba, %r2pos, %c40_i, %stream_b, %slen_m1) : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+        %n2, %s2a, %s2b, %r2b0, %r2b1, %r2b2, %r2ba, %r2pos, %e2 = func.call @k1_zskip_quad_fma96(%a2, %xk, %q2, %s1a, %s1b, %r1b0, %r1b1, %r1b2, %r1ba, %r1pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
         %q3 = scalar.shrui %p2_0, %c8_i : i32
-        %n3, %s3a, %s3b, %r3b0, %r3b1, %r3b2, %r3ba, %r3pos, %e3 = func.call @k1_zskip_quad_fma96(%a3, %xk, %q3, %s2a, %s2b, %rf3b0, %rf3b1, %rf3b2, %rf3ba, %rf3pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
+        %n3, %s3a, %s3b, %r3b0, %r3b1, %r3b2, %r3ba, %r3pos, %e3 = func.call @k1_zskip_quad_fma96(%a3, %xk, %q3, %s2a, %s2b, %r2b0, %r2b1, %r2b2, %r2ba, %r2pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
 
         // ---- tile 1: steps 16..31 (quads 4..7) ----
         %k3t1 = index.madd %k_ok, %c3, %c1 : index
         %s64_1 = index.cast %k3t1 : index to i64
         %sm_off1 = scalar.muli %s64_1, %c768_64 : i64
         %p0_1, %p1_1, %p2_1 = func.call @k1_ld_sm6_1(%sm6_b, %sm_off1, %lane) : (buffer, i64, index) -> (i32, i32, i32)
-        %rf4b0, %rf4b1, %rf4b2, %rf4ba, %rf4pos = func.call @k1_refill96_dir(%r3b0, %r3b1, %r3b2, %r3ba, %r3pos, %c40_i, %stream_b, %slen_m1) : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
         %q4 = scalar.andi %p0_1, %cffffff : i32
-        %n4, %s4a, %s4b, %r4b0, %r4b1, %r4b2, %r4ba, %r4pos, %e4 = func.call @k1_zskip_quad_fma96(%a4, %xk, %q4, %s3a, %s3b, %rf4b0, %rf4b1, %rf4b2, %rf4ba, %rf4pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
-        %rf5b0, %rf5b1, %rf5b2, %rf5ba, %rf5pos = func.call @k1_refill96_dir(%r4b0, %r4b1, %r4b2, %r4ba, %r4pos, %c40_i, %stream_b, %slen_m1) : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+        %n4, %s4a, %s4b, %r4b0, %r4b1, %r4b2, %r4ba, %r4pos, %e4 = func.call @k1_zskip_quad_fma96(%a4, %xk, %q4, %s3a, %s3b, %r3b0, %r3b1, %r3b2, %r3ba, %r3pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
         %q5 = func.call @k1_alignbit(%p1_1, %p0_1, %c24_i) : (i32, i32, i32) -> (i32)
-        %n5, %s5a, %s5b, %r5b0, %r5b1, %r5b2, %r5ba, %r5pos, %e5 = func.call @k1_zskip_quad_fma96(%a5, %xk, %q5, %s4a, %s4b, %rf5b0, %rf5b1, %rf5b2, %rf5ba, %rf5pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
-        %rf6b0, %rf6b1, %rf6b2, %rf6ba, %rf6pos = func.call @k1_refill96_dir(%r5b0, %r5b1, %r5b2, %r5ba, %r5pos, %c40_i, %stream_b, %slen_m1) : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+        %n5, %s5a, %s5b, %r5b0, %r5b1, %r5b2, %r5ba, %r5pos, %e5 = func.call @k1_zskip_quad_fma96(%a5, %xk, %q5, %s4a, %s4b, %r4b0, %r4b1, %r4b2, %r4ba, %r4pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
         %q6 = func.call @k1_alignbit(%p2_1, %p1_1, %c16_i) : (i32, i32, i32) -> (i32)
-        %n6, %s6a, %s6b, %r6b0, %r6b1, %r6b2, %r6ba, %r6pos, %e6 = func.call @k1_zskip_quad_fma96(%a6, %xk, %q6, %s5a, %s5b, %rf6b0, %rf6b1, %rf6b2, %rf6ba, %rf6pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
-        %rf7b0, %rf7b1, %rf7b2, %rf7ba, %rf7pos = func.call @k1_refill96_dir(%r6b0, %r6b1, %r6b2, %r6ba, %r6pos, %c40_i, %stream_b, %slen_m1) : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+        %n6, %s6a, %s6b, %r6b0, %r6b1, %r6b2, %r6ba, %r6pos, %e6 = func.call @k1_zskip_quad_fma96(%a6, %xk, %q6, %s5a, %s5b, %r5b0, %r5b1, %r5b2, %r5ba, %r5pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
         %q7 = scalar.shrui %p2_1, %c8_i : i32
-        %n7, %s7a, %s7b, %r7b0, %r7b1, %r7b2, %r7ba, %r7pos, %e7 = func.call @k1_zskip_quad_fma96(%a7, %xk, %q7, %s6a, %s6b, %rf7b0, %rf7b1, %rf7b2, %rf7ba, %rf7pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
+        %n7, %s7a, %s7b, %r7b0, %r7b1, %r7b2, %r7ba, %r7pos, %e7 = func.call @k1_zskip_quad_fma96(%a7, %xk, %q7, %s6a, %s6b, %r6b0, %r6b1, %r6b2, %r6ba, %r6pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
 
         // ---- tile 2: steps 32..47 (quads 8..11) ----
         %k3t2 = index.madd %k_ok, %c3, %c2 : index
         %s64_2 = index.cast %k3t2 : index to i64
         %sm_off2 = scalar.muli %s64_2, %c768_64 : i64
         %p0_2, %p1_2, %p2_2 = func.call @k1_ld_sm6_1(%sm6_b, %sm_off2, %lane) : (buffer, i64, index) -> (i32, i32, i32)
-        %rf8b0, %rf8b1, %rf8b2, %rf8ba, %rf8pos = func.call @k1_refill96_dir(%r7b0, %r7b1, %r7b2, %r7ba, %r7pos, %c40_i, %stream_b, %slen_m1) : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
         %q8 = scalar.andi %p0_2, %cffffff : i32
-        %n8, %s8a, %s8b, %r8b0, %r8b1, %r8b2, %r8ba, %r8pos, %e8 = func.call @k1_zskip_quad_fma96(%a8, %xk, %q8, %s7a, %s7b, %rf8b0, %rf8b1, %rf8b2, %rf8ba, %rf8pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
-        %rf9b0, %rf9b1, %rf9b2, %rf9ba, %rf9pos = func.call @k1_refill96_dir(%r8b0, %r8b1, %r8b2, %r8ba, %r8pos, %c40_i, %stream_b, %slen_m1) : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+        %n8, %s8a, %s8b, %r8b0, %r8b1, %r8b2, %r8ba, %r8pos, %e8 = func.call @k1_zskip_quad_fma96(%a8, %xk, %q8, %s7a, %s7b, %r7b0, %r7b1, %r7b2, %r7ba, %r7pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
         %q9 = func.call @k1_alignbit(%p1_2, %p0_2, %c24_i) : (i32, i32, i32) -> (i32)
-        %n9, %s9a, %s9b, %r9b0, %r9b1, %r9b2, %r9ba, %r9pos, %e9 = func.call @k1_zskip_quad_fma96(%a9, %xk, %q9, %s8a, %s8b, %rf9b0, %rf9b1, %rf9b2, %rf9ba, %rf9pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
-        %rf10b0, %rf10b1, %rf10b2, %rf10ba, %rf10pos = func.call @k1_refill96_dir(%r9b0, %r9b1, %r9b2, %r9ba, %r9pos, %c40_i, %stream_b, %slen_m1) : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+        %n9, %s9a, %s9b, %r9b0, %r9b1, %r9b2, %r9ba, %r9pos, %e9 = func.call @k1_zskip_quad_fma96(%a9, %xk, %q9, %s8a, %s8b, %r8b0, %r8b1, %r8b2, %r8ba, %r8pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
         %q10 = func.call @k1_alignbit(%p2_2, %p1_2, %c16_i) : (i32, i32, i32) -> (i32)
-        %n10, %s10a, %s10b, %r10b0, %r10b1, %r10b2, %r10ba, %r10pos, %e10 = func.call @k1_zskip_quad_fma96(%a10, %xk, %q10, %s9a, %s9b, %rf10b0, %rf10b1, %rf10b2, %rf10ba, %rf10pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
-        %rf11b0, %rf11b1, %rf11b2, %rf11ba, %rf11pos = func.call @k1_refill96_dir(%r10b0, %r10b1, %r10b2, %r10ba, %r10pos, %c40_i, %stream_b, %slen_m1) : (i32, i32, i32, i32, i32, i32, buffer, i32) -> (i32, i32, i32, i32, i32)
+        %n10, %s10a, %s10b, %r10b0, %r10b1, %r10b2, %r10ba, %r10pos, %e10 = func.call @k1_zskip_quad_fma96(%a10, %xk, %q10, %s9a, %s9b, %r9b0, %r9b1, %r9b2, %r9ba, %r9pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
         %q11 = scalar.shrui %p2_2, %c8_i : i32
-        %n11, %s11a, %s11b, %r11b0, %r11b1, %r11b2, %r11ba, %r11pos, %e11 = func.call @k1_zskip_quad_fma96(%a11, %xk, %q11, %s10a, %s10b, %rf11b0, %rf11b1, %rf11b2, %rf11ba, %rf11pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
+        %n11, %s11a, %s11b, %r11b0, %r11b1, %r11b2, %r11ba, %r11pos, %e11 = func.call @k1_zskip_quad_fma96(%a11, %xk, %q11, %s10a, %s10b, %r10b0, %r10b1, %r10b2, %r10ba, %r10pos, %bm, %lds_lut, %stream_b, %slen_m1) : (vector<4xf32>, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, view<1024xi32>, buffer, i32) -> (vector<4xf32>, i32, i32, i32, i32, i32, i32, i32, i1)
 
         scf.yield %n0, %n1, %n2, %n3, %n4, %n5, %n6, %n7, %n8, %n9, %n10, %n11 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
       } else {

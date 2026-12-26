@@ -86,18 +86,17 @@ def al(x: int, a: int) -> int:
     return (x + a - 1) & ~(a - 1)
 
 
-def pick_experts(arc: Nc16Archive, n: int) -> list[int]:
-    """Pick n expert_toc indices in distinct moe layers (real v6 slabs)."""
-    picks, seen = [], set()
-    for i, ed in enumerate(arc.expert_toc):
-        ml = int(ed.moe_idx)
-        if ml in seen:
-            continue
-        seen.add(ml)
-        picks.append(i)
-        if len(picks) == n:
-            break
-    return picks
+def pick_experts(arc: Nc16Archive, n: int, layer: int = 0) -> list[int]:
+    """Pick n expert_toc indices from ONE moe layer (real v6 slabs).
+
+    A moe subset is one dispatch: every expert in it must share the layer's
+    huf_pair + e8m0 tables (`DispatchMoeV6HufPairW1` rejects a mixed subset,
+    matching the production path where hit/miss slots come from a single
+    layer's router).
+    """
+    pick_list = [i for i, ed in enumerate(arc.expert_toc)
+                 if int(ed.moe_idx) == layer]
+    return pick_list[:n]
 
 
 def validate_expert_slab(arc: Nc16Archive, i: int) -> dict:
@@ -133,6 +132,9 @@ def validate_expert_slab(arc: Nc16Archive, i: int) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--n-experts", type=int, default=3)
+    ap.add_argument("--moe-layer", type=int, default=0,
+                    help="moe layer to draw the expert subset from (one dispatch "
+                         "must share the layer's huf_pair/e8m0 tables)")
     ap.add_argument("--seed", type=int, default=20261226)
     ap.add_argument("--model", default=str(MODEL))
     ap.add_argument("--dry-run", action="store_true",
@@ -148,9 +150,9 @@ def main() -> int:
     check("archive version==6", arc.version == 6, f"v={arc.version}")
     print(f"opened v{arc.version} in {time.time() - t0:.1f}s", flush=True)
 
-    picks = pick_experts(arc, args.n_experts)
-    check(f"picked {args.n_experts} experts in distinct moe layers",
-          len(picks) == args.n_experts, f"items={picks}")
+    picks = pick_experts(arc, args.n_experts, args.moe_layer)
+    check(f"picked {args.n_experts} experts in one moe layer",
+          len(picks) == args.n_experts, f"layer={args.moe_layer} items={picks}")
     if len(picks) < args.n_experts:
         arc.close()
         return 1

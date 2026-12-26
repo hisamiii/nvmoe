@@ -1,4 +1,4 @@
-=== loom compile deploy 2026-12-26T08:20:17+01:00 ===
+=== loom compile deploy 2026-12-26T08:38:04+01:00 ===
 --- nc16_abliterate
 COMPILE-REPORT: summary artifact=hal-executable status=OK function=nc16_abliterate backend=amdgpu-hal bundle=__loom_target_context_0_0 export=nc16_abliterate export_symbol=nc16_abliterate config=__loom_target_context_0_0 lowered=nc16_abliterate artifact_bytes=9184
 COMPILE-REPORT: schedule nodes=471 scheduled=471 deps=1084 resources=737 hazards=0 models=11 pressure_classes=4 peak_live_units=30

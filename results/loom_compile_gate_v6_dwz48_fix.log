@@ -1,0 +1,6 @@
+=== loom compile gate (v6 static audit) 2026-12-26T08:41:31+01:00 ===
+wt=/home/q/.local/share/seimei/worktrees/c95ff233-nemochonk-v6-fix-golden
+loomc=/home/q/Development/Scratch/loom-0.3/venv/bin/loom-compile
+--- nc16_dense_w2_zskip
+RESULT nc16_dense_w2_zskip rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=4 hsaco_bytes=189800 PASS
+=== gate result: ALL_PASS ===
