@@ -52,8 +52,9 @@ python3 scripts/loom_kernel_card.py report.json \
     --profile-log results/rowblock_k1_logs/k1_hal_profile.log \
     --bytes-json my_bytes_per_tok.json
 # joins NC16_HAL_PROFILE=1 ms/tok with physical bytes/tok against the
-# measured 240.5 GB/s lpddr5x ceiling; prints achieved GB/s, % ceiling, and
-# recoverable ms/tok if brought to 220 GB/s, sorted by recoverable desc.
+# proven 250.0 GB/s lpddr5x live peak on flowz13; prints achieved GB/s,
+# % ceiling, and recoverable ms/tok if brought to 240 GB/s, sorted by
+# recoverable desc.
 # bytes json: {"kernel": bytes_per_tok} (physical stream bytes, not issued).
 ```
 
@@ -104,8 +105,11 @@ anything else is hand-waving and will be rejected in review.
 
 the card refuses to emit CEILING_PROVEN unless all four gates pass with
 real data:
-  (a) achieved >= 88% of the DRAM floor (or >= 85% of compute peak when
-      compute-bound), from --profile-log + --bytes-json (or --flops-per-tok)
+  (a) achieved >= 94% of the gpu DRAM floor (>= 235.0 GB/s of the 250.0
+      GB/s proven live peak) or >= 90% of the npu DRAM floor (>= 72.0 GB/s
+      of 80.0 GB/s rw; 60.0 GB/s read-only with --npu-rw-mode read), or
+      >= 85% of compute peak when compute-bound, from --profile-log +
+      --bytes-json (or --flops-per-tok)
   (b) byte amplification <= 1.10 (low-dynamic issued bytes / unique bytes)
   (c) grid utilization >= 0.90 (--grid FUNC=GxGY or profile-log grid dims)
   (d) spills == 0 and hazards == 0
@@ -139,8 +143,10 @@ agent workflow additions:
                      repeat)" summary to stderr. check it before re-trying
                      a dead idea; duplicate hypotheses are flagged.
 
-ceiling numbers (240.5 GB/s floor, 40 CUs = 160 SIMDs, XDNA2 58.98/117.96 TF,
-71.38 GB/s) are USER-SUPPLIED and UNVERIFIED against primary datasheets from
-this cpu-only sandbox; override them with --dram-floor-gbps/--cus/
---simds-per-cu/--compute-tflops when you have a primary source, and say so
-in your report.
+ceiling numbers are flowz13 ground truth: gpu gfx1151 40 CUs = 160 SIMDs,
+250.0 GB/s proven live peak (256.0 GB/s LPDDR5X-8000 datasheet nominal);
+npu XDNA2 32 tiles @ 1.80 GHz = 58.98 TF dense (60 TF nominal) / 117.96 TF
+2:4 sparse (120 TF nominal), DRAM 60.0 GB/s read-only / 80.0 GB/s combined
+read+write (default rw, --npu-rw-mode read|rw). override them with
+--dram-floor-gbps/--cus/--simds-per-cu/--compute-tflops/--npu-rw-mode when
+measuring on different hardware, and say so in your report.

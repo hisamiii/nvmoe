@@ -352,21 +352,21 @@ class TestRoofline(unittest.TestCase):
         # achieved = 2.667e9 / 10.670 / 1e6 = 250.0 GB/s (approx)
         bytes_map = {"nc16_k1_bf16_v5_multi": 2.667e9,
                      "nc16_k1_bf16_v5_ksplit": 1.0e9}
-        rows = lk.roofline_join(p, bytes_map, 240.5, 220.0)
+        rows = lk.roofline_join(p, bytes_map, 250.0, 240.0)
         by = {r["kernel"]: r for r in rows}
         multi = by["nc16_k1_bf16_v5_multi"]
         self.assertAlmostEqual(multi["achieved_gbps"],
                                round(2.667e9 / 10.670 / 1e6, 2))
         self.assertAlmostEqual(multi["pct_ceiling"],
-                               round(100 * multi["achieved_gbps"] / 240.5, 1))
-        # recoverable = ms - bytes/(220e6)
-        expect_rec = max(0.0, 10.670 - 2.667e9 / 220e6)
+                               round(100 * multi["achieved_gbps"] / 250.0, 1))
+        # recoverable = ms - bytes/(240e6)
+        expect_rec = max(0.0, 10.670 - 2.667e9 / 240e6)
         self.assertAlmostEqual(multi["recoverable_ms_tok"],
                                round(expect_rec, 4))
         # ksplit: 3.548 ms/tok aggregated, 1e9 bytes -> 281.9 GB/s > ceiling
         ks = by["nc16_k1_bf16_v5_ksplit"]
         self.assertAlmostEqual(ks["ms_tok"], 3.548)
-        self.assertGreater(ks["achieved_gbps"], 240.5)
+        self.assertGreater(ks["achieved_gbps"], 250.0)
         self.assertEqual(ks["recoverable_ms_tok"], 0.0)
         # no-bytes kernel sorts last with None recoverable
         self.assertIsNone(by["nc16_k1_ksplit_combine"]["recoverable_ms_tok"])
@@ -789,8 +789,9 @@ class TestSiliconCeilings(unittest.TestCase):
         self.assertEqual(c["family"], "gfx1151")
         self.assertEqual(c["cus"], 40)
         self.assertEqual(c["simds_total"], 160)
-        self.assertEqual(c["dram_floor_gbps"], 240.5)
-        self.assertIn("unverified", c["provenance"])
+        self.assertEqual(c["dram_floor_gbps"], 250.0)
+        self.assertEqual(c["dram_nominal_gbps"], 256.0)
+        self.assertIn("flowz13", c["provenance"])
 
     def test_npu_defaults(self):
         c = lk.silicon_ceilings(_ns(
@@ -798,8 +799,20 @@ class TestSiliconCeilings(unittest.TestCase):
         self.assertEqual(c["family"], "xdna2")
         self.assertEqual(c["tiles"], 32)
         self.assertEqual(c["dense_tflops"], 58.98)
+        self.assertEqual(c["dense_nominal_tflops"], 60.0)
         self.assertEqual(c["sparse_tflops"], 117.96)
-        self.assertEqual(c["dram_floor_gbps"], 71.38)
+        self.assertEqual(c["sparse_nominal_tflops"], 120.0)
+        self.assertEqual(c["dram_mode"], "rw")
+        self.assertEqual(c["dram_floor_gbps"], 80.0)
+        self.assertEqual(c["dram_read_gbps"], 60.0)
+        self.assertEqual(c["dram_rw_gbps"], 80.0)
+
+    def test_npu_read_mode(self):
+        c = lk.silicon_ceilings(_ns(
+            target="amd.xdna.aie2p:amd.xdna.strix_halo.17f0_11",
+            npu_rw_mode="read"))
+        self.assertEqual(c["dram_mode"], "read")
+        self.assertEqual(c["dram_floor_gbps"], 60.0)
 
     def test_overrides(self):
         c = lk.silicon_ceilings(_ns(target="amdgpu:gfx1151", cus=20,
@@ -996,8 +1009,8 @@ class TestVgprHotspot(unittest.TestCase):
 
 class TestEvaluateCeiling(unittest.TestCase):
     def _m(self, **kw):
-        m = {"bound": "dram", "achieved_gbps": 220.0,
-             "dram_floor_gbps": 240.5, "byte_amp": 1.05,
+        m = {"bound": "dram", "achieved_gbps": 240.0,
+             "dram_floor_gbps": 250.0, "byte_amp": 1.05,
              "grid_utilization": 0.95, "spills": 0, "hazards": 0}
         m.update(kw)
         return m
@@ -1009,12 +1022,12 @@ class TestEvaluateCeiling(unittest.TestCase):
         self.assertEqual(v["unknown"], [])
 
     def test_gate_a_fail(self):
-        v = lk.evaluate_ceiling(self._m(achieved_gbps=200.0))
+        v = lk.evaluate_ceiling(self._m(achieved_gbps=230.0))  # < 235.0
         self.assertEqual(v["verdict"], "PROVEN_HEADROOM")
         self.assertEqual(v["failed"], ["a"])
 
     def test_gate_a_boundary(self):
-        req = 88.0 / 100.0 * 240.5
+        req = 94.0 / 100.0 * 250.0     # 235.0 GB/s
         v = lk.evaluate_ceiling(self._m(achieved_gbps=req))
         self.assertEqual(v["verdict"], "CEILING_PROVEN")
 
@@ -1068,23 +1081,23 @@ class TestEvaluateCeiling(unittest.TestCase):
 
 class TestDetermineBound(unittest.TestCase):
     def test_intensity_vs_balance(self):
-        # balance = 100e12 / 240.5e9 = 415.8 flop/B
-        self.assertEqual(lk.determine_bound(1000.0, 10.0, 100.0, 240.5), "dram")
-        self.assertEqual(lk.determine_bound(10000.0, 10.0, 100.0, 240.5),
+        # balance = 100e12 / 250.0e9 = 400 flop/B
+        self.assertEqual(lk.determine_bound(1000.0, 10.0, 100.0, 250.0), "dram")
+        self.assertEqual(lk.determine_bound(10000.0, 10.0, 100.0, 250.0),
                          "compute")
 
     def test_partial_data(self):
-        self.assertEqual(lk.determine_bound(None, 100.0, None, 240.5), "dram")
-        self.assertEqual(lk.determine_bound(100.0, None, 50.0, 240.5), "compute")
+        self.assertEqual(lk.determine_bound(None, 100.0, None, 250.0), "dram")
+        self.assertEqual(lk.determine_bound(100.0, None, 50.0, 250.0), "compute")
         self.assertEqual(lk.determine_bound(None, None, None, None), "unknown")
 
 
 class TestFalsificationRecipe(unittest.TestCase):
     def test_dram(self):
-        m = {"bound": "dram", "bytes_per_tok": 1e9, "dram_floor_gbps": 240.5}
-        r = lk.falsification_recipe(m, {"dram_floor_gbps": 240.5})
+        m = {"bound": "dram", "bytes_per_tok": 1e9, "dram_floor_gbps": 250.0}
+        r = lk.falsification_recipe(m, {"dram_floor_gbps": 250.0})
         self.assertIn("NOT dram-bound", r)
-        self.assertIn("4.158", r)          # 1e9 B / 240.5 GB/s = 4.158 ms
+        self.assertIn("4.000", r)          # 1e9 B / 250.0 GB/s = 4.000 ms
         self.assertIn("stub the decode ALU", r)
 
     def test_compute(self):
@@ -1101,7 +1114,7 @@ class TestFalsificationRecipe(unittest.TestCase):
 class TestAttackVectors(unittest.TestCase):
     def _ctx(self):
         return {
-            "ceilings": {"dram_floor_gbps": 240.5, "cus": 40},
+            "ceilings": {"dram_floor_gbps": 250.0, "cus": 40},
             "thresholds": {"byte_amp_max": 1.10, "grid_util_min": 0.90},
             "rows": [{"kernel": "k", "achieved_gbps": 100.0,
                       "pct_ceiling": 41.6, "recoverable_ms_tok": 0.5}],
@@ -1156,6 +1169,7 @@ class TestAnalyzeGaps(unittest.TestCase):
         self.assertIn("c", ctx["failed_gates"])
         self.assertEqual(len(ctx["attacks"]), 3)
         self.assertIn("falsification", ctx)
+        self.assertEqual(ctx["thresholds"]["dram_pct"], 94.0)   # gpu gate (a)
 
     def test_profile_rows_join(self):
         card = _gap_card()
@@ -1174,7 +1188,7 @@ class TestAnalyzeGaps(unittest.TestCase):
         g = ctx["grids"]["k"]
         self.assertEqual(g["total_wg"], 291)
         self.assertEqual(g["source"], "profile-log")
-        self.assertIn("4.158", ctx["falsification"])
+        self.assertIn("4.000", ctx["falsification"])   # 1e9 B / 250.0 GB/s
 
     def test_grid_spec_overrides_profile(self):
         card = _gap_card()
@@ -1191,8 +1205,8 @@ class TestAnalyzeGaps(unittest.TestCase):
     def test_ceiling_proven_overall(self):
         card = _gap_card()
         card["byte_amp"]["ratio"] = 1.0
-        roof = [{"kernel": "k", "ms_tok": 4.35, "bytes_per_tok": 1e9,
-                 "achieved_gbps": 230.0, "pct_ceiling": 95.6,
+        roof = [{"kernel": "k", "ms_tok": 4.17, "bytes_per_tok": 1e9,
+                 "achieved_gbps": 240.0, "pct_ceiling": 96.0,
                  "recoverable_ms_tok": 0.0}]
         ctx = lk.analyze_gaps(card, _ns(target="amdgpu:gfx1151",
                                         grid=["k=2000x1"]), roof_rows=roof)
@@ -1212,6 +1226,8 @@ class TestAnalyzeGaps(unittest.TestCase):
         self.assertEqual(row["spills"], 0)
         self.assertTrue(row["verdict"]["gates"]["d"]["pass"])
         self.assertEqual(ctx["overall_verdict"], "UNPROVEN_INSUFFICIENT_DATA")
+        self.assertEqual(ctx["thresholds"]["dram_pct"], 90.0)   # npu gate (a)
+        self.assertEqual(ctx["ceilings"]["dram_floor_gbps"], 80.0)  # rw mode
 
 
 class TestGridSpecAndFlopsMap(unittest.TestCase):

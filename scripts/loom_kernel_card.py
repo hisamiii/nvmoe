@@ -25,7 +25,7 @@ Sections:
      hotspot localization, and the mandatory CEILING_PROVEN / PROVEN_HEADROOM /
      UNPROVEN_INSUFFICIENT_DATA gate verdict with top-3 attack vectors and a
      falsification ablation recipe (--agent-block prints the compact prompt
-     block). ceiling numbers are user-supplied/unverified and flag-overridable.
+     block). ceiling numbers are flowz13 ground truth, flag-overridable.
 
 All parsers are grounded in real loom 0.3 output schemas captured from
 loom-compile --compile-report=details on the v6 kernels; no guessed fields.
@@ -45,30 +45,34 @@ READELF_DEFAULT = "/usr/lib/llvm/23/bin/llvm-readelf"
 OBJDUMP_DEFAULT = "/usr/lib/llvm/23/bin/llvm-objdump"
 GPU_TARGET_DEFAULT = "amdgpu:gfx1151"
 NPU_TARGET_DEFAULT = "amd.xdna.aie2p:amd.xdna.strix_halo.17f0_11"
-CEILING_GBPS_DEFAULT = 240.5   # flowz13 measured LPDDR5X ceiling
-TARGET_GBPS_DEFAULT = 220.0    # recoverable-ms/tok reference rate
+CEILING_GBPS_DEFAULT = 250.0   # flowz13 proven live peak LPDDR5X
+TARGET_GBPS_DEFAULT = 240.0    # recoverable-ms/tok reference rate
 BIG_SPAN_SKIP_MB = 16.0        # auto-skip top-level report spans larger than this
 LDS_DOMAIN_SIMDS = 4           # gfx1151 occupancy domain = 4 SIMDs (validated
                                # against 11 report cliff data points, see
                                # resource_tier(); cross-checked per entry)
 
-# --- datasheet silicon ceilings (provenance-labeled; all overridable) ------
-# gfx1151 / XDNA2 numbers below are USER-SUPPLIED (flowz13 task brief); they
-# are NOT verified against amd datasheets from this cpu-only sandbox. treat
-# them as configurable hypotheses, not ground truth. override any of them with
-# the matching --cus/--simds-per-cu/--dram-floor-gbps/--compute-tflops/... flag
-# once you have a primary source.
-GFX1151_CUS_DEFAULT = 40                 # 40 CUs (user-supplied, unverified)
-GFX1151_SIMDS_PER_CU_DEFAULT = 4        # 40 CUs = 160 SIMDs (user-supplied)
-GFX1151_DRAM_FLOOR_GBPS_DEFAULT = 240.5  # measured lpddr5x read floor (flowz13)
-GFX1151_DRAM_NOMINAL_GBPS_DEFAULT = 256.0  # datasheet nominal (unverified)
-XDNA2_TILES_DEFAULT = 32                 # user-supplied, unverified
-XDNA2_CLOCK_GHZ_DEFAULT = 1.80           # user-supplied, unverified
-XDNA2_DENSE_TFLOPS_DEFAULT = 58.98       # user-supplied, unverified
-XDNA2_SPARSE_TFLOPS_DEFAULT = 117.96     # 2:4 sparse (user-supplied)
-XDNA2_DRAM_FLOOR_GBPS_DEFAULT = 71.38    # user-supplied, unverified
+# --- silicon ceilings: flowz13 ground truth (all overridable via flags) -----
+# gfx1151: 40 CUs = 160 SIMDs; LPDDR5X-8000 datasheet nominal 256.0 GB/s;
+# 250.0 GB/s proven live peak on flowz13. XDNA2: 32 tiles @ 1.80 GHz,
+# 58.98 TF dense (60 TF nominal) / 117.96 TF 2:4 sparse (120 TF nominal);
+# NPU DRAM 60.0 GB/s read-only, 80.0 GB/s combined read+write (default rw).
+GFX1151_CUS_DEFAULT = 40                 # 40 CUs (flowz13 gfx1151)
+GFX1151_SIMDS_PER_CU_DEFAULT = 4        # 40 CUs = 160 SIMDs
+GFX1151_DRAM_FLOOR_GBPS_DEFAULT = 250.0  # proven live peak on flowz13
+GFX1151_DRAM_NOMINAL_GBPS_DEFAULT = 256.0  # LPDDR5X-8000 datasheet nominal
+XDNA2_TILES_DEFAULT = 32                 # 32 tiles (flowz13 strix halo)
+XDNA2_CLOCK_GHZ_DEFAULT = 1.80
+XDNA2_DENSE_TFLOPS_DEFAULT = 58.98       # 60 TF nominal
+XDNA2_DENSE_NOMINAL_TFLOPS_DEFAULT = 60.0
+XDNA2_SPARSE_TFLOPS_DEFAULT = 117.96     # 2:4 sparse, 120 TF nominal
+XDNA2_SPARSE_NOMINAL_TFLOPS_DEFAULT = 120.0
+XDNA2_DRAM_READ_GBPS_DEFAULT = 60.0      # read-only
+XDNA2_DRAM_RW_GBPS_DEFAULT = 80.0        # combined read+write
+XDNA2_DRAM_FLOOR_GBPS_DEFAULT = XDNA2_DRAM_RW_GBPS_DEFAULT  # default rw mode
 # anti-bs gate thresholds (see evaluate_ceiling)
-CEILING_DRAM_PCT_DEFAULT = 88.0      # gate (a): >= 88% of dram floor
+CEILING_DRAM_PCT_DEFAULT = 94.0      # gate (a) gpu: >= 94% of 250.0 = 235.0 GB/s
+CEILING_NPU_DRAM_PCT_DEFAULT = 90.0  # gate (a) npu: >= 90% of 80.0 = 72.0 GB/s
 CEILING_COMPUTE_PCT_DEFAULT = 85.0   # gate (a): >= 85% of compute peak
 CEILING_BYTE_AMP_MAX_DEFAULT = 1.10  # gate (b): byte amplification <= 1.10
 CEILING_GRID_UTIL_MIN_DEFAULT = 0.90  # gate (c): grid utilization >= 0.90
@@ -894,27 +898,36 @@ def objdump_dis(hsaco_path, objdump, mcpu="gfx1151"):
 # ---------------------------------------------------------------------------
 # gap attribution + anti-impossible-bs analysis
 # ---------------------------------------------------------------------------
-# every ceiling number is USER-SUPPLIED (task brief) and UNVERIFIED against
-# primary amd datasheets from this cpu-only sandbox; all are overridable via
-# cli flags. the anti-bs verdict logic lives in evaluate_ceiling():
+# ceiling numbers are flowz13 ground truth (gpu: 250.0 GB/s proven live peak,
+# 256.0 LPDDR5X-8000 nominal, 40 CUs = 160 SIMDs; npu: 32 tiles @ 1.80 GHz,
+# 58.98/117.96 TF, DRAM 60.0 read / 80.0 rw GB/s); all overridable via cli
+# flags. the anti-bs verdict logic lives in evaluate_ceiling():
 # CEILING_PROVEN is refused unless all four gates pass with real data.
 
 
 def silicon_ceilings(args):
-    """Datasheet ceiling config for the target family (provenance-labeled)."""
+    """Silicon ceiling config for the target family (flowz13 ground truth)."""
     target = getattr(args, "target", "") or ""
     if "aie2p" in target or "xdna" in target:
+        mode = getattr(args, "npu_rw_mode", None) or "rw"
+        floor_default = (XDNA2_DRAM_READ_GBPS_DEFAULT if mode == "read"
+                         else XDNA2_DRAM_RW_GBPS_DEFAULT)
         return {
             "family": "xdna2",
             "tiles": XDNA2_TILES_DEFAULT,
             "clock_ghz": XDNA2_CLOCK_GHZ_DEFAULT,
             "dense_tflops": XDNA2_DENSE_TFLOPS_DEFAULT,
+            "dense_nominal_tflops": XDNA2_DENSE_NOMINAL_TFLOPS_DEFAULT,
             "sparse_tflops": XDNA2_SPARSE_TFLOPS_DEFAULT,
+            "sparse_nominal_tflops": XDNA2_SPARSE_NOMINAL_TFLOPS_DEFAULT,
             "compute_tflops": (getattr(args, "compute_tflops", None)
                                or XDNA2_DENSE_TFLOPS_DEFAULT),
+            "dram_mode": mode,
+            "dram_read_gbps": XDNA2_DRAM_READ_GBPS_DEFAULT,
+            "dram_rw_gbps": XDNA2_DRAM_RW_GBPS_DEFAULT,
             "dram_floor_gbps": (getattr(args, "dram_floor_gbps", None)
-                                or XDNA2_DRAM_FLOOR_GBPS_DEFAULT),
-            "provenance": "user-supplied, unverified; override via flags",
+                                or floor_default),
+            "provenance": "flowz13 ground truth; override via flags",
         }
     cus = getattr(args, "cus", None) or GFX1151_CUS_DEFAULT
     simds = (getattr(args, "simds_per_cu", None)
@@ -928,7 +941,7 @@ def silicon_ceilings(args):
                             or GFX1151_DRAM_FLOOR_GBPS_DEFAULT),
         "dram_nominal_gbps": GFX1151_DRAM_NOMINAL_GBPS_DEFAULT,
         "compute_tflops": getattr(args, "compute_tflops", None),
-        "provenance": "user-supplied, unverified; override via flags",
+        "provenance": "flowz13 ground truth; override via flags",
     }
 
 
@@ -1383,8 +1396,11 @@ def analyze_gaps(card, args, profile=None, roof_rows=None):
     """
     g = lambda name, default: getattr(args, name, default)
     ceil = silicon_ceilings(args)
+    dram_pct = (g("ceiling_npu_dram_pct", CEILING_NPU_DRAM_PCT_DEFAULT)
+                if ceil.get("family") == "xdna2"
+                else g("ceiling_dram_pct", CEILING_DRAM_PCT_DEFAULT))
     thr = {
-        "dram_pct": g("ceiling_dram_pct", CEILING_DRAM_PCT_DEFAULT),
+        "dram_pct": dram_pct,
         "compute_pct": g("ceiling_compute_pct", CEILING_COMPUTE_PCT_DEFAULT),
         "byte_amp_max": g("max_byte_amp", CEILING_BYTE_AMP_MAX_DEFAULT),
         "byte_amp_flag": g("byte_amp_flag", BYTE_AMP_FLAG_DEFAULT),
@@ -1526,11 +1542,17 @@ def analyze_gaps(card, args, profile=None, roof_rows=None):
 
 def _ceilings_line(ceil):
     if ceil.get("family") == "xdna2":
-        return ("%d tiles @ %.2f GHz = %.2f TF dense / %.2f TF 2:4 sparse | "
-                "npu dram floor %.2f GB/s"
+        return ("%d tiles @ %.2f GHz = %.2f TF dense (%.0f nominal) / %.2f TF "
+                "2:4 sparse (%.0f nominal) | npu dram floor %.2f GB/s (%s "
+                "mode: read %.1f / rw %.1f)"
                 % (ceil.get("tiles"), ceil.get("clock_ghz"),
-                   ceil.get("dense_tflops"), ceil.get("sparse_tflops"),
-                   ceil.get("dram_floor_gbps")))
+                   ceil.get("dense_tflops"),
+                   ceil.get("dense_nominal_tflops") or 0,
+                   ceil.get("sparse_tflops"),
+                   ceil.get("sparse_nominal_tflops") or 0,
+                   ceil.get("dram_floor_gbps"), ceil.get("dram_mode") or "rw",
+                   ceil.get("dram_read_gbps") or 0,
+                   ceil.get("dram_rw_gbps") or 0))
     return ("dram floor %.1f GB/s (nominal %.0f) | %d CUs = %d SIMDs | "
             "compute peak %s TF"
             % (ceil.get("dram_floor_gbps"), ceil.get("dram_nominal_gbps") or 0,
@@ -1609,7 +1631,7 @@ def render_agent_block(card, ctx):
       % (ctx.get("overall_verdict"),
          ",".join(ctx.get("failed_gates") or []) or "-",
          ",".join(ctx.get("unknown_gates") or []) or "-"))
-    a("ceilings (user-supplied, unverified): %s" % _ceilings_line(ceil))
+    a("ceilings (flowz13 ground truth): %s" % _ceilings_line(ceil))
     entries = card.get("entries") or []
 
     def _sev(ce):
@@ -2265,7 +2287,7 @@ def main(argv=None):
     p.add_argument("--ceiling-gbps", type=float, default=None,
                    help="roofline reference GB/s (default: family dram floor)")
     p.add_argument("--target-gbps", type=float, default=None,
-                   help="recoverable-ms reference GB/s (default: 220 gfx, "
+                   help="recoverable-ms reference GB/s (default: 240 gfx, "
                         "floor npu)")
     p.add_argument("--suggest", action="store_true",
                    help="append loom-compile-report suggest findings")
@@ -2285,13 +2307,15 @@ def main(argv=None):
                    help="grid dims: FUNC=GxGY, GxGY, FUNC=N or N (repeatable; "
                         "bare applies to all entries)")
     p.add_argument("--cus", type=int, default=None,
-                   help="CU count for grid analysis (default 40 gfx1151, "
-                        "user-supplied/unverified)")
+                   help="CU count for grid analysis (default 40 gfx1151)")
     p.add_argument("--simds-per-cu", type=int, default=None,
-                   help="SIMDs per CU (default 4, user-supplied/unverified)")
+                   help="SIMDs per CU (default 4)")
     p.add_argument("--dram-floor-gbps", type=float, default=None,
-                   help="measured DRAM floor GB/s for gate (a) (default "
-                        "240.5 gfx / 71.38 npu, user-supplied/unverified)")
+                   help="DRAM floor GB/s for gate (a) (default 250.0 gfx / "
+                        "80.0 npu rw, 60.0 npu read)")
+    p.add_argument("--npu-rw-mode", choices=("read", "rw"), default="rw",
+                   help="npu DRAM floor mode: read-only 60.0 GB/s or "
+                        "combined read+write 80.0 GB/s (default rw)")
     p.add_argument("--compute-tflops", type=float, default=None,
                    help="compute peak TFLOPS for the compute-bound gate "
                         "(default: none for gfx, XDNA2 dense for npu)")
@@ -2311,7 +2335,12 @@ def main(argv=None):
                    help="UNVECTORIZED LOADS flag threshold (default 0.50)")
     p.add_argument("--ceiling-dram-pct", type=float,
                    default=CEILING_DRAM_PCT_DEFAULT,
-                   help="gate (a): required %% of DRAM floor (default 88)")
+                   help="gate (a) gpu: required %% of DRAM floor (default 94 "
+                        "-> 235.0 GB/s of 250.0)")
+    p.add_argument("--ceiling-npu-dram-pct", type=float,
+                   default=CEILING_NPU_DRAM_PCT_DEFAULT,
+                   help="gate (a) npu: required %% of DRAM floor (default 90 "
+                        "-> 72.0 GB/s of 80.0 rw)")
     p.add_argument("--ceiling-compute-pct", type=float,
                    default=CEILING_COMPUTE_PCT_DEFAULT,
                    help="gate (a): required %% of compute peak (default 85)")
