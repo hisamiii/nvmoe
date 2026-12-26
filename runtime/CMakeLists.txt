@@ -319,3 +319,20 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_gdp_ring.cc")
   target_compile_options(test_gdp_ring PRIVATE -O3 -march=native -ffp-contract=off -Wall -Wextra -Wpedantic)
   target_link_libraries(test_gdp_ring PRIVATE nc16_suffix_radix PkgConfig::LIBURING PkgConfig::LIBLZ4 PkgConfig::LIBZSTD Threads::Threads m)
 endif()
+
+# FD-isolated CPU-only TLWU NPU drafter daemon (#1030): zero-PyTorch mmap
+# loader + lock-free memfd/shm + futex IPC ring. Standalone executable; the
+# GPU parent (engine/tlwu_daemon_client.py) is the only process touching
+# /dev/kfd. No dependency on nc16_decode_step.cc (zero merge conflicts).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tlwu_daemon_main.cc")
+  add_executable(nc16_tlwu_daemon
+    tlwu_daemon_main.cc
+    tlwu_npu_daemon.cc
+  )
+  target_include_directories(nc16_tlwu_daemon PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  )
+  target_compile_options(nc16_tlwu_daemon PRIVATE -O2 -Wall -Wextra -Wpedantic)
+  target_link_libraries(nc16_tlwu_daemon PRIVATE Threads::Threads m)
+endif()
