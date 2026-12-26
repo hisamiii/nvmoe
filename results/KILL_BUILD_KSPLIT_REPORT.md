@@ -170,7 +170,7 @@ confirmed before it started.
 | golden token list | `[13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398]` = the `GPU_FUSED_WMMA_K1_REPORT.md` list |
 | spin A/B, 3 interleaved pairs, same binary | p50 `36.815 -> 36.535 ms`, `-0.76%`, spin wins 3/3 |
 | live verify ids, base vs new, 5 pairs | see §7 |
-| kernel compile / sanitizer gate | **not required: no `.loom` file was edited on this branch.** the `.hsaco` set is byte-identical to `a612f84` |
+| kernel compile / 1-WG sanitizer gate | **not applicable: no `.loom` file was edited on this branch.** verified instead: all 17 `kernels/gpu/*.loom` recompiled with `loom-compile --target=amdgpu:gfx1151` and `sha256` match the `runtime/build/kernels/*.hsaco` in use, 17/17 identical |
 | GPU left clean | see §9 |
 
 ## 9. state left behind
