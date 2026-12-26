@@ -217,6 +217,11 @@ typedef struct nc16_decode_kernels {
   void* dsa_kv_append_bf16_dyn;
   void* k1_dsa_decode_coop_dyn;
   void* sfc_bf16_shk2_gemv;
+  // v6 native codecs (in-file, no sidecar): SHK2_4W / HUF_PAIR / DWZ-48
+  void* sfc_mx4_huf_pair_w1;
+  void* sfc_mx4_huf_pair_w2_zskip;
+  void* sfc_mx4_huf_pair_w2_rm;
+  void* nc16_dwz48_w2_zskip;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {
@@ -539,6 +544,22 @@ int nc16_decode_attach_gdp_spec_ring(void* ctx, void* gdp_spec_ring);
 void nc16_decode_get_perf_stats(void* ctx, nc16_decode_perf_stats_t* out_stats);
 void nc16_decode_reset_perf_stats(void* ctx);
 
+// v6 dense codec probe (tests only): create a minimal context over a caller-owned
+// dense buffer + LUT offset table, exercise DispatchDenseLinearEx, then destroy.
+void* nc16_decode_v6_probe_ctx(void* hal, void* dense_buf,
+                               const uint64_t* lut_offsets, uint32_t n_luts,
+                               const nc16_decode_kernels_t* kernels);
+void nc16_decode_v6_probe_ctx_destroy(void* ctx);
+
+// v6 dense codec probe (tests only): runs ONE dense-linear dispatch through the
+// production DispatchDenseLinearEx for a caller-supplied v6 descriptor whose
+// stream offsets are relative to the ctx dense buffer. combine_mode is forwarded
+// to the DWZ-48 branch's k-split combine (0 = raw sum to y, 2 = production
+// streams state update). Returns 0 on success.
+int nc16_decode_v6_dense_probe(void* ctx, const nc16_dense_lin_desc_t* d,
+                               const float* x_host, uint32_t n_tokens,
+                               float* y_host, uint32_t y_elems,
+                               int32_t combine_mode);
 #ifdef __cplusplus
 }  // extern "C"
 #endif

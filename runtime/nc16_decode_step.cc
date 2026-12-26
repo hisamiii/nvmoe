@@ -2265,7 +2265,10 @@ struct DecodeContext {
   int DispatchDenseLinearEx(const nc16_dense_lin_desc_t& d, void* x_buf,
                             uint64_t x_off, uint64_t x_len, void* y_buf,
                             uint64_t y_off, uint64_t y_len, uint32_t n_tokens,
-                            int32_t add_flag, int barrier_after) {
+                            int32_t add_flag, int barrier_after,
+                            const nc16_buf_slice_t* wl = nullptr,
+                            const nc16_buf_slice_t* rl = nullptr,
+                            int32_t combine_mode = 2) {
     if (d.table_id >= NC16_DECODE_MAX_TABLES || !lut_valid[d.table_id]) {
       SetDecodeError("invalid table_id in dense linear");
       return -1;
@@ -2497,6 +2500,104 @@ struct DecodeContext {
       return 0;
     }
 
+    // v6 native dense BF16-SHK2-4W (codec 5): the .nc16 stores the whole SHK2
+    // stream group in place, so no .k1shk2 sidecar is needed. stream0 =
+    // init_st[n*3]u16 || orig_row[n]u32 || grp_base[n_grp]u32 || base[base_len]u8
+    // (each part 64 B aligned), stream1 = u32 pack stream, stream2 = sm6.
+    if (d.codec == NC16_CODEC_BF16_SHK2_4W) {
+      if (!kernels.sfc_bf16_shk2_gemv) {
+        SetDecodeError("v6 SHK2_4W dense: sfc_bf16_shk2_gemv not loaded");
+        return -1;
+      }
+      const uint32_t shift_mode = static_cast<uint32_t>(d.flags & NC16_BFK2_SHIFT_MASK);
+      const uint64_t n = static_cast<uint64_t>(d.n_out);
+      const uint64_t k = static_cast<uint64_t>(d.k_in);
+      const uint64_t n_grp = (n + 63ULL) / 64ULL;
+      const uint64_t ist_off = d.s0_off;
+      const uint64_t ist_len = n * 6ULL;  /* init_st[n*3] u16 */
+      const uint64_t orow_off = ist_off + nc16_align_up(ist_len, NC16_STREAM_ALIGN);
+      const uint64_t orow_len = n * 4ULL;
+      const uint64_t gb_off = orow_off + nc16_align_up(orow_len, NC16_STREAM_ALIGN);
+      const uint64_t gb_len = n_grp * 4ULL;
+      const uint64_t base_off = gb_off + nc16_align_up(gb_len, NC16_STREAM_ALIGN);
+      const uint64_t base_len =
+          (shift_mode == NC16_BFK2_SHIFT_CONST)
+              ? 1ULL
+              : ((shift_mode == NC16_BFK2_SHIFT_ROW) ? n : k);
+      const uint64_t stream_words = d.s1_len / 4ULL;
+      const uint64_t sc[6] = {n, k, stream_words, I32ToU64(add_flag),
+                              I32ToU64(static_cast<int32_t>(shift_mode)), base_len};
+      const uint32_t wg = static_cast<uint32_t>((n + 63ULL) / 64ULL);
+      void* const bufs[9] = {x_buf,     dense_buf, dense_buf, dense_buf, dense_buf,
+                             dense_buf, dense_buf, dense_buf, y_buf};
+      const uint64_t offs[9] = {x_off,   lut_off, ist_off,     orow_off, gb_off,
+                                base_off, d.s1_off, d.s2_off,   y_off};
+      const uint64_t lens[9] = {x_len,     8192ULL,    ist_len,    orow_len, gb_len,
+                                base_len, d.s1_len,  d.s2_len,   y_len};
+      return Dispatch(kernels.sfc_bf16_shk2_gemv, wg, n_tokens, 1, sc, 6, bufs,
+                      offs, lens, 9, barrier_after);
+    }
+
+    // v6 native dense BF16-DWZ-48 (codec 10): column-wise zero-skip w2 read
+    // straight out of the .nc16 (stream0 = col_off[K]u32 || col_ml[K]u16 ||
+    // base_col[K]u8, stream1 = column tiles + sentinel, stream2 = sm6).
+    // One fused wave32 dispatch, then the shared k-split combine. The DWZ-48
+    // kernel structurally produces [k_split][12*4*64=3072] f32 partials and
+    // reads x as a single [k_dim] token, so this path requires n_out == 3072
+    // and n_tokens == 1. The combine writes y into ws_buf (its y binding is
+    // hardwired to the decode workspace), so y_buf must be ws_buf; production
+    // callers pass ws.upd there and use combine_mode 2 (streams state update,
+    // no y write), while the CPU/GPU parity probe uses combine_mode 0 (raw
+    // sum written to the caller's y slice).
+    if (d.codec == NC16_CODEC_BF16_DWZ48) {
+      if (!kernels.nc16_dwz48_w2_zskip || !kernels.k1_ksplit_combine) {
+        SetDecodeError("v6 DWZ-48 dense w2: kernel not loaded");
+        return -1;
+      }
+      if (d.n_out != 3072u) {
+        SetDecodeError("v6 DWZ-48 dense w2: n_out must be 3072 (kernel partial layout)");
+        return -1;
+      }
+      if (n_tokens != 1u) {
+        SetDecodeError("v6 DWZ-48 dense w2: n_tokens must be 1 (single-token x/combine)");
+        return -1;
+      }
+      if (y_buf != ws_buf) {
+        SetDecodeError("v6 DWZ-48 dense w2: y buffer must be the decode workspace");
+        return -1;
+      }
+      const uint32_t ks = 128u;
+      const uint64_t p_len = static_cast<uint64_t>(ks) * 3072ULL * 4ULL;
+      if (ws.k1_ks_partial.len < p_len) {
+        SetDecodeError("v6 DWZ-48 dense w2: k1_ks_partial workspace too small");
+        return -1;
+      }
+      const uint64_t k = static_cast<uint64_t>(d.k_in);
+      const uint64_t col_off_len = k * 4ULL;
+      const uint64_t base_col_off =
+          d.s0_off + nc16_align_up(col_off_len, NC16_STREAM_ALIGN) +
+          nc16_align_up(k * 2ULL, NC16_STREAM_ALIGN);
+      const uint32_t gx = (ks + 1u) / 2u;
+      const uint64_t sc[3] = {k, d.s1_len / 4ULL, ks};
+      void* const bufs[7] = {x_buf, dense_buf, dense_buf, dense_buf,
+                             dense_buf, dense_buf, ws_buf};
+      const uint64_t offs[7] = {x_off,          lut_off,     d.s0_off,
+                                base_col_off,   d.s1_off,    d.s2_off,
+                                ws.k1_ks_partial.off};
+      const uint64_t lens[7] = {x_len,       4096ULL,    col_off_len,
+                                k,           d.s1_len,   d.s2_len,
+                                p_len};
+      if (Dispatch(kernels.nc16_dwz48_w2_zskip, gx, 1, 1, sc, 3, bufs, offs,
+                   lens, 7, 1) != 0)
+        return -1;
+      const nc16_buf_slice_t empty_wl{0, 0};
+      const nc16_buf_slice_t y_slice{y_off, y_len};
+      return DispatchK1Combine(3072u, ks, combine_mode, ws.k1_ks_partial,
+                                ws.upd, (wl && wl->len > 0) ? *wl : empty_wl,
+                                (rl && rl->len > 0) ? *rl : empty_wl, y_slice,
+                                barrier_after);
+    }
+
     SetDecodeError("unsupported dense codec=" + std::to_string(d.codec));
     return -1;
   }
@@ -2504,10 +2605,13 @@ struct DecodeContext {
   int DispatchDenseLinear(const nc16_dense_lin_desc_t& d,
                           const nc16_buf_slice_t& x_ws,
                           const nc16_buf_slice_t& y_ws, int32_t add_flag,
-                          int barrier_after) {
+                          int barrier_after,
+                          const nc16_buf_slice_t* wl = nullptr,
+                          const nc16_buf_slice_t* rl = nullptr,
+                          int32_t combine_mode = 2) {
     return DispatchDenseLinearEx(d, ws_buf, x_ws.off, x_ws.len, ws_buf,
                                  y_ws.off, y_ws.len, 1u, add_flag,
-                                 barrier_after);
+                                 barrier_after, wl, rl, combine_mode);
   }
 
   int DispatchReadStreamsRmsNorm(const nc16_buf_slice_t& read_logit,
@@ -3749,7 +3853,8 @@ struct DecodeContext {
             return -1;
           return DispatchMaybeAbliterate(b, abliterate);
         }
-        if (DispatchDenseLinear(b.mlp_w2, ws.mlp_a, ws.upd, 0, 1) != 0)
+        if (DispatchDenseLinear(b.mlp_w2, ws.mlp_a, ws.upd, 0, 1,
+                               &b.ffn_write_logit, &b.ffn_ret_logit) != 0)
           return -1;
         if (DispatchWriteStreams(b.ffn_write_logit, b.ffn_ret_logit, 1) != 0)
           return -1;
@@ -3783,7 +3888,9 @@ struct DecodeContext {
         }
         stg.mlp_a_tot += dense_ffn_dim;
       }
-      if (DispatchDenseLinear(b.mlp_w2, ws.mlp_a, ws.upd, 0, 1) != 0) return -1;
+      if (DispatchDenseLinear(b.mlp_w2, ws.mlp_a, ws.upd, 0, 1,
+                              &b.ffn_write_logit, &b.ffn_ret_logit) != 0)
+        return -1;
       if (ProfSyncFlush(&stg.mlp_w2) != 0) return -1;
       if (DispatchWriteStreams(b.ffn_write_logit, b.ffn_ret_logit, 1) != 0)
         return -1;
@@ -4038,7 +4145,8 @@ struct DecodeContext {
                                  /*mode=0*/ 0, ws.k1_ks_partial, ws.upd, {}, {},
                                  ws.shared_out, 1);
       }
-      return DispatchDenseLinear(b.shared_w2, ws.shared_a, ws.shared_out, 0, 1);
+      return DispatchDenseLinear(b.shared_w2, ws.shared_a, ws.shared_out, 0, 1,
+                                 &b.ffn_write_logit, &b.ffn_ret_logit);
     }
     if (n_overlap_hits > 0 && overlap_hits != nullptr) {
       if (DispatchK1MoeW1Batch(overlap_hits, n_overlap_hits, 0ULL, 1) != 0)
@@ -4076,7 +4184,8 @@ struct DecodeContext {
       }
       stg.shared_a_tot += shared_hidden_dim;
     }
-    if (DispatchDenseLinear(b.shared_w2, ws.shared_a, ws.shared_out, 0, 1) != 0)
+    if (DispatchDenseLinear(b.shared_w2, ws.shared_a, ws.shared_out, 0, 1,
+                            &b.ffn_write_logit, &b.ffn_ret_logit) != 0)
       return -1;
     return ProfSyncFlush(&stg.shared_w2);
   }
@@ -11186,6 +11295,145 @@ void nc16_decode_get_perf_stats(void* ctx,
 void nc16_decode_reset_perf_stats(void* ctx) {
   if (!ctx) return;
   static_cast<DecodeContext*>(ctx)->perf = {};
+}
+
+namespace {
+// Probe workspace geometry. Mirrors the production decode workspace slices
+// (engine/model_engine.py: k1_ks_partial = 128*3072*4, streams = 3*3072*4,
+// upd = 3072*4) so the production DispatchDenseLinearEx v6 branches see the
+// same slice sizes they see in a real decode context, plus a caller-visible y
+// staging region: the k-split combine binds its y output to ws_buf, so probe
+// results must be read back from the workspace, not from a separate buffer.
+constexpr uint64_t kV6ProbeKs = 128ULL;
+constexpr uint64_t kV6ProbeNOut = 3072ULL;
+constexpr uint64_t kV6ProbePartialLen = kV6ProbeKs * kV6ProbeNOut * 4ULL;
+constexpr uint64_t kV6ProbeStreamsLen = 3ULL * kV6ProbeNOut * 4ULL;
+constexpr uint64_t kV6ProbeUpdLen = kV6ProbeNOut * 4ULL;
+constexpr uint64_t kV6ProbeYCap = 4ULL * 16384ULL * 4ULL;
+constexpr uint64_t kV6ProbeYOff =
+    kV6ProbePartialLen + kV6ProbeStreamsLen + kV6ProbeUpdLen;
+}  // namespace
+
+// v6 dense codec probe context (tests only): a minimal DecodeContext that owns
+// nothing but the caller's dense buffer plus one scratch workspace, so the
+// production DispatchDenseLinearEx can be exercised without the full 72L init.
+// `lut_offsets` holds NC16_DECODE_MAX_TABLES dense-pool byte offsets.
+void* nc16_decode_v6_probe_ctx(void* hal, void* dense_buf,
+                               const uint64_t* lut_offsets, uint32_t n_luts,
+                               const nc16_decode_kernels_t* kernels) {
+  if (!hal || !dense_buf || !lut_offsets || !kernels) return nullptr;
+  if (n_luts > NC16_DECODE_MAX_TABLES) return nullptr;
+  DecodeContext* c = new DecodeContext();
+  c->hal = hal;
+  c->dense_buf = dense_buf;
+  c->kernels = *kernels;
+  for (uint32_t i = 0; i < n_luts; ++i) {
+    c->lut_offs[i] = lut_offsets[i];
+    c->lut_valid[i] = 1u;
+  }
+  const uint64_t ws_bytes =
+      nc16_align_up(kV6ProbeYOff + kV6ProbeYCap, 4096ULL);
+  void* ws_host = nullptr;
+  c->ws_buf = nc16_hal_alloc_buffer(hal, ws_bytes, 4096ULL, &ws_host);
+  if (!c->ws_buf || !ws_host) {
+    delete c;
+    return nullptr;
+  }
+  c->ws_host = static_cast<uint8_t*>(ws_host);
+  std::memset(c->ws_host, 0, ws_bytes);
+  c->ws.k1_ks_partial = nc16_buf_slice_t{0ULL, kV6ProbePartialLen};
+  // Mode >= 2 of the k-split combine reads+writes streams[3][n_out] f32, so
+  // this slice must be 3 strips like the production workspace, not one.
+  c->ws.streams = nc16_buf_slice_t{kV6ProbePartialLen, kV6ProbeStreamsLen};
+  c->ws.upd = nc16_buf_slice_t{kV6ProbePartialLen + kV6ProbeStreamsLen,
+                               kV6ProbeUpdLen};
+  // The k-split combine binds param_f32 for its write/return-logit slots even
+  // when they are unused, so the probe ctx needs a valid (zeroed) buffer there.
+  void* pf_host = nullptr;
+  const uint64_t pf_bytes = 64ULL * 1024ULL;
+  c->param_f32_buf = nc16_hal_alloc_buffer(hal, pf_bytes, 4096ULL, &pf_host);
+  if (!c->param_f32_buf || !pf_host) {
+    nc16_hal_free_buffer(hal, c->ws_buf);
+    delete c;
+    return nullptr;
+  }
+  c->param_f32_host = static_cast<uint8_t*>(pf_host);
+  std::memset(c->param_f32_host, 0, pf_bytes);
+  // Deterministic in-bounds fallback for the combine's wl/rl slots when the
+  // caller passes empty slices (mode >= 2 reads 3 floats from each).
+  c->kvalues_mxfp4 = nc16_buf_slice_t{0ULL, 64ULL};
+
+  return c;
+}
+
+void nc16_decode_v6_probe_ctx_destroy(void* ctx) {
+  if (!ctx) return;
+  DecodeContext* c = static_cast<DecodeContext*>(ctx);
+  if (c->ws_buf) nc16_hal_free_buffer(c->hal, c->ws_buf);
+  if (c->param_f32_buf) nc16_hal_free_buffer(c->hal, c->param_f32_buf);
+  delete c;
+}
+
+// v6 dense codec probe: runs ONE dense-linear dispatch through the real
+// DispatchDenseLinearEx for the caller-supplied v6 descriptor (SHK2_4W codec 5
+// or DWZ-48 codec 10) and copies the result back to host. Used by
+// tests/test_v6_gpu_dense.py to prove the in-file v6 decode path bit-exactly
+// against a CPU reference. Offsets in `d` are relative to the ctx dense buffer.
+// `combine_mode` is forwarded to the DWZ-48 branch's k-split combine: use 0
+// (raw sum written to y) for GEMV parity checks; production decode uses 2.
+// y is staged inside the probe workspace (the combine binds y to ws_buf) and
+// copied back to y_host after the batch completes.
+int nc16_decode_v6_dense_probe(void* ctx, const nc16_dense_lin_desc_t* d,
+                               const float* x_host, uint32_t n_tokens,
+                               float* y_host, uint32_t y_elems,
+                               int32_t combine_mode) {
+  if (!ctx || !d || !x_host || !y_host) return -1;
+  DecodeContext* c = static_cast<DecodeContext*>(ctx);
+  const uint64_t x_bytes =
+      static_cast<uint64_t>(n_tokens) * d->k_in * sizeof(float);
+  const uint64_t y_bytes =
+      static_cast<uint64_t>(n_tokens) * d->n_out * sizeof(float);
+  if (y_bytes > static_cast<uint64_t>(y_elems) * sizeof(float)) {
+    SetDecodeError("v6 probe: y_host too small");
+    return -1;
+  }
+  if (y_bytes > kV6ProbeYCap) {
+    SetDecodeError("v6 probe: y exceeds probe workspace capacity");
+    return -1;
+  }
+  void* hp = nullptr;
+  void* xb = nc16_hal_alloc_buffer(c->hal, x_bytes, 4096ULL, &hp);
+  if (!xb || !hp) {
+    SetDecodeError("v6 probe: x alloc failed");
+    return -1;
+  }
+  std::memcpy(hp, x_host, x_bytes);
+  std::memset(c->ws_host + kV6ProbeYOff, 0, y_bytes);
+  if (nc16_hal_batch_begin(c->hal) != 0) {
+    SetDecodeError(nc16_hal_last_error());
+    nc16_hal_free_buffer(c->hal, xb);
+    return -1;
+  }
+  const int rc = c->DispatchDenseLinearEx(*d, xb, 0ULL, x_bytes, c->ws_buf,
+                                          kV6ProbeYOff, y_bytes, n_tokens,
+                                          /*add_flag=*/0,
+                                          /*barrier_after=*/1,
+                                          /*wl=*/nullptr, /*rl=*/nullptr,
+                                          combine_mode);
+  if (rc != 0) {
+    // Abandon the recording so the next probe call can start a fresh batch.
+    nc16_hal_batch_submit_and_wait(c->hal);
+    nc16_hal_free_buffer(c->hal, xb);
+    return rc;
+  }
+  if (nc16_hal_batch_submit_and_wait(c->hal) != 0) {
+    SetDecodeError(nc16_hal_last_error());
+    nc16_hal_free_buffer(c->hal, xb);
+    return -1;
+  }
+  std::memcpy(y_host, c->ws_host + kV6ProbeYOff, y_bytes);
+  nc16_hal_free_buffer(c->hal, xb);
+  return 0;
 }
 
 }  // extern "C"

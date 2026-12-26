@@ -1,0 +1,38 @@
+=== loom compile gate (v6 static audit) 2026-12-26T06:33:08+01:00 ===
+wt=/home/q/.local/share/seimei/worktrees/21b6fa77-nemochonk-v6-audit-static
+loomc=/home/q/Development/Scratch/loom-0.3/venv/bin/loom-compile
+--- nc16_abliterate
+RESULT nc16_abliterate rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=2 hsaco_bytes=25856 PASS
+--- nc16_decode_ops
+RESULT nc16_decode_ops rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=20 hsaco_bytes=260168 PASS
+--- nc16_dense_w2_zskip
+RESULT nc16_dense_w2_zskip rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=4 hsaco_bytes=193896 PASS
+--- nc16_dsa_decode
+RESULT nc16_dsa_decode rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=6 hsaco_bytes=206296 PASS
+--- nc16_dsa_exact_prune
+RESULT nc16_dsa_exact_prune rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=8 hsaco_bytes=62992 PASS
+--- nc16_gdp_decode
+RESULT nc16_gdp_decode rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=4 hsaco_bytes=87392 PASS
+--- nc16_k1_dense
+RESULT nc16_k1_dense rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=12 hsaco_bytes=403184 PASS
+--- nc16_k1_moe_mix
+RESULT nc16_k1_moe_mix rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=20 hsaco_bytes=919720 PASS
+--- nc16_lm_head_cs
+RESULT nc16_lm_head_cs rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=14 hsaco_bytes=305008 PASS
+--- nc16_penumbra_lmhead
+RESULT nc16_penumbra_lmhead rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=16 hsaco_bytes=202696 PASS
+--- nc16_sfc_bf16
+RESULT nc16_sfc_bf16 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=16 hsaco_bytes=559000 PASS
+--- nc16_sfc_mxfp4
+RESULT nc16_sfc_mxfp4 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=22 hsaco_bytes=555192 PASS
+--- nc16_tans_bf16
+RESULT nc16_tans_bf16 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=24 hsaco_bytes=1616272 PASS
+--- nc16_tans_mxfp4
+RESULT nc16_tans_mxfp4 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=26 hsaco_bytes=870912 PASS
+--- nc16_tans_v5
+RESULT nc16_tans_v5 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=30 hsaco_bytes=1034984 PASS
+--- nc16_verify_k
+RESULT nc16_verify_k rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=42 hsaco_bytes=4165072 PASS
+--- nc16_verify_k_v5
+RESULT nc16_verify_k_v5 rc=0 status=OK hazards=0 spills=0 entry_hazard_gaps_max=0 entry_spills_max=0 scf_while_ir=0 scf_while_src=0 entries=20 hsaco_bytes=1743144 PASS
+=== gate result: ALL_PASS ===

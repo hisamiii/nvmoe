@@ -1468,6 +1468,10 @@ class Nc16DecodeKernels(ctypes.Structure):
         ("dsa_kv_append_bf16_dyn", ctypes.c_void_p),
         ("k1_dsa_decode_coop_dyn", ctypes.c_void_p),
         ("sfc_bf16_shk2_gemv", ctypes.c_void_p),
+        ("sfc_mx4_huf_pair_w1", ctypes.c_void_p),
+        ("sfc_mx4_huf_pair_w2_zskip", ctypes.c_void_p),
+        ("sfc_mx4_huf_pair_w2_rm", ctypes.c_void_p),
+        ("nc16_dwz48_w2_zskip", ctypes.c_void_p),
     ]
 
 
@@ -1797,6 +1801,26 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
     lib.nc16_decode_get_perf_stats.restype = None
     lib.nc16_decode_reset_perf_stats.argtypes = [ctypes.c_void_p]
     lib.nc16_decode_reset_perf_stats.restype = None
+    lib.nc16_decode_v6_probe_ctx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_uint32,
+        ctypes.POINTER(Nc16DecodeKernels),
+    ]
+    lib.nc16_decode_v6_probe_ctx.restype = ctypes.c_void_p
+    lib.nc16_decode_v6_probe_ctx_destroy.argtypes = [ctypes.c_void_p]
+    lib.nc16_decode_v6_probe_ctx_destroy.restype = None
+    lib.nc16_decode_v6_dense_probe.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(Nc16DenseLinDesc),
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+    ]
+    lib.nc16_decode_v6_dense_probe.restype = ctypes.c_int
 
     if so_path == DECODE_SO:
         _DECODE_LIB = lib
