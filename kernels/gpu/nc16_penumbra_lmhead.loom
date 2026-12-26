@@ -99,9 +99,8 @@ func.def inline @nc16_pen_dot_c32(
   %hu0 = vector.shrui %b0, %s4 : vector<4xi8>
   %l0 = vector.uitofp %lu0 : vector<4xi8> to vector<4xf32>
   %h0 = vector.uitofp %hu0 : vector<4xi8> to vector<4xf32>
-  %z0 = scalar.constant 0.0 : f32
   %a0 = vector.dotf<reassoc|contract> %l0, %x0, %acc_in : vector<4xf32>, vector<4xf32>, f32
-  %b0_acc = vector.dotf<reassoc|contract> %h0, %x4, %z0 : vector<4xf32>, vector<4xf32>, f32
+  %a1 = vector.dotf<reassoc|contract> %h0, %x4, %a0 : vector<4xf32>, vector<4xf32>, f32
 
   %vw1 = vector.from_elements %w1 : vector<1xi32>
   %b1 = vector.bitcast %vw1 : vector<1xi32> to vector<4xi8>
@@ -109,8 +108,8 @@ func.def inline @nc16_pen_dot_c32(
   %hu1 = vector.shrui %b1, %s4 : vector<4xi8>
   %l1 = vector.uitofp %lu1 : vector<4xi8> to vector<4xf32>
   %h1 = vector.uitofp %hu1 : vector<4xi8> to vector<4xf32>
-  %a2 = vector.dotf<reassoc|contract> %l1, %x1, %a0 : vector<4xf32>, vector<4xf32>, f32
-  %b2_acc = vector.dotf<reassoc|contract> %h1, %x5, %b0_acc : vector<4xf32>, vector<4xf32>, f32
+  %a2 = vector.dotf<reassoc|contract> %l1, %x1, %a1 : vector<4xf32>, vector<4xf32>, f32
+  %a3 = vector.dotf<reassoc|contract> %h1, %x5, %a2 : vector<4xf32>, vector<4xf32>, f32
 
   %vw2 = vector.from_elements %w2 : vector<1xi32>
   %b2 = vector.bitcast %vw2 : vector<1xi32> to vector<4xi8>
@@ -118,8 +117,8 @@ func.def inline @nc16_pen_dot_c32(
   %hu2 = vector.shrui %b2, %s4 : vector<4xi8>
   %l2 = vector.uitofp %lu2 : vector<4xi8> to vector<4xf32>
   %h2 = vector.uitofp %hu2 : vector<4xi8> to vector<4xf32>
-  %a4 = vector.dotf<reassoc|contract> %l2, %x2, %a2 : vector<4xf32>, vector<4xf32>, f32
-  %b4_acc = vector.dotf<reassoc|contract> %h2, %x6, %b2_acc : vector<4xf32>, vector<4xf32>, f32
+  %a4 = vector.dotf<reassoc|contract> %l2, %x2, %a3 : vector<4xf32>, vector<4xf32>, f32
+  %a5 = vector.dotf<reassoc|contract> %h2, %x6, %a4 : vector<4xf32>, vector<4xf32>, f32
 
   %vw3 = vector.from_elements %w3 : vector<1xi32>
   %b3 = vector.bitcast %vw3 : vector<1xi32> to vector<4xi8>
@@ -127,9 +126,8 @@ func.def inline @nc16_pen_dot_c32(
   %hu3 = vector.shrui %b3, %s4 : vector<4xi8>
   %l3 = vector.uitofp %lu3 : vector<4xi8> to vector<4xf32>
   %h3 = vector.uitofp %hu3 : vector<4xi8> to vector<4xf32>
-  %a6 = vector.dotf<reassoc|contract> %l3, %x3, %a4 : vector<4xf32>, vector<4xf32>, f32
-  %b6_acc = vector.dotf<reassoc|contract> %h3, %x7, %b4_acc : vector<4xf32>, vector<4xf32>, f32
-  %a7 = scalar.addf %a6, %b6_acc : f32
+  %a6 = vector.dotf<reassoc|contract> %l3, %x3, %a5 : vector<4xf32>, vector<4xf32>, f32
+  %a7 = vector.dotf<reassoc|contract> %h3, %x7, %a6 : vector<4xf32>, vector<4xf32>, f32
   func.return %a7 : f32
 }
 
@@ -514,33 +512,6 @@ func.def inline @nc16_pen_dot_chunk(
   func.return %acc_final : f32
 }
 
-func.def inline @nc16_pen_dot_slice(
-    %vc: vector<4xi32>, %x_b: buffer, %n_tokens: index, %n_blk: index,
-    %tok: index, %b_ok: index, %c_ok: index, %da: f32) -> (f32) {
-  %o0 = index.constant 0 : offset
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
-  %c3 = index.constant 3 : index
-  %c4 = index.constant 4 : index
-  %c5 = index.constant 5 : index
-  %c6 = index.constant 6 : index
-  %c7 = index.constant 7 : index
-  %xv4 = buffer.view %x_b[%o0] : buffer -> view<[%n_tokens]x[%n_blk]x4x8x4xf32>
-  %x0 = vector.load %xv4[%tok, %b_ok, %c_ok, %c0, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
-  %x1 = vector.load %xv4[%tok, %b_ok, %c_ok, %c1, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
-  %x2 = vector.load %xv4[%tok, %b_ok, %c_ok, %c2, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
-  %x3 = vector.load %xv4[%tok, %b_ok, %c_ok, %c3, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
-  %x4 = vector.load %xv4[%tok, %b_ok, %c_ok, %c4, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
-  %x5 = vector.load %xv4[%tok, %b_ok, %c_ok, %c5, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
-  %x6 = vector.load %xv4[%tok, %b_ok, %c_ok, %c6, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
-  %x7 = vector.load %xv4[%tok, %b_ok, %c_ok, %c7, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
-  %dn = func.call @nc16_pen_dot_c32(%vc, %x0, %x1, %x2, %x3, %x4, %x5, %x6, %x7, %da)
-      : (vector<4xi32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>,
-         vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, f32) -> (f32)
-  func.return %dn : f32
-}
-
 // Shared Phase A main sweep body (called by both unweighted & weighted wave32 screens).
 func.def inline @nc16_pen_screen_sweep(
     %wg: index, %n_shards: index, %tok: index, %n_tokens: index, %tid: index,
@@ -587,14 +558,28 @@ func.def inline @nc16_pen_screen_sweep(
       %sc = scalar.extf %sc_h : f16 to f32
       %bias = view.load %lds_bs[%b_ok] : view<64xf32> -> f32
 
-      %d0 = func.call @nc16_pen_dot_slice(%v4_0, %x_b, %n_tokens, %n_blk, %tok, %b_ok, %c0, %bias)
-          : (vector<4xi32>, buffer, index, index, index, index, index, f32) -> (f32)
-      %d1 = func.call @nc16_pen_dot_slice(%v4_1, %x_b, %n_tokens, %n_blk, %tok, %b_ok, %c1, %d0)
-          : (vector<4xi32>, buffer, index, index, index, index, index, f32) -> (f32)
-      %d2 = func.call @nc16_pen_dot_slice(%v4_2, %x_b, %n_tokens, %n_blk, %tok, %b_ok, %c2, %d1)
-          : (vector<4xi32>, buffer, index, index, index, index, index, f32) -> (f32)
-      %d_blk = func.call @nc16_pen_dot_slice(%v4_3, %x_b, %n_tokens, %n_blk, %tok, %b_ok, %c3, %d2)
-          : (vector<4xi32>, buffer, index, index, index, index, index, f32) -> (f32)
+      %d_blk = scf.for %c = [%c0 to %c4 step %c1](%da = %bias : f32) -> (f32) {
+        %c_ok = index.assume %c [range(%c, 0, 3)] : index
+        %is_c0 = index.cmp eq, %c_ok, %c0 : index
+        %is_c1 = index.cmp eq, %c_ok, %c1 : index
+        %is_c2 = index.cmp eq, %c_ok, %c2 : index
+        %v23 = scf.select %is_c2, %v4_2, %v4_3 : vector<4xi32>
+        %v123 = scf.select %is_c1, %v4_1, %v23 : vector<4xi32>
+        %vc = scf.select %is_c0, %v4_0, %v123 : vector<4xi32>
+
+        %x0 = vector.load %xv4[%tok, %b_ok, %c_ok, %c0, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
+        %x1 = vector.load %xv4[%tok, %b_ok, %c_ok, %c1, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
+        %x2 = vector.load %xv4[%tok, %b_ok, %c_ok, %c2, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
+        %x3 = vector.load %xv4[%tok, %b_ok, %c_ok, %c3, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
+        %x4 = vector.load %xv4[%tok, %b_ok, %c_ok, %c4, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
+        %x5 = vector.load %xv4[%tok, %b_ok, %c_ok, %c5, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
+        %x6 = vector.load %xv4[%tok, %b_ok, %c_ok, %c6, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
+        %x7 = vector.load %xv4[%tok, %b_ok, %c_ok, %c7, %c0] : view<[%n_tokens]x[%n_blk]x4x8x4xf32> -> vector<4xf32>
+        %dn = func.call @nc16_pen_dot_c32(%vc, %x0, %x1, %x2, %x3, %x4, %x5, %x6, %x7, %da)
+            : (vector<4xi32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>,
+               vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, f32) -> (f32)
+        scf.yield %dn : f32
+      }
       %acc_n = scalar.fmaf %sc, %d_blk, %acc : f32
       scf.yield %acc_n : f32
     }
@@ -845,18 +830,17 @@ kernel.def target(@nc16_penumbra_w32) export("nc16_penumbra_screen_w") @nc16_pen
 }
 
 // ---------------------------------------------------------------------------
-// 2. 32-WG 2-Row/WG 12-Way Intra-Row Parallel Exact Phase B on Shard Winners
-//    Each 32-thread WG (1 native wave32, 24/32 = 75% active, 0 cross-wave sync!)
-//    processes 2 shard-winner slots (slot = wg*2 + r_sub < 64) in parallel across
-//    n_chunks (=12) lanes -> shard_logits[tok, slot].
-//    Backwards-compatible with gx=64 (WGs >= 32 exit immediately) and gx=32!
-//    Grid: workgroups(n_wg, T, 1), workgroup_size(32, 1, 1)
+// 2. 64-WG 12-Way Intra-Row Parallel Exact Phase B on Shard Winners
+//    Each WG wg in 0..63 picks the best shard winner across s=wg, wg+64, ...
+//    and evaluates it in parallel across n_chunks (=12) lanes -> shard_logits[tok, wg].
+//    Grid: workgroups(64, T, 1), workgroup_size(64, 1, 1)
 // ---------------------------------------------------------------------------
 kernel.def target(@nc16_penumbra_w32) export("nc16_penumbra_eval_tau") @nc16_penumbra_eval_tau(
-    %n_wgs: index, %n_tokens: index) {
+    %n_tokens: index) {
+  %c64 = index.constant 64 : index
   %c32 = index.constant 32 : index
   %c1 = index.constant 1 : index
-  kernel.launch.config workgroups(%n_wgs, %n_tokens, %c1) workgroup_size(%c32, %c1, %c1) : index
+  kernel.launch.config workgroups(%c64, %n_tokens, %c1) workgroup_size(%c32, %c1, %c1) : index
 } launch(
     %v_arg: index, %k_arg: index, %res_len_arg: index, %n_shards_arg: index,
     %x_arg: buffer, %q4_nib_arg: buffer, %q4_scale_arg: buffer,
@@ -872,104 +856,95 @@ kernel.def target(@nc16_penumbra_w32) export("nc16_penumbra_eval_tau") @nc16_pen
   %n_tokens = kernel.workgroup.count<y> : index
   %tid_raw = kernel.workitem.id<x> : index
 
+  %wg = index.assume %wg_raw [range(%wg_raw, 0, 63)] : index
+  %tok = index.assume %tok_raw [ge(%tok_raw, 0), lt(%tok_raw, %n_tokens)] : index
+  %tid = index.assume %tid_raw [range(%tid_raw, 0, 31)] : index
+  %n_shards = index.assume %n_shards_arg [range(%n_shards_arg, 1, 4096)] : index
+  %v_dim = index.assume %v_arg [range(%v_arg, 1, 262144)] : index
+  %k_dim = index.assume %k_arg [range(%k_arg, 128, 3072)] : index
+  %rlen = index.assume %res_len_arg [range(%res_len_arg, 2, 536870912)] : index
+
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
-  %c16 = index.constant 16 : index
-  %c32 = index.constant 32 : index
   %c63 = index.constant 63 : index
   %c64 = index.constant 64 : index
   %c128 = index.constant 128 : index
   %o0 = index.constant 0 : offset
-  %o128 = index.constant 128 : offset
+  %o256 = index.constant 256 : offset
   %z0_f = scalar.constant 0.0 : f32
   %neginf = scalar.constant -3.40282347e+38 : f32
+  %v_i32 = index.cast %v_dim : index to i32
 
-  %wg_in = index.cmp ult, %wg_raw, %c32 : index
-  scf.if %wg_in {
-    %wg = index.assume %wg_raw [range(%wg_raw, 0, 31)] : index
-    %tok = index.assume %tok_raw [ge(%tok_raw, 0), lt(%tok_raw, %n_tokens)] : index
-    %tid = index.assume %tid_raw [range(%tid_raw, 0, 31)] : index
-    %n_shards = index.assume %n_shards_arg [range(%n_shards_arg, 1, 4096)] : index
-    %v_dim = index.assume %v_arg [range(%v_arg, 1, 262144)] : index
-    %k_dim = index.assume %k_arg [range(%k_arg, 128, 3072)] : index
-    %rlen = index.assume %res_len_arg [range(%res_len_arg, 2, 536870912)] : index
-    %v_i32 = index.cast %v_dim : index to i32
+  %n_blk_r = index.div %k_dim, %c128 : index
+  %n_blk = index.assume %n_blk_r [range(%n_blk_r, 1, 24)] : index
+  %n_blk_p1 = index.add %n_blk, %c1 : index
+  %n_ch_r = index.div %n_blk_p1, %c2 : index
+  %n_chunks = index.assume %n_ch_r [range(%n_ch_r, 1, 12)] : index
+  %v_p63 = index.add %v_dim, %c63 : index
+  %n_grp = index.div %v_p63, %c64 : index
 
-    %n_blk_r = index.div %k_dim, %c128 : index
-    %n_blk = index.assume %n_blk_r [range(%n_blk_r, 1, 24)] : index
-    %n_blk_p1 = index.add %n_blk, %c1 : index
-    %n_ch_r = index.div %n_blk_p1, %c2 : index
-    %n_chunks = index.assume %n_ch_r [range(%n_ch_r, 1, 12)] : index
-    %v_p63 = index.add %v_dim, %c63 : index
-    %n_grp = index.div %v_p63, %c64 : index
-
-    %r_sub_r = index.div %tid, %c16 : index
-    %r_sub = index.assume %r_sub_r [range(%r_sub_r, 0, 1)] : index
-    %ch_tid_r = index.rem %tid, %c16 : index
-    %ch_tid = index.assume %ch_tid_r [range(%ch_tid_r, 0, 15)] : index
-    %is_ch = index.cmp ult, %ch_tid, %n_chunks : index
-    %is_ch0 = index.cmp eq, %ch_tid, %c0 : index
-
-    %slot_r = index.madd %wg, %c2, %r_sub : index
-    %slot = index.assume %slot_r [range(%slot_r, 0, 63)] : index
-
-    %lds_buf = buffer.alloca<workgroup> align(16) %o128 : buffer
-    %lds_ch = buffer.view %lds_buf[%o0] : buffer -> view<2x16xf32>
-
-    %sl_v = buffer.view %sl_b[%o0] : buffer -> view<[%n_tokens]x64xf32>
-    %has_shard = index.cmp ult, %slot, %n_shards : index
-    %best_row = scf.if %has_shard -> (i32) {
-      %sh_v = buffer.view %sh_b[%o0] : buffer -> view<[%n_tokens]x[%n_shards]xi32>
-      %sq_v = buffer.view %sq_b[%o0] : buffer -> view<[%n_tokens]x[%n_shards]xf32>
-      %bq, %br = scf.for %s = [%slot to %n_shards step %c64](
-          %mq = %neginf : f32, %mi = %v_i32 : i32) -> (f32, i32) {
-        %s_ok = index.assume %s [ge(%s, 0), lt(%s, %n_shards)] : index
-        %q = view.load %sq_v[%tok, %s_ok] : view<[%n_tokens]x[%n_shards]xf32> -> f32
-        %rid = view.load %sh_v[%tok, %s_ok] : view<[%n_tokens]x[%n_shards]xi32> -> i32
-        %valid = scalar.cmpi slt, %rid, %v_i32 : i32
-        %better = func.call @nc16_pen_better(%q, %rid, %mq, %mi) : (f32, i32, f32, i32) -> (i1)
-        %win = scalar.andi %valid, %better : i1
-        %nq = scf.select %win, %q, %mq : f32
-        %ni = scf.select %win, %rid, %mi : i32
-        scf.yield %nq, %ni : f32, i32
-      }
-      scf.yield %br : i32
-    } else {
-      scf.yield %v_i32 : i32
+  %sl_v = buffer.view %sl_b[%o0] : buffer -> view<[%n_tokens]x64xf32>
+  %has_shard = index.cmp ult, %wg, %n_shards : index
+  scf.if %has_shard {
+    // Select best shard winner for group wg among s = wg, wg+64, ...
+    %sh_v = buffer.view %sh_b[%o0] : buffer -> view<[%n_tokens]x[%n_shards]xi32>
+    %sq_v = buffer.view %sq_b[%o0] : buffer -> view<[%n_tokens]x[%n_shards]xf32>
+    %bq, %best_row = scf.for %s = [%wg to %n_shards step %c64](
+        %mq = %neginf : f32, %mi = %v_i32 : i32) -> (f32, i32) {
+      %s_ok = index.assume %s [ge(%s, 0), lt(%s, %n_shards)] : index
+      %q = view.load %sq_v[%tok, %s_ok] : view<[%n_tokens]x[%n_shards]xf32> -> f32
+      %rid = view.load %sh_v[%tok, %s_ok] : view<[%n_tokens]x[%n_shards]xi32> -> i32
+      %valid = scalar.cmpi slt, %rid, %v_i32 : i32
+      %better = func.call @nc16_pen_better(%q, %rid, %mq, %mi) : (f32, i32, f32, i32) -> (i1)
+      %win = scalar.andi %valid, %better : i1
+      %nq = scf.select %win, %q, %mq : f32
+      %ni = scf.select %win, %rid, %mi : i32
+      scf.yield %nq, %ni : f32, i32
     }
 
     %row_valid = scalar.cmpi slt, %best_row, %v_i32 : i32
-    %do_dec = scalar.andi %row_valid, %is_ch : i1
-    scf.if %do_dec {
+    scf.if %row_valid {
       %row_u = index.cast %best_row : i32 to index
       %row_ok = index.assume %row_u [ge(%row_u, 0), lt(%row_u, %v_dim)] : index
-      %ch_ok = index.assume %ch_tid [ge(%ch_tid, 0), lt(%ch_tid, %n_chunks)] : index
-      %ch_pos = func.call @nc16_pen_chunk_start_pos(
-          %row_ok, %ch_ok, %v_dim, %n_chunks, %roff_b, %clen_b)
-          : (index, index, index, index, buffer, buffer) -> (index)
-      %ch_dot = func.call @nc16_pen_dot_chunk(
-          %row_ok, %ch_ok, %ch_pos, %tok, %n_tokens, %n_grp, %n_blk, %rlen,
-          %x_b, %qn_b, %qs_b, %res_b)
-          : (index, index, index, index, index, index, index, index,
-             buffer, buffer, buffer, buffer) -> (f32)
-      view.store %ch_dot, %lds_ch[%r_sub, %ch_ok] : f32, view<2x16xf32>
-    }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %lds_buf = buffer.alloca<workgroup> align(16) %o256 : buffer
+      %lds_ch = buffer.view %lds_buf[%o0] : buffer -> view<64xf32>
 
-    scf.if %is_ch0 {
-      %out_val = scf.if %row_valid -> (f32) {
+      %is_ch = index.cmp ult, %tid, %n_chunks : index
+      scf.if %is_ch {
+        %ch_ok = index.assume %tid [ge(%tid, 0), lt(%tid, %n_chunks)] : index
+        %ch_pos = func.call @nc16_pen_chunk_start_pos(
+            %row_ok, %ch_ok, %v_dim, %n_chunks, %roff_b, %clen_b)
+            : (index, index, index, index, buffer, buffer) -> (index)
+        %ch_dot = func.call @nc16_pen_dot_chunk(
+            %row_ok, %ch_ok, %ch_pos, %tok, %n_tokens, %n_grp, %n_blk, %rlen,
+            %x_b, %qn_b, %qs_b, %res_b)
+            : (index, index, index, index, index, index, index, index,
+               buffer, buffer, buffer, buffer) -> (f32)
+        view.store %ch_dot, %lds_ch[%ch_ok] : f32, view<64xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+      %is0 = index.cmp eq, %tid, %c0 : index
+      scf.if %is0 {
         %tot = scf.for %ch = [%c0 to %n_chunks step %c1](%s = %z0_f : f32) -> (f32) {
           %ch_k = index.assume %ch [ge(%ch, 0), lt(%ch, %n_chunks)] : index
-          %v = view.load %lds_ch[%r_sub, %ch_k] : view<2x16xf32> -> f32
+          %v = view.load %lds_ch[%ch_k] : view<64xf32> -> f32
           %ns = scalar.addf %s, %v : f32
           scf.yield %ns : f32
         }
-        scf.yield %tot : f32
-      } else {
-        scf.yield %neginf : f32
+        view.store %tot, %sl_v[%tok, %wg] : f32, view<[%n_tokens]x64xf32>
       }
-      view.store %out_val, %sl_v[%tok, %slot] : f32, view<[%n_tokens]x64xf32>
+    } else {
+      %is0 = index.cmp eq, %tid, %c0 : index
+      scf.if %is0 {
+        view.store %neginf, %sl_v[%tok, %wg] : f32, view<[%n_tokens]x64xf32>
+      }
+    }
+  } else {
+    %is0 = index.cmp eq, %tid, %c0 : index
+    scf.if %is0 {
+      view.store %neginf, %sl_v[%tok, %wg] : f32, view<[%n_tokens]x64xf32>
     }
   }
   kernel.return
