@@ -1048,7 +1048,12 @@ class TestCli(unittest.TestCase):
     def test_maps(self):
         from serve.__main__ import DRAFTER_MAP, PREFILL_BACKEND_MAP
 
-        self.assertEqual(DRAFTER_MAP["tlwu"], "hybrid_dflash2")
+        # unified v6 tree: --drafter tlwu must select the native
+        # draft_mode="tlwu" path (engine/tlwu_spec.py TlwuSpeculativeDriver +
+        # generate_speculative). the legacy hybrid_dflash2 mode is disabled on
+        # v6 archives (tlwu_spec V6_VERIFY_K_AUDIT: no multi-token verify-k
+        # kernels), so mapping tlwu there would silently fall back to pure K=1.
+        self.assertEqual(DRAFTER_MAP["tlwu"], "tlwu")
         self.assertEqual(DRAFTER_MAP["off"], "off")
         self.assertEqual(PREFILL_BACKEND_MAP, {"npu": "xdna", "gpu": "mock"})
 
