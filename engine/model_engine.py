@@ -368,7 +368,11 @@ class NemoChonkEngine:
         spec_prefetch_min_score: float = 0.08,
         enable_multiclass_slabs: bool = True,
         tap_capture: bool = False,
+        tlwu_bin_path: Optional[str | Path] = None,
+        tlwu_max_draft_k: int = 8,
+        tlwu_lm_head_mode: str = "auto",
     ):
+        self._closed = False  # first: __del__ -> close() must survive a failed __init__
         assert backend in ("loom_gpu", "cpu_mock"), f"invalid backend {backend!r}"
         self.cfg = ModelConfig()
         self.schedule: List[SublayerSpec] = parse_layer_schedule()
@@ -384,8 +388,18 @@ class NemoChonkEngine:
         self.draft_mode = str(draft_mode or "off")
         if self.draft_mode == "off" and enable_suffix_spec:
             self.draft_mode = "suffix"
-        self.enable_suffix_spec = bool(enable_suffix_spec or self.draft_mode != "off")
+        # tlwu mode drafts via engine/tlwu_spec.py + generate_speculative()
+        # (exact sequential verify); it does NOT use the native batched
+        # verify_k machinery, so it must not enable_suffix_spec.
+        self.enable_suffix_spec = bool(
+            enable_suffix_spec or (self.draft_mode != "off" and self.draft_mode != "tlwu")
+        )
         self.dflash2_bin_path = Path(dflash2_bin_path) if dflash2_bin_path else None
+        self.tlwu_bin_path = Path(tlwu_bin_path) if tlwu_bin_path else None
+        self.tlwu_max_draft_k = max(1, min(int(tlwu_max_draft_k), 15))
+        self.tlwu_lm_head_mode = str(tlwu_lm_head_mode)
+        self._tlwu_driver = None
+        self._tlwu_lm_head_note = ""
         self.suffix_max_draft_len = max(1, min(int(suffix_max_draft_len), NC16_VERIFY_MAX_K - 1))
         self.vk_max_k = (self.suffix_max_draft_len + 1) if self.enable_suffix_spec else 0
         self.suffix_use_repo_curve = bool(suffix_use_repo_curve)
@@ -409,9 +423,12 @@ class NemoChonkEngine:
         # 0-FLOP 5-tap capture (ws.x_norm at sublayers [5,21,39,57] + final
         # readout 72, plus 28L router expert IDs + token ids). Default off:
         # zero extra dispatches, bit-identical decode. Enable with
-        # tap_capture=True or NC16_TAP_CAPTURE=1.
-        self.tap_capture = bool(tap_capture) or (
-            os.environ.get("NC16_TAP_CAPTURE", "0") == "1"
+        # tap_capture=True or NC16_TAP_CAPTURE=1. draft_mode="tlwu" forces it
+        # on loom_gpu: the tlwu drafter context is fed from these taps.
+        self.tap_capture = (
+            bool(tap_capture)
+            or (os.environ.get("NC16_TAP_CAPTURE", "0") == "1")
+            or (self.draft_mode == "tlwu" and backend == "loom_gpu")
         )
 
         # State directory for SSD-paged FP8 DSA KV ring & GDP/Radix prefix checkpoints
@@ -683,12 +700,50 @@ class NemoChonkEngine:
                 )
                 self.suffix_spec = SuffixSpecEngine(scfg)
 
+        # v6.nc16 has NO multi-token verify-k kernels (see
+        # engine/tlwu_spec.py V6_VERIFY_K_AUDIT: DWZ-48 hard-rejects K>1,
+        # HUF_PAIR experts have no VkDispatchUniqueExpertsW1W2 branch, SHK2_4W
+        # only y-batches the K=1 gemv, E8M0_SC8/Penumbra have no verify
+        # exports). Legacy spec modes would fail mid-generation inside
+        # nc16_decode_verify_k_ex, so flag it once and fall back to pure K=1.
+        # draft_mode="tlwu" + generate_speculative() is the supported
+        # speculative path on v6 (exact sequential verify).
+        self.verify_dispatch = None
+        self._v6_spec_fallback = False
+        if self.archive is not None:
+            from .tlwu_spec import resolve_verify_dispatch
+
+            self.verify_dispatch = resolve_verify_dispatch(
+                int(getattr(self.archive, "version", 0))
+            )
+            if (
+                not self.verify_dispatch.native_available
+                and self.enable_suffix_spec
+                and self.draft_mode != "tlwu"
+            ):
+                import warnings
+
+                self._v6_spec_fallback = True
+                self.enable_suffix_spec = False
+                self.vk_max_k = 0
+                warnings.warn(
+                    "v6.nc16 has no multi-token verify-k kernels "
+                    f"(missing: {'; '.join(self.verify_dispatch.missing_kernels)}); "
+                    "legacy suffix/omni/hybrid spec modes are disabled and decode "
+                    "falls back to pure K=1. Use draft_mode='tlwu' with "
+                    "generate_speculative() for exact sequential speculative "
+                    "decoding on v6.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        elif self.draft_mode == "tlwu":
+            raise ValueError("draft_mode='tlwu' requires an .nc16 archive (nc16_path)")
+
         # Runtime stats
         self.total_tokens_decoded = 0
         self.total_decode_sec = 0.0
         self.seq_len = 0
         self.token_history: List[int] = []
-        self._closed = False
 
         # Live runtime objects
         self.hal: Optional[LoomGpuHal] = None
@@ -787,6 +842,9 @@ class NemoChonkEngine:
         if self.omni_suffix is not None:
             self.omni_suffix.close()
             self.omni_suffix = None
+        if self._tlwu_driver is not None:
+            self._tlwu_driver.close()
+            self._tlwu_driver = None
         if self.warm_prefill_engine is not None:
             self.warm_prefill_engine.close()
             self.warm_prefill_engine = None
@@ -841,7 +899,10 @@ class NemoChonkEngine:
             self._tmp_state_dir = None
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass  # half-built instance (failed __init__) or interpreter shutdown
 
     # -----------------------------------------------------------------------
     # Initialization helpers
@@ -1072,11 +1133,14 @@ class NemoChonkEngine:
                     "nc16_lm_head_verify_k_collect_union",
                     "nc16_lm_head_verify_k_tans_eval_union",
                 ],
-                # #1045/#1046: never load the v2/v3 verify_k kernels on a v6
-                # archive. the v3 fallback in VkDispatchUniqueExpertsW1W2 would
-                # misdispatch them on v6 HUF_PAIR slab layouts; v6 verify-k
-                # rides the native v6 kernels instead (IsV6Slab branch).
-                self.enable_suffix_spec and not self.archive.is_v6,
+                # #1045/#1046 + tlwu_spec V6_VERIFY_K_AUDIT: never load the
+                # v2/v3 verify_k kernels on a v6 archive. the v3 fallback in
+                # VkDispatchUniqueExpertsW1W2 would misdispatch them on v6
+                # HUF_PAIR slab layouts (cannot decode SHK2_4W/DWZ-48/HUF_PAIR
+                # payloads); v6 verify-k rides the native v6 kernels instead
+                # (IsV6Slab branch).
+                self.enable_suffix_spec
+                and not (self.archive is not None and self.archive.is_v6),
             ),
             "verify_k_v5": (
                 "nc16_verify_k_v5.hsaco",
@@ -3437,6 +3501,7 @@ class NemoChonkEngine:
         spec_on = (
             bool(self.enable_suffix_spec if use_suffix_spec is None else use_suffix_spec)
             and (spec_engine is not None or self.draft_minmax is not None)
+            and not self._v6_spec_fallback  # v6: no multi-token verify-k kernels
         )
         stats = GenerationStats(prompt_tokens=len(prompt_ids), suffix_spec_active=spec_on)
 
@@ -3719,6 +3784,269 @@ class NemoChonkEngine:
         # Update cumulative decode timer accurately
         if stats.completion_tokens > 0:
             self.total_decode_sec += stats.decode_sec
+
+    # ------------------------------------------------------------------
+    # tlwu Q3_G64 tap-fed speculative decoding (draft_mode="tlwu")
+    # ------------------------------------------------------------------
+
+    def _ensure_tlwu_driver(self):
+        """Lazily auto-locate + load the tlwu Q3_G64 drafter (164.85 MiB bin +
+        exact bf16 CandidateSelector) and the candidate lm head, then build the
+        TlwuSpeculativeDriver. torch is imported lazily inside engine/tlwu_spec.
+        """
+        if self._tlwu_driver is not None:
+            return self._tlwu_driver
+        if self.draft_mode != "tlwu":
+            raise RuntimeError("tlwu driver requires draft_mode='tlwu'")
+        if self.archive is None:
+            raise RuntimeError("tlwu driver requires an .nc16 archive")
+        from .tlwu_spec import (
+            TlwuSpeculativeDriver,
+            auto_locate_tlwu_q3,
+            load_candidate_lm_head,
+            load_tlwu_q3_drafter,
+            tlwu_search_paths,
+        )
+
+        bin_path = auto_locate_tlwu_q3(
+            nc16_path=self.archive.path,
+            explicit_bin=self.tlwu_bin_path,
+        )
+        if bin_path is None:
+            searched = "\n  ".join(str(p) for p in tlwu_search_paths(
+                nc16_path=self.archive.path, explicit_bin=self.tlwu_bin_path
+            ))
+            raise FileNotFoundError(
+                f"tlwu Q3_G64 drafter bin not found; searched:\n  {searched}"
+            )
+        drafter, hdr = load_tlwu_q3_drafter(bin_path, device="cpu")
+        quant = str(hdr.get("quant_scheme", ""))
+        if quant and quant != "q3_g64":
+            import warnings
+
+            warnings.warn(
+                f"tlwu bin {bin_path} quant_scheme={quant!r} != 'q3_g64'",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        lm_head, exact, note = load_candidate_lm_head(
+            self.archive,
+            penumbra_path=self._penumbra_path,
+            mode=self.tlwu_lm_head_mode,
+        )
+        self._tlwu_lm_head_note = note
+
+        def _embed(tid: int):
+            return self.archive.read_embedding_row_f32(int(tid))
+
+        self._tlwu_driver = TlwuSpeculativeDriver(
+            drafter,
+            lm_head,
+            embed_fn=_embed,
+            lm_head_exact=exact,
+            lm_head_note=note,
+        )
+        return self._tlwu_driver
+
+    def generate_speculative(
+        self,
+        prompt_ids: Sequence[int],
+        params: Optional[SamplingParams] = None,
+        max_draft_k: Optional[int] = None,
+    ) -> Iterator[Tuple[int, GenerationStats]]:
+        """tlwu Q3_G64 tap-fed speculative decoding, exact greedy only.
+
+        Loop per iteration:
+          1. draft K=min(max_draft_k, remaining-1, 15) tokens from the anchor
+             (current unstepped token) via the drafter, conditioned on the
+             NC16_TAP_CAPTURE 5-tap context ingested so far;
+          2. verify EXACTLY and SEQUENTIALLY: step the anchor, then each
+             accepted draft token, through the normal K=1 decode path
+             (step_token mode=GREEDY_CS), ingesting each processed token's
+             read_taps() row into the drafter context; accept while
+             draft[j] == target argmax[j], emit the target argmax on the
+             first mismatch (correction token) and stop;
+          3. if all K drafts match, emit the bonus token (target argmax after
+             the last draft).
+
+        Bit-exactness: every emitted token is the target model's own greedy
+        argmax given the true prefix, so the emitted sequence is IDENTICAL to
+        pure K=1 greedy. No KV/GDP rollback is needed on this path: rejected
+        draft tokens are never stepped, so target state after the iteration
+        equals pure K=1 state (the drafter context likewise only ever ingests
+        processed - i.e. accepted - tokens; truncate_context() exists for
+        callers that ingest speculatively).
+
+        Why sequential even on v5: the native batched verify_k path
+        (nc16_decode_verify_k_ex) does not capture NC16_TAP_CAPTURE taps (the
+        Vk* recording functions never call MaybeCaptureTap), so a tap-fed
+        drafter context would starve on native iterations. On v6.nc16 the
+        native path is additionally impossible today (missing multi-token
+        verify-k kernels, see engine/tlwu_spec.py V6_VERIFY_K_AUDIT). The
+        sequential path is therefore the clean dispatch on all versions until
+        the Vk* path grows 5-tap capture; it is bit-exact but NOT faster than
+        K=1 until batched v6 verify kernels land (drafter CPU cost is added).
+
+        Requires backend="loom_gpu" (tap capture is a GPU decode-path
+        feature), draft_mode="tlwu", and params.temperature == 0.
+        """
+        if self.draft_mode != "tlwu":
+            raise RuntimeError(
+                "generate_speculative requires draft_mode='tlwu' "
+                f"(got {self.draft_mode!r})"
+            )
+        if self.backend != "loom_gpu" or self.decode_step is None:
+            raise RuntimeError(
+                "generate_speculative requires backend='loom_gpu' with a live "
+                "decode_step (NC16_TAP_CAPTURE taps come from the GPU decode path)"
+            )
+        if not prompt_ids:
+            raise ValueError("prompt_ids must be non-empty")
+        params = params or SamplingParams()
+        if params.temperature > 0.0:
+            raise ValueError(
+                "generate_speculative is exact-greedy only (temperature must be 0); "
+                "stochastic acceptance is not wired for tlwu mode"
+            )
+        if not self.tap_capture:
+            raise RuntimeError(
+                "generate_speculative requires tap_capture (draft_mode='tlwu' "
+                "forces it on loom_gpu at init)"
+            )
+
+        from .tlwu_spec import BLOCK as TLWU_BLOCK
+
+        driver = self._ensure_tlwu_driver()
+        max_k = max(1, min(int(max_draft_k or self.tlwu_max_draft_k), TLWU_BLOCK - 1))
+        max_new = int(params.max_tokens)
+        ablit = bool(params.abliterate and self.abliteration is not None)
+
+        stats = GenerationStats(
+            prompt_tokens=len(prompt_ids),
+            suffix_spec_active=True,
+        )
+        stats.prefill_mode = "tlwu_tap_prefill"
+
+        # 1. prefill prompt_ids[:-1] through the normal decode path, ingesting
+        # every processed token's 5-tap row into the drafter context.
+        self.reset_state()
+        driver.reset()
+        t0 = time.monotonic()
+        for pos, tid in enumerate(prompt_ids[:-1]):
+            self.decode_step.step_token(
+                token_id=int(tid),
+                token_pos=int(pos),
+                abliterate=ablit,
+                mode=NC16_DECODE_GREEDY_CS,
+                cs_margin=-1e-4,
+            )
+            x, _r, _m = self.decode_step.read_taps()
+            driver.ingest_taps(x, pos)
+        stats.prefill_sec = time.monotonic() - t0
+        self.token_history = list(prompt_ids[:-1])
+        self.seq_len = len(prompt_ids) - 1
+
+        # 2. speculative decode loop (exact sequential verify).
+        cur_tok = int(prompt_ids[-1])
+        cur_pos = len(prompt_ids) - 1
+        emitted_total = 0
+        t_dec0 = time.monotonic()
+
+        def _step_and_ingest(tok: int, pos: int) -> int:
+            """Step one token through the K=1 path; ingest its taps; return the
+            target's greedy argmax for the next position."""
+            out, _used_full, _s_ids, _s_lgs = self.decode_step.step_token(
+                token_id=int(tok),
+                token_pos=int(pos),
+                abliterate=ablit,
+                mode=NC16_DECODE_GREEDY_CS,
+                cs_margin=-1e-4,
+            )
+            x, _r, _m = self.decode_step.read_taps()
+            driver.ingest_taps(x, pos)
+            return int(out)
+
+        try:
+            while emitted_total < max_new:
+                remaining = max_new - emitted_total
+                k = min(max_k, remaining - 1)
+                if k < 1:
+                    # fewer than 2 tokens left: plain K=1 tail
+                    next_tok = _step_and_ingest(cur_tok, cur_pos)
+                    self.token_history.append(cur_tok)
+                    cur_pos += 1
+                    self.seq_len = cur_pos
+                    emitted_total += 1
+                    stats.completion_tokens = emitted_total
+                    stats.decode_sec = time.monotonic() - t_dec0
+                    self.total_tokens_decoded += 1
+                    yield next_tok, stats
+                    if next_tok in params.stop_token_ids:
+                        break
+                    cur_tok = next_tok
+                    continue
+
+                drafts = driver.draft(cur_tok, cur_pos, k)
+                if len(drafts) != k:
+                    raise RuntimeError(
+                        f"tlwu drafter returned {len(drafts)} tokens, expected {k}"
+                    )
+
+                # exact sequential verify (see docstring: rollback-free)
+                y = _step_and_ingest(cur_tok, cur_pos)
+                acc = 0
+                emitted_iter: List[int] = []
+                for j, d in enumerate(drafts):
+                    if int(d) == y:
+                        acc += 1
+                        emitted_iter.append(y)
+                        y = _step_and_ingest(int(d), cur_pos + 1 + j)
+                    else:
+                        emitted_iter.append(y)  # correction token
+                        break
+                else:
+                    emitted_iter.append(y)  # bonus token (all drafts accepted)
+
+                stats.suffix_spec_steps += 1
+                stats.suffix_spec_drafted += k
+                stats.suffix_spec_accepted_draft += acc
+
+                # stepped inputs this iteration: anchor + accepted drafts
+                # (len(emitted_iter) == steps taken == acc + 1)
+                inputs = [cur_tok] + [int(d) for d in drafts[:acc]]
+                self.token_history.extend(inputs)
+                cur_pos += len(emitted_iter)
+                self.seq_len = cur_pos
+                new_cur_tok = emitted_iter[-1]
+
+                stopped = False
+                for tok_out in emitted_iter:
+                    if emitted_total >= max_new:
+                        stopped = True
+                        break
+                    emitted_total += 1
+                    stats.completion_tokens = emitted_total
+                    stats.decode_sec = time.monotonic() - t_dec0
+                    self.total_tokens_decoded += 1
+                    _, tot_peak = self.assert_total_ram_within_cap(
+                        tag=f"tlwu_spec_{emitted_total}"
+                    )
+                    stats.peak_rss_gib = tot_peak
+                    if self.cache is not None:
+                        cs = self.cache.stats()
+                        stats.rls_hit_rate = cs["hit_rate"]
+                        stats.rls_hits = cs["hits"]
+                        stats.rls_misses = cs["misses"]
+                    yield tok_out, stats
+                    if tok_out in params.stop_token_ids:
+                        stopped = True
+                        break
+                cur_tok = new_cur_tok
+                if stopped:
+                    break
+        finally:
+            if stats.completion_tokens > 0:
+                self.total_decode_sec += stats.decode_sec
 
     def health_snapshot(self) -> dict:
         cache_st = self.cache.stats() if self.cache is not None else {}
