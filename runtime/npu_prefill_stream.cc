@@ -3,6 +3,7 @@
 // Decode-Cache-Protected O_DIRECT io_uring Prefill Orchestrator (Rank #3).
 
 #include "npu_prefill_stream.h"
+#include "uring_issue_mode.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -225,7 +226,8 @@ int NpuPrefillStream::InitIoUring(const std::string& path) {
   io_uring_params params;
   std::memset(&params, 0, sizeof(params));
   // Strictly event-driven: SINGLE_ISSUER + COOP_TASKRUN, ZERO SQPOLL/IOPOLL.
-  params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+  // (issuer/taskrun bits stripped when NC16_URING_MULTI_ISSUER=1, see uring_issue_mode.h)
+  params.flags = uring_setup_flags(IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN);
   int rc = io_uring_queue_init_params(ring_entries, ring_.get(), &params);
   if (rc < 0) {
     std::memset(&params, 0, sizeof(params));

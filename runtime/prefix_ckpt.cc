@@ -3,6 +3,7 @@
 // over event-driven O_DIRECT io_uring.
 
 #include "prefix_ckpt.h"
+#include "uring_issue_mode.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -99,7 +100,7 @@ int PrefixCheckpointStore::Open(const std::string& path,
 
   io_uring_params params;
   std::memset(&params, 0, sizeof(params));
-  params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+  params.flags = uring_setup_flags(IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN);
   uint32_t qd = std::clamp(cfg_.queue_depth, 4U, 128U);
   int rc = io_uring_queue_init_params(qd, ring_.get(), &params);
   if (rc < 0) {

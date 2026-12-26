@@ -2,6 +2,7 @@
 // Event-driven io_uring O_DIRECT weight streaming provider.
 
 #include "uring_provider.h"
+#include "uring_issue_mode.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -97,13 +98,17 @@ int UringWeightProvider::InitRing() {
     // Best on WD PC SN5000S: SINGLE_ISSUER + DEFER_TASKRUN (+2.8% BW, -8.9% p95,
     // strictly event-driven, zero busy-spin).
     std::memset(&params, 0, sizeof(params));
-    params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+    params.flags = uring_setup_flags(IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN);
     rc = io_uring_queue_init_params(qd, ring_.get(), &params);
-    if (rc == 0) using_defer_taskrun_ = true;
+    if (rc == 0) {
+      // reflect the flags actually used: in NC16_URING_MULTI_ISSUER mode the
+      // issuer/taskrun bits are stripped and the plain ring succeeded.
+      using_defer_taskrun_ = (params.flags & IORING_SETUP_DEFER_TASKRUN) != 0;
+    }
   }
   if (rc < 0) {
     std::memset(&params, 0, sizeof(params));
-    params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+    params.flags = uring_setup_flags(IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN);
     rc = io_uring_queue_init_params(qd, ring_.get(), &params);
   }
   if (rc < 0) {

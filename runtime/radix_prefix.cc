@@ -5,6 +5,7 @@
 // Copy-On-Write 8-Layer DSA KV Page Refcounting.
 
 #include "radix_prefix.h"
+#include "uring_issue_mode.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -687,7 +688,7 @@ struct RadixPrefixCache::SpillStore {
     if (fd < 0) return -errno;
 
     io_uring_params params{};
-    params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+    params.flags = uring_setup_flags(IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN);
     int rc = io_uring_queue_init_params(32U, ring.get(), &params);
     if (rc < 0) {
       std::memset(&params, 0, sizeof(params));

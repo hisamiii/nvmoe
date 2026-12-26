@@ -14,6 +14,7 @@ close the engine and the rss guard: zero stray processes, zero leaked fds.
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
 import threading
@@ -141,6 +142,13 @@ def build_mock_state(args: argparse.Namespace, config: ServerConfig, rss_guard: 
 
 
 def build_real_state(args: argparse.Namespace, config: ServerConfig, rss_guard: RssGuard) -> NemoChonkServer:
+    # the server runs generate_stream on threadinghttpserver worker threads,
+    # but every nc16 io_uring ring is created during engine init on this
+    # (main) thread. IORING_SETUP_SINGLE_ISSUER rings reject submits from any
+    # other task with -EEXIST, so opt into multi-issuer ring setup BEFORE the
+    # engine (and its rings) are constructed. single-threaded benches leave
+    # this unset and keep the proven SINGLE_ISSUER fast paths.
+    os.environ.setdefault("NC16_URING_MULTI_ISSUER", "1")
     try:
         from engine.model_engine import NemoChonkEngine, SamplingParams as EngineSamplingParams
         from engine.tokenizer import TekkenTokenizer

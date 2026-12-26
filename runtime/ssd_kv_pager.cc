@@ -2,6 +2,7 @@
 // SSD-paged FP8 DSA KV ring + prefix-matched 128-256-token GDP+KV checkpoints.
 
 #include "ssd_kv_pager.h"
+#include "uring_issue_mode.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -94,7 +95,7 @@ int SsdKvPager::Open(const std::string& kv_ring_path,
   // Event-driven io_uring (zero busy-spin).
   io_uring_params params;
   std::memset(&params, 0, sizeof(params));
-  params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+  params.flags = uring_setup_flags(IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN);
   uint32_t qd = std::clamp(cfg_.queue_depth, 8U, 256U);
   int rc = io_uring_queue_init_params(qd, ring_.get(), &params);
   if (rc < 0) {

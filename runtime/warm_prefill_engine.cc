@@ -2,6 +2,7 @@
 // Unified Bit-Exact Warm-Prefill Orchestrator implementation.
 
 #include "warm_prefill_engine.h"
+#include "uring_issue_mode.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -210,7 +211,7 @@ int ExactRadixStateCache::OpenKvBacking(const std::string& path,
 
   io_uring_params params;
   std::memset(&params, 0, sizeof(params));
-  params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+  params.flags = uring_setup_flags(IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN);
   int rc = io_uring_queue_init_params(32U, kv_ring_.get(), &params);
   if (rc < 0) {
     std::memset(&params, 0, sizeof(params));
@@ -1172,16 +1173,17 @@ int WarmPrefillEngine::InitIoUring(const std::string& path) {
 
 #ifdef IORING_SETUP_DEFER_TASKRUN
   if (cfg_.use_defer_taskrun) {
-    params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+    params.flags = uring_setup_flags(IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN);
     rc = io_uring_queue_init_params(ring_entries, ring_.get(), &params);
     if (rc == 0) {
-      defer_taskrun_enabled_ = true;
+      // reflect the flags actually used (stripped in NC16_URING_MULTI_ISSUER mode).
+      defer_taskrun_enabled_ = (params.flags & IORING_SETUP_DEFER_TASKRUN) != 0;
     }
   }
 #endif
   if (rc < 0) {
     std::memset(&params, 0, sizeof(params));
-    params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+    params.flags = uring_setup_flags(IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN);
     rc = io_uring_queue_init_params(ring_entries, ring_.get(), &params);
   }
   if (rc < 0) {
