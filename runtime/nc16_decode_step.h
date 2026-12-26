@@ -269,6 +269,36 @@ typedef struct nc16_decode_kernels {
   void* v7_shk2_verify_k4_b128;
   void* v7_shk2_verify_k8_b128;
   void* v7_shk2_verify_k16_b128;
+  // v6 1x-weight-read batched verify-K kernels (nc16_verify_k_v6.hsaco).
+  void* vk_v6_shk2_k4;
+  void* vk_v6_shk2_k8;
+  void* vk_v6_shk2_k16;
+  void* vk_v6_dwz48_w2_zskip;
+  void* vk_v6_huf_pair_w1_batch;
+  void* vk_v6_huf_pair_w2_zskip_batch;
+  // v6 high-bandwidth pair96 SHK2 multi/ksplit, weighted Penumbra, batched
+  // micro-ops, and 1-CB GPU router/bucketer (nc16_verify_k_v6.hsaco).
+  void* vk_v6_shk2_multi_k4;
+  void* vk_v6_shk2_multi_k8;
+  void* vk_v6_shk2_multi_k16;
+  void* vk_v6_shk2_ksplit_k4;
+  void* vk_v6_shk2_ksplit_k8;
+  void* vk_v6_shk2_ksplit_k16;
+  void* vk_v6_pen_screen_w_k4;
+  void* vk_v6_pen_screen_w_k8;
+  void* vk_v6_pen_screen_w_k16;
+  void* vk_v6_ksplit_combine;
+  void* vk_v6_hc_read_norm;
+  void* vk_v6_w2_combine_rmsnorm;
+  void* vk_v6_vec_add_write_streams;
+  void* vk_v6_write_streams;
+  void* vk_v6_gpu_route_bucket;
+  void* vk_v6_dwz48_vk_fast;
+  void* vk_v6_dwz48_vk8;
+  void* vk_v6_dwz48_vk4;
+  void* vk_v6_gdp_step;
+  void* vk_v6_copy_vec4;
+  void* vk_v6_transpose_x;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {

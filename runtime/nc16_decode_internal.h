@@ -359,6 +359,7 @@ struct VkWsLayout {
   nc16_buf_slice_t mlp_z;
   nc16_buf_slice_t mlp_a;
   nc16_buf_slice_t zskip_partial;
+  nc16_buf_slice_t ks_partial2;
   nc16_buf_slice_t upd;
   // Per-layer GDP in-proj cache [32][K] so partial verify rollback replays
   // ONLY nc16_gdp_step (0 weight reads, < 0.5 ms, 0.0 ULP exact!).
@@ -368,10 +369,12 @@ struct VkWsLayout {
   nc16_buf_slice_t gdp_q[32];
   nc16_buf_slice_t gdp_beta[32];
   nc16_buf_slice_t gdp_decay[32];
+  nc16_buf_slice_t gdp_in_all[32];  // aliases gdp_gate..gdp_decay (token-major [K, 18624])
   nc16_buf_slice_t gdp_y;
   nc16_buf_slice_t dsa_q;
   nc16_buf_slice_t dsa_k;
   nc16_buf_slice_t dsa_v;
+  nc16_buf_slice_t dsa_in_all;      // aliases dsa_q..dsa_v (token-major [K, 4608])
   nc16_buf_slice_t dsa_o;
   // Unique-expert MoE verify_k descriptors (max_u = max_k * 10 <= 160)
   nc16_buf_slice_t u_count_one;
@@ -392,6 +395,14 @@ struct VkWsLayout {
   nc16_buf_slice_t v6_vk_e8_desc;
   nc16_buf_slice_t v6_vk_w1_desc;
   nc16_buf_slice_t v6_vk_w2_desc;
+  // Contiguous 128-slot v6 MoE decoded scale scratch (24 MiB -> 1 dispatch/layer!)
+  nc16_buf_slice_t v6_w1_scales;
+  nc16_buf_slice_t v6_w2_scales;
+  // 1-CB warm verify-K router logs & abort flag
+  nc16_buf_slice_t vk_abort;
+  nc16_buf_slice_t vk_route_log;
+  nc16_buf_slice_t vk_h_lat_log;
+  nc16_buf_slice_t vk_u_cnt;
   // Batched K-token lm_head scratch (Penumbra or legacy CS)
   nc16_buf_slice_t lmh_ub;
   nc16_buf_slice_t lmh_shard_ids;
@@ -488,6 +499,7 @@ struct DecodeContext {
   uint32_t vk_max_k = 0;
   uint32_t archive_version = 3;
   VkWsLayout vk = {};
+  uint32_t vk_gdp_packed_mask = 0;
 
   // Legacy Cauchy-Schwarz lm_head index buffer (397 MiB, used if Penumbra disabled)
   void* cs_buf = nullptr;
@@ -794,6 +806,9 @@ struct DecodeContext {
 
   // Verify-K rollback & RLS commit scratch (allocated only when vk_max_k > 0)
   std::vector<uint8_t> gdp_state_backup;
+  void* gdp_snap_buf = nullptr;          // GPU-side 30.19 MiB GDP anchor (0.15ms GPU copy vs 3.5ms CPU!)
+  bool vk_gdp_snap_on_gpu = false;
+  bool vk_gdp_snap_recorded = false;
   nc16::GdpSpecRing* gdp_spec_ring = nullptr;  // Optional Level-1 GDP spec ring hook
   nc16::DsaKvRollbackRing dsa_kv_rollback;     // 8-layer exact DSA hot-KV rollback (256 KiB)
   uint32_t vk_last_k_init = 0;
@@ -1328,6 +1343,50 @@ struct DecodeContext {
 
   int VkDispatchGdpStepSeq(int32_t gdp_idx, const nc16_block_desc_t& b,
                            uint32_t n_steps);
+
+  bool UseVkV6FastPath() const;
+
+  int VkDispatchV6Combine(uint32_t k_cur, uint32_t n_out, uint32_t ks,
+                          int32_t mode, const nc16_buf_slice_t& part_vk,
+                          const nc16_buf_slice_t& add_vk,
+                          const nc16_buf_slice_t& wl,
+                          const nc16_buf_slice_t& rl,
+                          const nc16_buf_slice_t& y_vk, int barrier_after);
+
+  int VkDispatchGdpSnapCopy(bool to_snap, int barrier_after);
+
+  int VkDispatchV6TransposeX(uint32_t k_cur, uint32_t k_in,
+                             const nc16_buf_slice_t& x_vk,
+                             const nc16_buf_slice_t& xt_vk, int barrier_after);
+
+  int VkDispatchV6Shk2Multi(uint32_t k_cur, const K1MultiDesc& md,
+                            uint32_t tot_y_stride,
+                            const nc16_buf_slice_t& x_vk,
+                            const nc16_buf_slice_t& y_vk,
+                            const nc16_buf_slice_t& part_vk,
+                            int barrier_after,
+                            bool x_already_transposed = false);
+
+  int VkDispatchV6Shk2KsplitOnly(uint32_t k_cur,
+                                 const nc16_dense_lin_desc_t& d,
+                                 const K1KsplitEntry& ke,
+                                 const nc16_buf_slice_t& x_vk,
+                                 const nc16_buf_slice_t& part_vk,
+                                 int barrier_after,
+                                 bool x_already_transposed = false);
+
+  int VkDispatchV6Dwz48Only(uint32_t k_cur, const nc16_dense_lin_desc_t& d,
+                            const nc16_buf_slice_t& x_vk,
+                            const nc16_buf_slice_t& part_vk,
+                            int barrier_after);
+
+  int VkDispatchV6GpuRouteBucket(uint32_t k_cur, uint32_t max_items,
+                                 const nc16_block_desc_t& b,
+                                 int barrier_after);
+
+  int VkTryRunV6Chained1Cb(uint32_t k_init, int32_t token_pos_start,
+                           int32_t abliterate, int32_t mode, float cs_margin,
+                           bool* out_completed, bool* out_used_pen);
 
   int VkDispatchGdpMixer(uint32_t k_cur, const nc16_block_desc_t& b,
                          const nc16_buf_slice_t& x_vk,

@@ -1,7 +1,7 @@
 # `nc16_verify_k_v6.loom` C++ Drop-In ABI Specification
 
 Target: `amdgpu:gfx1151` (`wave32`, `@vk6_w32`).
-Source: `kernels/gpu/nc16_verify_k_v6.loom` (6 exports, 0 `scf.while`, 0 spills, 0 hazards, 0 LDS bank conflicts).
+Source: `kernels/gpu/nc16_verify_k_v6.loom` (27 exports, 0 `scf.while`, 0 spills, 0 private bytes, 0 hazards, 0 LDS bank conflicts).
 
 ---
 
@@ -189,3 +189,23 @@ Compiled with:
 | `nc16_v6_dwz48_w2_zskip_verify_k` | 256 | 7,816 | 44.3 KiB | 238 | 48 | 12,288 | 6/16 (37%) | 0 / 0 B | 0 | 0 | 106 (55/51) | 0 | 108 / 395 | 1 (0) |
 | `nc16_v6_huf_pair_w1_verify_k_batch` | 256 | 3,405 | 17.1 KiB | 57 | 100 | 16,384 | 16/16 (100%) | 0 / 0 B | 0 | 0 | 78 (63/15) | 34 | 137 / 18 | 8 (0) |
 | `nc16_v6_huf_pair_w2_zskip_verify_k_batch` | 256 | 2,730 | 14.8 KiB | 87 | 90 | 18,432 | 14/16 (87%) | 0 / 0 B | 0 | 0 | 83 (55/32) | 2 | 92 / 26 | 10 (0) |
+
+---
+
+## 5. Live 1-CB Batched Verify-K Extensions (21 Additional Exports, 27 Total)
+
+To read the dense `4.27 GiB` weights **once per `verify_k` call** inside a single command buffer (`1` submit / `1` wait on cache-hot steps), `kernels/gpu/nc16_verify_k_v6.loom` adds 21 exports covering multi-tensor SHK2, K-split SHK2, cooperative DWZ-48, weighted Penumbra screening, batched micro-ops, GPU Top-10 routing/bucketing, VGPR-resident multi-step GDP, and GPU-side transpose/snapshot helpers:
+
+| Family | Export(s) | Grid / WG | Purpose & Static Card (`gfx1151`, `0` spills / `0` priv B / `0` hazards) |
+|---|---|---|---|
+| **A2. Multi-tensor SHK2** | `nc16_v6_shk2_multi_vk4`, `vk8`, `vk16` | `(ceil(tot_grps/2), gy, 1)` / `128` | Fused GDP/DSA in-proj (`146` WGs). `vk4` reads row-major `x`; `vk8`/`vk16` read K$-conflict-free `x_T[k16, 4, kt, 4]` (`1,394 / 1,497 / 1,829` insns, `45 / 49 / 61` VGPR, `100%` occ). |
+| **A3. K-split SHK2** | `nc16_v6_shk2_ksplit_vk4`, `vk8`, `vk16` | `(ceil(tot_grps/2), ks, gz)` / `128` | K-split dense projections (`moe_gate`, `moe_down`, `gdp_wo`, `dsa_wo`, `shared_w1`, `moe_up`, `mlp_w1`). `vk4` reads row-major `x`; `vk8`/`vk16` read `x_T` (`2,646 / 2,831 / 3,490` insns, `51 / 55 / 69` VGPR, `100%` occ). |
+| **B2. Cooperative DWZ-48** | `nc16_v6_dwz48_w2_zskip_vk4`, `vk8`, `vk_fast` | `(80, gy, 1)` / `128, 256, 512` | Union-active column compaction + LDS weight broadcast (`2 / 4 / 8` 64-lane groups x `2` tokens = `kt=4 / 8 / 16`; `13.4 / 21.6 / 38.0 KiB` LDS, `56%` occ, `0` global RMW). |
+| **D. Weighted Penumbra** | `nc16_v6_pen_screen_w_k4`, `k8`, `k16` | `(200, gy, 1)` / `64` | Weighted Cauchy-Schwarz Phase A screen (`wrad` + `inv_d`). `k4` reads row-major `x` (`976` insns, `100%` occ); `k8`/`k16` read `x_T` (`1,408` insns `100%` occ / `2,683` insns `75%` occ). Runtime dispatches `k4` (`K<=4`) and 1-2 overlapped `k8` `[200x1]` halves (`K=5..16`). |
+| **E. Batched micro-ops** | `nc16_v6_ksplit_combine_vk`, `nc16_v6_hc_read_norm_vk`, `nc16_v6_w2_combine_rmsnorm_vk`, `nc16_v6_vec_add_write_streams_vk`, `nc16_v6_write_streams_vk` | `(gx, K, 1)` / `64..256` | Multi-token combine (modes 0/1/2/4), HC read+RMSNorm, MoE W2 combine+RMSNorm, fused residual add+HC stream write (`93-100%` occ). |
+| **F. GPU Top-10 router** | `nc16_v6_vk_gpu_route_bucket` | `(1, 1, 1)` / `256` | Wave-parallel 0-barrier Top-K selection (`8` wave32s in parallel, exact sequential `sum_s`, `ExactExpfClamped60`), LPT descending `m_cnt` sort, parallel residency check + `e8m0`/`w1`/`w2` descriptor emission (`7,328 B` LDS, `100%` occ). |
+| **G. Multi-step GDP** | `nc16_v6_gdp_step_vk` | `(24, 1, 1)` / `256` | 1-dispatch VGPR-resident multi-step GDP update over packed `gdp_in_all[K, 18624]` (1x `S` R/W instead of `Kx`; `6,960 B` LDS, `165` VGPR, `56%` occ). |
+| **H. GPU helpers** | `nc16_v6_copy_vec4_vk`, `nc16_v6_transpose_x_vk` | `(n_wg, 1, 1)` / `256` | GPU-side `0.26 ms` `30.19 MiB` GDP anchor snapshot/restore (`30` insns, `100%` occ) and `~1.6 us` `x[K, k4, 4] -> x_T[k4, kt_pad, 4]` transpose (`81` insns, `100%` occ). |
+
+- `nc16_v6_huf_pair_w2_zskip_verify_k_batch` was upgraded to 4-branch 1x-weight-decode (`m==1`, `2<=m<=4`, `5<=m<=8`, `9<=m<=16`) with 4-wave LDS reduction (`20,480 B` LDS, `115` VGPR, `75%` occ, `0` spills / `0` priv B / `0` hazards).
+- Sanitizer gate: `NC16_HAL_ASAN=1 tests/run_v6_sanitizer_1wg.py --all` -> **27/27 clean** (`0` sanitizer events across all 24 non-legacy exports; `llvm-nm runtime/build/kernels/*.hsaco` confirms **0** sanitizer symbols in deployed binaries).

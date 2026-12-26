@@ -15,6 +15,10 @@ DecodeContext::~DecodeContext() {
     nc16_hal_free_buffer(hal, v5_ks_buf);
     v5_ks_buf = nullptr;
   }
+  if (gdp_snap_buf && hal) {
+    nc16_hal_free_buffer(hal, gdp_snap_buf);
+    gdp_snap_buf = nullptr;
+  }
 }
 
 bool DecodeContext::ProfActive() const {
@@ -854,20 +858,35 @@ uint64_t ComputeVkWsLayout(uint32_t max_k, uint32_t vocab_size,
   l.shared_out = alloc_sl(K * 3072ULL * 4ULL);
   l.mlp_z = alloc_sl(K * 12288ULL * 4ULL);
   l.mlp_a = alloc_sl(K * 12288ULL * 4ULL);
-  l.zskip_partial = alloc_sl(K * 32ULL * 3072ULL * 4ULL);
+  l.zskip_partial = alloc_sl(K * 80ULL * 3072ULL * 4ULL);
+  l.ks_partial2 = alloc_sl(K * 20ULL * 3072ULL * 4ULL);
   l.upd = alloc_sl(K * 3072ULL * 4ULL);
   for (uint32_t g = 0; g < 32u; ++g) {
+    const uint64_t g_start = cur;
     l.gdp_gate[g] = alloc_sl(K * 1536ULL * 4ULL);
     l.gdp_v[g] = alloc_sl(K * 4608ULL * 4ULL);
     l.gdp_k[g] = alloc_sl(K * 9216ULL * 4ULL);
     l.gdp_q[g] = alloc_sl(K * 3072ULL * 4ULL);
     l.gdp_beta[g] = alloc_sl(K * 72ULL * 4ULL);
     l.gdp_decay[g] = alloc_sl(K * 24ULL * 4ULL);
+    const uint64_t g_packed = K * 18624ULL * 4ULL;
+    if (cur - g_start < g_packed) {
+      cur = nc16_align_up(g_start + g_packed, 256ULL);
+    }
+    l.gdp_in_all[g] = {g_start, g_packed};
   }
   l.gdp_y = alloc_sl(K * 1536ULL * 4ULL);
-  l.dsa_q = alloc_sl(K * 4096ULL * 4ULL);
-  l.dsa_k = alloc_sl(K * 256ULL * 4ULL);
-  l.dsa_v = alloc_sl(K * 256ULL * 4ULL);
+  {
+    const uint64_t d_start = cur;
+    l.dsa_q = alloc_sl(K * 4096ULL * 4ULL);
+    l.dsa_k = alloc_sl(K * 256ULL * 4ULL);
+    l.dsa_v = alloc_sl(K * 256ULL * 4ULL);
+    const uint64_t d_packed = K * 4608ULL * 4ULL;
+    if (cur - d_start < d_packed) {
+      cur = nc16_align_up(d_start + d_packed, 256ULL);
+    }
+    l.dsa_in_all = {d_start, d_packed};
+  }
   l.dsa_o = alloc_sl(K * 4096ULL * 4ULL);
   l.u_count_one = alloc_sl(64ULL);
   l.u_tok_cnt = alloc_sl(max_u * 64ULL);
@@ -882,6 +901,13 @@ uint64_t ComputeVkWsLayout(uint32_t max_k, uint32_t vocab_size,
   l.v6_vk_e8_desc = alloc_sl(2ULL * K * 1024ULL);
   l.v6_vk_w1_desc = alloc_sl(2ULL * K * 512ULL);
   l.v6_vk_w2_desc = alloc_sl(2ULL * K * 512ULL);
+  // Contiguous 128-slot v6 MoE scales (must stay adjacent so w2_rel_base is exact)
+  l.v6_w1_scales = alloc_sl(128ULL * kV6MoeW1ScalesBytes);
+  l.v6_w2_scales = alloc_sl(128ULL * kV6MoeW2ScalesBytes);
+  l.vk_abort = alloc_sl(64ULL);
+  l.vk_route_log = alloc_sl(28ULL * K * 16ULL * 4ULL);
+  l.vk_h_lat_log = alloc_sl(28ULL * K * 768ULL * 4ULL);
+  l.vk_u_cnt = alloc_sl(28ULL * 4ULL);
   l.lmh_ub = alloc_sl(K * static_cast<uint64_t>(vocab_size) * 4ULL);
   l.lmh_shard_ids = alloc_sl(K * 256ULL * 4ULL);
   l.lmh_shard_q = alloc_sl(K * 256ULL * 4ULL);
@@ -1004,8 +1030,17 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
       return nullptr;
     }
     *reinterpret_cast<int32_t*>(ctx->vk_ws_host + ctx->vk.u_count_one.off) = 1;
+    std::memset(ctx->vk_ws_host + ctx->vk.h_act.off, 0, ctx->vk.h_act.len);
     if (ctx->gdp_state_bytes > 0) {
-      ctx->gdp_state_backup.resize(ctx->gdp_state_bytes);
+      void* snap_host = nullptr;
+      if (ctx->hal && ctx->gdp_state_buf) {
+        ctx->gdp_snap_buf =
+            nc16_hal_alloc_buffer(ctx->hal, ctx->gdp_state_bytes, 4096ULL,
+                                  &snap_host);
+      }
+      if (!ctx->gdp_snap_buf) {
+        ctx->gdp_state_backup.resize(ctx->gdp_state_bytes);
+      }
     }
     ctx->vk_rls_h_lat_cache.assign(
         static_cast<size_t>(init->n_moe_layers) * ctx->vk_max_k *
