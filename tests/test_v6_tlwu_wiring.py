@@ -213,7 +213,12 @@ def _all_loom_exports():
 
 
 def test_v6_verify_kernels_missing():
-    """No multi-token v6 verify exports exist; C++ hard-rejects the gaps."""
+    """Legacy v2/v3/v5 verify kernels gain no v6 codec dispatch, while the
+    native #1048 nc16_v6_* family (ed4978d, 6 ASAN-clean kernels in
+    kernels/gpu/nc16_verify_k_v6.loom) is the proven v6 verify path and must
+    exist. C++ still hard-rejects the legacy gaps. (updated for the unified
+    tree: this test predates nc16_verify_k_v6.loom, which did not exist on
+    the tlwu-wire branch.)"""
     exports = _all_loom_exports()
     assert len(exports) > 50
     # K=1 v6 kernels exist (sequential fallback baseline)
@@ -226,22 +231,36 @@ def test_v6_verify_kernels_missing():
         "nc16_penumbra_argmax",
     ):
         assert sym in exports, f"K=1 kernel {sym} missing from loom exports"
-    # no codec-specific multi-token verify export for any v6 codec
+    # native v6 verify family (#1048): proven live by
+    # tests/live_v6_verifyk_parity.py (K=1,2,4,8,16 exact parity).
+    for sym in (
+        "nc16_v6_shk2_verify_k4",
+        "nc16_v6_shk2_verify_k8",
+        "nc16_v6_shk2_verify_k16",
+        "nc16_v6_dwz48_w2_zskip_verify_k",
+        "nc16_v6_huf_pair_w1_verify_k_batch",
+        "nc16_v6_huf_pair_w2_zskip_verify_k_batch",
+    ):
+        assert sym in exports, f"native v6 verify kernel {sym} missing from loom exports"
+    # legacy families (v2/v3/v5 names) must not grow v6 codec verify exports;
+    # the nc16_v6_* namespace above is the only allowed codec-verify family.
     for e in exports:
         low = e.lower()
-        if "verify" in low:
+        if "verify" in low and not low.startswith("nc16_v6_"):
             for codec in ("shk2", "dwz48", "dwz_48", "huf_pair", "hufpair", "e8m0"):
-                assert codec not in low, f"unexpected v6 verify export {e}"
-    # C++ hard rejects / error strings proving the gaps
-    assert '"v6 DWZ-48 dense w2: n_tokens must be 1 (single-token x/combine)"' in CC
+                assert codec not in low, f"unexpected legacy v6 verify export {e}"
+    # C++ hard rejects / error strings proving the legacy gaps
     assert '"missing nc16_mxfp4_w1_verify_k / w2_raw_verify_k kernels"' in CC
-    # VkDispatchUniqueExpertsW1W2 has a v5 branch but no v6 branch
+    # VkDispatchUniqueExpertsW1W2 dispatches both slab families natively:
+    # IsV5Slab (v5) and IsV6Slab (native v6 verify, added by the #1046/#1048
+    # line; the pre-unification tree had no IsV6Slab branch here).
     i = CC.index("int VkDispatchUniqueExpertsW1W2")
     j = CC.index("\n  int ", i + 10)
     body = CC[i:j]
     assert "IsV5Slab" in body
-    assert "IsV6Slab" not in body
-    # audit table: 5 components, all missing
+    assert "IsV6Slab" in body
+    # audit table covers LEGACY dispatch names only (engine/tlwu_spec.py);
+    # the native nc16_v6_* family above rides the IsV6Slab branch instead.
     assert len(V6_VERIFY_K_AUDIT) == 5
     assert all(e["status"] == "missing" for e in V6_VERIFY_K_AUDIT)
     assert all(not e["multi_token_kernel"] for e in V6_VERIFY_K_AUDIT)
