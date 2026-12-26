@@ -171,7 +171,9 @@ def load_sfc() -> ctypes.CDLL:
     lib.sfc_bf16_huf_decode.restype = i32
 
     # F3 MX4 HUF-PAIR
-    lib.sfc_mx4_huf_pair_count.argtypes = [vp, vp, sz, sz, u8, i32, vp, sz, vp]
+    # 10 params: pair_mode (vertical (r,r+1) counting for the zskip encoder,
+    # 0 = historical horizontal (c,c+1)) sits between n_alive and counts_out.
+    lib.sfc_mx4_huf_pair_count.argtypes = [vp, vp, sz, sz, u8, i32, vp, sz, i32, vp]
     lib.sfc_mx4_huf_pair_build.argtypes = [vp, vp]
     lib.sfc_mx4_huf_pair_build.restype = i32
     lib.sfc_mx4_huf_pair_stream_bound.argtypes = [sz, sz]
@@ -425,7 +427,7 @@ def test_all_65536_bf16_and_mxfp4() -> None:
 
     # F3 MX4-HUF-PAIR (w1 + w2_rm + w2_zskip!)
     cm3 = np.zeros((2, 64), dtype=np.uint64)
-    sfc.sfc_mx4_huf_pair_count(w1n_raw.ctypes.data, w1s.ctypes.data, na, 24, 120, 0, 0, 0, cm3.ctypes.data)
+    sfc.sfc_mx4_huf_pair_count(w1n_raw.ctypes.data, w1s.ctypes.data, na, 24, 120, 0, 0, 0, 0, cm3.ctypes.data)
     tm3 = SfcMx4HufPairTbl()
     assert sfc.sfc_mx4_huf_pair_build(ctypes.byref(tm3), cm3.ctypes.data) == 0
     assert sfc.sfc_mx4_huf_pair_pack_w1(ctypes.byref(tm3), w1n_raw.ctypes.data, w1s.ctypes.data, na, 24, 120, aidx.ctypes.data, oc.ctypes.data, gb.ctypes.data, st.ctypes.data, cap, ctypes.byref(nw), sord.ctypes.data) == 0
@@ -656,7 +658,10 @@ def shootout_real_weights() -> dict:
             na = int(na_c.value)
             w1n = np.ascontiguousarray(w1n[:na])
             w1sa = np.ascontiguousarray(w1sa[:na])
-            w2n = np.ascontiguousarray(w2n[:, :na])
+            # nc16_strip_and_canon_expert writes COMPACTED payloads into the
+            # front of the buffer: w2n[:, :na] would be a strided view of the
+            # first na ORIGINAL columns (dead ones included).
+            w2n = np.ascontiguousarray(w2n.ravel()[:768 * na].reshape(768, na))
             aidx = np.ascontiguousarray(aidx[:na])
             b1 = int(lib5.nc16_best_base_e8m0(w1sa.ctypes.data, w1sa.size))
             b2 = int(lib5.nc16_best_base_e8m0(w2s.ctypes.data, w2s.size))
@@ -666,8 +671,8 @@ def shootout_real_weights() -> dict:
             sfc.sfc_mx4_zld_count(w2n.ctypes.data, w2s.ctypes.data, 768, 128, b2, 1, aidx.ctypes.data, na, cm1_w2.ctypes.data)
             sfc.sfc_mx4_rans_count(w1n.ctypes.data, w1sa.ctypes.data, na, 24, b1, 0, 0, 0, cm2_w1.ctypes.data)
             sfc.sfc_mx4_rans_count(w2n.ctypes.data, w2s.ctypes.data, 768, 128, b2, 1, aidx.ctypes.data, na, cm2_w2.ctypes.data)
-            sfc.sfc_mx4_huf_pair_count(w1n.ctypes.data, w1sa.ctypes.data, na, 24, b1, 0, 0, 0, cm3_w1.ctypes.data)
-            sfc.sfc_mx4_huf_pair_count(w2n.ctypes.data, w2s.ctypes.data, 768, 128, b2, 1, aidx.ctypes.data, na, cm3_w2.ctypes.data)
+            sfc.sfc_mx4_huf_pair_count(w1n.ctypes.data, w1sa.ctypes.data, na, 24, b1, 0, 0, 0, 0, cm3_w1.ctypes.data)
+            sfc.sfc_mx4_huf_pair_count(w2n.ctypes.data, w2s.ctypes.data, 768, 128, b2, 1, aidx.ctypes.data, na, 1, cm3_w2.ctypes.data)
             # Also count E8M0 scales using exact v5 order-1/order-0 compressor!
             for blk in range(24):
                 if blk == 0:
@@ -823,8 +828,8 @@ def shootout_real_weights() -> dict:
         for (_li, _ei, na, aidx, w1n, w1sa, w2n, w2s, b1, b2) in l_exps:
             sfc.sfc_mx4_rans_count(w1n.ctypes.data, w1sa.ctypes.data, na, 24, b1, 0, 0, 0, lcm2_w1.ctypes.data)
             sfc.sfc_mx4_rans_count(w2n.ctypes.data, w2s.ctypes.data, 768, 128, b2, 1, aidx.ctypes.data, na, lcm2_w2.ctypes.data)
-            sfc.sfc_mx4_huf_pair_count(w1n.ctypes.data, w1sa.ctypes.data, na, 24, b1, 0, 0, 0, lcm3_w1.ctypes.data)
-            sfc.sfc_mx4_huf_pair_count(w2n.ctypes.data, w2s.ctypes.data, 768, 128, b2, 1, aidx.ctypes.data, na, lcm3_w2.ctypes.data)
+            sfc.sfc_mx4_huf_pair_count(w1n.ctypes.data, w1sa.ctypes.data, na, 24, b1, 0, 0, 0, 0, lcm3_w1.ctypes.data)
+            sfc.sfc_mx4_huf_pair_count(w2n.ctypes.data, w2s.ctypes.data, 768, 128, b2, 1, aidx.ctypes.data, na, 1, lcm3_w2.ctypes.data)
         for c_arr in (lcm2_w1, lcm2_w2):
             for b in range(2):
                 tot_c = float(c_arr[b].sum())

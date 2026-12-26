@@ -1568,6 +1568,9 @@ class Nc16WsLayout(ctypes.Structure):
         ("v6_huf_desc", Nc16BufSlice),
         ("v6_w2_xpose", Nc16BufSlice),
         ("v6_alive_idx", Nc16BufSlice),
+        # second exp_desc bank for the w2 dispatches (the w1 bank must survive
+        # host staging of the whole token command buffer)
+        ("v6_huf_desc_w2", Nc16BufSlice),
     ]
 
 

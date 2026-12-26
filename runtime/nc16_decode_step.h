@@ -339,6 +339,11 @@ typedef struct nc16_ws_layout {
   nc16_buf_slice_t v6_huf_desc;
   nc16_buf_slice_t v6_w2_xpose;
   nc16_buf_slice_t v6_alive_idx;
+  // v6_huf_desc_w2: second exp_desc bank, one row per global expert id, used by
+  // the w2 dispatches ONLY. the bank is host-staged before the whole token
+  // command buffer is submitted, so a single shared row per expert would let
+  // the w2 staging overwrite the w1 desc before the w1 kernel reads it.
+  nc16_buf_slice_t v6_huf_desc_w2;
 } nc16_ws_layout_t;
 
 typedef struct nc16_expert_toc_entry {
@@ -693,6 +698,15 @@ void nc16_decode_v6_moe_probe_ctx_destroy(void* ctx);
 int nc16_decode_v6_moe_probe(void* ctx, uint32_t count,
                              const float* top_w_host, const float* lat_host,
                              float* h_host, float* out_host);
+
+// v6 HUF_PAIR MoE probe debug hook (tests only): copies `len` bytes from the
+// probe workspace slice named by `region` (offset `off` inside that slice) into
+// `out`. region: 0=v5_w1_scales, 1=v5_w2_scales, 2=h_act, 3=v5_sc_desc,
+// 4=v6_huf_desc, 5=slot_out, 6=routed_sum, 7=v6_huf_desc_w2,
+// 8=v6_w2_xpose. Returns 0 on success, -1 on a bad
+// region or an out-of-range request.
+int nc16_decode_v6_moe_probe_dump(void* ctx, int region, uint64_t off,
+                                  uint64_t len, void* out);
 #ifdef __cplusplus
 }  // extern "C"
 #endif

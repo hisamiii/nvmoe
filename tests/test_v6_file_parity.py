@@ -92,7 +92,7 @@ def test_abi() -> None:
           f"got {ctypes.sizeof(RB.Nc16DenseLinDesc)}")
     check("sizeof(Nc16DecodeKernels)==736", ctypes.sizeof(RB.Nc16DecodeKernels) == 736,
           f"got {ctypes.sizeof(RB.Nc16DecodeKernels)}")
-    check("sizeof(Nc16WsLayout)==1184", ctypes.sizeof(RB.Nc16WsLayout) == 1184,
+    check("sizeof(Nc16WsLayout)==1200", ctypes.sizeof(RB.Nc16WsLayout) == 1200,
           f"got {ctypes.sizeof(RB.Nc16WsLayout)}")
     exp_k = {
         "k1_ksplit_combine": 568,
@@ -114,8 +114,12 @@ def test_abi() -> None:
     exp_w = {"streams": 0, "upd": 368, "k1_ks_partial": 896, "k1_w2_desc": 1088,
              # v6 HUF_PAIR MoE slices appended after k1_w2_desc (all prior
              # offsets unchanged); cross-checked vs g++ offsetof above.
+             # v6_huf_desc_w2 is the second exp_desc bank (sizeof 1184 -> 1200)
+             # that keeps the w1 desc rows alive while the w2 dispatches of the
+             # same token command buffer clobber their own bank.
              "v6_top_ids": 1104, "v6_top_w": 1120, "v6_huf_desc": 1136,
-             "v6_w2_xpose": 1152, "v6_alive_idx": 1168}
+             "v6_w2_xpose": 1152, "v6_alive_idx": 1168,
+             "v6_huf_desc_w2": 1184}
     for f, off in exp_w.items():
         got = getattr(RB.Nc16WsLayout, f).offset
         check(f"ws.{f} offset=={off}", got == off, f"got {got}")

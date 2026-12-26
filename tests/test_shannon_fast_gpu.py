@@ -523,7 +523,9 @@ def test_gpu_mxfp4_parity() -> dict:
         na = int(na_c.value)
         w1n = np.ascontiguousarray(w1n[:na])
         w1sa = np.ascontiguousarray(w1sa[:na])
-        w2n = np.ascontiguousarray(w2n[:, :na])
+        # COMPACTED payload lives in the front of the buffer (dead columns
+        # stripped); [:, :na] would be a strided view of original columns.
+        w2n = np.ascontiguousarray(w2n.ravel()[:768 * na].reshape(768, na))
         aidx = np.ascontiguousarray(aidx[:na])
         b1 = int(lib5.nc16_best_base_e8m0(w1sa.ctypes.data, w1sa.size))
         b2 = int(lib5.nc16_best_base_e8m0(w2s.ctypes.data, w2s.size))
@@ -540,8 +542,8 @@ def test_gpu_mxfp4_parity() -> dict:
         sfc.sfc_mx4_zld_count(w2n.ctypes.data, w2s.ctypes.data, 768, 128, b2, 1, aidx.ctypes.data, na, cm1_w2.ctypes.data)
         sfc.sfc_mx4_rans_count(w1n.ctypes.data, w1sa.ctypes.data, na, 24, b1, 0, 0, 0, cm2_w1.ctypes.data)
         sfc.sfc_mx4_rans_count(w2n.ctypes.data, w2s.ctypes.data, 768, 128, b2, 1, aidx.ctypes.data, na, cm2_w2.ctypes.data)
-        sfc.sfc_mx4_huf_pair_count(w1n.ctypes.data, w1sa.ctypes.data, na, 24, b1, 0, 0, 0, cm3_w1.ctypes.data)
-        sfc.sfc_mx4_huf_pair_count(w2n.ctypes.data, w2s.ctypes.data, 768, 128, b2, 1, aidx.ctypes.data, na, cm3_w2.ctypes.data)
+        sfc.sfc_mx4_huf_pair_count(w1n.ctypes.data, w1sa.ctypes.data, na, 24, b1, 0, 0, 0, 0, cm3_w1.ctypes.data)
+        sfc.sfc_mx4_huf_pair_count(w2n.ctypes.data, w2s.ctypes.data, 768, 128, b2, 1, aidx.ctypes.data, na, 1, cm3_w2.ctypes.data)
 
     idx.close()
 

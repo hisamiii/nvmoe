@@ -323,9 +323,15 @@ def main() -> int:
         na = int(na_c.value)
         check(f"{info['tag']} reference n_alive matches slab",
               na == info["n_alive"], f"ref={na} slab={info['n_alive']}")
+        # nc16_strip_and_canon_expert writes COMPACTED payloads into the front
+        # of each buffer (dead rows/cols stripped), so both references are the
+        # contiguous flat prefix, never a strided slice. w1n is (4096, 768) so
+        # w1n[:na] already is that prefix; w2n is (768, 4096) row-major, so
+        # w2n[:, :na] would be a STRIDED VIEW of the first na original columns
+        # (dead ones included) instead of the compacted na alive columns.
         w1n = np.ascontiguousarray(w1n[:na])
         w1sa = np.ascontiguousarray(w1sa[:na])
-        w2n = np.ascontiguousarray(w2n[:, :na])
+        w2n = np.ascontiguousarray(w2n.ravel()[:768 * na].reshape(768, na))
         aidx = np.ascontiguousarray(aidx[:na])
         w1f = np.zeros((4096, 768), dtype=np.float32)
         w1f[aidx] = (KVALUES_F32[w1n.reshape(na, 24, 32)]

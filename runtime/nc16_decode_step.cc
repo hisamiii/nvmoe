@@ -3626,7 +3626,7 @@ struct DecodeContext {
     if (ws.h_act.len < (uint64_t)(base + count) * kV6MoeHActBytesPerSlot ||
         ws.v6_top_ids.len < (uint64_t)count * 4ULL ||
         ws.v6_top_w.len < (uint64_t)count * 4ULL ||
-        ws.v6_huf_desc.len < (uint64_t)n_experts * 32ULL ||
+        ws.v6_huf_desc_w2.len < (uint64_t)n_experts * 32ULL ||
         ws.v5_w2_scales.len < (uint64_t)(base + count) * kV6MoeW2ScalesBytes ||
         ws.slot_out.len < (uint64_t)(base + count) * kV6MoeMaxKSplit *
                               kV6MoeSlotOutBytesPerSlot ||
@@ -3706,7 +3706,10 @@ struct DecodeContext {
         SetDecodeError("v6 moe w2 stream header invalid");
         return -1;
       }
-      int32_t* dp = reinterpret_cast<int32_t*>(ws_host + ws.v6_huf_desc.off +
+      // w2 rows live in the SECOND bank: the whole token command buffer is
+      // host-staged before submit, so sharing the w1 rows would clobber the w1
+      // desc (base_e8m0 + the scatter flag) before the w1 kernel reads it.
+      int32_t* dp = reinterpret_cast<int32_t*>(ws_host + ws.v6_huf_desc_w2.off +
                                                (uint64_t)eid * 32ULL);
       const int bar = (idx + 1 == count) ? barrier_after_last : 0;
 
@@ -3744,7 +3747,7 @@ struct DecodeContext {
             ws.h_act.off + (uint64_t)phys * kV6MoeHActBytesPerSlot,
             ws.v6_top_ids.off + (uint64_t)idx * 4ULL,
             ws.v6_top_w.off + (uint64_t)idx * 4ULL,
-            ws.v6_huf_desc.off,
+            ws.v6_huf_desc_w2.off,
             lut_offs[tbl],
             ws.v6_w2_xpose.off + (uint64_t)phys * kV6MoeW2ScalesBytes,
             w2_base + w2h.col_dir_off,
@@ -3840,7 +3843,7 @@ struct DecodeContext {
           ws.h_act.off + (uint64_t)phys * kV6MoeHActBytesPerSlot,
           ws.v6_top_ids.off + (uint64_t)idx * 4ULL,
           ws.v6_top_w.off + (uint64_t)idx * 4ULL,
-          ws.v6_huf_desc.off,
+          ws.v6_huf_desc_w2.off,
           lut_offs[tbl],
           w2_base + w2h.col_dir_off,
           w2_base + w2h.col_dir_off + (uint64_t)ksplit * 768ULL * 2ULL,
@@ -12635,6 +12638,7 @@ void* nc16_decode_v6_moe_probe_ctx(void* hal, void* slab_pool_buf,
   const uint64_t o_top_ids = next(kV6MoeProbeSlots * 4ULL);
   const uint64_t o_top_w6 = next(kV6MoeProbeSlots * 4ULL);
   const uint64_t o_desc = next((uint64_t)n_experts * 32ULL);
+  const uint64_t o_desc_w2 = next((uint64_t)n_experts * 32ULL);
   const uint64_t o_xpose = next(kV6MoeProbeSlots * kV6MoeW2ScalesBytes);
   const uint64_t o_alive = next(kV6MoeProbeSlots * kV6MoeAliveStrideBytes);
   const uint64_t ws_bytes = nc16_align_up(off, NC16_PAGE_ALIGN);
@@ -12658,6 +12662,8 @@ void* nc16_decode_v6_moe_probe_ctx(void* hal, void* slab_pool_buf,
   c->ws.v6_top_ids = nc16_buf_slice_t{o_top_ids, kV6MoeProbeSlots * 4ULL};
   c->ws.v6_top_w = nc16_buf_slice_t{o_top_w6, kV6MoeProbeSlots * 4ULL};
   c->ws.v6_huf_desc = nc16_buf_slice_t{o_desc, (uint64_t)n_experts * 32ULL};
+  c->ws.v6_huf_desc_w2 =
+      nc16_buf_slice_t{o_desc_w2, (uint64_t)n_experts * 32ULL};
   c->ws.v6_w2_xpose = nc16_buf_slice_t{o_xpose, kV6MoeProbeSlots * kV6MoeW2ScalesBytes};
   c->ws.v6_alive_idx = nc16_buf_slice_t{o_alive, kV6MoeProbeSlots * kV6MoeAliveStrideBytes};
   return c;
@@ -12729,6 +12735,28 @@ int nc16_decode_v6_moe_probe(void* ctx, uint32_t count,
   std::memcpy(h_host, c->ws_host + c->ws.h_act.off,
               (uint64_t)count * kV6MoeHActBytesPerSlot);
   std::memcpy(out_host, c->ws_host + c->ws.routed_sum.off, 768ULL * 4ULL);
+  return 0;
+}
+
+int nc16_decode_v6_moe_probe_dump(void* ctx, int region, uint64_t off,
+                                  uint64_t len, void* out) {
+  if (!ctx || !out) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  const nc16_buf_slice_t* s = nullptr;
+  switch (region) {
+    case 0: s = &c->ws.v5_w1_scales; break;
+    case 1: s = &c->ws.v5_w2_scales; break;
+    case 2: s = &c->ws.h_act; break;
+    case 3: s = &c->ws.v5_sc_desc; break;
+    case 4: s = &c->ws.v6_huf_desc; break;
+    case 5: s = &c->ws.slot_out; break;
+    case 6: s = &c->ws.routed_sum; break;
+    case 7: s = &c->ws.v6_huf_desc_w2; break;
+    case 8: s = &c->ws.v6_w2_xpose; break;
+    default: return -1;
+  }
+  if (off > s->len || len > s->len - off) return -1;
+  std::memcpy(out, c->ws_host + s->off + off, len);
   return 0;
 }
 

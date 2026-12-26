@@ -1543,6 +1543,9 @@ class NemoChonkEngine:
             ("v6_huf_desc", self.cfg.n_experts * 8 * 4),
             ("v6_w2_xpose", 10 * 768 * 128),
             ("v6_alive_idx", 10 * (4096 * 2 + 32)),
+            # second exp_desc bank: the w2 staging must not clobber the w1 rows
+            # (host stages the whole token command buffer before submit)
+            ("v6_huf_desc_w2", self.cfg.n_experts * 8 * 4),
         ]
         cur = 0
         self._ws = {}
@@ -2039,6 +2042,7 @@ class NemoChonkEngine:
             v6_huf_desc=_ws_sl("v6_huf_desc"),
             v6_w2_xpose=_ws_sl("v6_w2_xpose"),
             v6_alive_idx=_ws_sl("v6_alive_idx"),
+            v6_huf_desc_w2=_ws_sl("v6_huf_desc_w2"),
         )
 
         init.blocks = blocks_arr
