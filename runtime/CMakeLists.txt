@@ -274,6 +274,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_swarm_batch_sched.cc")
   target_link_libraries(test_swarm_batch_sched PRIVATE nc16_runtime)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_belady_hacks.cc")
+  add_executable(test_belady_hacks
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_belady_hacks.cc
+  )
+  target_compile_options(test_belady_hacks PRIVATE -O3 -march=native -Wall -Wextra)
+  target_link_libraries(test_belady_hacks PRIVATE nc16_runtime)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_hopt_replay.cc")
   add_executable(bench_hopt_replay
     ${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_hopt_replay.cc

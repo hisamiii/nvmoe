@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -752,6 +753,691 @@ void RunDraftSim(const char* label, const TraceData& tr, uint32_t slots,
               (unsigned long long)st->prefetch_hits);
 }
 
+// ---------------------------------------------------------------------------
+// Forensic dissection of the Belady gap (feat/belady-cache-hacks step 2):
+// replays Belady OPT (oracle, inf horizon) and the wired V5DualEmaRls
+// baseline (flat ue=128 preds, published 83.72% protocol) over the full flat
+// stream at a given slot count and measures, on the real trace:
+//   (a) fraction of Dual-EMA+RLS evictions that are 1-hit wonders (no reuse
+//       within 500 tokens) and how often the evicted item was Belady-resident
+//       at eviction time (direct damage);
+//   (b) reuse-distance CDF of false evictions (eval requests where
+//       Dual-EMA+RLS misses but Belady hits), measured from Dual-EMA's last
+//       eviction of that item;
+//   (c) per-layer hit rate and mean resident slots, Dual-EMA vs Belady
+//       (which layers waste slots, which are starved);
+//   (d) eval-window miss decomposition (cold / both-miss / false-eviction)
+//       and reuse-distance CDF of all eval requests vs gap requests.
+// Residency is sampled at the START of every token (state carried over from
+// the previous token); mid-token evictions are attributed to that token's
+// start-of-token snapshot (documented approximation).
+// ---------------------------------------------------------------------------
+void RunForensics(const TraceData& tr, const std::vector<int32_t>& items,
+                  const std::vector<int64_t>& next_use, uint32_t slots) {
+  const double cap = slots * tr.mean_sz;
+  const int64_t n_req = static_cast<int64_t>(items.size());
+  const uint32_t n_items = static_cast<uint32_t>(tr.toc.size());
+  const size_t n_bits = static_cast<size_t>(kTok) * n_items;
+  std::vector<uint8_t> bel_res((n_bits + 7) / 8, 0), dual_res((n_bits + 7) / 8, 0);
+  auto set_bit = [](std::vector<uint8_t>& b, size_t idx, bool v) {
+    if (v) b[idx >> 3] |= static_cast<uint8_t>(1u << (idx & 7));
+    else b[idx >> 3] &= static_cast<uint8_t>(~(1u << (idx & 7)));
+  };
+  auto get_bit = [](const std::vector<uint8_t>& b, size_t idx) -> int {
+    return (b[idx >> 3] >> (idx & 7)) & 1;
+  };
+
+  std::vector<std::vector<int64_t>> acc_pos(n_items);
+  for (int64_t i = 0; i < n_req; ++i) acc_pos[items[i]].push_back(i);
+
+  // --- run A: belady opt (oracle inf, bypass) ---
+  std::vector<uint8_t> miss_b(n_req, 0);
+  {
+    nc16::HoptConfig ocfg;
+    ocfg.forecast = nc16::HoptForecastMode::kOracleTruncated;
+    ocfg.horizon = UINT32_MAX;
+    ocfg.allow_bypass = true;
+    ocfg.lru_tie_break = false;
+    ocfg.capacity_bytes = static_cast<uint64_t>(cap);
+    nc16::HoptCache bc(ocfg, tr.item_sizes, tr.item_exp, tr.item_layer);
+    bc.SetOracleStream(next_use.data(), n_req);
+    for (int64_t i = 0; i < n_req; ++i) {
+      if (i % kReqPerTok == 0) {
+        const uint32_t t = static_cast<uint32_t>(i / kReqPerTok);
+        for (uint32_t x = 0; x < n_items; ++x)
+          set_bit(bel_res, static_cast<size_t>(t) * n_items + x, bc.IsResident(x));
+      }
+      miss_b[i] = bc.Access(items[i]).hit ? 0 : 1;
+    }
+  }
+  // --- run B: wired V5DualEmaRls (flat ue=128, published baseline) ---
+  std::vector<uint8_t> miss_d(n_req, 0);
+  std::vector<std::pair<int64_t, int32_t>> d_ev;  // (req pos, item)
+  {
+    auto v5 = nc16::UnifiedCacheConfig::V5DualEmaRls(static_cast<uint64_t>(cap), 1120);
+    nc16::UnifiedExpertCache dc(v5, tr.item_sizes, tr.item_exp, tr.item_layer);
+    const float* pf = tr.pred_flat.data();
+    std::vector<int32_t> ev_buf;
+    for (int64_t i = 0; i < n_req; ++i) {
+      if (i % kReqPerTok == 0) {
+        const uint32_t t = static_cast<uint32_t>(i / kReqPerTok);
+        dc.BeginToken(static_cast<int32_t>(t + 1),
+                      pf + static_cast<size_t>(t) * kL * kE);
+        for (uint32_t x = 0; x < n_items; ++x)
+          set_bit(dual_res, static_cast<size_t>(t) * n_items + x, dc.IsResident(x));
+      }
+      ev_buf.clear();
+      const nc16::CacheAccessResult r = dc.Access(items[i], &ev_buf);
+      miss_d[i] = r.hit ? 0 : 1;
+      for (int32_t x : ev_buf) d_ev.emplace_back(i, x);
+    }
+  }
+
+  std::vector<std::vector<int64_t>> d_ev_pos(n_items);
+  for (const auto& e : d_ev) d_ev_pos[e.second].push_back(e.first);
+
+  const int64_t eval_b = 2048LL * kReqPerTok;
+  const int64_t eval_e = n_req;
+  const int64_t kWonderReq = 500LL * kReqPerTok;
+
+  // (a) 1-hit wonders among dual evictions
+  uint64_t ev_all = 0, ev_wonder = 0, ev_belres = 0,
+           ev_belres_wonder = 0, ev_belres_rereq = 0, ev_belres_rereq_miss = 0;
+  double ev_bytes = 0.0, ev_wonder_bytes = 0.0;
+  for (const auto& e : d_ev) {
+    const int64_t p = e.first;
+    const int32_t x = e.second;
+    ev_all++;
+    ev_bytes += tr.item_sizes[x];
+    const auto& ap = acc_pos[x];
+    auto it = std::upper_bound(ap.begin(), ap.end(), p);
+    const bool wonder = (it == ap.end()) || (*it - p > kWonderReq);
+    const bool belres = get_bit(bel_res, static_cast<size_t>(p / kReqPerTok) * n_items + x);
+    if (wonder) { ev_wonder++; ev_wonder_bytes += tr.item_sizes[x]; }
+    if (belres) {
+      ev_belres++;
+      if (wonder) ev_belres_wonder++;
+      // re-requested later inside the eval window?
+      auto jt = std::upper_bound(ap.begin(), ap.end(), p);
+      bool rereq = false, rereq_miss = false;
+      for (; jt != ap.end() && *jt < eval_e; ++jt) {
+        if (*jt >= eval_b) {
+          rereq = true;
+          if (miss_d[*jt]) rereq_miss = true;
+        }
+      }
+      if (rereq) { ev_belres_rereq++; if (rereq_miss) ev_belres_rereq_miss++; }
+    }
+  }
+  std::printf("  [a] dual evictions total=%llu (%.1f MiB)\n",
+              (unsigned long long)ev_all, ev_bytes / 1048576.0);
+  std::printf("      1-hit wonders (no reuse within 500 tok): %llu (%.1f%% of evictions, %.1f%% of evicted bytes)\n",
+              (unsigned long long)ev_wonder, 100.0 * ev_wonder / std::max<uint64_t>(1, ev_all),
+              100.0 * ev_wonder_bytes / std::max(1.0, ev_bytes));
+  std::printf("      evicted while belady-resident (direct damage): %llu (%.1f%%); of those wonder=%llu re-requested in eval=%llu (%.1f%%) of which dual-missed=%llu\n",
+              (unsigned long long)ev_belres, 100.0 * ev_belres / std::max<uint64_t>(1, ev_all),
+              (unsigned long long)ev_belres_wonder,
+              (unsigned long long)ev_belres_rereq,
+              100.0 * ev_belres_rereq / std::max<uint64_t>(1, ev_belres),
+              (unsigned long long)ev_belres_rereq_miss);
+
+  // (d) miss decomposition + reuse-distance CDF over eval2k
+  const char* bname[7] = {"cold(first-ever)", "1-4", "5-16", "17-64", "65-256", "257-1024", ">1024"};
+  uint64_t cdf_all[7] = {}, cdf_gap[7] = {};
+  uint64_t n_cold = 0, n_bothmiss = 0, n_falseev = 0, n_dualhit_belmiss = 0, n_eval = 0;
+  auto bucket_of = [](double dtoks) -> int {
+    if (dtoks <= 4) return 1;
+    if (dtoks <= 16) return 2;
+    if (dtoks <= 64) return 3;
+    if (dtoks <= 256) return 4;
+    if (dtoks <= 1024) return 5;
+    return 6;
+  };
+  for (int64_t i = eval_b; i < eval_e; ++i) {
+    n_eval++;
+    const int32_t x = items[i];
+    const auto& ap = acc_pos[x];
+    auto it = std::lower_bound(ap.begin(), ap.end(), i);
+    const bool cold = (it == ap.begin());
+    double dtoks = 0.0;
+    if (!cold) dtoks = static_cast<double>(i - *(it - 1)) / kReqPerTok;
+    const int b = cold ? 0 : bucket_of(dtoks);
+    cdf_all[b]++;
+    if (miss_d[i] && cold) n_cold++;
+    else if (miss_d[i] && miss_b[i]) n_bothmiss++;
+    else if (miss_d[i] && !miss_b[i]) { n_falseev++; cdf_gap[b]++; }
+    else if (!miss_d[i] && miss_b[i]) n_dualhit_belmiss++;
+  }
+  std::printf("  [d] eval2k requests=%llu | dual misses: cold=%llu (%.2f%%) both-miss=%llu (%.2f%%) false-evict(belady hit)=%llu (%.2f%%) | dual-hit+belady-miss=%llu\n",
+              (unsigned long long)n_eval,
+              (unsigned long long)n_cold, 100.0 * n_cold / n_eval,
+              (unsigned long long)n_bothmiss, 100.0 * n_bothmiss / n_eval,
+              (unsigned long long)n_falseev, 100.0 * n_falseev / n_eval,
+              (unsigned long long)n_dualhit_belmiss);
+  std::printf("      reuse-distance CDF (tokens since previous access of same item):\n");
+  std::printf("      %-16s %10s %10s\n", "bucket", "all_req%", "gap_req%");
+  for (int b = 0; b < 7; ++b) {
+    std::printf("      %-16s %9.2f%% %9.2f%%\n", bname[b],
+                100.0 * cdf_all[b] / n_eval,
+                n_falseev ? 100.0 * cdf_gap[b] / n_falseev : 0.0);
+  }
+
+  // (b) false-eviction reuse-distance CDF (tokens since dual's last eviction)
+  uint64_t fe_cdf[7] = {};
+  uint64_t fe_noev = 0, fe_total = 0;
+  for (int64_t i = eval_b; i < eval_e; ++i) {
+    if (!miss_d[i] || miss_b[i]) continue;
+    fe_total++;
+    const int32_t x = items[i];
+    const auto& ep = d_ev_pos[x];
+    auto it = std::upper_bound(ep.begin(), ep.end(), i);
+    if (it == ep.begin()) { fe_noev++; continue; }
+    const double dtoks = static_cast<double>(i - *(it - 1)) / kReqPerTok;
+    fe_cdf[bucket_of(dtoks)]++;
+  }
+  std::printf("  [b] false evictions=%llu | no prior dual eviction of item=%llu (%.1f%%)\n",
+              (unsigned long long)fe_total, (unsigned long long)fe_noev,
+              100.0 * fe_noev / std::max<uint64_t>(1, fe_total));
+  std::printf("      tokens since dual's last eviction of the item (CDF over false evictions):\n");
+  for (int b = 1; b < 7; ++b) {
+    std::printf("      %-16s %9.2f%%\n", bname[b],
+                100.0 * fe_cdf[b] / std::max<uint64_t>(1, fe_total - fe_noev));
+  }
+
+  // (c) per-layer hit rate + mean resident slots over eval2k
+  std::vector<std::vector<int32_t>> layer_items(kL);
+  for (uint32_t x = 0; x < n_items; ++x) layer_items[tr.item_layer[x]].push_back(x);
+  std::printf("  [c] per-layer (eval2k): layer | dual_hit%% | belady_hit%% | gap_pp | dual_slots | belady_slots\n");
+  double sum_gap = 0.0;
+  for (uint32_t l = 0; l < kL; ++l) {
+    uint64_t dh = 0, bh = 0, n = 0;
+    for (int64_t i = eval_b; i < eval_e; ++i) {
+      if (static_cast<uint32_t>((i % kReqPerTok) / kK) != l) continue;
+      n++;
+      if (!miss_d[i]) dh++;
+      if (!miss_b[i]) bh++;
+    }
+    double dslots = 0.0, bslots = 0.0;
+    for (uint32_t t = 2048; t < kTok; ++t) {
+      for (int32_t x : layer_items[l]) {
+        dslots += get_bit(dual_res, static_cast<size_t>(t) * n_items + x);
+        bslots += get_bit(bel_res, static_cast<size_t>(t) * n_items + x);
+      }
+    }
+    const double nt = static_cast<double>(kTok - 2048);
+    dslots /= nt; bslots /= nt;
+    const double dhr = 100.0 * dh / n, bhr = 100.0 * bh / n;
+    sum_gap += (bhr - dhr);
+    std::printf("      L%02u | %8.2f | %8.2f | %+6.2f | %7.1f | %7.1f\n",
+                l, dhr, bhr, bhr - dhr, dslots, bslots);
+  }
+  std::printf("      mean per-layer gap = %.2f pp (x28 = %.2f pp total)\n",
+              sum_gap / kL, sum_gap);
+}
+
+// ---------------------------------------------------------------------------
+// Belady-gap hack shootout (feat/belady-cache-hacks step 3). All policies are
+// strictly causal (past trace + causal RLS preds only), bit-exact by
+// construction (cache policy never drops or alters expert compute), and run
+// through the WIRED UnifiedExpertCache production path.
+//   H1: admission gates on top of V5DualEmaRls (freq-EMA / 2-hit ghost)
+//   H2: per-layer slot budgeting controller (hit-density / miss-byte signal)
+//   H3: kHawkeyeReuseEma causal Belady-imitation sweep
+//   H1c: rejected-draft pollution sim (zero-admit vs admit)
+//   H4: hybrids of the above
+// ---------------------------------------------------------------------------
+struct HackRunOut {
+  WinStats e2k;
+  double us_per_tok = 0.0;
+  uint64_t gate_byp = 0;
+  uint64_t hopt_byp = 0;
+  uint64_t evictions = 0;
+};
+
+// Generic wired replay. If caps_inout != nullptr, per-layer class caps are
+// installed (item class = layer) and, when ctrl_eta > 0, a causal per-layer
+// budgeting controller adjusts them every ctrl_w tokens using the per-layer
+// hit density (ctrl_signal=0) or miss bytes (ctrl_signal=1) of the last
+// window. Returns eval2k stats + CPU cost.
+HackRunOut RunHackCfg(const char* name, nc16::UnifiedCacheConfig cfg,
+                      const TraceData& tr, const std::vector<int32_t>& items,
+                      uint32_t slots, std::vector<uint32_t>* caps_inout,
+                      double ctrl_eta, uint32_t ctrl_w, int ctrl_signal,
+                      bool verbose) {
+  HackRunOut out;
+  const double cap = slots * tr.mean_sz;
+  cfg.capacity_bytes = static_cast<uint64_t>(cap);
+  nc16::UnifiedExpertCache cache(cfg, tr.item_sizes, tr.item_exp, tr.item_layer);
+  const uint32_t n_items = static_cast<uint32_t>(tr.toc.size());
+  if (caps_inout != nullptr) {
+    std::vector<uint8_t> cls(n_items);
+    for (uint32_t i = 0; i < n_items; ++i) cls[i] = static_cast<uint8_t>(tr.item_layer[i]);
+    cache.SetItemClasses(cls, *caps_inout);
+  }
+  const float* pf = tr.pred_flat.data();
+  std::vector<uint8_t> miss(items.size(), 0);
+  std::vector<uint64_t> win_hits(kL, 0), win_miss_bytes(kL, 0);
+  const auto t0 = std::chrono::steady_clock::now();
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (i % kReqPerTok == 0) {
+      const uint32_t t = static_cast<uint32_t>(i / kReqPerTok);
+      cache.BeginToken(static_cast<int32_t>(t + 1),
+                       pf + static_cast<size_t>(t) * kL * kE);
+      if (caps_inout != nullptr && ctrl_eta > 0.0 && t > 0 && t % ctrl_w == 0) {
+        // causal controller: reallocate slots toward high-signal layers
+        const std::vector<uint32_t>& cnt = cache.ClassCounts();
+        std::vector<double> sig(kL, 0.0);
+        double sum = 0.0;
+        for (uint32_t l = 0; l < kL; ++l) {
+          const double s = (ctrl_signal == 0)
+              ? static_cast<double>(win_hits[l]) / std::max<uint32_t>(1, cnt[l])
+              : static_cast<double>(win_miss_bytes[l]);
+          sig[l] = std::pow(std::max(s, 1e-9), ctrl_eta);
+          sum += sig[l];
+        }
+        std::vector<uint32_t> nc(kL, 0);
+        uint32_t tot = 0;
+        for (uint32_t l = 0; l < kL; ++l) {
+          long c = std::lround(slots * sig[l] / sum);
+          c = std::max<long>(8, std::min<long>(c, 2048));
+          nc[l] = static_cast<uint32_t>(c);
+          tot += nc[l];
+        }
+        // renormalize the clamp overflow/underflow onto the largest layers
+        while (tot > slots) {
+          uint32_t bi = 0;
+          for (uint32_t l = 1; l < kL; ++l) if (nc[l] > nc[bi]) bi = l;
+          if (nc[bi] <= 8) break;
+          nc[bi]--; tot--;
+        }
+        while (tot < slots) {
+          uint32_t bi = 0;
+          for (uint32_t l = 1; l < kL; ++l) if (nc[l] > nc[bi]) bi = l;
+          nc[bi]++; tot++;
+        }
+        *caps_inout = nc;
+        cache.SetClassCaps(nc);
+        std::fill(win_hits.begin(), win_hits.end(), 0);
+        std::fill(win_miss_bytes.begin(), win_miss_bytes.end(), 0);
+      }
+    }
+    const nc16::CacheAccessResult r = cache.Access(items[i], nullptr);
+    miss[i] = r.hit ? 0 : 1;
+    if (caps_inout != nullptr && ctrl_eta > 0.0) {
+      const uint32_t l = tr.item_layer[items[i]];
+      if (r.hit) win_hits[l]++;
+      else win_miss_bytes[l] += static_cast<uint64_t>(tr.item_sizes[items[i]]);
+    }
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  out.us_per_tok = std::chrono::duration<double, std::micro>(t1 - t0).count() /
+                   static_cast<double>(kTok);
+  out.e2k = WindowStats(miss, items, tr.item_sizes, 2048, 4096);
+  out.gate_byp = cache.Stats().gate_bypasses;
+  out.hopt_byp = cache.Stats().hopt_bypasses;
+  out.evictions = cache.Stats().evictions;
+  if (verbose) {
+    std::printf("  %-52s | eval2k:%6.2f%% (%5.1fM) | %6.1f us/tok | gate_byp=%llu hf_byp=%llu ev=%llu\n",
+                name, out.e2k.hr, out.e2k.mib_tok, out.us_per_tok,
+                (unsigned long long)out.gate_byp,
+                (unsigned long long)out.hopt_byp,
+                (unsigned long long)out.evictions);
+  }
+  return out;
+}
+
+// H1c rejected-draft pollution sim: real tokens interleaved with polluted
+// "rejected draft" tokens (uniform-random experts per layer). Measures hit%
+// over REAL requests in the eval window; polluted miss bytes reported as
+// waste. zero_admit=true flags polluted accesses (H1c zero-pollution).
+void RunPollutionSim(const char* name, nc16::UnifiedCacheConfig cfg,
+                     const TraceData& tr, uint32_t slots, double p_rej,
+                     uint64_t seed, bool zero_admit) {
+  const double cap = slots * tr.mean_sz;
+  cfg.capacity_bytes = static_cast<uint64_t>(cap);
+  nc16::UnifiedExpertCache cache(cfg, tr.item_sizes, tr.item_exp, tr.item_layer);
+  const float* pf = tr.pred_flat.data();
+  uint64_t rng = seed;
+  auto draw01 = [&]() {
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+    return (rng >> 11) * (1.0 / (1ULL << 53));
+  };
+  const uint32_t WARM = 2048, EVAL = 2048;
+  uint64_t real_req = 0, real_hit = 0, poll_req = 0, poll_miss_bytes = 0;
+  double real_miss_bytes = 0.0;
+  int64_t req_pos = 0;
+  auto do_token = [&](uint32_t t, bool polluted) {
+    cache.BeginToken(static_cast<int32_t>(req_pos / kReqPerTok + 1),
+                     pf + static_cast<size_t>(t) * kL * kE);
+    for (uint32_t l = 0; l < kL; ++l) {
+      int16_t ix[kK];
+      if (!polluted) {
+        std::memcpy(ix, tr.idx.data() + (static_cast<size_t>(l) * kTok + t) * kK,
+                    kK * sizeof(int16_t));
+      } else {
+        // uniform-random distinct experts (wrong-token router output model)
+        uint32_t used = 0;
+        for (uint32_t k = 0; k < kK; ++k) {
+          uint32_t e;
+          do { e = static_cast<uint32_t>(draw01() * kE) % kE; } while (used & (1u << (e >> 5)));
+          used |= 1u << (e >> 5);
+          ix[k] = static_cast<int16_t>(e);
+        }
+      }
+      for (uint32_t k = 0; k < kK; ++k) {
+        const int32_t item = tr.exp_map[l * kE + ix[k]];
+        // zero_admit=true flags polluted accesses (H1c zero-pollution);
+        // false lets them through the normal admission path (baseline).
+        const nc16::CacheAccessResult r =
+            cache.Access(item, nullptr, zero_admit && polluted);
+        req_pos++;
+        if (!polluted) {
+          real_req++;
+          if (r.hit) real_hit++;
+          else real_miss_bytes += tr.item_sizes[item];
+        } else {
+          poll_req++;
+          if (!r.hit) poll_miss_bytes += static_cast<uint64_t>(tr.item_sizes[item]);
+        }
+      }
+    }
+  };
+  for (uint32_t t = 0; t < WARM; ++t) do_token(t, false);
+  const uint64_t rr0 = real_req, rh0 = real_hit;
+  const double rmb0 = real_miss_bytes;
+  for (uint32_t t = WARM; t < WARM + EVAL; ++t) {
+    do_token(t, false);
+    if (draw01() < p_rej) do_token(t, true);  // rejected draft tail token
+  }
+  const uint64_t rr = real_req - rr0, rh = real_hit - rh0;
+  const double rmb = real_miss_bytes - rmb0;
+  std::printf("  %-52s | real hit:%6.2f%% (%5.1fM/tok) | polluted reqs=%llu miss=%5.1fM/tok%s\n",
+              name, 100.0 * rh / std::max<uint64_t>(1, rr),
+              rmb / 1048576.0 / EVAL,
+              (unsigned long long)(poll_req / EVAL),
+              poll_miss_bytes / 1048576.0 / EVAL,
+              zero_admit ? " (zero-admit)" : "");
+}
+
+void RunHacks(const TraceData& tr, const std::vector<int32_t>& items,
+              const std::vector<int64_t>& /*next_use*/, uint32_t slots) {
+  const double cap = slots * tr.mean_sz;
+  char name[160];
+  std::printf("\n=== [part 6: belady-gap hack shootout trace slots=%u cap=%.2f GiB] ===\n",
+              slots, cap / 1073741824.0);
+
+  // reference points
+  {
+    auto v5 = nc16::UnifiedCacheConfig::V5DualEmaRls(static_cast<uint64_t>(cap), 1120);
+    RunHackCfg("REF V5DualEmaRls baseline", v5, tr, items, slots, nullptr, 0, 0, 0, true);
+  }
+
+  // ---- H3 stage 1: hawkeye core sweep (alpha=0.3, no gate, no size) ----
+  std::printf("  -- H3 stage 1: key_mode x default_tok x allow_bypass (alpha=0.3) --\n");
+  double best_hr = -1.0;
+  nc16::UnifiedCacheConfig best_cfg;
+  std::string best_name;
+  for (int km = 0; km < 2; ++km) {
+    for (double dt : {8.0, 16.0, 32.0, 64.0, 128.0}) {
+      for (bool bypass : {false, true}) {
+        auto hc = nc16::UnifiedCacheConfig::V5Hawkeye(static_cast<uint64_t>(cap));
+        hc.hawkeye_key_mode = km == 0 ? nc16::HawkeyeKeyMode::kDueClamped
+                                      : nc16::HawkeyeKeyMode::kDistOnly;
+        hc.hawkeye_default_tok = dt;
+        hc.hawkeye_allow_bypass = bypass;
+        hc.hawkeye_alpha = 0.30;
+        std::snprintf(name, sizeof(name), "H3 hawkeye km=%d dt=%.0f bypass=%d",
+                      km, dt, bypass ? 1 : 0);
+        const HackRunOut o = RunHackCfg(name, hc, tr, items, slots, nullptr, 0, 0, 0, true);
+        if (o.e2k.hr > best_hr) { best_hr = o.e2k.hr; best_cfg = hc; best_name = name; }
+      }
+    }
+  }
+  std::printf("  -- H3 stage1 best: %s -> %.2f%% --\n", best_name.c_str(), best_hr);
+
+  // ---- H3 stage 2: alpha / size_aware / rls_blend around the best ----
+  std::printf("  -- H3 stage 2: alpha x size_aware x rls_blend --\n");
+  for (double a : {0.15, 0.30, 0.50, 0.70}) {
+    for (bool sa : {false, true}) {
+      for (double rb : {1.0, 0.5}) {
+        auto hc = best_cfg;
+        hc.hawkeye_alpha = a;
+        hc.hawkeye_size_aware = sa;
+        hc.hawkeye_rls_blend = rb;
+        std::snprintf(name, sizeof(name), "H3 s2 a=%.2f size=%d rlsb=%.1f", a, sa ? 1 : 0, rb);
+        const HackRunOut o = RunHackCfg(name, hc, tr, items, slots, nullptr, 0, 0, 0, true);
+        if (o.e2k.hr > best_hr) { best_hr = o.e2k.hr; best_cfg = hc; best_name = name; }
+      }
+    }
+  }
+  std::printf("  -- H3 stage2 best: %s -> %.2f%% --\n", best_name.c_str(), best_hr);
+
+  // ---- H1: admission gates on the dual-ema baseline ----
+  std::printf("  -- H1: admission gates on V5DualEmaRls --\n");
+  for (double th : {1.5, 2.0, 3.0}) {
+    for (double hl : {16.0, 32.0, 64.0}) {
+      auto gc = nc16::UnifiedCacheConfig::V5DualEmaRls(static_cast<uint64_t>(cap), 1120);
+      gc.admit_gate = nc16::AdmitGate::kFreqEma;
+      gc.gate_freq_thresh = th;
+      gc.gate_freq_half_life_tok = hl;
+      std::snprintf(name, sizeof(name), "H1 dual+freq th=%.1f hl=%.0f", th, hl);
+      RunHackCfg(name, gc, tr, items, slots, nullptr, 0, 0, 0, true);
+    }
+  }
+  for (uint32_t w : {64u, 128u, 256u}) {
+    auto gc = nc16::UnifiedCacheConfig::V5DualEmaRls(static_cast<uint64_t>(cap), 1120);
+    gc.admit_gate = nc16::AdmitGate::kGhost2Hit;
+    gc.gate_ghost_window_tok = w;
+    std::snprintf(name, sizeof(name), "H1 dual+ghost2hit w=%u", w);
+    RunHackCfg(name, gc, tr, items, slots, nullptr, 0, 0, 0, true);
+  }
+  // gate on the best hawkeye too (H4 hybrid seed)
+  for (double th : {1.5, 2.0, 3.0}) {
+    auto gc = best_cfg;
+    gc.admit_gate = nc16::AdmitGate::kFreqEma;
+    gc.gate_freq_thresh = th;
+    gc.gate_freq_half_life_tok = 32.0;
+    std::snprintf(name, sizeof(name), "H4 hawkeye+freq th=%.1f", th);
+    const HackRunOut o = RunHackCfg(name, gc, tr, items, slots, nullptr, 0, 0, 0, true);
+    if (o.e2k.hr > best_hr) { best_hr = o.e2k.hr; best_cfg = gc; best_name = name; }
+  }
+
+  // ---- H2: per-layer budgeting controller ----
+  std::printf("  -- H2: per-layer slot budgeting controller (w=128) --\n");
+  for (int sig = 0; sig < 2; ++sig) {
+    for (double eta : {0.5, 1.0}) {
+      std::vector<uint32_t> caps(kL, slots / kL);
+      auto cc = nc16::UnifiedCacheConfig::V5DualEmaRls(static_cast<uint64_t>(cap), 1120);
+      std::snprintf(name, sizeof(name), "H2 dual+perlayer sig=%d eta=%.1f", sig, eta);
+      RunHackCfg(name, cc, tr, items, slots, &caps, eta, 128, sig, true);
+      std::vector<uint32_t> caps2(kL, slots / kL);
+      auto hc2 = best_cfg;
+      std::snprintf(name, sizeof(name), "H4 hawkeye+perlayer sig=%d eta=%.1f", sig, eta);
+      const HackRunOut o = RunHackCfg(name, hc2, tr, items, slots, &caps2, eta, 128, sig, true);
+      if (o.e2k.hr > best_hr) { best_hr = o.e2k.hr; best_cfg = hc2; best_name = name; }
+    }
+  }
+
+  std::printf("  -- shootout best so far: %s -> %.2f%% (baseline 83.72%%, belady 91.59%%) --\n",
+              best_name.c_str(), best_hr);
+
+  // ---- stage 3: tune the winning dual-ema timescales to the measured gap
+  // structure (forensics: false evictions reuse at 17-256 tokens; early
+  // layers starved). One factor at a time from the baseline, then combine.
+  std::printf("  -- stage 3: dual-ema timescale / guard / layer-mult tuning --\n");
+  double s3_best_hr = -1.0;
+  nc16::UnifiedCacheConfig s3_best;
+  std::string s3_best_name;
+  auto s3_try = [&](const char* nm, nc16::UnifiedCacheConfig c) {
+    const HackRunOut o = RunHackCfg(nm, c, tr, items, slots, nullptr, 0, 0, 0, true);
+    if (o.e2k.hr > s3_best_hr) { s3_best_hr = o.e2k.hr; s3_best = c; s3_best_name = nm; }
+  };
+  {
+    auto b = nc16::UnifiedCacheConfig::V5DualEmaRls(static_cast<uint64_t>(cap), 1120);
+    s3_try("s3 REF baseline", b);
+    for (double sm : {12.0, 24.0, 32.0, 48.0}) {
+      for (double ws : {1.0, 2.0, 4.0}) {
+        auto c = b; c.slow_mult = sm; c.w_slow = ws;
+        std::snprintf(name, sizeof(name), "s3 slow_mult=%.0f w_slow=%.0f", sm, ws);
+        s3_try(name, c);
+      }
+    }
+    for (double hl : {8.0, 16.0}) {
+      auto c = b; c.default_half_life = hl;
+      std::snprintf(name, sizeof(name), "s3 fast_hl=%.0f", hl);
+      s3_try(name, c);
+    }
+    for (double al : {24.0, 32.0, 64.0, 96.0}) {
+      auto c = b; c.default_alpha = al;
+      std::snprintf(name, sizeof(name), "s3 alpha=%.0f", al);
+      s3_try(name, c);
+    }
+    for (int64_t g : {0, 4480, 8960, 17920}) {
+      auto c = b; c.burst_guard_reqs = g;
+      std::snprintf(name, sizeof(name), "s3 guard=%lld", (long long)g);
+      s3_try(name, c);
+    }
+    for (double sb : {0.5, 0.0}) {
+      auto c = b; c.sz_beta = sb;
+      std::snprintf(name, sizeof(name), "s3 sz_beta=%.1f", sb);
+      s3_try(name, c);
+    }
+  }
+  std::printf("  -- stage3 single-factor best: %s -> %.2f%% --\n",
+              s3_best_name.c_str(), s3_best_hr);
+
+  // layer multipliers (H2 static variant): stronger early-layer priority
+  {
+    auto b = nc16::UnifiedCacheConfig::V5DualEmaRls(static_cast<uint64_t>(cap), 1120);
+    b.use_3band_lagrange = false;
+    for (double m : {1.15, 1.3, 1.5, 2.0}) {
+      for (uint32_t band : {5u, 8u, 12u}) {
+        auto c = b;
+        c.layer_mult_early = m;
+        c.layer_mult_band = band;
+        std::snprintf(name, sizeof(name), "s3 layermult m=%.2f band=%u", m, band);
+        s3_try(name, c);
+      }
+    }
+  }
+
+  // protect-due overlay (H3xH4) on the baseline and on the s3 best
+  std::printf("  -- stage 3b: protect-due overlay (reuse-EMA imminence shield) --\n");
+  for (double pd : {8.0, 16.0, 32.0, 64.0}) {
+    for (double pa : {0.15, 0.30, 0.50}) {
+      auto c = nc16::UnifiedCacheConfig::V5DualEmaRls(static_cast<uint64_t>(cap), 1120);
+      c.protect_due_tok = pd;
+      c.protect_alpha = pa;
+      std::snprintf(name, sizeof(name), "s3b protect_due=%.0f a=%.2f", pd, pa);
+      const HackRunOut o = RunHackCfg(name, c, tr, items, slots, nullptr, 0, 0, 0, true);
+      if (o.e2k.hr > s3_best_hr) { s3_best_hr = o.e2k.hr; s3_best = c; s3_best_name = name; }
+    }
+  }
+  std::printf("  -- stage3 overall best: %s -> %.2f%% --\n",
+              s3_best_name.c_str(), s3_best_hr);
+
+  // ---- stage 4: remaining single factors + combos + classic references ----
+  std::printf("  -- stage 4: guard 2240/3360, pred_lag, classic refs, combos --\n");
+  {
+    auto b = nc16::UnifiedCacheConfig::V5DualEmaRls(static_cast<uint64_t>(cap), 1120);
+    for (int64_t g : {2240, 3360}) {
+      auto c = b; c.burst_guard_reqs = g;
+      std::snprintf(name, sizeof(name), "s4 guard=%lld", (long long)g);
+      s3_try(name, c);
+    }
+    {
+      auto c = b; c.pred_lag = 1;
+      s3_try("s4 pred_lag=1", c);
+    }
+    // classic policy references on the same harness
+    {
+      auto c = b; c.policy = nc16::EvictionPolicy::kUS3Fifo;
+      s3_try("s4 REF U-S3-FIFO", c);
+    }
+    {
+      auto c = b; c.policy = nc16::EvictionPolicy::kSieveGuarded;
+      s3_try("s4 REF SIEVE+guard", c);
+    }
+    // combos around the layermult win
+    for (double m : {1.3, 1.5}) {
+      for (int64_t g : {1120, 2240}) {
+        auto c = b;
+        c.use_3band_lagrange = false;
+        c.layer_mult_early = m;
+        c.layer_mult_band = 5;
+        c.burst_guard_reqs = g;
+        std::snprintf(name, sizeof(name), "s4 combo lm=%.1f/b5 guard=%lld", m, (long long)g);
+        s3_try(name, c);
+      }
+    }
+    // layermult + protect-due (both mildly targeted at the forensic gaps)
+    for (double pd : {8.0, 16.0}) {
+      auto c = b;
+      c.use_3band_lagrange = false;
+      c.layer_mult_early = 1.5;
+      c.layer_mult_band = 5;
+      c.protect_due_tok = pd;
+      c.protect_alpha = 0.30;
+      std::snprintf(name, sizeof(name), "s4 combo lm=1.5/b5 protect=%.0f", pd);
+      s3_try(name, c);
+    }
+  }
+  std::printf("  -- stage4 best: %s -> %.2f%% --\n", s3_best_name.c_str(), s3_best_hr);
+
+  // ---- H1c: rejected-draft pollution sim ----
+  std::printf("  -- H1c: rejected-draft pollution (p_rej=0.40, K-draft tail) --\n");
+  {
+    auto v5 = nc16::UnifiedCacheConfig::V5DualEmaRls(static_cast<uint64_t>(cap), 1120);
+    RunPollutionSim("H1c dual baseline (polluted admitted)", v5, tr, slots, 0.40, 42u, false);
+    RunPollutionSim("H1c dual + zero-admit polluted", v5, tr, slots, 0.40, 42u, true);
+    auto hb = best_cfg;
+    RunPollutionSim("H1c best-hack baseline (polluted admitted)", hb, tr, slots, 0.40, 42u, false);
+    RunPollutionSim("H1c best-hack + zero-admit polluted", hb, tr, slots, 0.40, 42u, true);
+  }
+}
+
+// Final validation: full 4-window stats (PrintWin) for the baseline, the
+// best consistent hack (layermult 1.5/band5), the combo with alpha=96, and
+// the belady oracle reference, plus the pollution sim for the winner.
+void RunFinal(const TraceData& tr, const std::vector<int32_t>& items,
+              const std::vector<int64_t>& next_use, uint32_t slots) {
+  const double cap = slots * tr.mean_sz;
+  const float* pf = tr.pred_flat.data();
+  std::vector<uint8_t> miss;
+  char name[128];
+  std::printf("\n=== [part 7: final validation trace slots=%u] ===\n", slots);
+
+  nc16::HoptConfig ocfg;
+  ocfg.forecast = nc16::HoptForecastMode::kOracleTruncated;
+  ocfg.horizon = UINT32_MAX;
+  ocfg.allow_bypass = true;
+  ocfg.lru_tie_break = false;
+  std::snprintf(name, sizeof(name), "belady opt (oracle ub, %us)", slots);
+  RunHoptStandalone(name, tr, items, next_use, cap, ocfg, pf, &miss);
+
+  auto base = nc16::UnifiedCacheConfig::V5DualEmaRls(static_cast<uint64_t>(cap), 1120);
+  std::snprintf(name, sizeof(name), "baseline V5DualEmaRls (%us)", slots);
+  RunWired(name, tr, items, next_use, cap, base, pf, &miss);
+
+  auto lm = base;
+  lm.use_3band_lagrange = false;
+  lm.layer_mult_early = 1.5;
+  lm.layer_mult_band = 5;
+  std::snprintf(name, sizeof(name), "winner layermult1.5/band5 (%us)", slots);
+  RunWired(name, tr, items, next_use, cap, lm, pf, &miss);
+
+  auto combo = lm;
+  combo.default_alpha = 96.0;
+  std::snprintf(name, sizeof(name), "combo lm1.5/b5+alpha96 (%us)", slots);
+  RunWired(name, tr, items, next_use, cap, combo, pf, &miss);
+
+  std::printf("  -- pollution sim (p_rej=0.40) for baseline vs winner --\n");
+  RunPollutionSim("final baseline (polluted admitted)", base, tr, slots, 0.40, 42u, false);
+  RunPollutionSim("final baseline + zero-admit", base, tr, slots, 0.40, 42u, true);
+  RunPollutionSim("final winner (polluted admitted)", lm, tr, slots, 0.40, 42u, false);
+  RunPollutionSim("final winner + zero-admit", lm, tr, slots, 0.40, 42u, true);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -801,6 +1487,9 @@ int main(int argc, char** argv) {
   const bool do_hopt = (part == "all" || part == "hopt");
   const bool do_swarm = (part == "all" || part == "swarm");
   const bool do_draft = (part == "all" || part == "draft");
+  const bool do_forensics = (part == "all" || part == "forensics");
+  const bool do_hacks = (part == "all" || part == "hacks");
+  const bool do_final = (part == "all" || part == "final");
 
   TraceData tr2;
   bool have_tr2 = false;
@@ -930,6 +1619,26 @@ int main(int argc, char** argv) {
       std::printf("  [B3 delta] wait vs baseline: accept=0.656 %+6.2f ms/tok | perfect %+6.2f ms/tok\n",
                   d1.exposed_wait_ms / 64.0 - base.exposed_wait_ms / 64.0,
                   d2.exposed_wait_ms / 64.0 - base.exposed_wait_ms / 64.0);
+    }
+  }
+
+  if (do_forensics) {
+    for (uint32_t slots : slots_list) {
+      std::printf("\n=== [part 5: belady-gap forensics trace=%s slots=%u] ===\n",
+                  trace.c_str(), slots);
+      RunForensics(tr, items, next_use, slots);
+    }
+  }
+
+  if (do_hacks) {
+    for (uint32_t slots : slots_list) {
+      RunHacks(tr, items, next_use, slots);
+    }
+  }
+
+  if (do_final) {
+    for (uint32_t slots : slots_list) {
+      RunFinal(tr, items, next_use, slots);
     }
   }
 
