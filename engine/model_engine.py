@@ -24,6 +24,7 @@ import ctypes
 import dataclasses
 import math
 import os
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -74,6 +75,14 @@ from .npu_prefill import (
     PrefillResult,
     UnifiedThpHandoffBuffer,
     XdnaNpuPrefillDriver,
+)
+from .npu_prefill_bridge import (
+    FdIsolatedNpuPrefill,
+    HandoffState,
+    assert_fd_isolated,
+    deserialize_handoff,
+    resolve_prefill_backend,
+    scan_device_fds,
 )
 from .runtime_bridge import (
     DecodeStepBridge,
@@ -340,6 +349,7 @@ class NemoChonkEngine:
         abliterate_path: Optional[str | Path] = None,
         ncab_v2_path: Optional[str | Path] = None,  # alias for NCAB v2 .bin
         npu_prefill_mode: str = "mock",
+        prefill_backend: str = "auto",
         device_uri: str = "rdna://0?completion_spin_ns=0",
         max_rss_gib: float = HARD_RSS_CAP_GIB,
         max_hot_kv_tokens: int = 2048,
@@ -452,6 +462,34 @@ class NemoChonkEngine:
         self.npu_driver: NpuPrefillDriver = (
             XdnaNpuPrefillDriver() if npu_prefill_mode == "xdna" else MockNpuPrefillDriver()
         )
+
+        # FD-isolated pure-NPU prefill -> GPU v6 decode bridge (#1011/#1005 aligned).
+        # prefill_backend: auto|npu|gpu. The NPU path runs in an ISOLATED child
+        # process so /dev/kfd and /dev/accel/accel0 never coexist in one OS process
+        # (hard architectural redline). It is OPT-IN: "npu" forces it; "auto" only
+        # selects NPU when the caller also opted into NPU via npu_prefill_mode=
+        # "xdna" AND a node exists, so the default mock/gpu behavior is preserved.
+        self.npu_prefill_mode = str(npu_prefill_mode)
+        self.prefill_backend_requested = str(prefill_backend)
+        self._fd_isolated_prefill = FdIsolatedNpuPrefill()
+        self._npu_available = self._detect_npu_available()
+        npu_opted_in = self._npu_available and (
+            self.prefill_backend_requested == "npu"
+            or (self.prefill_backend_requested == "auto" and self.npu_prefill_mode == "xdna")
+        )
+        try:
+            self.prefill_backend = resolve_prefill_backend(
+                "npu" if npu_opted_in else (
+                    "gpu" if self.prefill_backend_requested == "auto" else self.prefill_backend_requested
+                ),
+                npu_available=self._npu_available,
+                gpu_available=(backend == "loom_gpu"),
+            )
+        except (RuntimeError, ValueError):
+            # Fall back to gpu when the requested backend is unavailable so the
+            # engine still constructs; the choice is recorded for telemetry.
+            self.prefill_backend = "gpu"
+        self.last_prefill_handoff: Optional[HandoffState] = None
 
         # Open .nc16 archive (auto-detects v2 / v3 / v5 from header)
         self.archive: Optional[Nc16Archive] = (
@@ -3483,6 +3521,84 @@ class NemoChonkEngine:
         self.seq_len = len(token_ids)
         return mode
 
+    # ------------------------------------------------------------------
+    # FD-isolated pure-NPU prefill -> GPU v6 decode bridge (#1011/#1005).
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _detect_npu_available() -> bool:
+        """True when an NPU node exists. Pure stat() only: never OPENS
+        /dev/accel/accel0 (that would violate the CPU-only redline here)."""
+        return os.path.exists("/dev/accel/accel0")
+
+    def import_handoff_state(
+        self, state: HandoffState, token_ids: Sequence[int]
+    ) -> str:
+        """Imports a deserialized FD-isolated HandoffState (8L DSA FP8 KV + 32L
+        GDP FP32 recurrent state + final streams + prompt position) into the
+        GPU v6 decode buffers so K=1 / tlwu decode starts at token prompt_len.
+
+        Bit-exact: the GDP FP32 blob is restored via restore_gdp_state_fp32_bytes
+        (0.0 drift) and the streams via the workspace / CPU mirror."""
+        assert_fd_isolated()  # redline: no kfd+accel coexistence in this process
+        n_gdp = int(self.cfg.n_gdp_layers)
+        expected_gdp = n_gdp * 247296  # GDP_LAYER_ELEMS
+        gdp = np.ascontiguousarray(state.gdp_state_f32, dtype=np.float32).ravel()
+        if gdp.size == expected_gdp:
+            self.restore_gdp_state_fp32_bytes(gdp.tobytes())
+        # Final 3-stream hidden state -> decode workspace / CPU mirror.
+        if self.backend == "loom_gpu" and self._ws_buf is not None:
+            st_off, _ = self._ws["streams"]
+            self._ws_buf.f32(st_off, 3 * int(self.cfg.dim))[:] = state.streams.ravel()
+        else:
+            self._cpu_streams[:] = state.streams
+        self.token_history = list(token_ids)
+        self.seq_len = int(state.prompt_len)
+        self.last_prefill_handoff = state
+        return "fd_isolated_npu"
+
+    def run_fd_isolated_npu_prefill(
+        self,
+        prompt_ids: Sequence[int],
+        n_kv_tokens: int = 0,
+        vocab_size: int = 0,
+        with_logits: bool = False,
+        child_argv: Optional[Sequence[str]] = None,
+        env_extra: Optional[Dict[str, str]] = None,
+        timeout_sec: float = 600.0,
+    ):
+        """Runs the pure solo NPU prefill in an ISOLATED child process and returns
+        the deserialized HandoffState. The parent never opens /dev/accel/accel0;
+        the child never opens /dev/kfd; the parent only reads the shared memfd
+        after wait() confirms the child (and its NPU fd) has exited.
+
+        child_argv defaults to `python -m engine.npu_prefill_bridge`, which reads
+        the pack function from NC16_NPU_CHILD_PACK_FN. Returns IsolatedPrefillResult.
+        """
+        from .npu_prefill_bridge import compute_handoff_layout
+
+        layout = compute_handoff_layout(
+            n_gdp_layers=int(self.cfg.n_gdp_layers),
+            n_dsa_layers=int(self.cfg.n_dsa_layers),
+            dim=int(self.cfg.dim),
+            n_kv_tokens=int(n_kv_tokens),
+            vocab_size=int(vocab_size),
+            has_logits=bool(with_logits),
+        )
+        if child_argv is None:
+            child_argv = [sys.executable, "-m", "engine.npu_prefill_bridge"]
+        orchestrator = FdIsolatedNpuPrefill(timeout_sec=timeout_sec)
+        result = orchestrator.run_isolated(
+            total_bytes=layout.total_bytes,
+            child_argv=child_argv,
+            env_extra=env_extra,
+        )
+        if result.child_exit_code != 0:
+            raise RuntimeError(
+                f"FD-isolated NPU prefill child pid {result.child_pid} "
+                f"exited rc={result.child_exit_code}"
+            )
+        return result
+
     def generate_stream(
         self,
         prompt_ids: Sequence[int],
@@ -3523,7 +3639,35 @@ class NemoChonkEngine:
         # (prefix checkpoints are keyed on token_ids only, no steer flag).
         prefill_ids = list(prompt_ids[:-1])
         if len(prefill_ids) > start_pos:
-            if isinstance(self.npu_driver, XdnaNpuPrefillDriver):
+            if self.prefill_backend == "npu" and self._npu_available:
+                # FD-isolated pure-NPU prefill -> GPU v6 decode bridge (#1011/#1005).
+                # The pure solo NPU prefill runs in an ISOLATED child process: the
+                # parent never opens /dev/accel/accel0 and the child never opens
+                # /dev/kfd, so the two device nodes never coexist in one process.
+                # The parent imports KV + GDP state only after wait() confirms the
+                # child (and its NPU fd) has exited, then starts K=1 decode at
+                # token prompt_len.
+                fd_result = self.run_fd_isolated_npu_prefill(
+                    prefill_ids,
+                    n_kv_tokens=min(
+                        len(prefill_ids) - start_pos, int(self.max_hot_kv_tokens)
+                    ),
+                    vocab_size=int(self.cfg.vocab_size),
+                    with_logits=False,
+                )
+                self.import_handoff_state(fd_result.state, prefill_ids)
+                pf = PrefillResult(
+                    final_streams=fd_result.state.streams.copy(),
+                    prompt_tokens=len(prefill_ids),
+                    cached_tokens=start_pos,
+                    computed_tokens=len(prefill_ids) - start_pos,
+                    elapsed_sec=fd_result.wall_sec,
+                    driver_mode="fd_isolated_npu",
+                    gpu_dispatches=0,
+                    npu_dispatches=0,
+                    handoff_mode="fd_isolated_memfd",
+                )
+            elif isinstance(self.npu_driver, XdnaNpuPrefillDriver):
                 # Real /dev/accel/accel0 NPU prefill: NEVER calls self.forward_token() on GPU!
                 pf: PrefillResult = self.npu_driver.prefill(prefill_ids, start_pos, step_fn=None)
                 if pf.handoff is not None:

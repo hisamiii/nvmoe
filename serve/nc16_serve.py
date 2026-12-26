@@ -392,6 +392,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--backend", choices=("loom_gpu", "cpu_mock"), default="loom_gpu")
     ap.add_argument("--npu-prefill", choices=("mock", "xdna"), default="mock")
+    ap.add_argument(
+        "--prefill-backend",
+        choices=("auto", "npu", "gpu"),
+        default="auto",
+        help=(
+            "Prefill backend for the FD-isolated pure-NPU prefill -> GPU v6 decode "
+            "bridge. auto: NPU only when --npu-prefill=xdna and a node exists, else "
+            "GPU. npu: force the isolated NPU child (parent never opens "
+            "/dev/accel/accel0, child never opens /dev/kfd). gpu: GPU prefill."
+        ),
+    )
     ap.add_argument("--expert-cache-gib", type=float, default=DEFAULT_EXPERT_CACHE_GIB)
     ap.add_argument("--max-rss-gib", type=float, default=HARD_RSS_CAP_GIB)
     ap.add_argument("--hsaco-dir", type=Path, default=DEFAULT_HSACO_DIR)
@@ -448,6 +459,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         state_dir=args.state_dir,
         abliterate_path=args.abliterate,
         npu_prefill_mode=args.npu_prefill,
+        prefill_backend=args.prefill_backend,
         device_uri=args.device,
         max_rss_gib=args.max_rss_gib,
         enable_penumbra_lm_head=(not args.no_penumbra),

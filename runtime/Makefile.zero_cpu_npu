@@ -10,7 +10,7 @@ all: $(TARGET)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(TARGET): runtime/npu_zero_cpu_ring.cc runtime/npu_zero_cpu_ring.h $(BUILD_DIR)/libnc16_xdna_hal.so | $(BUILD_DIR)
+$(TARGET): runtime/npu_zero_cpu_ring.cc runtime/npu_zero_cpu_ring.h include/nc16_format.h $(BUILD_DIR)/libnc16_xdna_hal.so | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) runtime/npu_zero_cpu_ring.cc $(LDFLAGS) -o $@
 
 clean:

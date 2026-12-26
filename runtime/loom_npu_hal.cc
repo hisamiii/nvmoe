@@ -15,8 +15,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -24,12 +26,25 @@
 #include "iree/base/api.h"
 #include "iree/hal/api.h"
 #include "iree/hal/driver/amd/registration/driver_module.h"
+#include "iree/hal/driver/amd/xdna/executable_storage.h"
 #include "iree/tooling/device_util.h"
 #include "loom/tooling/execution/hal/runtime.h"
 
 namespace {
 
 thread_local std::string g_xdna_last_error;
+
+// Continuation tracking for multi-invocation HRX array_program executables
+// (e.g. 4-row cascade dense with LOOM_EXP_PANEL_GROUPS). When the exact same
+// function runs back-to-back and publishes >=2 invocations, invocation 1 skips
+// the ~0.78 ms tile-program setup and executes compute directly.
+using ContKey = std::tuple<const void*, uint64_t, uint64_t>;
+std::map<ContKey, amdf_xdna_kernel_command_t> g_cont_cmd_map;
+const void* g_last_cont_fn = nullptr;
+
+void ResetContinuationState() {
+  g_last_cont_fn = nullptr;
+}
 
 void SetError(const std::string& msg) { g_xdna_last_error = msg; }
 
@@ -110,6 +125,84 @@ void EnsureDriversRegistered() {
 }  // namespace
 
 extern "C" {
+
+iree_status_t __real_iree_hal_amd_xdna_executable_storage_query_invocation(
+    const iree_hal_amd_xdna_image_t* image, uint32_t entry_ordinal,
+    iree_host_size_t storage_count,
+    const iree_hal_amd_xdna_executable_storage_t* storage,
+    amdf_xdna_kernel_command_t* out_command);
+
+iree_status_t __wrap_iree_hal_amd_xdna_executable_storage_query_invocation(
+    const iree_hal_amd_xdna_image_t* image, uint32_t entry_ordinal,
+    iree_host_size_t storage_count,
+    const iree_hal_amd_xdna_executable_storage_t* storage,
+    amdf_xdna_kernel_command_t* out_command) {
+  iree_status_t st =
+      __real_iree_hal_amd_xdna_executable_storage_query_invocation(
+          image, entry_ordinal, storage_count, storage, out_command);
+  if (!iree_status_is_ok(st)) return st;
+  const iree_hal_amd_xdna_image_tables_t* tables =
+      iree_hal_amd_xdna_image_tables(image);
+  const iree_xdna_elf_entry_record_t entry =
+      iree_hal_amd_xdna_image_tables_entry(tables, entry_ordinal);
+  if (entry.invocation_count >= 2) {
+    const iree_xdna_elf_invocation_record_t inv =
+        iree_hal_amd_xdna_image_tables_invocation(tables,
+                                                  entry.first_invocation + 1);
+    if (inv.allocation_use < storage_count) {
+      const uint32_t alloc_ord = iree_hal_amd_xdna_image_tables_allocation_use(
+          tables, entry.first_allocation_use + inv.allocation_use);
+      const iree_xdna_elf_allocation_record_t allocation =
+          iree_hal_amd_xdna_image_tables_allocation(tables, alloc_ord);
+      const iree_hal_amd_xdna_executable_storage_t* backing =
+          &storage[inv.allocation_use];
+      amdf_xdna_kernel_command_t cont_cmd = *out_command;
+      cont_cmd.memory = backing->memory;
+      cont_cmd.access_ordinal = backing->access_ordinal;
+      cont_cmd.controller_mask =
+          (allocation.flags & IREE_XDNA_ELF_ALLOCATION_FLAG_COLUMN_PROGRAMS)
+              ? iree_xdna_elf_column_controller_mask(
+                    tables->header.column_count)
+              : 0;
+      cont_cmd.byte_offset = backing->memory_byte_offset + inv.byte_offset;
+      cont_cmd.byte_length = inv.byte_length;
+      ContKey key{out_command->memory, out_command->byte_offset,
+                  out_command->byte_length};
+      g_cont_cmd_map[key] = cont_cmd;
+    }
+  }
+  return st;
+}
+
+iree_status_t __real_iree_hal_amd_xdna_function_prepare(
+    void* function, void* bindings, void** out_invocation,
+    amdf_xdna_kernel_command_t* out_command);
+
+iree_status_t __wrap_iree_hal_amd_xdna_function_prepare(
+    void* function, void* bindings, void** out_invocation,
+    amdf_xdna_kernel_command_t* out_command) {
+  iree_status_t st = __real_iree_hal_amd_xdna_function_prepare(
+      function, bindings, out_invocation, out_command);
+  if (!iree_status_is_ok(st)) {
+    ResetContinuationState();
+    return st;
+  }
+  const char* env_cont = std::getenv("NC16_XDNA_CONTINUATION");
+  const bool allow_cont = (!env_cont || env_cont[0] != '0');
+  ContKey key{out_command->memory, out_command->byte_offset,
+              out_command->byte_length};
+  auto it = g_cont_cmd_map.find(key);
+  if (allow_cont && it != g_cont_cmd_map.end()) {
+    if (function == g_last_cont_fn) {
+      *out_command = it->second;
+    } else {
+      g_last_cont_fn = function;
+    }
+  } else {
+    ResetContinuationState();
+  }
+  return st;
+}
 
 const char* nc16_xdna_last_error(void) { return g_xdna_last_error.c_str(); }
 
@@ -199,6 +292,7 @@ void* nc16_xdna_open(const char* device_uri) {
 
 void nc16_xdna_close(void* handle) {
   if (!handle) return;
+  ResetContinuationState();
   auto* c = static_cast<XdnaContext*>(handle);
   if (c->timeline_sem && c->next_signal > c->completed_signal) {
     iree_status_t st = loom_run_hal_semaphore_wait(
@@ -490,6 +584,7 @@ void* nc16_xdna_load_elf(void* ctx, const char* elf_path) {
 
 void nc16_xdna_unload_elf(void* ctx, void* exec_handle) {
   if (!ctx || !exec_handle) return;
+  ResetContinuationState();
   auto* c = static_cast<XdnaContext*>(ctx);
   auto* ex = static_cast<XdnaExecutable*>(exec_handle);
   c->executables.erase(ex);
