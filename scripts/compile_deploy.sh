@@ -2,10 +2,10 @@
 # compile all gpu .loom kernels WITHOUT sanitizer instrumentation for deployment.
 # the --sanitizer=all gate is separate (scripts/compile_gate.sh, results/loom_compile_gate.log).
 set -u
-WT=/home/q/.local/share/seimei/worktrees/e1828a88-nemochonk-gpu-22ms-v6
-LOOMC=/home/q/Development/Scratch/loom-0.3/venv/bin/loom-compile
-OUT=$WT/runtime/build/kernels
-LOG=$WT/results/loom_compile_deploy.log
+WT=${WT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+LOOMC=${LOOMC:-/home/q/Development/Scratch/loom-0.3/venv/bin/loom-compile}
+OUT=${OUT:-$WT/runtime/build/kernels}
+LOG=${LOG:-$WT/results/loom_compile_deploy.log}
 mkdir -p "$OUT"
 echo "=== loom compile deploy $(date -Is) ===" > "$LOG"
 fail=0

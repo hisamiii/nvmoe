@@ -15,5 +15,5 @@ nc16_sfc_mxfp4	0	OK	0	0	0	0	0	0	24	579872	PASS
 nc16_tans_bf16	0	OK	0	0	0	0	0	0	24	1616272	PASS
 nc16_tans_mxfp4	0	OK	0	0	0	0	0	0	26	870912	PASS
 nc16_tans_v5	0	OK	0	0	0	0	0	0	30	1034984	PASS
-nc16_verify_k	0	OK	0	0	0	0	0	0	42	4165072	PASS
+nc16_verify_k	0	OK	0	0	0	0	0	0	48	5390104	PASS
 nc16_verify_k_v5	0	OK	0	0	0	0	0	0	20	1743144	PASS

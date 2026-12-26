@@ -5,7 +5,7 @@
 set -u
 RCFILE=$1; PEAKFILE=$2; LOGFILE=$3; shift 3
 rm -f "$RCFILE" "$PEAKFILE"
-WT=/home/q/.local/share/seimei/worktrees/7d95b0dc-nemochonk-unify-cpu-pre
+WT=${WT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 cd "$WT"
 HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" nice -n 10 bash -c "$*; echo \$? > '$RCFILE'" > "$LOGFILE" 2>&1 &
 root=$!

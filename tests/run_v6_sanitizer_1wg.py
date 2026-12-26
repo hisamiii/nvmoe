@@ -181,9 +181,12 @@ def main() -> int:
 
     hal = rb.LoomGpuHal()
     tag = hsaco.stem
-    rc = hal.load_hsaco(tag, hsaco)
-    if rc != 0:
-        print(f"load_hsaco failed rc={rc}: {hal.last_error()}")
+    # load_hsaco returns the executable handle (non-zero on success) and raises
+    # RuntimeError carrying the HAL last_error on failure.
+    try:
+        hal.load_hsaco(tag, hsaco)
+    except RuntimeError as e:
+        print(f"load_hsaco failed: {e}")
         return 1
 
     fails = 0

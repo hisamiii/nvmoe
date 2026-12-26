@@ -11312,8 +11312,9 @@ kernel.def target(@nc16_vk_w64) export("nc16_tans_bf16_verify_k16w") @nc16_tans_
 // is the 8-token block at 16 tokens, see the runtime NC16_VK_TOKBLK dispatch.
 //
 // Kept because both variants pass the compile gate (hazards=0, spills=0, no
-// scf.while), the 1-workgroup --sanitizer=all gate, and are bit-exact against
-// nc16_tans_bf16_verify_k16 (0/4800 differing elements at n=300/k=3072).
+// loop in the pre-cfg IR), the 1-workgroup --sanitizer=all gate, and are
+// bit-exact against nc16_tans_bf16_verify_k16 (0/4800 differing elements at
+// n=300/k=3072).
 // Regenerate with scripts/gen_verify_k_rb2.py.
 
 func.def inline @vk_bf16_proc_k16_rb2_16(

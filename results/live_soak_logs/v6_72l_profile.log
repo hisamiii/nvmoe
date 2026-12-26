@@ -1,0 +1,5 @@
+
+=== [2] REAL 72L K=1 GPU-ONLY (k1=True, spec_prefetch=True) ===
+GPU-ONLY K=1: p50=208.506 ms (4.80 tok/s) | mean=208.488 ms (4.80 tok/s) | min=184.440 ms | ssd_misses=42 | slots=3586 | peak=15.86 GiB | swap=0 KiB
+  cpp_per_tok_ms: {'total': 210.455, 'embed': 0.003, 'cpu_route': 2.964, 'uring_wait': 4.117, 'gpu_wait': 194.258, 'lmh': 18.374, 'gpu_submits': 60.2, 'gpu_waits': 29.0, 'penumbra_hits': 9, 'penumbra_fallbacks': 3, 'zero_copy_slab_reads': 42}
+  greedy_tokens: [1032, 1032, 1032, 1032, 1032, 1032, 1032, 1032, 1032, 1032, 1032, 1032]

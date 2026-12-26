@@ -1,0 +1,688 @@
+=== v6 1-wg sanitizer gate: 51 kernels across 6 hsacos ===
+hsaco dir: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels (must be sanitizer=all builds; gate log: results/loom_compile_gate_v6_static.tsv)
+--- [1/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_bf16.hsaco --kernel sfc_bf16_rans11_decode
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:770:3-770:66
+  site: id=0x000000000000000a operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(64,0,0) dispatch=0x00007f1c3095a180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:770:3-770:66
+  site: id=0x000000000000000a operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f1c3095a180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_bf16_rans11_decode: OK params=5 bindings=8 const_bytes=20 grid=(1, 1, 1) wg=%c128,%c1,%c1
+1WG summary: 1/1 clean
+--- [2/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_bf16.hsaco --kernel sfc_bf16_rans11_gemv
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:982:3-982:66
+  site: id=0x0000000000000041 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f171b6f3180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_bf16_rans11_gemv: OK params=6 bindings=9 const_bytes=24 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [3/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_bf16.hsaco --kernel sfc_bf16_zld64_gemv
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:1449:3-1449:66
+  site: id=0x0000000000000081 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f1ce59be180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_bf16_zld64_gemv: OK params=6 bindings=9 const_bytes=24 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [4/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_bf16.hsaco --kernel sfc_bf16_huf2x_gemv
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:1797:3-1797:66
+  site: id=0x00000000000000a8 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007fd77f0ef180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_bf16_huf2x_gemv: OK params=6 bindings=8 const_bytes=24 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [5/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_bf16.hsaco --kernel sfc_bf16_bpl_k3_decode
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:2355:3-2355:66
+  site: id=0x00000000000000d4 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(64,0,0) dispatch=0x00007fd468dc9180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:2355:3-2355:66
+  site: id=0x00000000000000d4 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007fd468dc9180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_bf16_bpl_k3_decode: OK params=5 bindings=8 const_bytes=20 grid=(1, 1, 1) wg=%c128,%c1,%c1
+1WG summary: 1/1 clean
+--- [6/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_bf16.hsaco --kernel sfc_bf16_bpl_k3_gemv
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:2588:3-2588:66
+  site: id=0x0000000000000111 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007fd2ef8f3180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_bf16_bpl_k3_gemv: OK params=6 bindings=9 const_bytes=24 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [7/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_bf16.hsaco --kernel sfc_bf16_shk2_decode
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:3631:3-3631:66
+  site: id=0x0000000000000144 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007f27c9dce180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:3631:3-3631:66
+  site: id=0x0000000000000144 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(96,0,0) dispatch=0x00007f27c9dce180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=256
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:3631:3-3631:66
+  site: id=0x0000000000000144 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f27c9dce180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=384
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:3631:3-3631:66
+  site: id=0x0000000000000144 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(64,0,0) dispatch=0x00007f27c9dce180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_bf16_shk2_decode: OK params=5 bindings=8 const_bytes=20 grid=(1, 1, 1) wg=%c128,%c1,%c1
+1WG summary: 1/1 clean
+--- [8/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_bf16.hsaco --kernel sfc_bf16_shk2_gemv
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:3938:3-3938:66
+  site: id=0x0000000000000183 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007f206d5c0180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_bf16.loom:3938:3-3938:66
+  site: id=0x0000000000000183 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f206d5c0180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_bf16_shk2_gemv: OK params=6 bindings=9 const_bytes=24 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [9/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_dense_w2_zskip.hsaco --kernel nc16_k1_ksplit_combine
+1WG nc16_k1_ksplit_combine: OK params=4 bindings=6 const_bytes=20 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [10/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_dense_w2_zskip.hsaco --kernel nc16_dwz48_w2_zskip
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_dense_w2_zskip.loom:1340:5-1340:68
+  site: id=0x000000000000001d operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f0cbd526180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_dense_w2_zskip.loom:1340:5-1340:68
+  site: id=0x000000000000001d operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007f0cbd526180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_dwz48_w2_zskip: OK params=3 bindings=7 const_bytes=12 grid=(1, 1, 1) wg=%c128,%c1,%c1
+1WG summary: 1/1 clean
+--- [11/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_k1_dense.hsaco --kernel nc16_k1_bf16_v5_cr
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_k1_dense.loom:1107:3-1107:66
+  site: id=0x0000000000000007 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007f6a111a2180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_k1_dense.loom:1107:3-1107:66
+  site: id=0x0000000000000007 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(64,0,0) dispatch=0x00007f6a111a2180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=256
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_k1_dense.loom:1107:3-1107:66
+  site: id=0x0000000000000007 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f6a111a2180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=384
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_k1_dense.loom:1107:3-1107:66
+  site: id=0x0000000000000007 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(96,0,0) dispatch=0x00007f6a111a2180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_k1_bf16_v5_cr: OK params=6 bindings=8 const_bytes=24 grid=(1, 1, 1) wg=%c128,%c1,%c1
+1WG summary: 1/1 clean
+--- [12/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_k1_dense.hsaco --kernel nc16_k1_bf16_v5_multi
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_k1_dense.loom:1323:5-1323:68
+  site: id=0x0000000000000048 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007f5e8e2d3180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_k1_dense.loom:1323:5-1323:68
+  site: id=0x0000000000000048 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f5e8e2d3180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_k1_bf16_v5_multi: OK params=5 bindings=5 const_bytes=20 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [13/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_k1_dense.hsaco --kernel nc16_k1_bf16_v5_multi_ks
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_k1_dense.loom:1574:3-1574:66
+  site: id=0x000000000000008e operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f52f5ef4180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_k1_dense.loom:1574:3-1574:66
+  site: id=0x000000000000008e operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007f52f5ef4180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_k1_bf16_v5_multi_ks: OK params=5 bindings=6 const_bytes=20 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [14/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_k1_dense.hsaco --kernel nc16_k1_bf16_v5_ksplit
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_k1_dense.loom:1867:3-1867:66
+  site: id=0x00000000000000dc operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007fb9a8713180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_k1_dense.loom:1867:3-1867:66
+  site: id=0x00000000000000dc operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007fb9a8713180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_k1_bf16_v5_ksplit: OK params=5 bindings=9 const_bytes=20 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [15/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_k1_dense.hsaco --kernel nc16_k1_ksplit_combine
+1WG nc16_k1_ksplit_combine: OK params=4 bindings=6 const_bytes=20 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [16/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_k1_dense.hsaco --kernel nc16_k1_bf16_v5_w2_zskip
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_k1_dense.loom:2365:5-2365:68
+  site: id=0x000000000000015e operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007fde95db9180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_k1_dense.loom:2365:5-2365:68
+  site: id=0x000000000000015e operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007fde95db9180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_k1_bf16_v5_w2_zskip: OK params=3 bindings=7 const_bytes=12 grid=(1, 1, 1) wg=%c128,%c1,%c1
+1WG summary: 1/1 clean
+--- [17/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_mxfp4.hsaco --kernel sfc_mx4_zld64_w1
+1WG sfc_mx4_zld64_w1: OK params=4 bindings=10 const_bytes=16 grid=(1, 1, 1) wg=%c128,%c1,%c1
+1WG summary: 1/1 clean
+--- [18/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_mxfp4.hsaco --kernel sfc_mx4_zld64_w2_rm
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:1255:3-1255:89
+  site: id=0x0000000000000030 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(1,0,0) dispatch=0x00007f2a03bb71c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_mx4_zld64_w2_rm: OK params=7 bindings=12 const_bytes=28 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [19/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_mxfp4.hsaco --kernel sfc_mx4_rans10_w1
+1WG sfc_mx4_rans10_w1: OK params=4 bindings=10 const_bytes=16 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [20/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_mxfp4.hsaco --kernel sfc_mx4_rans10_w2_rm
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:1664:3-1664:89
+  site: id=0x0000000000000079 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(64,0,0) dispatch=0x00007f1e489121c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:1664:3-1664:89
+  site: id=0x0000000000000079 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(192,0,0) dispatch=0x00007f1e489121c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=256
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:1664:3-1664:89
+  site: id=0x0000000000000079 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(1,0,0) dispatch=0x00007f1e489121c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=384
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:1664:3-1664:89
+  site: id=0x0000000000000079 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(128,0,0) dispatch=0x00007f1e489121c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_mx4_rans10_w2_rm: OK params=7 bindings=12 const_bytes=28 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [21/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_mxfp4.hsaco --kernel sfc_mx4_huf_pair_w1
+1WG sfc_mx4_huf_pair_w1: OK params=4 bindings=9 const_bytes=16 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [22/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_mxfp4.hsaco --kernel sfc_mx4_huf_pair_w2_rm
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:2693:3-2693:89
+  site: id=0x00000000000000d9 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007ffaf0ba21c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:2693:3-2693:89
+  site: id=0x00000000000000d9 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(160,0,0) dispatch=0x00007ffaf0ba21c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=256
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:2693:3-2693:89
+  site: id=0x00000000000000d9 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(64,0,0) dispatch=0x00007ffaf0ba21c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=384
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:2693:3-2693:89
+  site: id=0x00000000000000d9 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(128,0,0) dispatch=0x00007ffaf0ba21c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=512
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:2693:3-2693:89
+  site: id=0x00000000000000d9 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(96,0,0) dispatch=0x00007ffaf0ba21c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=640
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:2693:3-2693:89
+  site: id=0x00000000000000d9 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(1,0,0) dispatch=0x00007ffaf0ba21c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=768
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:2693:3-2693:89
+  site: id=0x00000000000000d9 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(192,0,0) dispatch=0x00007ffaf0ba21c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=896
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:2693:3-2693:89
+  site: id=0x00000000000000d9 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(224,0,0) dispatch=0x00007ffaf0ba21c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_mx4_huf_pair_w2_rm: OK params=7 bindings=11 const_bytes=28 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [23/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_mxfp4.hsaco --kernel sfc_mx4_huf_pair_w2_zskip
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:3181:5-3181:95
+  site: id=0x000000000000013e operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(160,0,0) dispatch=0x00007f788feef180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:3181:5-3181:95
+  site: id=0x000000000000013e operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007f788feef180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=256
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:3181:5-3181:95
+  site: id=0x000000000000013e operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(96,0,0) dispatch=0x00007f788feef180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=384
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:3181:5-3181:95
+  site: id=0x000000000000013e operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(1,0,0) dispatch=0x00007f788feef180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=512
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:3181:5-3181:95
+  site: id=0x000000000000013e operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(224,0,0) dispatch=0x00007f788feef180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=640
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:3181:5-3181:95
+  site: id=0x000000000000013e operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(128,0,0) dispatch=0x00007f788feef180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=768
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:3181:5-3181:95
+  site: id=0x000000000000013e operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(64,0,0) dispatch=0x00007f788feef180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=896
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:3181:5-3181:95
+  site: id=0x000000000000013e operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(192,0,0) dispatch=0x00007f788feef180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_mx4_huf_pair_w2_zskip: OK params=5 bindings=10 const_bytes=20 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [24/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_mxfp4.hsaco --kernel sfc_mx4_bpl_rans2_w1
+1WG sfc_mx4_bpl_rans2_w1: OK params=4 bindings=10 const_bytes=16 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [25/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_mxfp4.hsaco --kernel sfc_mx4_bpl_rans2_w2_rm
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:3808:3-3808:89
+  site: id=0x00000000000001cf operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(64,0,0) dispatch=0x00007f6f97b141c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:3808:3-3808:89
+  site: id=0x00000000000001cf operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(192,0,0) dispatch=0x00007f6f97b141c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=256
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:3808:3-3808:89
+  site: id=0x00000000000001cf operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(1,0,0) dispatch=0x00007f6f97b141c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=384
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:3808:3-3808:89
+  site: id=0x00000000000001cf operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(128,0,0) dispatch=0x00007f6f97b141c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_mx4_bpl_rans2_w2_rm: OK params=7 bindings=12 const_bytes=28 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [26/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_mxfp4.hsaco --kernel sfc_mx4_bpl_rans2_w2_zskip
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:4351:3-4351:93
+  site: id=0x0000000000000227 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(1,0,0) dispatch=0x00007fa5f17c8180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:4351:3-4351:93
+  site: id=0x0000000000000227 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(128,0,0) dispatch=0x00007fa5f17c8180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=256
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:4351:3-4351:93
+  site: id=0x0000000000000227 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(64,0,0) dispatch=0x00007fa5f17c8180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=384
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_sfc_mxfp4.loom:4351:3-4351:93
+  site: id=0x0000000000000227 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(192,0,0) dispatch=0x00007fa5f17c8180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG sfc_mx4_bpl_rans2_w2_zskip: OK params=5 bindings=10 const_bytes=20 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [27/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_mxfp4.hsaco --kernel sfc_mx4_w2_combine
+1WG sfc_mx4_w2_combine: OK params=1 bindings=2 const_bytes=4 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [28/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_sfc_mxfp4.hsaco --kernel nc16_v6_transpose_w2_scales
+1WG nc16_v6_transpose_w2_scales: OK params=1 bindings=2 const_bytes=4 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [29/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_bf16_v5_decode
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_tans_v5.loom:1466:3-1466:66
+  site: id=0x000000000000000b operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007fa3bc7b8180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_tans_bf16_v5_decode: OK params=5 bindings=7 const_bytes=20 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [30/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_bf16_v5
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_tans_v5.loom:1657:3-1657:66
+  site: id=0x0000000000000031 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f1a29cf5180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_tans_v5.loom:1657:3-1657:66
+  site: id=0x0000000000000031 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(64,0,0) dispatch=0x00007f1a29cf5180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_tans_bf16_v5: OK params=6 bindings=8 const_bytes=24 grid=(1, 1, 1) wg=%c128,%c1,%c1
+1WG summary: 1/1 clean
+--- [31/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_bf16_v5_w64
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_tans_v5.loom:1875:3-1875:66
+  site: id=0x0000000000000076 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007fc531af2180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_tans_bf16_v5_w64: OK params=6 bindings=8 const_bytes=24 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [32/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_bf16_v5_build_ksplit
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_tans_v5.loom:2085:3-2085:66
+  site: id=0x00000000000000ba operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f88a3714180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_tans_bf16_v5_build_ksplit: OK params=4 bindings=5 const_bytes=16 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [33/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_bf16_v5_ksplit
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_tans_v5.loom:2300:3-2300:66
+  site: id=0x00000000000000de operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f43a55b8180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_tans_bf16_v5_ksplit: OK params=5 bindings=9 const_bytes=20 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [34/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_bf16_v5_ksplit_combine
+1WG nc16_tans_bf16_v5_ksplit_combine: OK params=3 bindings=2 const_bytes=12 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [35/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_e8m0_v5_decode
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_tans_v5.loom:2730:3-2730:86
+  site: id=0x0000000000000130 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(1,0,0) dispatch=0x00007ff396721180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_tans_e8m0_v5_decode: OK params=3 bindings=5 const_bytes=12 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [36/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_mxfp4_v5_w1
+1WG nc16_tans_mxfp4_v5_w1: OK params=4 bindings=10 const_bytes=16 grid=(1, 1, 1) wg=%c128,%c1,%c1
+1WG summary: 1/1 clean
+--- [37/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_mxfp4_v5_w2_zskip
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_tans_v5.loom:3710:3-3710:87
+  site: id=0x00000000000001ea operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(1,0,0) dispatch=0x00007f921f6f5180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_tans_v5.loom:3710:3-3710:87
+  site: id=0x00000000000001ea operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(64,0,0) dispatch=0x00007f921f6f5180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_tans_mxfp4_v5_w2_zskip: OK params=5 bindings=10 const_bytes=20 grid=(1, 1, 1) wg=%c128,%c1,%c1
+1WG summary: 1/1 clean
+--- [38/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_mxfp4_v5_w2_rm
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_tans_v5.loom:4388:3-4388:89
+  site: id=0x000000000000027b operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(1,0,0) dispatch=0x00007f177e4f11c0
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_tans_mxfp4_v5_w2_rm: OK params=6 bindings=12 const_bytes=24 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [39/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_mxfp4_v5_w2_combine
+1WG nc16_tans_mxfp4_v5_w2_combine: OK params=1 bindings=2 const_bytes=4 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [40/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_mxfp4_v5_w2_combine_rmsnorm
+1WG nc16_tans_mxfp4_v5_w2_combine_rmsnorm: OK params=3 bindings=3 const_bytes=12 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [41/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_e8m0_v5_decode_batch
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_tans_v5.loom:5187:3-5187:70
+  site: id=0x00000000000002d7 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f70647c4140
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_tans_e8m0_v5_decode_batch: OK params=1 bindings=4 const_bytes=4 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [42/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_mxfp4_v5_w1_batch
+1WG nc16_tans_mxfp4_v5_w1_batch: OK params=2 bindings=6 const_bytes=8 grid=(1, 1, 1) wg=%c128,%c1,%c1
+1WG summary: 1/1 clean
+--- [43/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_tans_v5.hsaco --kernel nc16_tans_mxfp4_v5_w2_zskip_batch
+1WG nc16_tans_mxfp4_v5_w2_zskip_batch: OK params=2 bindings=7 const_bytes=8 grid=(1, 1, 1) wg=%c128,%c1,%c1
+1WG summary: 1/1 clean
+--- [44/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_penumbra_lmhead.hsaco --kernel nc16_penumbra_screen
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_penumbra_lmhead.loom:663:3-663:66
+  site: id=0x0000000000000003 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007ff48eb1e180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_penumbra_lmhead.loom:663:3-663:66
+  site: id=0x0000000000000003 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007ff48eb1e180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_penumbra_screen: OK params=2 bindings=9 const_bytes=8 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [45/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_penumbra_lmhead.hsaco --kernel nc16_penumbra_screen_w
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_penumbra_lmhead.loom:762:3-762:66
+  site: id=0x0000000000000027 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007efd903c9180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_penumbra_lmhead.loom:762:3-762:66
+  site: id=0x0000000000000027 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007efd903c9180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_penumbra_screen_w: OK params=2 bindings=10 const_bytes=8 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [46/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_penumbra_lmhead.hsaco --kernel nc16_penumbra_eval_tau
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_penumbra_lmhead.loom:864:3-864:66
+  site: id=0x000000000000004c operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007fd158bc2180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_penumbra_eval_tau: OK params=4 bindings=9 const_bytes=16 grid=(1, 1, 1) wg=%c32,%c1,%c1
+1WG summary: 1/1 clean
+--- [47/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_penumbra_lmhead.hsaco --kernel nc16_penumbra_collect
+1WG nc16_penumbra_collect: OK params=3 bindings=6 const_bytes=12 grid=(1, 1, 1) wg=%c256,%c1,%c1
+1WG summary: 1/1 clean
+--- [48/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_penumbra_lmhead.hsaco --kernel nc16_penumbra_eval_ids
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_penumbra_lmhead.loom:1170:3-1170:66
+  site: id=0x0000000000000094 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f6f6bdb7180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+IREE HAL device event: type=ubsan_report severity=error sequence=128
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_penumbra_lmhead.loom:1170:3-1170:66
+  site: id=0x0000000000000094 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(32,0,0) dispatch=0x00007f6f6bdb7180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_penumbra_eval_ids: OK params=4 bindings=9 const_bytes=16 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [49/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_penumbra_lmhead.hsaco --kernel nc16_penumbra_fallback_scan
+1WG nc16_penumbra_fallback_scan: OK params=3 bindings=11 const_bytes=12 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [50/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_penumbra_lmhead.hsaco --kernel nc16_penumbra_argmax
+1WG nc16_penumbra_argmax: OK params=3 bindings=8 const_bytes=12 grid=(1, 1, 1) wg=%c64,%c1,%c1
+1WG summary: 1/1 clean
+--- [51/51] timeout 30 /home/q/Downloads/bin/python3 /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/tests/run_v6_sanitizer_1wg.py --hsaco /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/kernels/nc16_penumbra_lmhead.hsaco --kernel nc16_penumbra_reconstruct_rows
+IREE HAL device event: type=ubsan_report severity=error sequence=0
+  source: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/kernels/gpu/nc16_penumbra_lmhead.loom:1529:5-1529:68
+  site: id=0x00000000000000f2 operation=kernel.assert payload_bytes=8
+  ubsan: check=assertion operand0=0x0000000000000000 operand1=0x0000000000000000
+  work: workgroup=(0,0,0) workitem=(0,0,0) dispatch=0x00007f38317c1180
+  device: driver=amd device=rdna physical_device=0 queue=n/a executable=0x0000000000000001 export=n/a
+
+1WG nc16_penumbra_reconstruct_rows: OK params=4 bindings=7 const_bytes=16 grid=(1, 1, 1) wg=%c32,%c1,%c1
+1WG summary: 1/1 clean
+=== 1-wg sanitizer gate: ALL 51 KERNELS CLEAN ===

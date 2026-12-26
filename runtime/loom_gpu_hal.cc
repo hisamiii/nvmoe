@@ -126,14 +126,15 @@ struct IoCounters {
 IoCounters g_io;
 
 // Bounded poll budget before falling back to the blocking semaphore wait.
-// Measured, not assumed: a 2 ms budget is worth -0.76% on warm K=1 p50 (3/3
-// interleaved pairs) and is neutral on the 16-token verify_k loop, whose 2.9 ms
-// waits turned out to be real GPU time rather than wakeup latency (raising the
-// budget there changed nothing). NC16_HAL_SPIN_US=0 restores pure blocking.
+// Default is 0: pure event-driven blocking, zero GPU spin-waits (hard
+// invariant). Opt in with NC16_HAL_SPIN_US=<us> only when explicitly
+// measuring the tradeoff; the 2 ms budget was worth -0.76% on warm K=1 p50
+// (3/3 interleaved pairs) and is neutral on the 16-token verify_k loop, whose
+// 2.9 ms waits turned out to be real GPU time rather than wakeup latency.
 uint64_t SpinBudgetUs() {
   static const uint64_t us = [] {
     const char* v = std::getenv("NC16_HAL_SPIN_US");
-    if (!v || v[0] == '\0') return uint64_t{2000};
+    if (!v || v[0] == '\0') return uint64_t{0};
     return static_cast<uint64_t>(std::strtoull(v, nullptr, 10));
   }();
   return us;
@@ -279,6 +280,21 @@ void* nc16_hal_open(const char* device_uri) {
 
   loom_run_hal_runtime_options_t opts;
   loom_run_hal_runtime_options_initialize(iree_make_cstring_view(uri), &opts);
+
+  // NC16_HAL_ASAN=1: provision the ASAN + TSAN runtime service globals
+  // (`iree_asan_config`, `iree_tsan_config`) so that --sanitizer=all
+  // executables can be loaded. Without them the HAL rejects any instrumented
+  // image with "GPU image requires runtime service global `iree_*san_config`,
+  // which the native device has not provisioned". Opt-in only: the shadow
+  // reservations and redzones are wasted work for the production
+  // (uninstrumented) path.
+  {
+    const char* san_env = std::getenv("NC16_HAL_ASAN");
+    if (san_env && san_env[0] != '\0' && san_env[0] != '0') {
+      opts.runtime_features |= IREE_HAL_DEVICE_RUNTIME_FEATURE_FLAG_ASAN |
+                               IREE_HAL_DEVICE_RUNTIME_FEATURE_FLAG_TSAN;
+    }
+  }
 
   iree_status_t st = loom_run_hal_runtime_initialize(
       &opts, iree_allocator_system(), &ctx->rt);

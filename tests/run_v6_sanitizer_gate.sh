@@ -19,8 +19,19 @@ set -u
 WT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PY=${PY:-/home/q/Downloads/bin/python3}
 DRIVER=$WT/tests/run_v6_sanitizer_1wg.py
-HSACO_DIR=$WT/runtime/build/kernels
+# sanitizer=all builds live here; scripts/compile_gate_v6_static.sh writes
+# runtime/build/kernels, which scripts/compile_deploy.sh then overwrites with
+# uninstrumented images for the production path. stash the instrumented set in
+# runtime/build/kernels_san and point HSACO_DIR at it to re-gate.
+HSACO_DIR=${HSACO_DIR:-$WT/runtime/build/kernels_san}
+[ -d "$HSACO_DIR" ] || HSACO_DIR=$WT/runtime/build/kernels
 TIMEOUT_S=${TIMEOUT_S:-30}
+# --sanitizer=all images declare the `iree_asan_config` + `iree_tsan_config`
+# runtime service globals; the device must provision them or every load fails
+# with "GPU image requires runtime service global ..., which the native device
+# has not provisioned". NC16_HAL_ASAN=1 requests both at device creation.
+NC16_HAL_ASAN=${NC16_HAL_ASAN:-1}
+export NC16_HAL_ASAN
 
 # v6 runtime path hsacos (sanitizer=all builds from scripts/compile_gate_v6_static.sh)
 HSACOS=(

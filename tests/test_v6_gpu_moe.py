@@ -303,7 +303,8 @@ def main() -> int:
         w1p = np.frombuffer(idx.read_bytes(f"{pref}.w1.weight"), dtype=np.uint8)
         w1s = np.frombuffer(idx.read_bytes(f"{pref}.w1.weight_scale"), dtype=np.uint8)
         w2p = np.frombuffer(idx.read_bytes(f"{pref}.w2.weight"), dtype=np.uint8)
-        w2s = np.frombuffer(idx.read_bytes(f"{pref}.w2.weight_scale"), dtype=np.uint8)
+        w2s = np.frombuffer(idx.read_bytes(f"{pref}.w2.weight_scale"),
+                            dtype=np.uint8).reshape(768, 4096 // 32)
         alive_bm = np.zeros(64, dtype=np.uint64)
         na_c = ctypes.c_uint16(0)
         aidx = np.empty(4096, dtype=np.uint16)

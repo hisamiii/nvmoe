@@ -1,0 +1,25 @@
+[health-before] {'gpu_busy_percent': 0, 'dpm': 'auto'}
+
+=== [1] Live io_uring O_DIRECT -> Pinned 6 MiB ubuf -> AIE2P Overlap (256 slabs) ===
+  zc=3/3 (6.0 MiB) | wall=92.80ms (nvme=83.30ms, npu=81.30ms, overlap=0.898) | nvme=4.61 GB/s | ms/slab=0.362 | cpu=3.15ms (3.40%) | cpu_wt_touched=0 B
+
+=== [2] Live Bit-Exact w1-First + Active-Only w2 4K-Page NVMe Fetch (SN5000S O_DIRECT) ===
+  B= 16 natural  : active_w2_pg= 88.2% | bytes_saved= 5.7% | full= 79.41ms (5.39 GB/s) vs sparse= 90.98ms (w1_io=45.5 + w1_npu=0.3 + w2_io=45.2ms) | speedup=0.87x | cpu_wt=0 B
+  B= 16 hyb37_reg: active_w2_pg= 64.3% | bytes_saved=17.7% | full= 80.05ms (5.34 GB/s) vs sparse= 73.18ms (w1_io=43.1 + w1_npu=0.4 + w2_io=29.7ms) | speedup=1.09x | cpu_wt=0 B
+  B= 16 cold_sort: active_w2_pg= 54.9% | bytes_saved=22.4% | full= 80.30ms (5.33 GB/s) vs sparse= 76.29ms (w1_io=43.3 + w1_npu=0.5 + w2_io=32.5ms) | speedup=1.05x | cpu_wt=0 B
+  B= 64 natural  : active_w2_pg= 91.9% | bytes_saved= 3.8% | full= 80.16ms (5.34 GB/s) vs sparse= 85.22ms (w1_io=43.1 + w1_npu=0.6 + w2_io=41.6ms) | speedup=0.94x | cpu_wt=0 B
+  B= 64 hyb37_reg: active_w2_pg= 66.6% | bytes_saved=16.5% | full= 79.87ms (5.36 GB/s) vs sparse= 74.13ms (w1_io=43.2 + w1_npu=0.4 + w2_io=30.5ms) | speedup=1.08x | cpu_wt=0 B
+  B= 64 cold_sort: active_w2_pg= 59.7% | bytes_saved=20.0% | full= 80.38ms (5.32 GB/s) vs sparse= 77.21ms (w1_io=42.9 + w1_npu=0.5 + w2_io=33.8ms) | speedup=1.04x | cpu_wt=0 B
+  B=256 natural  : active_w2_pg= 95.7% | bytes_saved= 1.9% | full= 79.66ms (5.37 GB/s) vs sparse= 82.41ms (w1_io=43.1 + w1_npu=0.5 + w2_io=38.8ms) | speedup=0.97x | cpu_wt=0 B
+  B=256 hyb37_reg: active_w2_pg= 69.1% | bytes_saved=15.3% | full= 79.70ms (5.37 GB/s) vs sparse= 77.60ms (w1_io=45.3 + w1_npu=0.4 + w2_io=31.9ms) | speedup=1.03x | cpu_wt=0 B
+  B=256 cold_sort: active_w2_pg= 64.2% | bytes_saved=17.8% | full= 80.11ms (5.34 GB/s) vs sparse= 77.59ms (w1_io=42.9 + w1_npu=0.5 + w2_io=34.3ms) | speedup=1.03x | cpu_wt=0 B
+
+=== [3] LIVE EXECUTED 72L AIE2P NPU Prefill on /dev/accel/accel0 (B=16..32768) ===
+Traceback (most recent call last):
+  File "/home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/scripts/bench_npu_zero_cpu_prefill.py", line 421, in <module>
+    main()
+    ~~~~^^
+  File "/home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/scripts/bench_npu_zero_cpu_prefill.py", line 339, in main
+    assert rc == 0, lib.nc16_zcpu_last_error()
+           ^^^^^^^
+AssertionError: b'load_elf failed for /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/npu_kernels/gemm_m1024_n1024_k3072.xdna: failed to open xdna elf: /home/q/.local/share/seimei/worktrees/380058f7-nemochonk-flight-live-soak/runtime/build/npu_kernels/gemm_m1024_n1024_k3072.xdna'
