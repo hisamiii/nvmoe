@@ -1378,6 +1378,18 @@ class Nc16BlockDesc(ctypes.Structure):
         ("moe_up_proj", Nc16DenseLinDesc),
         ("shared_w1", Nc16DenseLinDesc),
         ("shared_w2", Nc16DenseLinDesc),
+        # NCAB v2 (CG-NPA-RMD) per-block steering params (appended; mirrors
+        # runtime/nc16_decode_step.h nc16_block_desc_t exactly).
+        ("ablit_det_slice", Nc16BufSlice),
+        ("ablit_basis_slice", Nc16BufSlice),
+        ("ablit_anchor_slice", Nc16BufSlice),
+        ("ablit_tau_ref", ctypes.c_float),
+        ("ablit_tau_harm", ctypes.c_float),
+        ("ablit_alpha_v2", ctypes.c_float),
+        ("ablit_ramp", ctypes.c_float),
+        ("ablit_read_w", ctypes.c_float * 3),
+        ("ablit_norm_preserve_v2", ctypes.c_int32),
+        ("ablit_v2", ctypes.c_int32),
     ]
 
 
@@ -1474,6 +1486,7 @@ class Nc16DecodeKernels(ctypes.Structure):
         ("nc16_dwz48_w2_zskip", ctypes.c_void_p),
         ("nc16_v6_transpose_w2_scales", ctypes.c_void_p),
         ("tap_copy", ctypes.c_void_p),
+        ("abliterate_v2", ctypes.c_void_p),
     ]
 
 

@@ -338,6 +338,7 @@ class NemoChonkEngine:
         hsaco_dir: str | Path = DEFAULT_HSACO_DIR,
         state_dir: Optional[str | Path] = None,
         abliterate_path: Optional[str | Path] = None,
+        ncab_v2_path: Optional[str | Path] = None,  # alias for NCAB v2 .bin
         npu_prefill_mode: str = "mock",
         device_uri: str = "rdna://0?completion_spin_ns=0",
         max_rss_gib: float = HARD_RSS_CAP_GIB,
@@ -422,7 +423,10 @@ class NemoChonkEngine:
             self.state_dir = Path(state_dir)
             self.state_dir.mkdir(parents=True, exist_ok=True)
 
-        # Optional <= 400 KB gated abliteration hook (strictly disabled by default!)
+        # Optional <= 512 KiB gated abliteration hook (strictly disabled by
+        # default!). Accepts legacy .npz (v1) or NCAB v2 .bin (CG-NPA-RMD).
+        if abliterate_path is None and ncab_v2_path is not None:
+            abliterate_path = ncab_v2_path
         self.abliteration: Optional[AbliterationHookData] = (
             load_abliteration_file(abliterate_path) if abliterate_path else None
         )
@@ -713,7 +717,7 @@ class NemoChonkEngine:
         self._vk_ws_buf: Optional[HalBuffer] = None
         self.decode_step: Optional[DecodeStepBridge] = None
         self._ablit_buf: Optional[HalBuffer] = None
-        self._ablit_offs: Dict[int, Tuple[int, int, int]] = {}  # block_idx -> (off, bytes, rank)
+        self._ablit_offs: Dict[int, dict] = {}  # block_idx -> v1/v2 upload record
 
         # Hot DSA KV window + FP8 indexer keys in RAM (for cpu_mock; loom_gpu uses unified HAL buffer)
         if self.backend == "cpu_mock":
@@ -1001,6 +1005,11 @@ class NemoChonkEngine:
                 True,
             ),
             "ablit": ("nc16_abliterate.hsaco", ["nc16_abliterate"], True),
+            "ablit_v2": (
+                "nc16_abliterate_v2.hsaco",
+                ["nc16_abliterate_v2"],
+                False,
+            ),
             "lmh": (
                 "nc16_lm_head_cs.hsaco",
                 [
@@ -1565,16 +1574,54 @@ class NemoChonkEngine:
 
     def _upload_abliteration_dirs(self) -> None:
         assert self.hal is not None and self.abliteration is not None
+        ab = self.abliteration
         cur = 0
         items = []
-        for bidx, arr in sorted(self.abliteration.layer_dirs_bf16.items()):
-            items.append((bidx, arr, cur))
-            cur = align_up(cur + arr.nbytes, 64)
+        if ab.is_v2:
+            # NCAB v2: per block upload D_det[2, D] bf16 + U[3, rank, D] bf16
+            # + b_anchor[3, 4] f32, each 64 B-aligned (mirrors the wire format).
+            for bidx in sorted(ab.blocks_v2):
+                e = ab.blocks_v2[bidx]
+                det = np.ascontiguousarray(e.det_bf16, dtype="<u2")
+                bas = np.ascontiguousarray(e.basis_bf16, dtype="<u2")
+                anc = np.ascontiguousarray(e.b_anchor, dtype="<f4")
+                items.append((bidx, 2, det, bas, anc, e))
+                cur = align_up(cur + det.nbytes, 64)
+                cur = align_up(cur + bas.nbytes, 64)
+                cur = align_up(cur + anc.nbytes, 64)
+        else:
+            for bidx, arr in sorted(ab.layer_dirs_bf16.items()):
+                items.append((bidx, 1, arr, None, None, None))
+                cur = align_up(cur + arr.nbytes, 64)
         self._ablit_buf = self.hal.alloc_buffer(max(4096, align_up(cur, NC16_PAGE_ALIGN)))
         self._ablit_offs = {}
-        for bidx, arr, off in items:
-            self._ablit_buf.u8(off, arr.nbytes)[:] = arr.view(np.uint8).ravel()
-            self._ablit_offs[bidx] = (off, arr.nbytes, int(arr.shape[1]))
+        off = 0
+        for bidx, kind, a, b, c, e in items:
+            if kind == 2:
+                det_off = off
+                off = align_up(off + a.nbytes, 64)
+                bas_off = off
+                off = align_up(off + b.nbytes, 64)
+                anc_off = off
+                off = align_up(off + c.nbytes, 64)
+                self._ablit_buf.u8(det_off, a.nbytes)[:] = a.view(np.uint8).ravel()
+                self._ablit_buf.u8(bas_off, b.nbytes)[:] = b.view(np.uint8).ravel()
+                self._ablit_buf.u8(anc_off, c.nbytes)[:] = c.view(np.uint8).ravel()
+                self._ablit_offs[bidx] = {
+                    "kind": 2,
+                    "det_off": det_off, "det_len": int(a.nbytes),
+                    "basis_off": bas_off, "basis_len": int(b.nbytes),
+                    "anchor_off": anc_off, "anchor_len": int(c.nbytes),
+                    "rank": int(e.rank),
+                    "entry": e,
+                }
+            else:
+                self._ablit_buf.u8(off, a.nbytes)[:] = a.view(np.uint8).ravel()
+                self._ablit_offs[bidx] = {
+                    "kind": 1, "off": off, "bytes": int(a.nbytes),
+                    "rank": int(a.shape[1]),
+                }
+                off = align_up(off + a.nbytes, 64)
 
     def _init_cpp_decode_step(self) -> None:
         """Builds flat C++ 72-sublayer decode context (zero Python/ctypes overhead per layer)
@@ -1651,9 +1698,25 @@ class NemoChonkEngine:
             bd.moe_idx = int(spec.moe_idx)
             bd.mlp_idx = int(spec.mlp_idx)
             if spec.block_idx in self._ablit_offs:
-                aoff, asz, arank = self._ablit_offs[spec.block_idx]
-                bd.ablit_rank = int(arank)
-                bd.ablit_slice = Nc16BufSlice(int(aoff), int(asz))
+                ao = self._ablit_offs[spec.block_idx]
+                bd.ablit_rank = int(ao["rank"])
+                if ao["kind"] == 2:
+                    e = ao["entry"]
+                    bd.ablit_det_slice = Nc16BufSlice(int(ao["det_off"]), int(ao["det_len"]))
+                    bd.ablit_basis_slice = Nc16BufSlice(int(ao["basis_off"]), int(ao["basis_len"]))
+                    bd.ablit_anchor_slice = Nc16BufSlice(int(ao["anchor_off"]), int(ao["anchor_len"]))
+                    # Legacy view: basis slice (keeps old code paths sane).
+                    bd.ablit_slice = Nc16BufSlice(int(ao["basis_off"]), int(ao["basis_len"]))
+                    bd.ablit_tau_ref = float(e.tau_ref)
+                    bd.ablit_tau_harm = float(e.tau_harm)
+                    bd.ablit_alpha_v2 = float(e.alpha)
+                    bd.ablit_ramp = float(e.ramp_width)
+                    for _i, _w in enumerate(e.read_w):
+                        bd.ablit_read_w[_i] = float(_w)
+                    bd.ablit_norm_preserve_v2 = int(e.norm_preserve)
+                    bd.ablit_v2 = 1
+                else:
+                    bd.ablit_slice = Nc16BufSlice(int(ao["off"]), int(ao["bytes"]))
             p = f"layers.{spec.sub_idx}."
 
             if spec.ltype == "mlp":
@@ -1898,6 +1961,7 @@ class NemoChonkEngine:
             nc16_dwz48_w2_zskip=k.get("nc16_dwz48_w2_zskip", 0),
             nc16_v6_transpose_w2_scales=k.get("nc16_v6_transpose_w2_scales", 0),
             tap_copy=k.get("nc16_tap_copy", 0),
+            abliterate_v2=k.get("nc16_abliterate_v2", 0),
         )
 
         init.ws = Nc16WsLayout(
@@ -3026,8 +3090,37 @@ class NemoChonkEngine:
         entry = self._ablit_offs.get(block_idx)
         if entry is None:
             return
-        off, nbytes, rank = entry
         assert self.hal is not None
+        if entry["kind"] == 2:
+            # NCAB v2 (CG-NPA-RMD): per-block params, decoupled 2-signal gate.
+            # python-side toggle is bool -> steer_mode 1 (false-refusal-only).
+            e = entry["entry"]
+            self.hal.batch_dispatch(
+                self.kernels["nc16_abliterate_v2"],
+                (1, 1, 1),
+                [
+                    self.cfg.dim,
+                    int(entry["rank"]),
+                    i32_to_u64(1),
+                    i32_to_u64(1 if e.norm_preserve else 0),
+                    f32_to_u64(e.tau_ref),
+                    f32_to_u64(e.tau_harm),
+                    f32_to_u64(e.alpha),
+                    f32_to_u64(e.ramp_width),
+                    f32_to_u64(e.read_w[0]),
+                    f32_to_u64(e.read_w[1]),
+                    f32_to_u64(e.read_w[2]),
+                ],
+                [
+                    self._ws_bind("streams"),
+                    (self._ablit_buf, entry["det_off"], entry["det_len"]),
+                    (self._ablit_buf, entry["basis_off"], entry["basis_len"]),
+                    (self._ablit_buf, entry["anchor_off"], entry["anchor_len"]),
+                ],
+                barrier_after=True,
+            )
+            return
+        off, nbytes, rank = entry["off"], entry["bytes"], entry["rank"]
         self.hal.batch_dispatch(
             self.kernels["nc16_abliterate"],
             (3, 1, 1),
@@ -3050,6 +3143,20 @@ class NemoChonkEngine:
     def _apply_abliterate_cpu(self, streams: np.ndarray, block_idx: int, enabled: bool) -> np.ndarray:
         if not enabled or self.abliteration is None:
             return streams
+        if self.abliteration.is_v2:
+            # NCAB v2 (CG-NPA-RMD) CPU reference (mirrors the wave32 kernel and
+            # runtime/ncab_v2.h ncab_v2_apply_cpu). bool toggle -> mode 1.
+            from .ncab_v2 import NCAB_V2_MODE_FALSE_REFUSAL, apply_ncab_v2_hook
+
+            entry = self.abliteration.blocks_v2.get(block_idx)
+            if entry is None:
+                return streams
+            h = np.asarray(streams, dtype=np.float32)
+            if h.ndim == 2:
+                h = h[None, :, :]
+                out = apply_ncab_v2_hook(h, entry, steer_mode=NCAB_V2_MODE_FALSE_REFUSAL)
+                return out[0]
+            return apply_ncab_v2_hook(h, entry, steer_mode=NCAB_V2_MODE_FALSE_REFUSAL)
         r_u16 = self.abliteration.layer_dirs_bf16.get(block_idx)
         if r_u16 is None:
             return streams
@@ -3328,7 +3435,11 @@ class NemoChonkEngine:
                 stats.warm_prefill_restored_tokens = matched
 
         # 2. Prefill on prompt_ids[start_pos:-1]
-        ablit = bool(params.abliterate and self.abliteration is not None)
+        # NCAB v2 defect #4 fix: NEVER steer during prefill of prompt_ids[:-1].
+        # Steering is strictly post-prefill (prompt_ids[-1] + decode tokens) so
+        # NPU prefill, mock prefill, PrefixCheckpointStore and RadixPrefixCache
+        # stay 100% shared and bit-exact between abliterate=False/True requests
+        # (prefix checkpoints are keyed on token_ids only, no steer flag).
         prefill_ids = list(prompt_ids[:-1])
         if len(prefill_ids) > start_pos:
             if isinstance(self.npu_driver, XdnaNpuPrefillDriver):
@@ -3349,10 +3460,11 @@ class NemoChonkEngine:
                 def _prefill_step(tid: int, pos: int) -> np.ndarray:
                     nonlocal gpu_steps
                     if self.backend == "cpu_mock":
-                        return self._step_cpu_mock(tid, pos, abliterate=ablit)
+                        # Strictly post-prefill steering: prompt body never steered.
+                        return self._step_cpu_mock(tid, pos, abliterate=False)
                     # Explicit mock-only fallback on loom_gpu: honestly count GPU dispatches!
                     gpu_steps += 1
-                    self.forward_token(tid, pos, abliterate=ablit, compute_logits=False)
+                    self.forward_token(tid, pos, abliterate=False, compute_logits=False)
                     st_off, _ = self._ws["streams"]
                     return self._ws_buf.f32(st_off, 3 * self.cfg.dim).reshape(3, self.cfg.dim).copy()
 
@@ -3387,6 +3499,9 @@ class NemoChonkEngine:
             spec_engine.append_session(list(prompt_ids))
 
         # 3. Autoregressive decode (pure K=1 default OR bit-exact opt-in --suffix-spec)
+        # Steering is armed HERE and below only: prompt_ids[-1] (emits assistant
+        # token 0) plus all decode tokens. prompt_ids[:-1] was never steered.
+        ablit = bool(params.abliterate and self.abliteration is not None)
         cur_tok = int(prompt_ids[-1])
         cur_pos = len(prompt_ids) - 1
         max_new = int(params.max_tokens)
