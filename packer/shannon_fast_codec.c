@@ -5,6 +5,34 @@
 #include <string.h>
 
 /* ==========================================================================
+ * CRC32C (Castagnoli, reflected poly 0x82F63B78) — v6 wire integrity
+ * ========================================================================== */
+
+static uint32_t g_crc32c_tab[256];
+static int g_crc32c_init = 0;
+
+static void init_crc32c_tab(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int j = 0; j < 8; j++) {
+            c = (c & 1U) ? (0x82F63B78U ^ (c >> 1)) : (c >> 1);
+        }
+        g_crc32c_tab[i] = c;
+    }
+    g_crc32c_init = 1;
+}
+
+uint32_t nc16_crc32c(const void *data, size_t len, uint32_t seed) {
+    if (!g_crc32c_init) init_crc32c_tab();
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t c = ~seed;
+    for (size_t i = 0; i < len; i++) {
+        c = g_crc32c_tab[(c ^ p[i]) & 0xFFU] ^ (c >> 8);
+    }
+    return ~c;
+}
+
+/* ==========================================================================
  * Internal helpers: 16-bit renorm rANS primitives, bit writers, wave64 packer
  * ========================================================================== */
 
@@ -1733,7 +1761,7 @@ int sfc_bf16_huf_decode(const sfc_bf16_huf_tbl_t *tbl, size_t n, size_t k,
 void sfc_mx4_huf_pair_count(const uint8_t *nib, const uint8_t *scales,
                             size_t n_rows, size_t n_blocks, uint8_t base_e8m0,
                             int is_w2, const uint16_t *alive_idx, size_t n_alive,
-                            uint64_t counts_out[2][64]) {
+                            int pair_mode, uint64_t counts_out[2][64]) {
     if (!is_w2) {
         for (size_t r = 0; r < n_rows; r++) {
             for (size_t b = 0; b < n_blocks; b++) {
@@ -1744,6 +1772,20 @@ void sfc_mx4_huf_pair_count(const uint8_t *nib, const uint8_t *scales,
                     uint8_t m1 = sfc_canon_nib(p[j + 1U]) & 7U;
                     counts_out[eh][(m0 << 3) | m1]++;
                 }
+            }
+        }
+    } else if (pair_mode == 1) {
+        /* vertical pairs (r, r+1) within each alive column, matching
+         * sfc_mx4_huf_pair_pack_w2_zskip exactly (eh from the even row's
+         * block scale). pair_mode 0 keeps the historical horizontal
+         * (c, c+1) layout that matches sfc_mx4_huf_pair_pack_w2_rm. */
+        for (size_t c = 0; c < n_alive; c++) {
+            uint32_t sb = (uint32_t)alive_idx[c] >> 5;
+            for (size_t r = 0; r + 1U < 768U; r += 2U) {
+                int eh = (scales[r * 128U + sb] > base_e8m0) ? 1 : 0;
+                uint8_t m0 = sfc_canon_nib(nib[r * n_alive + c]) & 7U;
+                uint8_t m1 = sfc_canon_nib(nib[(r + 1U) * n_alive + c]) & 7U;
+                counts_out[eh][(m0 << 3) | m1]++;
             }
         }
     } else {
@@ -3297,4 +3339,103 @@ int sfc_mx4_bpl_rans2_decode_w2_zskip(const sfc_mx4_bpl_rans2_tbl_t *tbl,
         }
     }
     return 0;
+}
+
+/* ==========================================================================
+ * v6 pack helpers (additive; used by packer/pack_v6.py via ctypes)
+ * ========================================================================== */
+
+/* BF16 Shift+K2 base vector, mirroring pack_v6.py compute_bfk2_base exactly:
+ *   shift_mode 0 (CONST): modal exponent over all weights, lowest exponent
+ *                         wins ties (python max() first-max semantics)
+ *   shift_mode 1 (ROW):   per row, value at 0-based rank (k*65)/100 of the
+ *                         ascending-sorted row exponents
+ *   shift_mode 2 (COL):   per column, value at 0-based rank (n*65)/100 of the
+ *                         ascending-sorted column exponents
+ * base_out must hold 1 (CONST), n (ROW) or k (COL) bytes. */
+void sfc_compute_bfk2_base(const uint16_t *w, size_t n, size_t k,
+                           int shift_mode, uint8_t *base_out) {
+    if (shift_mode == 0) {
+        uint32_t hist[256] = {0};
+        for (size_t i = 0; i < n * k; i++) hist[(w[i] >> 7) & 0xFFU]++;
+        uint32_t best = 0;
+        for (uint32_t e = 1; e < 256U; e++) {
+            if (hist[e] > hist[best]) best = e;
+        }
+        base_out[0] = (uint8_t)best;
+        return;
+    }
+    uint32_t hist[256];
+    if (shift_mode == 1) {
+        const size_t idx = (k * 65U) / 100U;
+        for (size_t r = 0; r < n; r++) {
+            memset(hist, 0, sizeof(hist));
+            const uint16_t *row = w + r * k;
+            for (size_t c = 0; c < k; c++) hist[(row[c] >> 7) & 0xFFU]++;
+            uint32_t cum = 0, e = 0;
+            while (e < 255U && cum + hist[e] <= idx) { cum += hist[e]; e++; }
+            base_out[r] = (uint8_t)e;
+        }
+        return;
+    }
+    const size_t idx = (n * 65U) / 100U;
+    for (size_t c = 0; c < k; c++) {
+        memset(hist, 0, sizeof(hist));
+        for (size_t r = 0; r < n; r++) hist[(w[r * k + c] >> 7) & 0xFFU]++;
+        uint32_t cum = 0, e = 0;
+        while (e < 255U && cum + hist[e] <= idx) { cum += hist[e]; e++; }
+        base_out[c] = (uint8_t)e;
+    }
+}
+
+/* Flat u8 histogram, ACCUMULATED into counts_out[256] (caller zeroes). */
+void sfc_hist_u8(const uint8_t *data, size_t n, uint64_t counts_out[256]) {
+    for (size_t i = 0; i < n; i++) counts_out[data[i]]++;
+}
+
+/* v5 order-1 2-ctx E8M0 w1 scale histograms for one expert's raw scales
+ * [n_rows, n_blk] row-major, ACCUMULATED into ctx0_out/ctx1_out (caller
+ * zeroes). ctx0 counts scales whose in-row predecessor (block j-1; block 0
+ * always ctx0) is <= base_e8m0; ctx1 counts the rest. Mirrors the context
+ * rule of tans_v5_pack_scales_w64 with n_blk_reset=n_blk. */
+void sfc_count_w1_scales_ctx(const uint8_t *scales, size_t n_rows, size_t n_blk,
+                             uint8_t base_e8m0,
+                             uint64_t ctx0_out[256], uint64_t ctx1_out[256]) {
+    for (size_t r = 0; r < n_rows; r++) {
+        const uint8_t *row = scales + r * n_blk;
+        for (size_t j = 0; j < n_blk; j++) {
+            int use_ctx1 = (j > 0U && row[j - 1U] > base_e8m0) ? 1 : 0;
+            if (use_ctx1) ctx1_out[row[j]]++;
+            else          ctx0_out[row[j]]++;
+        }
+    }
+}
+
+/* Build the 4 KiB page -> first-column table for a HUF_PAIR w2 zskip stream.
+ * Stream layout: 64 groups x 64 orig cols; group g starts at u16 word
+ * grp64_off[g]; within a group, alive columns (col_u16len[c] > 0) are
+ * contiguous in ascending orig-col order. pg_out[p] = orig-col index of the
+ * first alive column (in stream order) with at least one u16 word in 4 KiB
+ * page p (page p = u16 words [p*2048, (p+1)*2048)), or 0xFFFF when page p
+ * contains no column words (sentinel / tail padding only).
+ * n_pages = ceil(stream_u16*2/4096). Columns intersecting page p are exactly
+ * pg_out[p] .. pg_out[p+1] (exclusive) in stream order. */
+void sfc_w2_page_table(const uint32_t grp64_off[64], const uint8_t col_u16len[4096],
+                       uint32_t stream_u16, uint16_t *pg_out, uint32_t n_pages) {
+    for (uint32_t p = 0; p < n_pages; p++) pg_out[p] = 0xFFFFU;
+    for (uint32_t g = 0; g < 64U; g++) {
+        uint32_t pos = grp64_off[g];
+        for (uint32_t k = 0; k < 64U; k++) {
+            uint32_t c = g * 64U + k;
+            uint32_t ulen = col_u16len[c];
+            if (ulen == 0U) continue;
+            uint32_t first_page = pos >> 11;               /* pos / 2048 */
+            uint32_t last_page = (pos + ulen - 1U) >> 11;
+            for (uint32_t p = first_page; p <= last_page && p < n_pages; p++) {
+                if (pg_out[p] == 0xFFFFU) pg_out[p] = (uint16_t)c;
+            }
+            pos += ulen;
+        }
+    }
+    (void)stream_u16;
 }
