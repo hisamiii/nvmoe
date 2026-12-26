@@ -67,7 +67,7 @@ from engine.runtime_bridge import (
     decode_verify_k_ws_bytes,
 )
 from engine.tokenizer import TekkenTokenizer
-from serve.nc16_serve import parse_args as parse_serve_args
+from serve.__main__ import parse_args as parse_serve_args
 
 V5_NC16_PATH = Path(
     "/home/q/Development/Projects/nemochonk-16g/models/nemochonk-nano-95b-mxfp4-v5.nc16"
@@ -375,11 +375,11 @@ def test_warm_prefill_fp32_gdp_and_dsa_kv_restore() -> dict:
 
 def test_serve_cli_and_live_sse_with_suffix_spec() -> dict:
     # 1. Verify new CLI flags parse cleanly
-    ns = parse_serve_args(["--backend", "cpu_mock", "--suffix-spec", "--suffix-max-draft", "12"])
-    assert ns.suffix_spec is True and ns.suffix_max_draft == 12
-    assert ns.no_penumbra is False and ns.no_warm_prefill is False and ns.legacy_rls is False
+    ns = parse_serve_args(["--backend", "cpu_mock", "--drafter", "suffix", "--suffix-max-draft", "12"])
+    assert ns.drafter == "suffix" and ns.suffix_max_draft == 12
+    assert ns.prefill_backend == "npu" and ns.max_rss_gib == HARD_RSS_CAP_GIB
 
-    # 2. Launch live serve/nc16_serve.py on cpu_mock with --suffix-spec, query /health & completions
+    # 2. Launch live `python -m serve` on cpu_mock with --drafter suffix, query /health & completions
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -388,7 +388,8 @@ def test_serve_cli_and_live_sse_with_suffix_spec() -> dict:
     with tempfile.TemporaryDirectory(prefix="nc16_srv_v5_") as tmpd:
         cmd = [
             sys.executable,
-            str(REPO_ROOT / "serve" / "nc16_serve.py"),
+            "-m",
+            "serve",
             "--backend",
             "cpu_mock",
             "--host",
@@ -397,14 +398,15 @@ def test_serve_cli_and_live_sse_with_suffix_spec() -> dict:
             str(port),
             "--state-dir",
             tmpd,
-            "--suffix-spec",
+            "--drafter",
+            "suffix",
             "--suffix-max-draft",
             "8",
         ]
         env = os.environ.copy()
         env["HIP_VISIBLE_DEVICES"] = ""
         env["ROCR_VISIBLE_DEVICES"] = ""
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        proc = subprocess.Popen(cmd, cwd=str(REPO_ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
         try:
             health = None
             deadline = time.monotonic() + 20.0
@@ -438,7 +440,7 @@ def test_serve_cli_and_live_sse_with_suffix_spec() -> dict:
             )
             with urllib.request.urlopen(req, timeout=15.0) as r:
                 body = json.loads(r.read().decode("utf-8"))
-            assert body["nc16_stats"]["suffix_spec_active"] is True
+            assert body["x_nemochonk"]["suffix_spec_active"] is True
             assert body["usage"]["completion_tokens"] > 0
         finally:
             proc.send_signal(signal.SIGTERM)
@@ -446,7 +448,7 @@ def test_serve_cli_and_live_sse_with_suffix_spec() -> dict:
             assert rc == 0, f"server exit rc={rc} != 0"
 
     out = {"port": port, "rls_policy": health["rls_policy"], "suffix_spec_enabled": True, "sigterm_rc": 0}
-    print(f"[PASS 5/6] serve/nc16_serve.py (--suffix-spec + WarmPrefill + truthful /health + SIGTERM=0): {out}", flush=True)
+    print(f"[PASS 5/6] python -m serve (--drafter suffix + WarmPrefill + truthful /health + SIGTERM=0): {out}", flush=True)
     return out
 
 
