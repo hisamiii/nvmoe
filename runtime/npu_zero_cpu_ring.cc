@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "loom_npu_hal.h"
+#include "../include/nc16_format.h"
 
 namespace {
 
@@ -104,6 +105,213 @@ uint64_t ColdSlabOffset(uint64_t file_size, uint64_t slab_idx,
   return off & ~4095ULL;
 }
 
+// ---------------------------------------------------------------------------
+// CPU-only .nc16 v5/v6 metadata parser (no O_DIRECT, no XDNA, no GPU).
+// Opens its own plain read-only fd, validates the 4096 B global header, and
+// walks the codec-table directory + dense TOC + expert TOC. Used both by the
+// standalone nc16_zcpu_probe_file_path() entry point and by nc16_zcpu_open()
+// to populate ctx->version / ctx->file_info so the ring reads v6.nc16
+// natively while keeping v5.nc16 working.
+// ---------------------------------------------------------------------------
+
+// Exact pread helper on a plain (non-O_DIRECT) fd. Returns 0 on success.
+int PreadFull(int fd, uint64_t off, void* dst, size_t len) {
+  size_t done = 0;
+  while (done < len) {
+    ssize_t r = pread(fd, static_cast<char*>(dst) + done, len - done,
+                      static_cast<off_t>(off + done));
+    if (r <= 0) return -1;
+    done += static_cast<size_t>(r);
+  }
+  return 0;
+}
+
+void ZeroFileInfo(nc16_zcpu_file_info_t* info) {
+  memset(info, 0, sizeof(*info));
+}
+
+// Parses the v6/v7 NCV6 codec-table directory, counting each NC16_V6_TBL_CODEC_*.
+int ParseV6Tables(int fd, const nc16_global_header_t& hdr,
+                  nc16_zcpu_file_info_t* info) {
+  uint64_t off = hdr.tans_tables_offset;
+  const uint64_t end = off + hdr.tans_tables_bytes;
+  const uint32_t count = hdr.tans_tables_count;
+  const uint64_t tbl_align =
+      (hdr.version == NC16_VERSION_V7) ? NC16_V7_TABLE_ALIGN : NC16_PAGE_ALIGN;
+  info->tans_tables_count = count;
+  for (uint32_t i = 0; i < count && off < end; ++i) {
+    nc16_v6_table_hdr_t th {};
+    if (PreadFull(fd, off, &th, sizeof(th)) != 0) return -1;
+    if (th.magic != NC16_V6_TABLE_MAGIC) return -2;
+    switch (th.codec) {
+      case NC16_V6_TBL_CODEC_SHK2:     info->v6_n_shk2_tables++; break;
+      case NC16_V6_TBL_CODEC_HUF_PAIR: info->v6_n_huf_pair_tables++; break;
+      case NC16_V6_TBL_CODEC_E8M0_SC8: info->v6_n_e8m0_sc8_tables++; break;
+      case NC16_V6_TBL_CODEC_BFK2_V5:  info->v6_n_bfk2_v5_tables++; break;
+      default: break;
+    }
+    off = off + sizeof(th) + th.meta_bytes + th.lut_bytes;
+    off = nc16_align_up(off, tbl_align);
+  }
+  return 0;
+}
+
+// Parses the dense TOC, counting v6 tensor codecs (SHK2_4W / DWZ-48 / HUF_PAIR / Penumbra).
+int ParseDenseToc(int fd, const nc16_global_header_t& hdr,
+                  nc16_zcpu_file_info_t* info) {
+  const uint32_t count = hdr.dense_toc_count;
+  info->dense_toc_count = count;
+  if (count == 0) return 0;
+  // Walk descriptors one at a time to bound RSS (1055 * 128 B if read at once is fine,
+  // but per-desc pread keeps peak RSS flat for very large TOCs).
+  for (uint32_t i = 0; i < count; ++i) {
+    nc16_tensor_desc_t td {};
+    const uint64_t off = hdr.dense_toc_offset + static_cast<uint64_t>(i) * sizeof(td);
+    if (PreadFull(fd, off, &td, sizeof(td)) != 0) return -1;
+    switch (td.codec) {
+      case NC16_CODEC_BF16_SHK2_4W:      info->v6_n_shk2_4w++; break;
+      case NC16_CODEC_BF16_DWZ48:        info->v6_n_dwz48++; break;
+      case NC16_CODEC_MXFP4_HUF_PAIR_W1: info->v6_n_huf_pair_w1++; break;
+      case NC16_CODEC_MXFP4_HUF_PAIR_W2Z: info->v6_n_huf_pair_w2z++; break;
+      case NC16_CODEC_MXFP4_HUF_PAIR_W2RM: info->v6_n_huf_pair_w2rm++; break;
+      case NC16_CODEC_PENUMBRA_LMHEAD:   info->v6_n_penumbra++; break;
+      default: break;
+    }
+  }
+  return 0;
+}
+
+// Parses the expert TOC, counting v6 slab flags (SPLIT_W1W2 / W2_PAGED4K / ...) and
+// v5 slab flags (W1_V5_QUAD8 / W2_V5_ZSKIP_1L / W2_V5_ROWMAJOR / scales).
+int ParseExpertToc(int fd, const nc16_global_header_t& hdr,
+                   nc16_zcpu_file_info_t* info) {
+  const uint32_t count = hdr.expert_toc_count;
+  info->expert_toc_count = count;
+  if (count == 0) return 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    nc16_expert_desc_t ed {};
+    const uint64_t off = hdr.expert_toc_offset + static_cast<uint64_t>(i) * sizeof(ed);
+    if (PreadFull(fd, off, &ed, sizeof(ed)) != 0) return -1;
+    const uint16_t f = ed.flags;
+    if (f & NC16_SLAB_FLAG_V6_SPLIT_W1W2)    info->v6_n_split_w1w2++;
+    if (f & NC16_SLAB_FLAG_V6_W2_PAGED4K)    info->v6_n_w2_paged4k++;
+    if (f & NC16_SLAB_FLAG_V6_W2_CHUNKED)    info->v6_n_w2_chunked++;
+    if (f & NC16_SLAB_FLAG_V6_SCALES_TANS)   info->v6_n_scales_tans++;
+    if (f & NC16_SLAB_FLAG_V6_HUF_PAIR_W1)   info->v6_n_huf_pair_w1_slabs++;
+    if (f & NC16_SLAB_FLAG_V6_HUF_PAIR_W2Z)  info->v6_n_huf_pair_w2z_slabs++;
+    if (f & NC16_SLAB_FLAG_V6_HUF_PAIR_W2RM) info->v6_n_huf_pair_w2rm_slabs++;
+    if (f & NC16_SLAB_FLAG_W1_V5_QUAD8)      info->v5_n_w1_quad8++;
+    if (f & NC16_SLAB_FLAG_W2_V5_ZSKIP_1L)   info->v5_n_w2_zskip_1l++;
+    if (f & NC16_SLAB_FLAG_W2_V5_ROWMAJOR)   info->v5_n_w2_rowmajor++;
+    if (f & NC16_SLAB_FLAG_W1_SCALES_ORD1)   info->v5_n_w1_scales_ord1++;
+    if (f & NC16_SLAB_FLAG_W2_SCALES_V5)     info->v5_n_w2_scales_v5++;
+  }
+  return 0;
+}
+
+// Full CPU-only parse of one .nc16 file into `info`. Returns 0 on success.
+// Detects v5 vs v6 from the global header and dispatches to the right TOC walk.
+int ParseNc16File(const char* path, nc16_zcpu_file_info_t* info) {
+  ZeroFileInfo(info);
+  if (!path || !path[0] || !info) return -1;
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -errno;
+  int rc = -1;
+  do {
+    struct stat st {};
+    if (fstat(fd, &st) != 0) { rc = -errno; break; }
+    info->total_file_bytes = static_cast<uint64_t>(st.st_size);
+    if (info->total_file_bytes < NC16_PAGE_ALIGN) { rc = -2; break; }
+
+    nc16_global_header_t hdr {};
+    if (PreadFull(fd, 0, &hdr, sizeof(hdr)) != 0) { rc = -3; break; }
+    if (memcmp(hdr.magic, NC16_MAGIC_BYTES, 8) != 0) { rc = -4; break; }
+    if (hdr.header_bytes != NC16_PAGE_ALIGN) { rc = -5; break; }
+    if (hdr.version != NC16_VERSION_V5 && hdr.version != NC16_VERSION_V6 &&
+        hdr.version != NC16_VERSION_V7) {
+      rc = -6; break;
+    }
+    info->version = hdr.version;
+    info->n_layers = hdr.n_layers;
+    info->n_moe_layers = hdr.n_moe_layers;
+    info->n_experts = hdr.n_experts;
+    info->flags = hdr.flags;
+
+    if (hdr.version == NC16_VERSION_V6 || hdr.version == NC16_VERSION_V7) {
+      if (hdr.flags & NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL) info->v6_lmhead_external = 1;
+      if (ParseV6Tables(fd, hdr, info) != 0) { rc = -7; break; }
+    } else {
+      info->tans_tables_count = hdr.tans_tables_count;
+    }
+    if (ParseDenseToc(fd, hdr, info) != 0) { rc = -8; break; }
+    if (ParseExpertToc(fd, hdr, info) != 0) { rc = -9; break; }
+    rc = 0;
+  } while (false);
+  close(fd);
+  return rc;
+}
+
+// CPU-only targeted expert-slab extent lookup by file path (no ctx, no XDNA).
+// Walks the expert TOC for (moe_idx, expert_idx), reads its slab header, and
+// resolves split w1/w2 extents (v6 SPLIT_W1W2) or the contiguous slab (v5/v6).
+// Returns 0 on success, negative errno-style code otherwise.
+int LookupExpertExtentByPath(const char* path, uint16_t moe_idx,
+                             uint16_t expert_idx, uint64_t* out_w1_off,
+                             uint32_t* out_w1_bytes, uint64_t* out_w2_off,
+                             uint32_t* out_w2_bytes) {
+  if (!path || !path[0] || !out_w1_off || !out_w1_bytes || !out_w2_off ||
+      !out_w2_bytes) {
+    return -1;
+  }
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -errno;
+  int rc = -1;
+  do {
+    nc16_global_header_t hdr {};
+    if (PreadFull(fd, 0, &hdr, sizeof(hdr)) != 0) { rc = -2; break; }
+    if (memcmp(hdr.magic, NC16_MAGIC_BYTES, 8) != 0) { rc = -3; break; }
+    const uint32_t count = hdr.expert_toc_count;
+    bool found = false;
+    for (uint32_t i = 0; i < count && !found; ++i) {
+      nc16_expert_desc_t ed {};
+      const uint64_t off =
+          hdr.expert_toc_offset + static_cast<uint64_t>(i) * sizeof(ed);
+      if (PreadFull(fd, off, &ed, sizeof(ed)) != 0) { rc = -4; break; }
+      if (ed.moe_idx != moe_idx || ed.expert_idx != expert_idx) continue;
+      found = true;
+      nc16_expert_slab_hdr_t sh {};
+      if (PreadFull(fd, ed.file_offset, &sh, sizeof(sh)) != 0) { rc = -5; break; }
+      if (sh.magic != NC16_SLAB_MAGIC) { rc = -6; break; }
+      if (sh.flags & NC16_SLAB_FLAG_V6_SPLIT_W1W2) {
+        // v6 split: w1 extent at file_offset, w2 extent follows at the next
+        // 4 KiB (v6) or 512 B (v7 ALIGN512) boundary after the w1 payload.
+        const uint64_t split_align =
+            ((sh.flags & NC16_SLAB_FLAG_V7_ALIGN512) ||
+             hdr.version == NC16_VERSION_V7)
+                ? NC16_V7_SLAB_ALIGN
+                : NC16_PAGE_ALIGN;
+        const uint64_t w1_extent_bytes =
+            nc16_align_up(sh.payload_bytes, split_align);
+        *out_w1_off = ed.file_offset;
+        *out_w1_bytes = static_cast<uint32_t>(w1_extent_bytes);
+        *out_w2_off = ed.file_offset + w1_extent_bytes;
+        const uint64_t slab_end = ed.file_offset + ed.slab_bytes;
+        *out_w2_bytes = static_cast<uint32_t>(slab_end - *out_w2_off);
+      } else {
+        // Contiguous v5/v6 slab: w1 and w2 share the single slab extent.
+        *out_w1_off = ed.file_offset;
+        *out_w1_bytes = ed.slab_bytes;
+        *out_w2_off = ed.file_offset;
+        *out_w2_bytes = ed.slab_bytes;
+      }
+      rc = 0;
+    }
+    if (!found && rc == -1) rc = -7;  // expert not present
+  } while (false);
+  close(fd);
+  return rc;
+}
+
 }  // namespace
 
 struct nc16_zcpu_ctx {
@@ -113,6 +321,10 @@ struct nc16_zcpu_ctx {
   std::vector<RingSlot> ring;
   uint32_t zero_copy_slots = 0;
   uint64_t pinned_bytes = 0;
+  // v5/v6 native format state (populated by ParseNc16File at open; CPU-only metadata).
+  std::string nc16_path;
+  uint32_t version = 0;  // NC16_VERSION_V5 (5) or NC16_VERSION_V6 (6); 0 = none/invalid
+  nc16_zcpu_file_info_t file_info {};
 };
 
 extern "C" {
@@ -155,6 +367,16 @@ nc16_zcpu_ctx_t* nc16_zcpu_open(const char* xdna_uri, const char* nc16_path,
     struct stat st {};
     if (fstat(ctx->nvme_fd, &st) == 0) {
       ctx->file_size = static_cast<uint64_t>(st.st_size);
+    }
+    // Native v5/v6 format detection + TOC metadata parse (CPU-only, separate
+    // plain fd; never touches the O_DIRECT streaming fd or any device).
+    ctx->nc16_path = nc16_path;
+    if (ParseNc16File(nc16_path, &ctx->file_info) == 0) {
+      ctx->version = ctx->file_info.version;
+    } else {
+      // Non-fatal: keep the ctx usable for raw streaming benchmarks even when
+      // the header is not a recognized v5/v6 container.
+      ctx->version = 0;
     }
   }
 
@@ -204,6 +426,73 @@ void nc16_zcpu_ring_info(nc16_zcpu_ctx_t* ctx, uint32_t* out_slots,
   if (out_slots) *out_slots = static_cast<uint32_t>(ctx->ring.size());
   if (out_zero_copy_slots) *out_zero_copy_slots = ctx->zero_copy_slots;
   if (out_pinned_bytes) *out_pinned_bytes = ctx->pinned_bytes;
+}
+
+int nc16_zcpu_probe_file_path(const char* nc16_path,
+                              nc16_zcpu_file_info_t* out_info) {
+  if (!out_info) {
+    SetErr("nc16_zcpu_probe_file_path: null out_info");
+    return -1;
+  }
+  const int rc = ParseNc16File(nc16_path, out_info);
+  if (rc != 0) {
+    SetErr(std::string("nc16_zcpu_probe_file_path failed for ") +
+           (nc16_path ? nc16_path : "(null)") + " rc=" + std::to_string(rc));
+  }
+  return rc;
+}
+
+int nc16_zcpu_probe_file(nc16_zcpu_ctx_t* ctx, nc16_zcpu_file_info_t* out_info) {
+  if (!ctx || !out_info) {
+    SetErr("nc16_zcpu_probe_file: null ctx or out_info");
+    return -1;
+  }
+  if (ctx->nc16_path.empty()) {
+    SetErr("nc16_zcpu_probe_file: ctx has no nc16 path");
+    return -1;
+  }
+  const int rc = ParseNc16File(ctx->nc16_path.c_str(), out_info);
+  if (rc == 0) {
+    ctx->file_info = *out_info;
+    ctx->version = out_info->version;
+  }
+  return rc;
+}
+
+uint32_t nc16_zcpu_version(const nc16_zcpu_ctx_t* ctx) {
+  return ctx ? ctx->version : 0u;
+}
+
+int nc16_zcpu_cold_active(const nc16_zcpu_72l_cfg_t* cfg) {
+  if (!cfg) return 0;
+  return (!cfg->measure_npu_only && cfg->cold_slabs_total > 0) ? 1 : 0;
+}
+
+int nc16_zcpu_expert_extent_path(const char* nc16_path, uint16_t moe_idx,
+                                 uint16_t expert_idx, uint64_t* out_w1_off,
+                                 uint32_t* out_w1_bytes, uint64_t* out_w2_off,
+                                 uint32_t* out_w2_bytes) {
+  const int rc = LookupExpertExtentByPath(nc16_path, moe_idx, expert_idx,
+                                          out_w1_off, out_w1_bytes, out_w2_off,
+                                          out_w2_bytes);
+  if (rc != 0) {
+    SetErr("nc16_zcpu_expert_extent_path: expert (" + std::to_string(moe_idx) +
+           "," + std::to_string(expert_idx) + ") rc=" + std::to_string(rc));
+  }
+  return rc;
+}
+
+int nc16_zcpu_expert_extent(nc16_zcpu_ctx_t* ctx, uint16_t moe_idx,
+                            uint16_t expert_idx, uint64_t* out_w1_off,
+                            uint32_t* out_w1_bytes, uint64_t* out_w2_off,
+                            uint32_t* out_w2_bytes) {
+  if (!ctx || ctx->nc16_path.empty()) {
+    SetErr("nc16_zcpu_expert_extent: ctx has no nc16 path");
+    return -1;
+  }
+  return nc16_zcpu_expert_extent_path(ctx->nc16_path.c_str(), moe_idx,
+                                      expert_idx, out_w1_off, out_w1_bytes,
+                                      out_w2_off, out_w2_bytes);
 }
 
 int nc16_zcpu_stream_overlap_bench(nc16_zcpu_ctx_t* ctx, const char* elf_path,
@@ -1167,13 +1456,18 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   };
 
   // Load Dense GEMM kernel
-  // Default: 4-row hardware accumulator cascade dense (MP=4, NP=8, ks=(34,34,34,26), passes=3,
-  // BF16 C via hardware-fused vlda.convert/vst.convert, continuation invocation 1) when B >= 4096.
-  // Isolated on its own XDNA hwctx so hrx-v route state never collides with loom-main v3 kernels.
-  // Set NC16_USE_CASCADE_DENSE=0 to select legacy v3 vshare dense for clean interleaved A/B.
+  // #1005 4-row hardware accumulator cascade dense (MP=4, NP=8, ks=(34,34,34,26), passes=3,
+  // BF16 C via hardware-fused vlda.convert/vst.convert, continuation invocation 1), isolated on
+  // its own XDNA hwctx so hrx-v route state never collides with loom-main v3 kernels.
+  // #1011 cold_active cascade gate: the right answer is a mode switch on NVMe activity, not a
+  // shape threshold. Cold (NVMe streaming) -> cascade: immune to interference (-0.05% vs -6.02%),
+  // +2.72% net. Warm -> legacy m49152: 43.82 TF vs 42.96 TF, and no 3x W refetch (-106 ms).
+  // NC16_USE_CASCADE_DENSE env overrides the gate (0=legacy, 1=cascade) for clean interleaved A/B.
+  const bool cold_active = (!cfg->measure_npu_only && cfg->cold_slabs_total > 0);
   const char* env_cas_dense = std::getenv("NC16_USE_CASCADE_DENSE");
   const bool use_cascade_dense =
-      (B >= 4096) && (!env_cas_dense || env_cas_dense[0] != '0');
+      (B >= 4096) &&
+      (env_cas_dense ? (env_cas_dense[0] != '0') : cold_active);
   const bool dense_is_4bind = (B >= 512) && !use_cascade_dense;
   const uint64_t cas_dense_nb = (B >= 16384) ? 256ULL : 64ULL;
   const uint64_t cas_dense_a_bytes = cas_dense_nb * 12ULL * 18560ULL;
@@ -1270,7 +1564,8 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
       use_seq2048 ? "/nc16_4k_dsa_2048.xdna" : "/nc16_4k_dsa_512.xdna";
   const std::string aux_elf =
       use_seq2048 ? "/nc16_npu_aux_2048.xdna" : "/nc16_npu_aux_prefill.xdna";
-  const uint32_t rt_seq = (B >= 8192) ? 8192U : (use_seq2048 ? 2048U : 512U);
+  const uint32_t rt_seq =
+      (B >= 32768) ? 32768U : ((B >= 8192) ? 8192U : (use_seq2048 ? 2048U : 512U));
   const std::string rt_name =
       "nc16_4k_router_top10_" + std::to_string(rt_seq);
 

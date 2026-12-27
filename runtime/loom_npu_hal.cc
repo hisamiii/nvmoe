@@ -41,9 +41,16 @@ thread_local std::string g_xdna_last_error;
 using ContKey = std::tuple<const void*, uint64_t, uint64_t>;
 std::map<ContKey, amdf_xdna_kernel_command_t> g_cont_cmd_map;
 const void* g_last_cont_fn = nullptr;
+uint64_t g_last_cont_ns = 0;
+// Linux amdxdna runtime autosuspend defaults to 5000 ms, which power-gates
+// the AIE2P array and wipes tile PMEM. Invalidate the continuation cache after
+// 2000 ms of inactivity so the first dispatch after any idle pause reloads
+// column programs cleanly instead of hitting FIRMWARE status 0x8.
+constexpr uint64_t kContMaxIdleNs = 2000000000ULL;
 
 void ResetContinuationState() {
   g_last_cont_fn = nullptr;
+  g_last_cont_ns = 0;
 }
 
 void SetError(const std::string& msg) { g_xdna_last_error = msg; }
@@ -189,6 +196,11 @@ iree_status_t __wrap_iree_hal_amd_xdna_function_prepare(
   }
   const char* env_cont = std::getenv("NC16_XDNA_CONTINUATION");
   const bool allow_cont = (!env_cont || env_cont[0] != '0');
+  const uint64_t now_ns = NowMonotonicNs();
+  if (g_last_cont_fn != nullptr &&
+      (now_ns < g_last_cont_ns || (now_ns - g_last_cont_ns) >= kContMaxIdleNs)) {
+    ResetContinuationState();
+  }
   ContKey key{out_command->memory, out_command->byte_offset,
               out_command->byte_length};
   auto it = g_cont_cmd_map.find(key);
@@ -198,6 +210,7 @@ iree_status_t __wrap_iree_hal_amd_xdna_function_prepare(
     } else {
       g_last_cont_fn = function;
     }
+    g_last_cont_ns = now_ns;
   } else {
     ResetContinuationState();
   }
