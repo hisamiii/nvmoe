@@ -6,7 +6,8 @@
 namespace nc16_decode_internal {
 
 bool DecodeContext::IsV5Slab(const nc16_expert_slab_hdr_t& hdr) const {
-  return (hdr.flags & NC16_SLAB_FLAG_W1_V5_QUAD8) != 0;
+  return !Nc16IsV6Family(archive_version) &&
+         (hdr.flags & NC16_SLAB_FLAG_W1_V5_QUAD8) != 0;
 }
 
 bool DecodeContext::UseCompactMoe(const nc16_expert_slab_hdr_t& hdr) const {

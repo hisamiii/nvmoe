@@ -115,8 +115,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--drafter-bin", type=Path,
                     default=_DEFAULT_TLWU_BIN if _DEFAULT_TLWU_BIN.is_file() else None,
                     help="drafter bin path (dflash2/tlwu pack) for hybrid_dflash2/tlwu")
-    ap.add_argument("--suffix-max-draft", type=int, default=3,
-                    help="max draft tokens per verify step (default 3 -> K<=4 safe on v7.nc16)")
+    ap.add_argument("--suffix-max-draft", type=int, default=15,
+                    help="max draft tokens per verify step (default 15 -> full K=1..16 on v7.nc16)")
     ap.add_argument("--crystalball-bin", type=Path,
                     default=(Path(os.environ["NC16_CRYSTALBALL_BIN"])
                              if os.environ.get("NC16_CRYSTALBALL_BIN") else None),
@@ -178,7 +178,11 @@ def build_real_state(args: argparse.Namespace, config: ServerConfig, rss_guard: 
     engine_kwargs: dict = dict(
         nc16_path=args.nc16,
         backend=args.backend,
-        npu_prefill_mode=PREFILL_BACKEND_MAP[args.prefill_backend],
+        # Strict FD isolation: never instantiate in-process XdnaNpuPrefillDriver inside the
+        # /dev/kfd GPU server process. FD-isolated child NPU prefill runs via prefill_backend="npu"
+        # when NC16_NPU_CHILD_PACK_FN is configured; interactive exact chat uses honest GPU prefill.
+        npu_prefill_mode="mock",
+        prefill_backend=args.prefill_backend,
         draft_mode=draft_mode,
         dflash2_bin_path=args.drafter_bin,
         suffix_max_draft_len=int(args.suffix_max_draft),

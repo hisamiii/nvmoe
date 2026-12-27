@@ -379,7 +379,7 @@ class NemoChonkEngine:
         enable_multiclass_slabs: bool = True,
         tap_capture: bool = False,
         tlwu_bin_path: Optional[str | Path] = None,
-        tlwu_max_draft_k: int = 3,
+        tlwu_max_draft_k: int = 15,
         tlwu_lm_head_mode: str = "auto",
         crystalball_bin_path: Optional[str | Path] = None,
         boot_preload: Optional[bool] = None,
@@ -403,7 +403,7 @@ class NemoChonkEngine:
             self.draft_mode = "suffix"
         # Unified v7 flight path: draft_mode="tlwu" uses FD-isolated XDNA2
         # nc16_tlwu_daemon (#1064) + OmniSuffix + PEARL + DynK (#1071) +
-        # batched GPU verify_k (capped at K<=4 on v7.nc16 unless NC16_V7_ALLOW_K8=1).
+        # full K=1..16 batched GPU verify_k on v7.nc16.
         self.enable_suffix_spec = bool(
             enable_suffix_spec or (self.draft_mode != "off")
         )
@@ -815,33 +815,24 @@ class NemoChonkEngine:
         elif self.draft_mode == "tlwu":
             raise ValueError("draft_mode='tlwu' requires an .nc16 archive (nc16_path)")
 
-        # Flight safety cap: lock v7.nc16 verify-K to K<=4 (max 3 drafts) unless
-        # explicitly overridden with NC16_V7_ALLOW_K8=1.
-        if (
-            self.archive is not None
-            and getattr(self.archive, "is_v7", False)
-            and os.environ.get("NC16_V7_ALLOW_K8", "0") != "1"
-        ):
-            self.suffix_max_draft_len = min(self.suffix_max_draft_len, 3)
-            self.tlwu_max_draft_k = min(self.tlwu_max_draft_k, 3)
-            if self.vk_max_k > 4:
-                self.vk_max_k = 4
-            if self.omni_suffix is None and self.draft_mode == "tlwu":
+        # Wire OmniSuffix + adaptive DynK (K in {1,2,4,8,15} drafts -> verify-K up to 16)
+        # for live FD-isolated XDNA2 tlwu drafting.
+        if self.draft_mode == "tlwu":
+            if self.omni_suffix is None:
                 ocfg = OmniSpecConfig(
                     max_draft_len=self.suffix_max_draft_len,
                     enable_speculation=True,
                     use_repo_curve=self.suffix_use_repo_curve,
                 )
                 self.omni_suffix = OmniSuffixSpecEngine(ocfg)
-            if self.draft_mode == "tlwu":
-                try:
-                    from .dynk_controller import DynKController
-                    self._tlwu_dynk = DynKController(
-                        min_k=1,
-                        max_k=max(1, min(3, self.tlwu_max_draft_k)),
-                    )
-                except Exception:
-                    self._tlwu_dynk = None
+            try:
+                from .dynk_controller import DynKController
+                max_dk = max(1, min(self.suffix_max_draft_len, self.tlwu_max_draft_k, 15))
+                choices = tuple(c for c in (1, 2, 4, 8, 15) if c <= max_dk) or (max_dk,)
+                init_k = 4 if 4 in choices else choices[-1]
+                self._tlwu_dynk = DynKController(choices=choices, initial_k=init_k)
+            except Exception:
+                self._tlwu_dynk = None
 
         # Runtime stats
         self.total_tokens_decoded = 0
@@ -4217,11 +4208,11 @@ class NemoChonkEngine:
                         # Hybrid OmniSuffix -> FD-isolated XDNA2 nc16_tlwu_daemon + PEARL + DynK!
                         if prop_dlen == 0 and tlwu_daemon is not None:
                             dyn_k = (
-                                int(self._tlwu_dynk.current_k)
-                                if (self._tlwu_dynk is not None and hasattr(self._tlwu_dynk, "current_k"))
-                                else min(3, self.tlwu_max_draft_k)
+                                int(self._tlwu_dynk.choose_k())
+                                if (self._tlwu_dynk is not None and hasattr(self._tlwu_dynk, "choose_k"))
+                                else min(4, self.tlwu_max_draft_k)
                             )
-                            dyn_k = max(1, min(dyn_k, self.vk_max_k - 1 if self.vk_max_k > 1 else 3))
+                            dyn_k = max(1, min(dyn_k, self.vk_max_k - 1 if self.vk_max_k > 1 else 15))
                             d_res = None
                             if pearl_fut is not None:
                                 fut_anchor, fut_obj = pearl_fut
@@ -4273,7 +4264,12 @@ class NemoChonkEngine:
                             if taps_next is not None:
                                 pred_anchor = int(batch_toks[-1])
                                 pred_ctx = (self.token_history[-252:] + batch_toks)[-256:]
-                                next_k = max(1, min(self.vk_max_k - 1 if self.vk_max_k > 1 else 3, self.tlwu_max_draft_k))
+                                next_k = (
+                                    int(self._tlwu_dynk.choose_k())
+                                    if (self._tlwu_dynk is not None and hasattr(self._tlwu_dynk, "choose_k"))
+                                    else min(4, self.tlwu_max_draft_k)
+                                )
+                                next_k = max(1, min(next_k, self.vk_max_k - 1 if self.vk_max_k > 1 else 15, self.tlwu_max_draft_k))
                                 step_for_fut = self._tlwu_step_id
                                 self._tlwu_step_id += 1
                                 pearl_fut = (
@@ -4385,7 +4381,7 @@ class NemoChonkEngine:
                             self.suffix_spec.append_session(emitted)
                         if self._tlwu_dynk is not None:
                             try:
-                                self._tlwu_dynk.observe(k_exec - 1, acc)
+                                self._tlwu_dynk.observe(acc, max(1, k_exec - 1))
                             except Exception:
                                 pass
                         stats.suffix_spec_steps += 1

@@ -732,7 +732,7 @@ int DecodeContext::VkDispatchGdpMixer(uint32_t k_cur, const nc16_block_desc_t& b
   if (UseVkV6FastPath() && b.block_idx >= 0 &&
       static_cast<size_t>(b.block_idx) < k1_blocks.size()) {
     const auto& k1b = k1_blocks[static_cast<size_t>(b.block_idx)];
-    if (k1b.gdp_multi.valid && k1b.gdp_multi.is_v6) {
+    if (k1b.gdp_multi.valid && (k1b.gdp_multi.is_v6 || k1b.gdp_multi.is_v7)) {
       if (VkDispatchV6Shk2Multi(k_cur, k1b.gdp_multi, 18624u, x_vk,
                                 vk.gdp_in_all[gi], vk.zskip_partial, 1) != 0)
         return -1;
@@ -863,7 +863,8 @@ int DecodeContext::VkDispatchDsaMixer(uint32_t k_cur, const nc16_block_desc_t& b
        static_cast<size_t>(b.block_idx) < k1_blocks.size())
           ? &k1_blocks[static_cast<size_t>(b.block_idx)]
           : nullptr;
-  if (k1b_ptr && k1b_ptr->dsa_multi.valid && k1b_ptr->dsa_multi.is_v6) {
+  if (k1b_ptr && k1b_ptr->dsa_multi.valid &&
+      (k1b_ptr->dsa_multi.is_v6 || k1b_ptr->dsa_multi.is_v7)) {
     if (VkDispatchV6Shk2Multi(k_cur, k1b_ptr->dsa_multi, 4608u, x_vk,
                               vk.dsa_in_all, vk.zskip_partial, 1) != 0)
       return -1;
@@ -1224,7 +1225,8 @@ int DecodeContext::VkRecordNonMoeBlock(uint32_t k_cur, const nc16_block_desc_t& 
                                      vk.x_norm, 1) != 0)
       return -1;
     if (VkMaybeCaptureTap(0u, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
-    if (k1b && k1b->gdp_multi.valid && k1b->gdp_multi.is_v6 &&
+    if (k1b && k1b->gdp_multi.valid &&
+        (k1b->gdp_multi.is_v6 || k1b->gdp_multi.is_v7) &&
         k1b->gdp_wo_ks.valid) {
       const int32_t gi = b.gdp_idx;
       if (VkDispatchV6Shk2Multi(k_cur, k1b->gdp_multi, 18624u, vk.x_norm,
@@ -5215,12 +5217,6 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
     return -1;
   }
   uint32_t k_init = std::min<uint32_t>(k_tokens, c->vk_max_k);
-  if (c->v7_wide_active() && k_init > 4u) {
-    const char* allow_k8 = std::getenv("NC16_V7_ALLOW_K8");
-    if (!allow_k8 || allow_k8[0] != '1') {
-      k_init = 4u;
-    }
-  }
   if (c->tap_capture_enabled && c->k1_aux_host && c->gpu_tap_meta_off != 0) {
     c->tap_valid_mask = 0;
     int32_t* meta =
