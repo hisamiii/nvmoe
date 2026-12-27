@@ -1301,6 +1301,13 @@ class NemoChonkEngine:
                     "nc16_v7_shk2_verify_k4_b128",
                     "nc16_v7_shk2_verify_k8_b128",
                     "nc16_v7_shk2_verify_k16_b128",
+                    "nc16_v7_shk2_multi_vk4_b128",
+                    "nc16_v7_shk2_multi_vk8_b128",
+                    "nc16_v7_shk2_multi_vk16_b128",
+                    "nc16_v7_shk2_ksplit_vk4_b128",
+                    "nc16_v7_shk2_ksplit_vk8_b128",
+                    "nc16_v7_shk2_ksplit_vk16_b128",
+                    "nc16_v7_huf_pair_w1_vk_b128",
                 ],
                 self.archive is not None
                 and self.archive.is_v7
@@ -2422,6 +2429,13 @@ class NemoChonkEngine:
             vk_v6_copy_vec4=k.get("nc16_v6_copy_vec4_vk", 0),
             vk_v6_transpose_x=k.get("nc16_v6_transpose_x_vk", 0),
             v7_shk2_ksplit_fused_b128=k.get("nc16_v7_shk2_ksplit_fused_b128", 0),
+            v7_shk2_multi_vk4_b128=k.get("nc16_v7_shk2_multi_vk4_b128", 0),
+            v7_shk2_multi_vk8_b128=k.get("nc16_v7_shk2_multi_vk8_b128", 0),
+            v7_shk2_multi_vk16_b128=k.get("nc16_v7_shk2_multi_vk16_b128", 0),
+            v7_shk2_ksplit_vk4_b128=k.get("nc16_v7_shk2_ksplit_vk4_b128", 0),
+            v7_shk2_ksplit_vk8_b128=k.get("nc16_v7_shk2_ksplit_vk8_b128", 0),
+            v7_shk2_ksplit_vk16_b128=k.get("nc16_v7_shk2_ksplit_vk16_b128", 0),
+            v7_huf_pair_w1_vk_b128=k.get("nc16_v7_huf_pair_w1_vk_b128", 0),
         )
 
         init.ws = Nc16WsLayout(

@@ -1167,6 +1167,22 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
     }
   };
 
+  auto env_ks = [](const char* name, uint32_t def_v, uint32_t max_v) -> uint32_t {
+    if (const char* env = std::getenv(name)) {
+      int v = std::atoi(env);
+      if (v >= 1 && v <= static_cast<int>(max_v)) return static_cast<uint32_t>(v);
+    }
+    return def_v;
+  };
+  const uint32_t v7_mlp_w1_ks = env_ks("NC16_V7_MLP_W1_KS", 4u, 16u);
+  const uint32_t v7_gdp_multi_ks = env_ks("NC16_V7_GDP_MULTI_KS", 4u, 12u);
+  const uint32_t v7_gdp_wo_ks = env_ks("NC16_V7_GDP_WO_KS", 4u, 12u);
+  const uint32_t v7_dsa_multi_ks = env_ks("NC16_V7_DSA_MULTI_KS", 6u, 12u);
+  const uint32_t v7_dsa_wo_ks = env_ks("NC16_V7_DSA_WO_KS", 4u, 12u);
+  const uint32_t v7_shared_w1_ks = env_ks("NC16_V7_SHARED_W1_KS", 4u, 12u);
+  const uint32_t v7_step_a_ks = env_ks("NC16_V7_STEP_A_KS", 8u, 24u);
+  const uint32_t v7_moe_up_ks = env_ks("NC16_V7_MOE_UP_KS", 2u, 8u);
+
   for (size_t i = 0; i < blocks.size(); ++i) {
     const auto& b = blocks[i];
     BlockK1Meta* km = out_meta ? &(*out_meta)[i] : nullptr;
@@ -1174,12 +1190,7 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
       const bool is_v6_p = (b.mlp_w1.codec == NC16_CODEC_BF16_SHK2_4W);
       const bool is_v7_p =
           is_v6_p && ((b.mlp_w1.flags & NC16_TD_FLAG_V7_SHK2_B128) != 0);
-      uint32_t v7_mlp_ks = 4u;
-      if (const char* env = std::getenv("NC16_V7_MLP_W1_KS")) {
-        int v = std::atoi(env);
-        if (v >= 1 && v <= 16) v7_mlp_ks = static_cast<uint32_t>(v);
-      }
-      const uint32_t w1_ks = is_v7_p ? v7_mlp_ks : (is_v6_p ? 2u : 4u);
+      const uint32_t w1_ks = is_v7_p ? v7_mlp_w1_ks : (is_v6_p ? 2u : 4u);
       add_ks(b.mlp_w1, w1_ks, km ? &km->mlp_w1_ks : nullptr);
       add_ks(b.mlp_w2, 8u, km ? &km->mlp_w2_ks : nullptr);
     } else if (b.ltype == NC16_BLOCK_LINEAR_ATTN ||
@@ -1195,13 +1206,7 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
         const uint32_t tot_rows = b.gdp_wo_gate.n_out + b.gdp_wv.n_out +
                                   b.gdp_wk.n_out + b.gdp_wq.n_out +
                                   b.gdp_w_beta.n_out + b.gdp_w_decay.n_out;
-        uint32_t m_ks = is_v7_g ? 4u : 1u;
-        if (is_v7_g) {
-          if (const char* env = std::getenv("NC16_V7_GDP_MULTI_KS")) {
-            int v = std::atoi(env);
-            if (v >= 1 && v <= 12) m_ks = static_cast<uint32_t>(v);
-          }
-        }
+        const uint32_t m_ks = is_v7_g ? v7_gdp_multi_ks : 1u;
         const uint64_t c_len =
             (m_ks > 1u)
                 ? (static_cast<uint64_t>(m_ks) *
@@ -1224,7 +1229,7 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
           km->gdp_multi.valid = true;
         }
       }
-      const uint32_t gdp_wo_ks = is_v7_g ? 6u : (is_v6_g ? 5u : 8u);
+      const uint32_t gdp_wo_ks = is_v7_g ? v7_gdp_wo_ks : (is_v6_g ? 5u : 8u);
       add_ks(b.gdp_wo, gdp_wo_ks, km ? &km->gdp_wo_ks : nullptr);
     } else if (b.ltype == NC16_BLOCK_SHORTCUT_MOE_ATTN) {
       const bool is_v5_d = (b.dsa_wq.codec == NC16_CODEC_BF16_SHIFT_K2);
@@ -1237,7 +1242,7 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
         const uint64_t td_off = alloc_aux(td_len);
         const uint32_t tot_rows =
             b.dsa_wq.n_out + b.dsa_wk.n_out + b.dsa_wv.n_out;
-        const uint32_t m_ks = is_v7_d ? 6u : (is_v6_d ? 5u : 8u);
+        const uint32_t m_ks = is_v7_d ? v7_dsa_multi_ks : (is_v6_d ? 5u : 8u);
         const uint64_t c_len =
             static_cast<uint64_t>(m_ks) * static_cast<uint64_t>(tot_rows) * 8ULL;
         const uint64_t c_off = alloc_aux(c_len);
@@ -1257,7 +1262,7 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
           km->dsa_multi.valid = true;
         }
       }
-      const uint32_t dsa_wo_ks = is_v7_d ? 6u : (is_v6_d ? 5u : 4u);
+      const uint32_t dsa_wo_ks = is_v7_d ? v7_dsa_wo_ks : (is_v6_d ? 5u : 4u);
       add_ks(b.dsa_wo, dsa_wo_ks, km ? &km->dsa_wo_ks : nullptr);
     }
 
@@ -1266,14 +1271,15 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
       const bool is_v6_m = (b.shared_w1.codec == NC16_CODEC_BF16_SHK2_4W);
       const bool is_v7_m =
           is_v6_m && ((b.shared_w1.flags & NC16_TD_FLAG_V7_SHK2_B128) != 0);
-      add_ks(b.shared_w1, is_v7_m ? 6u : (is_v6_m ? 5u : 4u),
+      add_ks(b.shared_w1, is_v7_m ? v7_shared_w1_ks : (is_v6_m ? 5u : 4u),
              km ? &km->shared_w1_ks : nullptr);
       add_ks(b.shared_w2, 8u, km ? &km->shared_w2_ks : nullptr);
-      add_ks(b.moe_gate, is_v7_m ? 16u : (is_v6_m ? 20u : 16u),
+      add_ks(b.moe_gate, is_v7_m ? v7_step_a_ks : (is_v6_m ? 20u : 16u),
              km ? &km->moe_gate_ks : nullptr);
-      add_ks(b.moe_down_proj, is_v7_m ? 16u : (is_v6_m ? 20u : 16u),
+      add_ks(b.moe_down_proj, is_v7_m ? v7_step_a_ks : (is_v6_m ? 20u : 16u),
              km ? &km->moe_down_ks : nullptr);
-      add_ks(b.moe_up_proj, 4u, km ? &km->moe_up_ks : nullptr);
+      add_ks(b.moe_up_proj, is_v7_m ? v7_moe_up_ks : 4u,
+             km ? &km->moe_up_ks : nullptr);
     }
   }
   if (out_tail_start) *out_tail_start = cur;
@@ -1841,10 +1847,12 @@ int nc16_decode_init_k1_fast_path(void* ctx, void* k1_aux_buf,
     } else if (b.ltype == NC16_BLOCK_LINEAR_ATTN ||
                b.ltype == NC16_BLOCK_SHORTCUT_MOE_GDP) {
       if (km.gdp_multi.valid) {
-        const nc16_dense_lin_desc_t* ds[6] = {&b.gdp_wo_gate, &b.gdp_wv,
-                                              &b.gdp_wk,      &b.gdp_wq,
-                                              &b.gdp_w_beta,  &b.gdp_w_decay};
-        const uint32_t yoffs[6] = {0u, 1536u, 6144u, 15360u, 18432u, 18560u};
+        // Longest-first wave order (w_decay ml=489, w_beta ml=471 first!) kills
+        // tail straggler bubbles on v6/v7 while preserving exact output yoffs.
+        const nc16_dense_lin_desc_t* ds[6] = {&b.gdp_w_decay, &b.gdp_w_beta,
+                                              &b.gdp_wq,      &b.gdp_wk,
+                                              &b.gdp_wv,      &b.gdp_wo_gate};
+        const uint32_t yoffs[6] = {18560u, 18432u, 15360u, 6144u, 1536u, 0u};
         bool ok = (km.gdp_multi.is_v6 || km.gdp_multi.is_v7)
                       ? FillShk2Tdesc(ds, yoffs, 6u, c->lut_offs, c->lut_valid,
                                       aux, km.gdp_multi.tdesc_off,

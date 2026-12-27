@@ -22603,6 +22603,7 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
       %e0_4 = view.load %sd_v[%sl_ok, %c4] : view<4096x44xi32> -> i32
       %e0_6 = view.load %sd_v[%sl_ok, %c6] : view<4096x44xi32> -> i32
       %e0_7 = view.load %sd_v[%sl_ok, %c7] : view<4096x44xi32> -> i32
+      %e0_8 = view.load %sd_v[%sl_ok, %c8] : view<4096x44xi32> -> i32
       view.store %e0_0, %e8_v[%e8_0, %c0] : i32, view<[%max_e8]x10xi32>
       view.store %e0_1, %e8_v[%e8_0, %c1] : i32, view<[%max_e8]x10xi32>
       view.store %e0_2, %e8_v[%e8_0, %c2] : i32, view<[%max_e8]x10xi32>
@@ -22611,7 +22612,7 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
       view.store %sc_off_i, %e8_v[%e8_0, %c5] : i32, view<[%max_e8]x10xi32>
       view.store %e0_6, %e8_v[%e8_0, %c6] : i32, view<[%max_e8]x10xi32>
       view.store %e0_7, %e8_v[%e8_0, %c7] : i32, view<[%max_e8]x10xi32>
-      view.store %z0_i, %e8_v[%e8_0, %c8] : i32, view<[%max_e8]x10xi32>
+      view.store %e0_8, %e8_v[%e8_0, %c8] : i32, view<[%max_e8]x10xi32>
       view.store %z0_i, %e8_v[%e8_0, %c9] : i32, view<[%max_e8]x10xi32>
 
       %e1_0 = view.load %sd_v[%sl_ok, %c10] : view<4096x44xi32> -> i32

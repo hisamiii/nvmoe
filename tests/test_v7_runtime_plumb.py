@@ -302,23 +302,35 @@ def test_v7_kernel_wiring() -> None:
     exports = set(re.findall(r'export\("([^"]+)"\)', loom))
     want = {
         "nc16_v7_shk2_multi_b128", "nc16_v7_shk2_ksplit_b128",
+        "nc16_v7_shk2_ksplit_fused_b128",
         "nc16_v7_huf_pair_w1_b128", "nc16_v7_huf_pair_w2_zskip_b128",
         "nc16_v7_shk2_verify_k4_b128", "nc16_v7_shk2_verify_k8_b128",
         "nc16_v7_shk2_verify_k16_b128",
+        "nc16_v7_shk2_multi_vk4_b128", "nc16_v7_shk2_multi_vk8_b128",
+        "nc16_v7_shk2_multi_vk16_b128",
+        "nc16_v7_shk2_ksplit_vk4_b128", "nc16_v7_shk2_ksplit_vk8_b128",
+        "nc16_v7_shk2_ksplit_vk16_b128",
+        "nc16_v7_huf_pair_w1_vk_b128",
     }
-    check("all 7 v7 b128 exports in .loom", want <= exports,
+    check("all 15 v7 b128 exports in .loom", want <= exports,
           f"missing {sorted(want - exports)}")
 
     from engine import runtime_bridge as RB
 
     k = RB.Nc16DecodeKernels
-    check("sizeof(Nc16DecodeKernels)==824", ctypes.sizeof(k) == 824,
+    check("sizeof(Nc16DecodeKernels)==1104", ctypes.sizeof(k) == 1104,
           f"got {ctypes.sizeof(k)}")
     exp_off = {
         "v7_shk2_multi_b128": 768, "v7_shk2_ksplit_b128": 776,
         "v7_huf_pair_w1_b128": 784, "v7_huf_pair_w2_zskip_b128": 792,
         "v7_shk2_verify_k4_b128": 800, "v7_shk2_verify_k8_b128": 808,
         "v7_shk2_verify_k16_b128": 816,
+        "v7_shk2_ksplit_fused_b128": 1040,
+        "v7_shk2_multi_vk4_b128": 1048, "v7_shk2_multi_vk8_b128": 1056,
+        "v7_shk2_multi_vk16_b128": 1064,
+        "v7_shk2_ksplit_vk4_b128": 1072, "v7_shk2_ksplit_vk8_b128": 1080,
+        "v7_shk2_ksplit_vk16_b128": 1088,
+        "v7_huf_pair_w1_vk_b128": 1096,
     }
     for f, off in exp_off.items():
         check(f"kernels.{f} offset=={off}", getattr(k, f).offset == off,

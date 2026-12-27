@@ -82,9 +82,9 @@ def make_rep_prompt() -> list[int]:
     return p + p
 
 
-def build_engine(suffix_spec: bool, cache_gib: float = 11.0) -> NemoChonkEngine:
+def build_engine(suffix_spec: bool, cache_gib: float = 11.0, nc16_path: str = V6_PATH) -> NemoChonkEngine:
     return NemoChonkEngine(
-        nc16_path=V6_PATH,
+        nc16_path=nc16_path,
         hsaco_dir=str(DEFAULT_HSACO_DIR),
         backend="loom_gpu",
         expert_cache_gib=cache_gib,
@@ -326,6 +326,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["parity", "e2e_k1", "e2e_spec"], required=True)
     ap.add_argument("--cache-gib", type=float, default=11.0)
+    ap.add_argument("--nc16", type=str, default=V6_PATH)
     args = ap.parse_args()
 
     prompt = make_prompt()
@@ -333,7 +334,7 @@ def main() -> int:
     # transients ~0.27 GiB and would trip the 16 GiB ram cap if done after
     rep = make_rep_prompt() if args.mode == "e2e_spec" else None
     if args.mode == "parity":
-        eng = build_engine(suffix_spec=True, cache_gib=args.cache_gib)
+        eng = build_engine(suffix_spec=True, cache_gib=args.cache_gib, nc16_path=args.nc16)
         try:
             return mode_parity(eng)
         finally:
@@ -341,7 +342,7 @@ def main() -> int:
 
     # e2e_k1 and e2e_spec share one engine (suffix spec on; the K=1 control
     # passes use_suffix_spec=False so the spec loop never fires)
-    eng = build_engine(suffix_spec=True, cache_gib=args.cache_gib)
+    eng = build_engine(suffix_spec=True, cache_gib=args.cache_gib, nc16_path=args.nc16)
     try:
         if args.mode == "e2e_k1":
             out = run_genstream(eng, prompt, use_spec=False)

@@ -117,7 +117,7 @@ def test_abi() -> None:
     print("\n=== 1. ctypes abi mirrors vs compiled c++ (g++ offsetof cross-check) ===", flush=True)
     check("sizeof(Nc16DenseLinDesc)==72", ctypes.sizeof(RB.Nc16DenseLinDesc) == 72,
           f"got {ctypes.sizeof(RB.Nc16DenseLinDesc)}")
-    check("sizeof(Nc16DecodeKernels)==824", ctypes.sizeof(RB.Nc16DecodeKernels) == 824,
+    check("sizeof(Nc16DecodeKernels)==1104", ctypes.sizeof(RB.Nc16DecodeKernels) == 1104,
           f"got {ctypes.sizeof(RB.Nc16DecodeKernels)}")
     check("sizeof(Nc16WsLayout)==1200", ctypes.sizeof(RB.Nc16WsLayout) == 1200,
           f"got {ctypes.sizeof(RB.Nc16WsLayout)}")

@@ -301,6 +301,15 @@ typedef struct nc16_decode_kernels {
   void* vk_v6_transpose_x;
   // v7 persistent work-stealing + fused last-arriving split-K combine (appended last).
   void* v7_shk2_ksplit_fused_b128;
+  // v7 b128 batched multi/ksplit/W1 verify-K kernels (appended last so all
+  // prior kernel offsets are unchanged).
+  void* v7_shk2_multi_vk4_b128;
+  void* v7_shk2_multi_vk8_b128;
+  void* v7_shk2_multi_vk16_b128;
+  void* v7_shk2_ksplit_vk4_b128;
+  void* v7_shk2_ksplit_vk8_b128;
+  void* v7_shk2_ksplit_vk16_b128;
+  void* v7_huf_pair_w1_vk_b128;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {
