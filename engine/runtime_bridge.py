@@ -1536,6 +1536,15 @@ class Nc16DecodeKernels(ctypes.Structure):
         ("v7_shk2_ksplit_vk16_b128", ctypes.c_void_p),
         ("v7_huf_pair_w1_vk_b128", ctypes.c_void_p),
         ("v7_huf_pair_w2_zskip_g16_b128", ctypes.c_void_p),
+        ("v7_shk2_ksplit_fused_vk4_b128", ctypes.c_void_p),
+        ("v7_shk2_ksplit_fused_vk8_b128", ctypes.c_void_p),
+        ("v7_shk2_ksplit_fused_vk16_b128", ctypes.c_void_p),
+        ("vk_hc_read_norm_dual", ctypes.c_void_p),
+        ("vk_hc_read_norm_xt", ctypes.c_void_p),
+        ("vk_w2_combine_rmsnorm_xt", ctypes.c_void_p),
+        ("vk_gdp_step_xt", ctypes.c_void_p),
+        ("vk_dsa_kv_append", ctypes.c_void_p),
+        ("vk_dsa_decode_causal", ctypes.c_void_p),
     ]
 
 
