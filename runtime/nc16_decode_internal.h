@@ -254,6 +254,7 @@ struct K1MultiDesc {
   uint64_t chk_off = 0;
   uint64_t chk_len = 0;
   bool is_v6 = false;
+  bool is_v7 = false;
   bool valid = false;
 };
 
@@ -616,6 +617,8 @@ struct DecodeContext {
   uint64_t gpu_abort_streams_off = 0;  // [9216] float (36,864 B)
   uint64_t gpu_route_log_off = 0;      // [28][16] int32 (1,792 B)
   uint64_t gpu_h_lat_log_off = 0;      // [28][768] float (86,016 B)
+  uint64_t gpu_v7_ctrl0_off = 0;       // [256] i32 self-resetting atomic ctrl0 (1,024 B)
+  uint64_t gpu_v7_ctrl1_off = 0;       // [256] i32 self-resetting atomic ctrl1 (1,024 B)
   // 0-FLOP tap capture (NC16_TAP_CAPTURE=1): persistent capture area at the
   // k1_aux_buf tail. x_norm slots: [5][3072] f32 (sublayers 5,21,39,57 + final
   // readout 72); meta: [8] int32; router mirror (normal path): [28][16] int32.
@@ -1002,6 +1005,14 @@ struct DecodeContext {
   int DispatchK1Multi(const K1MultiDesc& md, const nc16_buf_slice_t& x_ws,
                       const nc16_buf_slice_t& y_ws, int barrier_after);
 
+  bool UseV7FusedKsplit(const nc16_dense_lin_desc_t& d) const;
+  int DispatchK1V7Fused(uint32_t n_tensors, uint32_t k_in, uint32_t tot_y,
+                        uint32_t tot_rows, uint32_t n_gx, uint32_t ks,
+                        int32_t mode, uint64_t tdesc_off, uint64_t chk_off,
+                        uint64_t chk_len, const nc16_buf_slice_t& x_ws,
+                        const nc16_buf_slice_t& part_ws, uint32_t ctrl_slot,
+                        const nc16_buf_slice_t& wl, const nc16_buf_slice_t& rl,
+                        const nc16_buf_slice_t& y_ws, int barrier_after);
   int DispatchK1KsplitOnly(const nc16_dense_lin_desc_t& d,
                            const K1KsplitEntry& ke,
                            const nc16_buf_slice_t& x_ws,
@@ -1038,6 +1049,20 @@ struct DecodeContext {
   // Auto-selected when archive_version == NC16_VERSION_V7 with env override
   // NC16_V7_WIDE=0/1; exact launch ABIs per docs/V7_WIDE_BITSTREAM_ABI.md.
   bool v7_wide_active() const;
+  inline uint64_t SlabW1ExtentBytes(const nc16_expert_slab_hdr_t& h) const {
+    const uint64_t align = (h.flags & NC16_SLAB_FLAG_V7_ALIGN512)
+                               ? static_cast<uint64_t>(NC16_V7_SLAB_ALIGN)
+                               : static_cast<uint64_t>(NC16_PAGE_ALIGN);
+    return nc16_align_up(h.payload_bytes, align);
+  }
+  inline uint32_t MinW1StreamBytes(const nc16_expert_slab_hdr_t& h) const {
+    return (h.flags & NC16_SLAB_FLAG_V7_W1_B128) ? 64u : 512u;
+  }
+  inline uint64_t W2StreamAlignBytes(const nc16_expert_slab_hdr_t& h) const {
+    return (h.flags & NC16_SLAB_FLAG_V7_ALIGN512)
+               ? static_cast<uint64_t>(NC16_V7_W2_STREAM_ALIGN)
+               : static_cast<uint64_t>(NC16_PAGE_ALIGN);
+  }
   int DispatchV7Shk2Multi(const nc16::V7Shk2MultiArgs& a, int barrier_after);
   int DispatchV7Shk2Ksplit(const nc16::V7Shk2KsplitArgs& a, int barrier_after);
   int DispatchV7HufPairW1(const nc16::V7HufW1Args& a, int barrier_after);

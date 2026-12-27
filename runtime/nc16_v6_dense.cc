@@ -295,20 +295,17 @@ int DecodeContext::DispatchDenseLinearEx(const nc16_dense_lin_desc_t& d, void* x
   // init_st[n*3]u16 || orig_row[n]u32 || grp_base[n_grp]u32 || base[base_len]u8
   // (each part 64 B aligned), stream1 = u32 pack stream, stream2 = sm6.
   if (d.codec == NC16_CODEC_BF16_SHK2_4W) {
-    if (!kernels.sfc_bf16_shk2_gemv) {
-      SetDecodeError("v6 SHK2_4W dense: sfc_bf16_shk2_gemv not loaded");
-      return -1;
-    }
+    const bool is_v7_t = (d.flags & NC16_TD_FLAG_V7_SHK2_B128) != 0;
     const uint32_t shift_mode = static_cast<uint32_t>(d.flags & NC16_BFK2_SHIFT_MASK);
     const uint64_t n = static_cast<uint64_t>(d.n_out);
     const uint64_t k = static_cast<uint64_t>(d.k_in);
-    const uint64_t n_grp = (n + 63ULL) / 64ULL;
+    const uint64_t n_grp = is_v7_t ? ((n + 31ULL) / 32ULL) : ((n + 63ULL) / 64ULL);
     const uint64_t ist_off = d.s0_off;
     const uint64_t ist_len = n * 6ULL;  /* init_st[n*3] u16 */
     const uint64_t orow_off = ist_off + nc16_align_up(ist_len, NC16_STREAM_ALIGN);
     const uint64_t orow_len = n * 4ULL;
     const uint64_t gb_off = orow_off + nc16_align_up(orow_len, NC16_STREAM_ALIGN);
-    const uint64_t gb_len = n_grp * 4ULL;
+    const uint64_t gb_len = (is_v7_t ? (n_grp + 1ULL) : n_grp) * 4ULL;
     const uint64_t base_off = gb_off + nc16_align_up(gb_len, NC16_STREAM_ALIGN);
     const uint64_t base_len =
         (shift_mode == NC16_BFK2_SHIFT_CONST)
@@ -321,6 +318,45 @@ int DecodeContext::DispatchDenseLinearEx(const nc16_dense_lin_desc_t& d, void* x
                               base_off, d.s1_off, d.s2_off,   y_off};
     const uint64_t lens[9] = {x_len,     8192ULL,    ist_len,    orow_len, gb_len,
                               base_len, d.s1_len,  d.s2_len,   y_len};
+    if (is_v7_t) {
+      void* v7_k = nullptr;
+      uint32_t kt = 4u;
+      if (n_tokens <= 4u && kernels.v7_shk2_verify_k4_b128) {
+        v7_k = kernels.v7_shk2_verify_k4_b128;
+        kt = 4u;
+      } else if (n_tokens <= 8u && kernels.v7_shk2_verify_k8_b128) {
+        v7_k = kernels.v7_shk2_verify_k8_b128;
+        kt = 8u;
+      } else if (kernels.v7_shk2_verify_k16_b128) {
+        v7_k = kernels.v7_shk2_verify_k16_b128;
+        kt = 16u;
+      } else if (kernels.v7_shk2_verify_k8_b128) {
+        v7_k = kernels.v7_shk2_verify_k8_b128;
+        kt = 8u;
+      } else if (kernels.v7_shk2_verify_k4_b128) {
+        v7_k = kernels.v7_shk2_verify_k4_b128;
+        kt = 4u;
+      }
+      if (!v7_k) {
+        SetDecodeError("v7 SHK2_4W dense: v7_shk2_verify_k*_b128 not loaded");
+        return -1;
+      }
+      const uint32_t gx = static_cast<uint32_t>((n + 127ULL) / 128ULL);
+      const uint32_t gy = (n_tokens + kt - 1u) / kt;
+      const uint64_t sc_vk[7] = {n,
+                                 k,
+                                 n_tokens,
+                                 stream_words,
+                                 I32ToU64(add_flag),
+                                 I32ToU64(static_cast<int32_t>(shift_mode)),
+                                 base_len};
+      return Dispatch(v7_k, gx, gy, 1, sc_vk, 7, bufs, offs, lens, 9,
+                      barrier_after);
+    }
+    if (!kernels.sfc_bf16_shk2_gemv) {
+      SetDecodeError("v6 SHK2_4W dense: sfc_bf16_shk2_gemv not loaded");
+      return -1;
+    }
     if (n_tokens > 1u) {
       void* vk_k = nullptr;
       uint32_t kt = 4u;

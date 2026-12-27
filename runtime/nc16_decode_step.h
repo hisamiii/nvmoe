@@ -299,6 +299,8 @@ typedef struct nc16_decode_kernels {
   void* vk_v6_gdp_step;
   void* vk_v6_copy_vec4;
   void* vk_v6_transpose_x;
+  // v7 persistent work-stealing + fused last-arriving split-K combine (appended last).
+  void* v7_shk2_ksplit_fused_b128;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {

@@ -755,11 +755,18 @@ bool DecodeContext::UseK1FastPath() const {
            kernels.k1_bf16_ksplit != nullptr;
   }
   if (Nc16IsV6Family(archive_version)) {
-    return kernels.v6_shk2_multi != nullptr &&
-           kernels.v6_shk2_ksplit != nullptr &&
+    const bool dense_ok =
+        v7_wide_active()
+            ? (kernels.v7_shk2_multi_b128 != nullptr &&
+               kernels.v7_shk2_ksplit_b128 != nullptr &&
+               kernels.v7_huf_pair_w1_b128 != nullptr &&
+               kernels.v7_huf_pair_w2_zskip_b128 != nullptr)
+            : (kernels.v6_shk2_multi != nullptr &&
+               kernels.v6_shk2_ksplit != nullptr &&
+               kernels.k1_huf_pair_w1_batch != nullptr &&
+               kernels.k1_huf_pair_w2_zskip_batch != nullptr);
+    return dense_ok &&
            kernels.k1_e8m0_batch != nullptr &&
-           kernels.k1_huf_pair_w1_batch != nullptr &&
-           kernels.k1_huf_pair_w2_zskip_batch != nullptr &&
            kernels.k1_w2_combine_rmsnorm != nullptr &&
            kernels.nc16_dwz48_w2_zskip != nullptr;
   }
@@ -774,8 +781,13 @@ bool DecodeContext::UseK1MoeBatched(const SlotDispatchInfo* subset,
     return false;
   }
   if (Nc16IsV6Family(archive_version)) {
-    if (!kernels.k1_huf_pair_w1_batch ||
-        !kernels.k1_huf_pair_w2_zskip_batch || !slab_pool_host) {
+    const bool have_w12 =
+        v7_wide_active()
+            ? (kernels.v7_huf_pair_w1_b128 != nullptr &&
+               kernels.v7_huf_pair_w2_zskip_b128 != nullptr)
+            : (kernels.k1_huf_pair_w1_batch != nullptr &&
+               kernels.k1_huf_pair_w2_zskip_batch != nullptr);
+    if (!have_w12 || !slab_pool_host) {
       return false;
     }
     constexpr uint16_t kV6Req =
@@ -787,12 +799,11 @@ bool DecodeContext::UseK1MoeBatched(const SlotDispatchInfo* subset,
       const auto& h = si.hdr;
       if ((h.flags & kV6Req) != kV6Req || h.n_alive == 0 ||
           h.n_alive > 4096u || h.w1_scales_len < 64u ||
-          h.w1_stream_len < 512u) {
+          h.w1_stream_len < MinW1StreamBytes(h)) {
         return false;
       }
       const uint64_t s_base = SlotBaseOff(si.slab_slot);
-      const uint64_t w1_ext =
-          nc16_align_up(h.payload_bytes, NC16_PAGE_ALIGN);
+      const uint64_t w1_ext = SlabW1ExtentBytes(h);
       const uint64_t w2_base = s_base + w1_ext;
       if (w2_base + kV6MoeW2V6HeaderBytes > slab_pool_bytes) return false;
       nc16_v6_w2_hdr_t w2h = {};
@@ -1386,10 +1397,10 @@ int nc16_decode_preload_experts(void* ctx, const int32_t* item_ids,
     if (c->item_to_slot[static_cast<size_t>(iid)] >= 0) {
       continue;
     }
-    const int32_t ss = c->AllocFreeSlot(c->ItemClass(iid));
+    const auto& ed = c->expert_toc[static_cast<size_t>(iid)];
+    const int32_t ss = c->AllocFreeSlot(c->ItemClass(iid), ed.slab_bytes);
     if (ss < 0) break;  // free list exhausted: keep what we loaded
     c->item_to_slot[static_cast<size_t>(iid)] = ss;
-    const auto& ed = c->expert_toc[static_cast<size_t>(iid)];
     // Synchronous sequential O_DIRECT read straight into the slot.
     nc16::SlabReadRequest req;
     req.file_offset = ed.file_offset;

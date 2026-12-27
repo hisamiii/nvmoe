@@ -33,6 +33,10 @@ inline bool IsAligned4K(uint64_t v) { return (v & (kNc16Alignment - 1)) == 0; }
 inline bool IsPtrAligned4K(const void* p) {
   return IsAligned4K(reinterpret_cast<uintptr_t>(p));
 }
+inline bool IsAligned512(uint64_t v) { return (v & 511ULL) == 0ULL; }
+inline bool IsPtrAligned512(const void* p) {
+  return IsAligned512(reinterpret_cast<uintptr_t>(p));
+}
 
 }  // namespace
 
@@ -262,8 +266,9 @@ int UringWeightProvider::Notify(ProviderSignal signal) {
 int UringWeightProvider::SubmitOneSqe(const SlabReadRequest& req) {
   if (req.dst == nullptr || req.length == 0) return -EINVAL;
   if (config_.use_o_direct) {
-    if (!IsAligned4K(req.file_offset) || !IsAligned4K(req.length) ||
-        !IsPtrAligned4K(req.dst)) {
+    // v7.nc16 aligns expert slabs and packed-arena slots to 512 B (NVMe LBA).
+    if (!IsAligned512(req.file_offset) || !IsAligned512(req.length) ||
+        !IsPtrAligned512(req.dst)) {
       return -EINVAL;
     }
   }

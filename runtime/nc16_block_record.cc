@@ -164,6 +164,15 @@ int DecodeContext::RecordNonMoeBlock(uint32_t b_idx, const nc16_block_desc_t& b,
         if (DispatchK1Shk2(k1b.w1_shk2, ws.x_norm, ws.mlp_a, /*add_flag=3*/ 3,
                            1) != 0)
           return -1;
+      } else if (UseV7FusedKsplit(b.mlp_w1)) {
+        const uint32_t n_w = (b.mlp_w1.n_out + 31u) / 32u;
+        if (DispatchK1V7Fused(1u, b.mlp_w1.k_in, b.mlp_w1.n_out, b.mlp_w1.n_out,
+                              n_w, k1b.mlp_w1_ks.ks, /*mode=1*/ 1,
+                              k1b.mlp_w1_ks.tdesc_off, k1b.mlp_w1_ks.chk_off,
+                              k1b.mlp_w1_ks.chk_len, ws.x_norm,
+                              ws.k1_ks_partial, /*ctrl_slot=0*/ 0u, {}, {},
+                              ws.mlp_a, 1) != 0)
+          return -1;
       } else {
         if (DispatchK1KsplitOnly(b.mlp_w1, k1b.mlp_w1_ks, ws.x_norm,
                                  ws.k1_ks_partial, 1) != 0)
@@ -276,13 +285,24 @@ int DecodeContext::RecordNonMoeBlock(uint32_t b_idx, const nc16_block_desc_t& b,
                                  1, gated_abort) != 0)
         return -1;
       if (ProfSyncFlush(&stg.gdp_step) != 0) return -1;
-      if (DispatchK1KsplitOnly(b.gdp_wo, k1b.gdp_wo_ks, ws.gdp_y,
-                               ws.k1_ks_partial, 1) != 0)
-        return -1;
-      if (DispatchK1Combine(b.gdp_wo.n_out, k1b.gdp_wo_ks.ks, /*mode=2*/ 2,
-                            ws.k1_ks_partial, ws.upd, b.attn_write_logit,
-                            b.attn_ret_logit, ws.upd, 1) != 0)
-        return -1;
+      if (UseV7FusedKsplit(b.gdp_wo)) {
+        const uint32_t n_w = (b.gdp_wo.n_out + 31u) / 32u;
+        if (DispatchK1V7Fused(1u, b.gdp_wo.k_in, b.gdp_wo.n_out, b.gdp_wo.n_out,
+                              n_w, k1b.gdp_wo_ks.ks, /*mode=2*/ 2,
+                              k1b.gdp_wo_ks.tdesc_off, k1b.gdp_wo_ks.chk_off,
+                              k1b.gdp_wo_ks.chk_len, ws.gdp_y, ws.k1_ks_partial,
+                              /*ctrl_slot=0*/ 0u, b.attn_write_logit,
+                              b.attn_ret_logit, ws.upd, 1) != 0)
+          return -1;
+      } else {
+        if (DispatchK1KsplitOnly(b.gdp_wo, k1b.gdp_wo_ks, ws.gdp_y,
+                                 ws.k1_ks_partial, 1) != 0)
+          return -1;
+        if (DispatchK1Combine(b.gdp_wo.n_out, k1b.gdp_wo_ks.ks, /*mode=2*/ 2,
+                              ws.k1_ks_partial, ws.upd, b.attn_write_logit,
+                              b.attn_ret_logit, ws.upd, 1) != 0)
+          return -1;
+      }
       if (ProfSyncFlush(&stg.gdp_wo) != 0) return -1;
       return DispatchMaybeAbliterate(b, abliterate);
     }
@@ -397,20 +417,39 @@ int DecodeContext::RecordMoeStepA(uint32_t b_idx, const nc16_block_desc_t& b) {
       k1_blocks[b_idx].moe_gate_ks.valid &&
       k1_blocks[b_idx].moe_down_ks.valid && ws.k1_ks_partial2.len > 0) {
     const auto& k1b = k1_blocks[b_idx];
-    if (DispatchK1KsplitOnly(b.moe_gate, k1b.moe_gate_ks, ws.routed_in,
-                             ws.k1_ks_partial, 0) != 0)
-      return -1;
-    if (DispatchK1KsplitOnly(b.moe_down_proj, k1b.moe_down_ks, ws.routed_in,
-                             ws.k1_ks_partial2, 1) != 0)
-      return -1;
-    if (DispatchK1Combine(b.moe_gate.n_out, k1b.moe_gate_ks.ks, /*mode=0*/ 0,
-                          ws.k1_ks_partial, ws.upd, {}, {}, ws.router_logits,
-                          0) != 0)
-      return -1;
-    if (DispatchK1Combine(b.moe_down_proj.n_out, k1b.moe_down_ks.ks,
-                          /*mode=4 bf16_round*/ 4, ws.k1_ks_partial2,
-                          ws.upd, {}, {}, ws.h_lat, 1) != 0)
-      return -1;
+    if (UseV7FusedKsplit(b.moe_gate) && UseV7FusedKsplit(b.moe_down_proj)) {
+      const uint32_t g_w = (b.moe_gate.n_out + 31u) / 32u;
+      const uint32_t d_w = (b.moe_down_proj.n_out + 31u) / 32u;
+      if (DispatchK1V7Fused(1u, b.moe_gate.k_in, b.moe_gate.n_out,
+                            b.moe_gate.n_out, g_w, k1b.moe_gate_ks.ks,
+                            /*mode=0*/ 0, k1b.moe_gate_ks.tdesc_off,
+                            k1b.moe_gate_ks.chk_off, k1b.moe_gate_ks.chk_len,
+                            ws.routed_in, ws.k1_ks_partial, /*ctrl_slot=0*/ 0u,
+                            {}, {}, ws.router_logits, 0) != 0)
+        return -1;
+      if (DispatchK1V7Fused(
+              1u, b.moe_down_proj.k_in, b.moe_down_proj.n_out,
+              b.moe_down_proj.n_out, d_w, k1b.moe_down_ks.ks,
+              /*mode=4 bf16_round*/ 4, k1b.moe_down_ks.tdesc_off,
+              k1b.moe_down_ks.chk_off, k1b.moe_down_ks.chk_len, ws.routed_in,
+              ws.k1_ks_partial2, /*ctrl_slot=1*/ 1u, {}, {}, ws.h_lat, 1) != 0)
+        return -1;
+    } else {
+      if (DispatchK1KsplitOnly(b.moe_gate, k1b.moe_gate_ks, ws.routed_in,
+                               ws.k1_ks_partial, 0) != 0)
+        return -1;
+      if (DispatchK1KsplitOnly(b.moe_down_proj, k1b.moe_down_ks, ws.routed_in,
+                               ws.k1_ks_partial2, 1) != 0)
+        return -1;
+      if (DispatchK1Combine(b.moe_gate.n_out, k1b.moe_gate_ks.ks, /*mode=0*/ 0,
+                            ws.k1_ks_partial, ws.upd, {}, {}, ws.router_logits,
+                            0) != 0)
+        return -1;
+      if (DispatchK1Combine(b.moe_down_proj.n_out, k1b.moe_down_ks.ks,
+                            /*mode=4 bf16_round*/ 4, ws.k1_ks_partial2,
+                            ws.upd, {}, {}, ws.h_lat, 1) != 0)
+        return -1;
+    }
     return ProfSyncFlush(&stg.moe_gate);
   }
   const V5KsEntry* ks_g = (!ProfActive()) ? FindV5Ksplit(b.moe_gate) : nullptr;
@@ -464,6 +503,16 @@ int DecodeContext::RecordSharedExperts(uint32_t b_idx, const nc16_block_desc_t& 
     if (k1_shk2_ready && k1b.w1_shk2.valid && kernels.sfc_bf16_shk2_gemv) {
       if (DispatchK1Shk2(k1b.w1_shk2, ws.shared_in, ws.shared_a,
                          /*add_flag=3*/ 3, 1) != 0)
+        return -1;
+    } else if (UseV7FusedKsplit(b.shared_w1)) {
+      const uint32_t s_w = (b.shared_w1.n_out + 31u) / 32u;
+      if (DispatchK1V7Fused(1u, b.shared_w1.k_in, b.shared_w1.n_out,
+                            b.shared_w1.n_out, s_w, k1b.shared_w1_ks.ks,
+                            /*mode=1 clamped_relu2*/ 1,
+                            k1b.shared_w1_ks.tdesc_off,
+                            k1b.shared_w1_ks.chk_off, k1b.shared_w1_ks.chk_len,
+                            ws.shared_in, ws.k1_ks_partial, /*ctrl_slot=0*/ 0u,
+                            {}, {}, ws.shared_a, 1) != 0)
         return -1;
     } else {
       if (DispatchK1KsplitOnly(b.shared_w1, k1b.shared_w1_ks, ws.shared_in,
@@ -734,7 +783,7 @@ int DecodeContext::RecordFinalReadoutAndLmHead(int32_t mode, float cs_margin,
     *out_used_pen = true;
     const uint32_t V = pen_vocab;
     const uint32_t K = pen_k;
-    const uint32_t n_sh = (cs_n_shards == 256u) ? 200u : cs_n_shards;
+    const uint32_t n_sh = (cs_n_shards == 256u) ? 160u : cs_n_shards;
     const uint32_t max_s =
         (mode == NC16_DECODE_GREEDY_CS) ? cs_max_surv : cs_max_surv;
 

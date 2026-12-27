@@ -62,7 +62,7 @@ uint64_t DecodeContext::V6W2ExtentBase(const SlotDispatchInfo& si, nc16_v6_w2_hd
   }
   const uint64_t s_base = SlotBaseOff(si.slab_slot);
   const uint64_t slab_bytes = ed.slab_bytes;
-  const uint64_t w1_ext = nc16_align_up(si.hdr.payload_bytes, NC16_PAGE_ALIGN);
+  const uint64_t w1_ext = SlabW1ExtentBytes(si.hdr);
   if (w1_ext > slab_bytes || s_base + slab_bytes > slab_pool_bytes) {
     SetDecodeError("v6 moe slab extent outside slab pool");
     return UINT64_MAX;
@@ -116,7 +116,7 @@ int DecodeContext::DispatchMoeV6E8m0Scales(const SlotDispatchInfo* subset, uint3
       const uint32_t na = si.hdr.n_alive;
       const uint32_t n_grp = (na + 63u) / 64u;
       const uint32_t out_rows = n_grp * 24u;
-      const uint64_t w1_ext = nc16_align_up(si.hdr.payload_bytes, NC16_PAGE_ALIGN);
+      const uint64_t w1_ext = SlabW1ExtentBytes(si.hdr);
       if (na == 0 || na > 4096u || si.hdr.w1_scales_len < 64u ||
           !V6RangeOk(s_base + si.hdr.w1_scales_off, si.hdr.w1_scales_len,
                      s_base, s_base + w1_ext)) {
@@ -303,7 +303,7 @@ int DecodeContext::DispatchMoeV6HufPairW1(const SlotDispatchInfo* subset, uint32
       return -1;
     }
     const uint64_t s_base = SlotBaseOff(si.slab_slot);
-    const uint64_t w1_ext = nc16_align_up(si.hdr.payload_bytes, NC16_PAGE_ALIGN);
+    const uint64_t w1_ext = SlabW1ExtentBytes(si.hdr);
     const uint64_t w1_hi = s_base + w1_ext;
     const uint32_t na = si.hdr.n_alive;
     const uint32_t n_grp = (na + 63u) / 64u;
@@ -313,7 +313,7 @@ int DecodeContext::DispatchMoeV6HufPairW1(const SlotDispatchInfo* subset, uint32
         !V6RangeOk(s_base + si.hdr.w1_grp_base_off, (uint64_t)n_grp * 4ULL, s_base, w1_hi) ||
         !V6RangeOk(s_base + si.hdr.w1_stream_off, si.hdr.w1_stream_len, s_base, w1_hi) ||
         (si.hdr.w1_stream_off & 1u) || (si.hdr.w1_grp_base_off & 3u) ||
-        (si.hdr.w1_orig_col_off & 1u) || si.hdr.w1_stream_len < 512u) {
+        (si.hdr.w1_orig_col_off & 1u) || si.hdr.w1_stream_len < MinW1StreamBytes(si.hdr)) {
       SetDecodeError("v6 moe w1 slab arrays out of w1 extent");
       return -1;
     }
@@ -497,7 +497,7 @@ int DecodeContext::DispatchMoeV6HufPairW2(const SlotDispatchInfo* subset, uint32
     const uint32_t na = si.hdr.n_alive;
     if (na == 0 || na > 4096u || w2h.n_alive != na ||
         w2h.stream_u16 != w2h.stream_len / 2u || w2h.stream_u16 < 256u ||
-        (w2h.stream_off & (NC16_PAGE_ALIGN - 1u)) != 0 ||
+        (w2h.stream_off & (W2StreamAlignBytes(si.hdr) - 1u)) != 0 ||
         !V6RangeOk(w2_base + w2h.stream_off, w2h.stream_len, w2_base, w2_hi)) {
       SetDecodeError("v6 moe w2 stream header invalid");
       return -1;

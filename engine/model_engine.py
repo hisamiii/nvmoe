@@ -1295,6 +1295,7 @@ class NemoChonkEngine:
                 [
                     "nc16_v7_shk2_multi_b128",
                     "nc16_v7_shk2_ksplit_b128",
+                    "nc16_v7_shk2_ksplit_fused_b128",
                     "nc16_v7_huf_pair_w1_b128",
                     "nc16_v7_huf_pair_w2_zskip_b128",
                     "nc16_v7_shk2_verify_k4_b128",
@@ -2229,9 +2230,16 @@ class NemoChonkEngine:
             init.slab_num_slots = int(self._slab_total_slots)
             init.slab_packed_arena = 1
             init.slab_arena_granularity = int(self._packed_slab_granularity)
-            # 512 B-granular spans are not O_DIRECT-target aligned; force the
-            # bounce path. 4 KiB granularity keeps direct IO safe.
-            init.slab_direct_io_safe = 1 if int(self._packed_slab_granularity) >= NC16_PAGE_ALIGN else 0
+            # 512 B-granular spans are O_DIRECT-safe on 512 B LBA NVMe when the
+            # underlying HAL pool supports direct IO.
+            init.slab_direct_io_safe = (
+                1
+                if (
+                    int(self._packed_slab_granularity) >= 512
+                    and self.slab_pool_buf.is_direct_io_safe
+                )
+                else 0
+            )
         else:
             init.slab_num_slots = int(self.slab_alloc.num_slots)
             init.slab_packed_arena = 0
@@ -2413,6 +2421,7 @@ class NemoChonkEngine:
             vk_v6_gdp_step=k.get("nc16_v6_gdp_step_vk", 0),
             vk_v6_copy_vec4=k.get("nc16_v6_copy_vec4_vk", 0),
             vk_v6_transpose_x=k.get("nc16_v6_transpose_x_vk", 0),
+            v7_shk2_ksplit_fused_b128=k.get("nc16_v7_shk2_ksplit_fused_b128", 0),
         )
 
         init.ws = Nc16WsLayout(
