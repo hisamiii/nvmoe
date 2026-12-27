@@ -588,6 +588,33 @@ struct V7RepackContext {
   void* dense_p_c[2] = {};
   uint64_t dense_cap_c[2] = {};
 
+  // #1092 Zero-CPU NPU prefill kernel handles, scratch BOs & telemetry
+  bool zero_cpu_enabled = true;
+  void* kh_shk2 = nullptr;
+  void* kh_huf_w1 = nullptr;
+  void* kh_huf_w2 = nullptr;
+  void* kh_relu2 = nullptr;
+  void* zcpu_shk2_in_bo = nullptr;
+  void* zcpu_shk2_in_p = nullptr;
+  void* zcpu_shk2_out_bo = nullptr;
+  void* zcpu_shk2_out_p = nullptr;
+  void* zcpu_huf_in_bo = nullptr;
+  void* zcpu_huf_in_p = nullptr;
+  void* zcpu_huf_out_bo = nullptr;
+  void* zcpu_huf_out_p = nullptr;
+  void* zcpu_relu_in_bo = nullptr;
+  void* zcpu_relu_in_p = nullptr;
+  void* zcpu_relu_out_bo = nullptr;
+  void* zcpu_relu_out_p = nullptr;
+  std::atomic<uint64_t> stat_cpu_wt_bytes{0};
+  std::atomic<uint64_t> stat_npu_shk2_disp{0};
+  std::atomic<uint64_t> stat_npu_huf_w1_disp{0};
+  std::atomic<uint64_t> stat_npu_huf_w2_disp{0};
+  std::atomic<uint64_t> stat_npu_relu2_disp{0};
+  std::atomic<uint64_t> stat_npu_aux_disp{0};
+  std::atomic<uint64_t> stat_moe_m64_disp{0};
+  std::atomic<uint64_t> stat_moe_large_m_disp{0};
+
   // Cached XDNA HAL symbols (never owns xdna_ctx!)
   XdnaHalApi hal;
   bool hal_loaded = false;
@@ -654,6 +681,12 @@ struct V7RepackContext {
     }
     fb(dense_bo_a, dense_p_a);
     dense_cap_a = 0;
+    fb(zcpu_shk2_in_bo, zcpu_shk2_in_p);
+    fb(zcpu_shk2_out_bo, zcpu_shk2_out_p);
+    fb(zcpu_huf_in_bo, zcpu_huf_in_p);
+    fb(zcpu_huf_out_bo, zcpu_huf_out_p);
+    fb(zcpu_relu_in_bo, zcpu_relu_in_p);
+    fb(zcpu_relu_out_bo, zcpu_relu_out_p);
     moe_bos_ready = false;
     moe_fast_bos_ready = false;
     xdna_owner = nullptr;
@@ -3097,6 +3130,8 @@ void* nc16_v7_repack_open(const char* nc16_path, int n_threads) {
   }
 
   ctx->pool = std::make_unique<WorkerPool>(n_threads);
+  const char* zenv = std::getenv("NC16_ZERO_CPU_PREFILL");
+  ctx->zero_cpu_enabled = !(zenv && zenv[0] == '0' && zenv[1] == '\0');
   return ctx.release();
 }
 
@@ -3212,10 +3247,78 @@ int nc16_v7_run_dense_linear_npu_4k(
   size_t row_off = 0;
   for (uint32_t i = 0; i < n_weights; ++i) {
     uint32_t wn = 0, wk = 0;
-    int rc = DecodeDenseBf16Internal(
-        ctx, weight_names[i], ctx->dense_bf16_buf.data() + row_off * K,
-        w_elems - row_off * K, &wn, &wk, nullptr, nullptr);
-    if (rc != 0) return rc;
+    auto dit = ctx->dense_map.find(weight_names[i]);
+    bool decoded_npu = false;
+    if (ctx->zero_cpu_enabled && ctx->kh_shk2 && dit != ctx->dense_map.end()) {
+      const auto& td = ctx->dense_toc[dit->second];
+      const uint32_t sm = static_cast<uint32_t>(td.flags & NC16_BFK2_SHIFT_MASK);
+      if (td.codec == NC16_CODEC_BF16_SHK2_4W &&
+          (td.flags & NC16_TD_FLAG_V7_SHK2_B128) &&
+          (td.flags & NC16_TD_FLAG_V7_SM6_B128) &&
+          sm != NC16_BFK2_SHIFT_COL && td.shape[1] <= 3072U &&
+          (td.shape[1] % 64U) == 0U) {
+        wn = td.shape[0];
+        wk = td.shape[1];
+        constexpr uint64_t kShk2InBytes = 32ULL * 16384ULL;
+        constexpr uint64_t kShk2OutBytes = 32ULL * 6144ULL;
+        if (!ctx->zcpu_shk2_in_bo) {
+          ctx->zcpu_shk2_in_bo = ctx->hal.alloc_buffer(
+              xdna_ctx, kShk2InBytes, 64, &ctx->zcpu_shk2_in_p);
+        }
+        if (!ctx->zcpu_shk2_out_bo) {
+          ctx->zcpu_shk2_out_bo = ctx->hal.alloc_buffer(
+              xdna_ctx, kShk2OutBytes, 64, &ctx->zcpu_shk2_out_p);
+        }
+        if (ctx->zcpu_shk2_in_bo && ctx->zcpu_shk2_out_bo) {
+          const uint32_t n_waves = (wn + 31U) / 32U;
+          bool ok = true;
+          for (uint32_t w = 0; w < n_waves; ++w) {
+            uint32_t orows[32] = {};
+            uint32_t tn = 0, tk = 0;
+            if (nc16_v7_prepare_shk2_npu_wave(
+                    handle, weight_names[i], w,
+                    static_cast<uint8_t*>(ctx->zcpu_shk2_in_p), orows, &tn,
+                    &tk) != 0) {
+              ok = false;
+              break;
+            }
+            ctx->hal.flush_buffer(ctx->zcpu_shk2_in_bo, 0, kShk2InBytes);
+            void* bufs[2] = {ctx->zcpu_shk2_in_bo, ctx->zcpu_shk2_out_bo};
+            uint64_t offs[2] = {0ULL, 0ULL};
+            uint64_t lens[2] = {kShk2InBytes, kShk2OutBytes};
+            uint32_t acc[2] = {1U, 2U};
+            uint64_t sig = 0;
+            if (ctx->hal.dispatch_async(xdna_ctx, ctx->kh_shk2, bufs, offs,
+                                        lens, acc, 2, 0, &sig) != 0 ||
+                ctx->hal.wait_signal(xdna_ctx, sig) != 0) {
+              ok = false;
+              break;
+            }
+            ctx->hal.invalidate_buffer(ctx->zcpu_shk2_out_bo, 0, kShk2OutBytes);
+            ctx->stat_npu_shk2_disp.fetch_add(1U, std::memory_order_relaxed);
+            const uint8_t* ob = static_cast<const uint8_t*>(ctx->zcpu_shk2_out_p);
+            for (uint32_t ln = 0; ln < 32U; ++ln) {
+              if (w * 32U + ln >= wn) break;
+              const uint32_t orow = orows[ln];
+              if (orow < wn) {
+                std::memcpy(ctx->dense_bf16_buf.data() + (row_off + orow) * K,
+                            ob + static_cast<size_t>(ln) * 6144U,
+                            static_cast<size_t>(wk) * 2U);
+              }
+            }
+          }
+          decoded_npu = ok;
+        }
+      }
+    }
+    if (!decoded_npu) {
+      int rc = DecodeDenseBf16Internal(
+          ctx, weight_names[i], ctx->dense_bf16_buf.data() + row_off * K,
+          w_elems - row_off * K, &wn, &wk, nullptr, nullptr);
+      if (rc != 0) return rc;
+      ctx->stat_cpu_wt_bytes.fetch_add(static_cast<uint64_t>(wn) * wk * 2ULL,
+                                       std::memory_order_relaxed);
+    }
     row_off += wn;
   }
   const double dp_dec = dense_prof ? (NowSec() - dp_t0) : 0.0;
@@ -3390,10 +3493,78 @@ int nc16_v7_run_dense_linear_npu(
   size_t row_off = 0;
   for (uint32_t i = 0; i < n_weights; ++i) {
     uint32_t wn = 0, wk = 0;
-    int rc = DecodeDenseBf16Internal(
-        ctx, weight_names[i], ctx->dense_bf16_buf.data() + row_off * K,
-        w_elems - row_off * K, &wn, &wk, nullptr, nullptr);
-    if (rc != 0) return rc;
+    auto dit = ctx->dense_map.find(weight_names[i]);
+    bool decoded_npu = false;
+    if (ctx->zero_cpu_enabled && ctx->kh_shk2 && dit != ctx->dense_map.end()) {
+      const auto& td = ctx->dense_toc[dit->second];
+      const uint32_t sm = static_cast<uint32_t>(td.flags & NC16_BFK2_SHIFT_MASK);
+      if (td.codec == NC16_CODEC_BF16_SHK2_4W &&
+          (td.flags & NC16_TD_FLAG_V7_SHK2_B128) &&
+          (td.flags & NC16_TD_FLAG_V7_SM6_B128) &&
+          sm != NC16_BFK2_SHIFT_COL && td.shape[1] <= 3072U &&
+          (td.shape[1] % 64U) == 0U) {
+        wn = td.shape[0];
+        wk = td.shape[1];
+        constexpr uint64_t kShk2InBytes = 32ULL * 16384ULL;
+        constexpr uint64_t kShk2OutBytes = 32ULL * 6144ULL;
+        if (!ctx->zcpu_shk2_in_bo) {
+          ctx->zcpu_shk2_in_bo = ctx->hal.alloc_buffer(
+              xdna_ctx, kShk2InBytes, 64, &ctx->zcpu_shk2_in_p);
+        }
+        if (!ctx->zcpu_shk2_out_bo) {
+          ctx->zcpu_shk2_out_bo = ctx->hal.alloc_buffer(
+              xdna_ctx, kShk2OutBytes, 64, &ctx->zcpu_shk2_out_p);
+        }
+        if (ctx->zcpu_shk2_in_bo && ctx->zcpu_shk2_out_bo) {
+          const uint32_t n_waves = (wn + 31U) / 32U;
+          bool ok = true;
+          for (uint32_t w = 0; w < n_waves; ++w) {
+            uint32_t orows[32] = {};
+            uint32_t tn = 0, tk = 0;
+            if (nc16_v7_prepare_shk2_npu_wave(
+                    handle, weight_names[i], w,
+                    static_cast<uint8_t*>(ctx->zcpu_shk2_in_p), orows, &tn,
+                    &tk) != 0) {
+              ok = false;
+              break;
+            }
+            ctx->hal.flush_buffer(ctx->zcpu_shk2_in_bo, 0, kShk2InBytes);
+            void* bufs[2] = {ctx->zcpu_shk2_in_bo, ctx->zcpu_shk2_out_bo};
+            uint64_t offs[2] = {0ULL, 0ULL};
+            uint64_t lens[2] = {kShk2InBytes, kShk2OutBytes};
+            uint32_t acc[2] = {1U, 2U};
+            uint64_t sig = 0;
+            if (ctx->hal.dispatch_async(xdna_ctx, ctx->kh_shk2, bufs, offs,
+                                        lens, acc, 2, 0, &sig) != 0 ||
+                ctx->hal.wait_signal(xdna_ctx, sig) != 0) {
+              ok = false;
+              break;
+            }
+            ctx->hal.invalidate_buffer(ctx->zcpu_shk2_out_bo, 0, kShk2OutBytes);
+            ctx->stat_npu_shk2_disp.fetch_add(1U, std::memory_order_relaxed);
+            const uint8_t* ob = static_cast<const uint8_t*>(ctx->zcpu_shk2_out_p);
+            for (uint32_t ln = 0; ln < 32U; ++ln) {
+              if (w * 32U + ln >= wn) break;
+              const uint32_t orow = orows[ln];
+              if (orow < wn) {
+                std::memcpy(ctx->dense_bf16_buf.data() + (row_off + orow) * K,
+                            ob + static_cast<size_t>(ln) * 6144U,
+                            static_cast<size_t>(wk) * 2U);
+              }
+            }
+          }
+          decoded_npu = ok;
+        }
+      }
+    }
+    if (!decoded_npu) {
+      int rc = DecodeDenseBf16Internal(
+          ctx, weight_names[i], ctx->dense_bf16_buf.data() + row_off * K,
+          w_elems - row_off * K, &wn, &wk, nullptr, nullptr);
+      if (rc != 0) return rc;
+      ctx->stat_cpu_wt_bytes.fetch_add(static_cast<uint64_t>(wn) * wk * 2ULL,
+                                       std::memory_order_relaxed);
+    }
     row_off += wn;
   }
 
@@ -4537,6 +4708,7 @@ int nc16_v7_moe_run_prefetched(
               static_cast<size_t>(pf.n_tokens) * 768U * 4U);
 
   const bool allow_m256 = (kh_w1_m256 != nullptr && kh_w2_m256 != nullptr);
+  const uint32_t m256_thresh = ctx->zero_cpu_enabled ? 32U : 64U;
   constexpr uint64_t kW2Bytes = kMoeW2DenseEbs8Bytes;
 
   struct BatchItem {
@@ -4586,7 +4758,7 @@ int nc16_v7_moe_run_prefetched(
               if (pref_m_chunk != 0U) {
                 const size_t cand_b = pf.jobs[pf.ring_job[s]].refs.size();
                 const uint32_t cand_m =
-                    (allow_m256 && cand_b > 64U) ? 256U : 64U;
+                    (allow_m256 && cand_b > m256_thresh) ? 256U : 64U;
                 if (cand_m == pref_m_chunk) {
                   slot = s;
                   j = pf.ring_job[s];
@@ -4618,7 +4790,12 @@ int nc16_v7_moe_run_prefetched(
     const size_t B = pf.jobs[cur_job_idx].refs.size();
     const size_t b0 = cur_job_b0;
     const size_t rem = B - b0;
-    const bool use_256 = (allow_m256 && rem > 64U);
+    const bool use_256 = (allow_m256 && rem > m256_thresh);
+    if (use_256) {
+      ctx->stat_moe_large_m_disp.fetch_add(2U, std::memory_order_relaxed);
+    } else {
+      ctx->stat_moe_m64_disp.fetch_add(2U, std::memory_order_relaxed);
+    }
     const uint32_t mc = use_256 ? 256U : 64U;
     const size_t b1 = std::min(B, b0 + mc);
     it.valid = true;
@@ -6238,6 +6415,420 @@ int nc16_v7_bf16_round_f32(void* handle, const float* src, float* dst,
 #endif
     for (; i < e; ++i) dst[i] = Bf16RoundF32(src[i]);
   });
+  return 0;
+}
+
+// ===========================================================================
+// #1092 Zero-CPU v7.nc16 NPU Prefill C API
+// ===========================================================================
+
+int nc16_v7_zero_cpu_enabled(void* handle) {
+  if (!handle) {
+    const char* zenv = std::getenv("NC16_ZERO_CPU_PREFILL");
+    return !(zenv && zenv[0] == '0' && zenv[1] == '\0') ? 1 : 0;
+  }
+  return static_cast<V7RepackContext*>(handle)->zero_cpu_enabled ? 1 : 0;
+}
+
+void nc16_v7_zero_cpu_set_kernels(void* handle, void* kh_shk2, void* kh_huf_w1,
+                                  void* kh_huf_w2, void* kh_relu2) {
+  if (!handle) return;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  ctx->kh_shk2 = kh_shk2;
+  ctx->kh_huf_w1 = kh_huf_w1;
+  ctx->kh_huf_w2 = kh_huf_w2;
+  ctx->kh_relu2 = kh_relu2;
+}
+
+void nc16_v7_zero_cpu_get_stats(void* handle, nc16_v7_zero_cpu_stats_t* out) {
+  if (!out) return;
+  std::memset(out, 0, sizeof(*out));
+  if (!handle) return;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  out->cpu_weight_bytes_touched =
+      ctx->stat_cpu_wt_bytes.load(std::memory_order_relaxed);
+  out->npu_shk2_dispatches =
+      ctx->stat_npu_shk2_disp.load(std::memory_order_relaxed);
+  out->npu_huf_w1_dispatches =
+      ctx->stat_npu_huf_w1_disp.load(std::memory_order_relaxed);
+  out->npu_huf_w2_dispatches =
+      ctx->stat_npu_huf_w2_disp.load(std::memory_order_relaxed);
+  out->npu_relu2_dispatches =
+      ctx->stat_npu_relu2_disp.load(std::memory_order_relaxed);
+  out->npu_aux_dispatches =
+      ctx->stat_npu_aux_disp.load(std::memory_order_relaxed);
+  out->moe_m64_dispatches =
+      ctx->stat_moe_m64_disp.load(std::memory_order_relaxed);
+  out->moe_large_m_dispatches =
+      ctx->stat_moe_large_m_disp.load(std::memory_order_relaxed);
+}
+
+void nc16_v7_zero_cpu_reset_stats(void* handle) {
+  if (!handle) return;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  ctx->stat_cpu_wt_bytes.store(0, std::memory_order_relaxed);
+  ctx->stat_npu_shk2_disp.store(0, std::memory_order_relaxed);
+  ctx->stat_npu_huf_w1_disp.store(0, std::memory_order_relaxed);
+  ctx->stat_npu_huf_w2_disp.store(0, std::memory_order_relaxed);
+  ctx->stat_npu_relu2_disp.store(0, std::memory_order_relaxed);
+  ctx->stat_npu_aux_disp.store(0, std::memory_order_relaxed);
+  ctx->stat_moe_m64_disp.store(0, std::memory_order_relaxed);
+  ctx->stat_moe_large_m_disp.store(0, std::memory_order_relaxed);
+}
+
+void nc16_v7_zero_cpu_note_aux_dispatch(void* handle, uint64_t count) {
+  if (!handle) return;
+  static_cast<V7RepackContext*>(handle)->stat_npu_aux_disp.fetch_add(
+      count, std::memory_order_relaxed);
+}
+
+int nc16_v7_prepare_shk2_npu_wave(void* handle, const char* tensor_name,
+                                  uint32_t wave_idx, uint8_t* out_tile_in,
+                                  uint32_t* out_orig_rows_32, uint32_t* out_n,
+                                  uint32_t* out_k) {
+  if (!handle || !tensor_name || !out_tile_in) return -1;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  auto dit = ctx->dense_map.find(tensor_name);
+  if (dit == ctx->dense_map.end()) return -10;
+  const auto& td = ctx->dense_toc[dit->second];
+  if (td.codec != NC16_CODEC_BF16_SHK2_4W ||
+      (td.flags & NC16_TD_FLAG_V7_SHK2_B128) == 0 ||
+      (td.flags & NC16_TD_FLAG_V7_SM6_B128) == 0) {
+    return -11;
+  }
+  auto lit = ctx->shk2_luts.find(static_cast<uint16_t>(td.table_id));
+  if (lit == ctx->shk2_luts.end() || lit->second.size() != 2048U) return -12;
+  const uint32_t N = td.shape[0];
+  const uint32_t K = (td.ndim >= 2) ? td.shape[1] : 1U;
+  if (out_n) *out_n = N;
+  if (out_k) *out_k = K;
+  if (K > 3072U || (K % 64U) != 0U) return -13;
+  const uint32_t n_waves = (N + 31U) / 32U;
+  if (wave_idx >= n_waves) return -14;
+
+  const size_t s2_off = static_cast<size_t>(nc16_tensor_stream2_off(&td));
+  const size_t total_bytes = s2_off + static_cast<size_t>(td.stream2_bytes);
+  std::vector<uint8_t> raw(total_bytes + 64U, 0U);
+  if (PreadAll(ctx->fd, td.file_offset, raw.data(), total_bytes) != 0) {
+    return -15;
+  }
+
+  const uint32_t k16 = K >> 4;
+  const uint32_t n_k64 = k16 >> 2;
+  const uint32_t shift_mode = static_cast<uint32_t>(td.flags & NC16_BFK2_SHIFT_MASK);
+  const size_t ist_len = static_cast<size_t>(N) * 6U;
+  const size_t orow_off = AlignUp(ist_len, NC16_STREAM_ALIGN);
+  const size_t woff_off =
+      orow_off + AlignUp(static_cast<size_t>(N) * 4U, NC16_STREAM_ALIGN);
+  const size_t base_off =
+      woff_off + AlignUp(static_cast<size_t>(n_waves + 1U) * 4U, NC16_STREAM_ALIGN);
+
+  const uint16_t* init_st = reinterpret_cast<const uint16_t*>(raw.data());
+  const uint32_t* orig_row = reinterpret_cast<const uint32_t*>(raw.data() + orow_off);
+  const uint32_t* wave_off = reinterpret_cast<const uint32_t*>(raw.data() + woff_off);
+  const uint8_t* base_arr = raw.data() + base_off;
+  const uint32_t* s1 = reinterpret_cast<const uint32_t*>(raw.data() + td.stream1_off);
+  const uint32_t* sm6 = reinterpret_cast<const uint32_t*>(raw.data() + s2_off);
+
+  const size_t w_base = wave_off[wave_idx];
+  const uint32_t ml_w = (wave_off[wave_idx + 1U] - wave_off[wave_idx]) >> 5;
+  const uint32_t n_full = ml_w >> 2;
+  const uint32_t rem = ml_w & 3U;
+  if (ml_w + 2U > 1264U) return -16;
+
+  const uint32_t* sm6_w = sm6 + static_cast<size_t>(wave_idx) * k16 * 96U;
+  constexpr size_t kCoreIn = 16384U;
+  std::memset(out_tile_in, 0, 32U * kCoreIn);
+
+  for (uint32_t lane = 0; lane < 32U; ++lane) {
+    uint8_t* dst = out_tile_in + static_cast<size_t>(lane) * kCoreIn;
+    std::memcpy(dst, lit->second.data(), 8192U);
+    const uint32_t row = wave_idx * 32U + lane;
+    if (out_orig_rows_32) {
+      out_orig_rows_32[lane] = (row < N) ? orig_row[row] : 0xFFFFFFFFU;
+    }
+    if (row >= N) continue;
+    uint32_t* hdr = reinterpret_cast<uint32_t*>(dst + 8192U);
+    const uint32_t uw0 = init_st[row * 3U + 0U];
+    const uint32_t uw1 = init_st[row * 3U + 1U];
+    const uint32_t uw2 = init_st[row * 3U + 2U];
+    hdr[0] = uw0 & 0x7FFU;
+    hdr[1] = ((uw0 >> 11) | ((uw1 & 0x3FU) << 5)) & 0x7FFU;
+    hdr[2] = ((uw1 >> 6) | ((uw2 & 0x1U) << 10)) & 0x7FFU;
+    hdr[3] = (uw2 >> 1) & 0x7FFU;
+    hdr[4] = (shift_mode == NC16_BFK2_SHIFT_ROW) ? base_arr[row] : base_arr[0];
+    hdr[5] = n_k64;
+    hdr[6] = shift_mode;
+
+    uint32_t* sm6_dst = reinterpret_cast<uint32_t*>(dst + 8256U);
+    for (uint32_t b = 0; b < n_k64; ++b) {
+      const uint32_t* s0 = sm6_w + static_cast<size_t>(b) * 384U + lane * 4U;
+      std::memcpy(sm6_dst + b * 12U + 0U, s0, 16U);
+      std::memcpy(sm6_dst + b * 12U + 4U, s0 + 128U, 16U);
+      std::memcpy(sm6_dst + b * 12U + 8U, s0 + 256U, 16U);
+    }
+
+    uint32_t* s1_dst = reinterpret_cast<uint32_t*>(dst + 11328U);
+    for (uint32_t wi = 0; wi < ml_w; ++wi) {
+      s1_dst[wi] = ReadShk2V7WaveWord(s1, w_base, n_full, rem, lane, wi);
+    }
+  }
+  return 0;
+}
+
+int nc16_v7_prepare_huf_w1_npu_wave(void* handle, uint32_t moe_idx,
+                                    uint32_t expert_idx, uint32_t wave_idx,
+                                    uint8_t* out_tile_in,
+                                    uint16_t* out_orig_cols_32,
+                                    uint32_t* out_n_alive) {
+  if (!handle || !out_tile_in) return -1;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  const uint32_t key = (moe_idx << 16) | expert_idx;
+  auto eit = ctx->expert_map.find(key);
+  if (eit == ctx->expert_map.end()) return -10;
+  const auto& ed = ctx->expert_toc[eit->second];
+
+  std::vector<uint8_t> slab(ed.slab_bytes + 64U, 0U);
+  if (PreadAll(ctx->fd, ed.file_offset, slab.data(), ed.slab_bytes) != 0) {
+    return -11;
+  }
+  nc16_expert_slab_hdr_t hdr{};
+  std::memcpy(&hdr, slab.data(), sizeof(hdr));
+  if (hdr.magic != NC16_SLAB_MAGIC) return -12;
+  const uint32_t n_alive = hdr.n_alive;
+  if (out_n_alive) *out_n_alive = n_alive;
+  const uint32_t n_waves = (n_alive + 31U) / 32U;
+  if (wave_idx >= n_waves) return -13;
+
+  auto it_huf = ctx->huf_luts.find(hdr.tbl_w1_nib);
+  auto it_sc0 = ctx->e8m0_tbls.find(hdr.tbl_w1_scale);
+  auto it_sc1 = ctx->e8m0_tbls.find(hdr.tbl_w1_scale_ctx1);
+  if (it_huf == ctx->huf_luts.end() || it_huf->second.size() != 2048U) return -14;
+
+  const uint32_t n_grp = (n_alive + 63U) / 64U;
+  std::vector<uint8_t> w1_sc_coal(static_cast<size_t>(n_grp) * 24U * 64U, 0U);
+  if (hdr.flags & NC16_SLAB_FLAG_V6_SCALES_TANS) {
+    if (it_sc0 == ctx->e8m0_tbls.end() || it_sc1 == ctx->e8m0_tbls.end()) return -15;
+    const uint8_t* w1sc = slab.data() + hdr.w1_scales_off;
+    if (tans_v5_decode_scales_w64(
+            it_sc0->second.get(), it_sc1->second.get(), n_grp * 24U, 24U,
+            static_cast<uint8_t>(hdr.w1_base_e8m0), w1sc,
+            reinterpret_cast<const uint16_t*>(w1sc + 64U),
+            (hdr.w1_scales_len - 64U) / 2U, w1_sc_coal.data()) != 0) {
+      return -16;
+    }
+  } else {
+    const uint8_t* sorted = slab.data() + hdr.w1_scales_off;
+    for (uint32_t g = 0; g < n_grp; ++g) {
+      for (uint32_t b = 0; b < 24U; ++b) {
+        for (uint32_t l = 0; l < 64U; ++l) {
+          const uint32_t r = g * 64U + l;
+          w1_sc_coal[(g * 24U + b) * 64U + l] =
+              (r < n_alive) ? sorted[r * 24U + b] : static_cast<uint8_t>(hdr.w1_base_e8m0);
+        }
+      }
+    }
+  }
+
+  const uint16_t* orig_col =
+      reinterpret_cast<const uint16_t*>(slab.data() + hdr.w1_orig_col_off);
+  const uint32_t* wave_off_u16 =
+      reinterpret_cast<const uint32_t*>(slab.data() + hdr.w1_grp_base_off);
+  const uint32_t* w1_s_u32 =
+      reinterpret_cast<const uint32_t*>(slab.data() + hdr.w1_stream_off);
+
+  const size_t w_u32_base = static_cast<size_t>(wave_off_u16[wave_idx]) >> 1;
+  const uint32_t ml_u16 =
+      (wave_off_u16[wave_idx + 1U] - wave_off_u16[wave_idx]) >> 5;
+  const uint32_t n_full = ml_u16 >> 3;
+  const uint32_t rem_u16 = ml_u16 & 7U;
+  const uint32_t rem_u32 = rem_u16 >> 1;
+  const uint32_t has_odd = rem_u16 & 1U;
+  if (n_full * 4U + rem_u32 + has_odd + 2U > 256U) return -17;
+
+  static constexpr uint32_t kMag8[8] = {0, 8, 16, 24, 32, 48, 64, 96};
+  constexpr size_t kCoreIn = 5248U;
+  std::memset(out_tile_in, 0, 32U * kCoreIn);
+
+  for (uint32_t ln = 0; ln < 32U; ++ln) {
+    uint8_t* dst = out_tile_in + static_cast<size_t>(ln) * kCoreIn;
+    std::memcpy(dst, it_huf->second.data(), 4096U);
+    uint32_t* chdr = reinterpret_cast<uint32_t*>(dst + 4096U);
+    chdr[0] = hdr.w1_base_e8m0;
+    const uint32_t row = wave_idx * 32U + ln;
+    chdr[1] = (row < n_alive) ? 1U : 0U;
+    std::memcpy(chdr + 2, kMag8, sizeof(kMag8));
+    if (out_orig_cols_32) {
+      out_orig_cols_32[ln] = (row < n_alive) ? orig_col[row] : 0xFFFFU;
+    }
+    if (row >= n_alive) continue;
+
+    const uint32_t g64 = row >> 6;
+    const uint32_t l64 = row & 63U;
+    uint8_t* sc_dst = dst + 4160U;
+    for (uint32_t b = 0; b < 24U; ++b) {
+      sc_dst[b] = w1_sc_coal[(g64 * 24U + b) * 64U + l64];
+    }
+    uint32_t* str_dst = reinterpret_cast<uint32_t*>(dst + 4224U);
+    const uint32_t* src = w1_s_u32 + w_u32_base + ln * 4U;
+    for (uint32_t r = 0; r < n_full; ++r) {
+      std::memcpy(str_dst + r * 4U, src + r * 128U, 16U);
+    }
+    uint32_t o = n_full * 4U;
+    for (uint32_t t = 0; t < rem_u32; ++t) {
+      str_dst[o++] = w1_s_u32[w_u32_base + n_full * 128U + t * 32U + ln];
+    }
+    if (has_odd) {
+      const uint32_t wd =
+          w1_s_u32[w_u32_base + n_full * 128U + rem_u32 * 32U + (ln >> 1)];
+      str_dst[o++] = (wd >> ((ln & 1U) * 16U)) & 0xFFFFU;
+    }
+  }
+  return 0;
+}
+
+int nc16_v7_prepare_huf_w2_npu_group32(void* handle, uint32_t moe_idx,
+                                       uint32_t expert_idx, uint32_t group32,
+                                       uint8_t* out_tile_in) {
+  if (!handle || !out_tile_in || group32 >= 128U) return -1;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  const uint32_t key = (moe_idx << 16) | expert_idx;
+  auto eit = ctx->expert_map.find(key);
+  if (eit == ctx->expert_map.end()) return -10;
+  const auto& ed = ctx->expert_toc[eit->second];
+
+  std::vector<uint8_t> slab(ed.slab_bytes + 64U, 0U);
+  if (PreadAll(ctx->fd, ed.file_offset, slab.data(), ed.slab_bytes) != 0) {
+    return -11;
+  }
+  nc16_expert_slab_hdr_t hdr{};
+  std::memcpy(&hdr, slab.data(), sizeof(hdr));
+  if (hdr.magic != NC16_SLAB_MAGIC) return -12;
+  const uint64_t slab_align =
+      (hdr.flags & NC16_SLAB_FLAG_V7_ALIGN512) ? 512ULL : 4096ULL;
+  const uint64_t w1_ext = AlignUp(hdr.payload_bytes, slab_align);
+  nc16_v6_w2_hdr_t w2h{};
+  std::memcpy(&w2h, slab.data() + w1_ext, sizeof(w2h));
+  if (w2h.magic != NC16_V6_W2_MAGIC) return -13;
+
+  auto it_huf = ctx->huf_luts.find(hdr.tbl_w2_nib);
+  auto it_sc = ctx->e8m0_tbls.find(hdr.tbl_w2_scale);
+  if (it_huf == ctx->huf_luts.end() || it_huf->second.size() != 2048U) return -14;
+
+  const uint8_t* w2_base = slab.data() + w1_ext;
+  std::vector<uint8_t> w2_scales(768U * 128U, 0U);
+  if (w2h.scales_codec == 1U) {
+    if (it_sc == ctx->e8m0_tbls.end()) return -15;
+    const uint8_t* w2sc = w2_base + w2h.scales_off;
+    if (tans_v5_decode_scales_w64(
+            it_sc->second.get(), it_sc->second.get(), 1536U, 0U, 255U, w2sc,
+            reinterpret_cast<const uint16_t*>(w2sc + 64U),
+            (w2h.scales_len - 64U) / 2U, w2_scales.data()) != 0) {
+      return -16;
+    }
+  } else {
+    std::memcpy(w2_scales.data(), w2_base + w2h.scales_off, w2_scales.size());
+  }
+
+  const uint32_t* grp64_off =
+      reinterpret_cast<const uint32_t*>(w2_base + w2h.col_dir_off);
+  const uint8_t* col_u16len = w2_base + w2h.col_dir_off + 256U;
+  const uint8_t* w2_bytes = w2_base + w2h.stream_off;
+
+  const uint32_t grp64 = group32 >> 1;
+  uint32_t wp = grp64_off[grp64];
+  const uint32_t col0 = grp64 * 64U;
+  if (group32 & 1U) {
+    for (uint32_t c = 0; c < 32U; ++c) wp += col_u16len[col0 + c];
+  }
+  const uint32_t sb = group32;  // 32 cols share 1 scale block sb in [0..127]!
+
+  static constexpr uint32_t kMag8[8] = {0, 8, 16, 24, 32, 48, 64, 96};
+  constexpr size_t kCoreIn = 5568U;  // 4096 LUT + 64 hdr + 384 ctx + 1024 stream
+  std::memset(out_tile_in, 0, 32U * kCoreIn);
+
+  uint8_t ctx384[384];
+  for (uint32_t rp = 0; rp < 384U; ++rp) {
+    const uint8_t sc = w2_scales[(rp * 2U) * 128U + sb];
+    ctx384[rp] = (sc > static_cast<uint8_t>(w2h.base_e8m0)) ? 1U : 0U;
+  }
+
+  for (uint32_t ln = 0; ln < 32U; ++ln) {
+    const uint32_t col = group32 * 32U + ln;
+    const uint32_t clen_w = col_u16len[col];
+    uint8_t* dst = out_tile_in + static_cast<size_t>(ln) * kCoreIn;
+    std::memcpy(dst, it_huf->second.data(), 4096U);
+    uint32_t* chdr = reinterpret_cast<uint32_t*>(dst + 4096U);
+    chdr[0] = w2h.base_e8m0;
+    chdr[1] = (clen_w > 0U) ? 1U : 0U;
+    std::memcpy(chdr + 2, kMag8, sizeof(kMag8));
+    if (clen_w == 0U) continue;
+    if (clen_w * 2U > 1020U) return -17;
+    std::memcpy(dst + 4160U, ctx384, 384U);
+    std::memcpy(dst + 4544U, w2_bytes + static_cast<size_t>(wp) * 2U,
+                static_cast<size_t>(clen_w) * 2U);
+    wp += clen_w;
+  }
+  return 0;
+}
+
+int nc16_v7_clamped_relu2_npu(void* handle, const char* hal_so_path,
+                              void* xdna_ctx, float* x_io, size_t n_elems,
+                              float clamp_val) {
+  if (!handle || !x_io) return -1;
+  if (n_elems == 0) return 0;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  if (!ctx->zero_cpu_enabled || !ctx->kh_relu2 || !xdna_ctx ||
+      std::fabs(clamp_val - 16.0f) > 1e-3f) {
+    return nc16_v7_clamped_relu2_f32(handle, x_io, n_elems, clamp_val);
+  }
+  if (!LoadXdnaHalSymbols(ctx, hal_so_path)) {
+    return nc16_v7_clamped_relu2_f32(handle, x_io, n_elems, clamp_val);
+  }
+  constexpr size_t kChunkElems = 262144U;  // 32 cores x 8,192 bf16
+  constexpr uint64_t kChunkBytes = kChunkElems * 2ULL;
+  if (!ctx->zcpu_relu_in_bo) {
+    ctx->zcpu_relu_in_bo = ctx->hal.alloc_buffer(
+        xdna_ctx, kChunkBytes, 64, &ctx->zcpu_relu_in_p);
+  }
+  if (!ctx->zcpu_relu_out_bo) {
+    ctx->zcpu_relu_out_bo = ctx->hal.alloc_buffer(
+        xdna_ctx, kChunkBytes, 64, &ctx->zcpu_relu_out_p);
+  }
+  if (!ctx->zcpu_relu_in_bo || !ctx->zcpu_relu_out_bo) {
+    return nc16_v7_clamped_relu2_f32(handle, x_io, n_elems, clamp_val);
+  }
+  uint16_t* in_bf16 = static_cast<uint16_t*>(ctx->zcpu_relu_in_p);
+  const uint16_t* out_bf16 = static_cast<const uint16_t*>(ctx->zcpu_relu_out_p);
+
+  for (size_t off = 0; off < n_elems; off += kChunkElems) {
+    const size_t cnt = std::min(kChunkElems, n_elems - off);
+    for (size_t i = 0; i < cnt; ++i) {
+      uint32_t u = 0;
+      std::memcpy(&u, &x_io[off + i], 4);
+      in_bf16[i] = static_cast<uint16_t>((u + 0x7FFFU + ((u >> 16) & 1U)) >> 16);
+    }
+    if (cnt < kChunkElems) {
+      std::memset(in_bf16 + cnt, 0, (kChunkElems - cnt) * 2U);
+    }
+    ctx->hal.flush_buffer(ctx->zcpu_relu_in_bo, 0, kChunkBytes);
+    void* bufs[2] = {ctx->zcpu_relu_in_bo, ctx->zcpu_relu_out_bo};
+    uint64_t offs[2] = {0ULL, 0ULL};
+    uint64_t lens[2] = {kChunkBytes, kChunkBytes};
+    uint32_t acc[2] = {1U, 2U};
+    uint64_t sig = 0;
+    if (ctx->hal.dispatch_async(xdna_ctx, ctx->kh_relu2, bufs, offs, lens, acc,
+                                2, 0, &sig) != 0 ||
+        ctx->hal.wait_signal(xdna_ctx, sig) != 0) {
+      return nc16_v7_clamped_relu2_f32(handle, x_io + off, n_elems - off,
+                                       clamp_val);
+    }
+    ctx->hal.invalidate_buffer(ctx->zcpu_relu_out_bo, 0, kChunkBytes);
+    ctx->stat_npu_relu2_disp.fetch_add(1U, std::memory_order_relaxed);
+    for (size_t i = 0; i < cnt; ++i) {
+      x_io[off + i] = Bf16ToF32(out_bf16[i]);
+    }
+  }
   return 0;
 }
 

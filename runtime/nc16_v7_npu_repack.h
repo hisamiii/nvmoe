@@ -250,6 +250,61 @@ int nc16_v7_unpack_fast_dsa_o(void* ctx, const uint8_t* raw_u8, uint32_t L_pad,
 // Multi-threaded AVX2 round-to-nearest-even BF16 in FP32 container (src == dst allowed).
 int nc16_v7_bf16_round_f32(void* ctx, const float* src, float* dst, size_t n_elems);
 
+// ---------------------------------------------------------------------------
+// #1092 Zero-CPU v7.nc16 NPU Prefill API (NC16_ZERO_CPU_PREFILL=1 default ON)
+// ---------------------------------------------------------------------------
+typedef struct nc16_v7_zero_cpu_stats {
+  uint64_t cpu_weight_bytes_touched;
+  uint64_t npu_shk2_dispatches;
+  uint64_t npu_huf_w1_dispatches;
+  uint64_t npu_huf_w2_dispatches;
+  uint64_t npu_relu2_dispatches;
+  uint64_t npu_aux_dispatches;
+  uint64_t moe_m64_dispatches;
+  uint64_t moe_large_m_dispatches;
+} nc16_v7_zero_cpu_stats_t;
+
+// Returns 1 if NC16_ZERO_CPU_PREFILL is enabled (default ON), 0 if legacy fallback.
+int nc16_v7_zero_cpu_enabled(void* ctx);
+
+// Registers the 4 compiled 32-core AIE2P zero-CPU kernel handles on ctx:
+//   kh_shk2   : nc16_v7_shk2_decode_32core.xdna
+//   kh_huf_w1 : nc16_v7_huf_pair_w1_32core.xdna
+//   kh_huf_w2 : nc16_v7_huf_pair_w2_32core.xdna
+//   kh_relu2  : nc16_v7_clamped_relu2_32core.xdna
+void nc16_v7_zero_cpu_set_kernels(void* ctx, void* kh_shk2, void* kh_huf_w1,
+                                  void* kh_huf_w2, void* kh_relu2);
+
+void nc16_v7_zero_cpu_get_stats(void* ctx, nc16_v7_zero_cpu_stats_t* out);
+void nc16_v7_zero_cpu_reset_stats(void* ctx);
+void nc16_v7_zero_cpu_note_aux_dispatch(void* ctx, uint64_t count);
+
+// Offline-testable tile framers for real v7.nc16 SHK2_4W & HUF_PAIR payloads
+// (0 device FDs opened; produces exact 32-core AIE2P input buffers).
+// SHK2 wave: out_tile_in must be 32 * 16,384 = 524,288 B.
+int nc16_v7_prepare_shk2_npu_wave(void* ctx, const char* tensor_name,
+                                  uint32_t wave_idx, uint8_t* out_tile_in,
+                                  uint32_t* out_orig_rows_32, uint32_t* out_n,
+                                  uint32_t* out_k);
+
+// HUF_PAIR W1 wave: out_tile_in must be 32 * 5,248 = 167,936 B.
+int nc16_v7_prepare_huf_w1_npu_wave(void* ctx, uint32_t moe_idx,
+                                    uint32_t expert_idx, uint32_t wave_idx,
+                                    uint8_t* out_tile_in,
+                                    uint16_t* out_orig_cols_32,
+                                    uint32_t* out_n_alive);
+
+// HUF_PAIR W2 32-col group (group32 in 0..127): out_tile_in must be 32 * 5,248 = 167,936 B.
+int nc16_v7_prepare_huf_w2_npu_group32(void* ctx, uint32_t moe_idx,
+                                       uint32_t expert_idx, uint32_t group32,
+                                       uint8_t* out_tile_in);
+
+// Live 32-core AIE2P hardware vtanh clamped_relu2(x) in-place on FP32 buffer
+// (dispatches kh_relu2 in 262,144-element BF16 chunks; falls back to CPU if kh_relu2==NULL).
+int nc16_v7_clamped_relu2_npu(void* ctx, const char* hal_so_path,
+                              void* xdna_ctx, float* x_io, size_t n_elems,
+                              float clamp_val);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
