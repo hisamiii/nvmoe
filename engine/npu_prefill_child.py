@@ -1630,6 +1630,16 @@ def run_v7_pure_npu_prefill(
                     )
                     O_npu = gd.unpack_dsa_o(o_buf.u8(0, o_bytes), L_pad)[:n_npu_tok]
                 if L > n_npu_tok:
+                    # L > 2048 tail stays on exact CPU causal (sliding window 2048).
+                    # NOT tileable onto nc16_4k_dsa_2048.xdna without a new .xdna
+                    # kernel: it has no past-KV binding / mask offset, its KV
+                    # capacity is exactly L_pad = 2048 tokens
+                    # (kv_bytes = n_qb*(n_qb+1)*18432), and a query block of
+                    # B >= 2 tokens needs a KV union of 2048 + B - 1 > 2048
+                    # tokens, so even with a mask offset only B = 1 would fit.
+                    # NPU tiling needs: past-KV binding + sliding-window mask
+                    # offset, or per-row log-sum-exp stats for flash-style
+                    # block merge (#1092 follow-up verdict, offline).
                     O_tail = repack.dsa_causal_f32(
                         Q[n_npu_tok:], K_new, V_new, n_past=n_npu_tok, max_window=2048
                     )

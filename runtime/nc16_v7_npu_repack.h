@@ -254,6 +254,11 @@ int nc16_v7_bf16_round_f32(void* ctx, const float* src, float* dst, size_t n_ele
 // #1092 Zero-CPU v7.nc16 NPU Prefill API (NC16_ZERO_CPU_PREFILL=1 default ON)
 // ---------------------------------------------------------------------------
 typedef struct nc16_v7_zero_cpu_stats {
+  // Weight bytes read+written on CPU. Includes dense CPU fallbacks AND (since
+  // the #1092 follow-up) every MoE expert slab decoded by the CPU
+  // DecodeV7ExpertSlabDenseFast path: slab_bytes read + 3,538,944 B W1 GemmB
+  // written + 3,538,944 B live W2d GemmB written per expert. This is the
+  // honest baseline the NPU HUF_PAIR v2 kernels must drive to ~0.
   uint64_t cpu_weight_bytes_touched;
   uint64_t npu_shk2_dispatches;
   uint64_t npu_huf_w1_dispatches;
@@ -294,10 +299,44 @@ int nc16_v7_prepare_huf_w1_npu_wave(void* ctx, uint32_t moe_idx,
                                     uint16_t* out_orig_cols_32,
                                     uint32_t* out_n_alive);
 
-// HUF_PAIR W2 32-col group (group32 in 0..127): out_tile_in must be 32 * 5,248 = 167,936 B.
+// HUF_PAIR W2 32-col group (group32 in 0..127): out_tile_in must be 32 * 5,568 = 178,176 B.
 int nc16_v7_prepare_huf_w2_npu_group32(void* ctx, uint32_t moe_idx,
                                        uint32_t expert_idx, uint32_t group32,
                                        uint8_t* out_tile_in);
+
+// ---------------------------------------------------------------------------
+// #1092 follow-up offline hooks: prove the kh_huf_w1/kh_huf_w2 NPU decode
+// output can be scattered into the fast MoE GEMM B buffers bit-exactly vs the
+// CPU DecodeV7ExpertSlabDenseFast reference (0 device FDs opened; plain pread).
+// ---------------------------------------------------------------------------
+
+// CPU reference: decodes one real v7.nc16 expert slab with
+// DecodeV7ExpertSlabDenseFast into w1_out (3,538,944 B) and w2_out
+// (4,718,592 B, cols 6..7 zeroed like EnsureMoeFastBos).
+int nc16_v7_offline_decode_expert_densefast(void* ctx, uint32_t moe_idx,
+                                             uint32_t expert_idx,
+                                             uint8_t* w1_out, uint8_t* w2_out);
+
+// Scatters one expert's kh_huf_w1 output into the fast W1 GEMM B layout.
+// waves_out: n_waves * 32 * 896 B (per-core out stride 896 B, 864 valid B),
+// wave-major, exactly what n_waves dispatches of nc16_v7_huf_pair_w1_32core
+// produce when fed nc16_v7_prepare_huf_w1_npu_wave tiles. w1_out must be
+// 3,538,944 B. Bit-exact vs nc16_v7_offline_decode_expert_densefast w1_out.
+int nc16_v7_offline_scatter_huf_w1_gemmb(void* ctx, uint32_t moe_idx,
+                                         uint32_t expert_idx,
+                                         const uint8_t* waves_out,
+                                         uint8_t* w1_out);
+
+// Scatters one expert's kh_huf_w2 output (raw int8 mantissas) into the fast
+// W2 GEMM B layout, attaching the E8M0 exponent bytes on the host.
+// grps_out: 128 * 32 * 768 B (group32-major, per-core 768 B mantissas),
+// exactly what 128 dispatches of nc16_v7_huf_pair_w2_32core produce when fed
+// nc16_v7_prepare_huf_w2_npu_group32 tiles. w2_out must be 4,718,592 B
+// (cols 6..7 stay zero). Bit-exact vs the reference w2_out.
+int nc16_v7_offline_scatter_huf_w2_gemmb(void* ctx, uint32_t moe_idx,
+                                         uint32_t expert_idx,
+                                         const uint8_t* grps_out,
+                                         uint8_t* w2_out);
 
 // Live 32-core AIE2P hardware vtanh clamped_relu2(x) in-place on FP32 buffer
 // (dispatches kh_relu2 in 262,144-element BF16 chunks; falls back to CPU if kh_relu2==NULL).

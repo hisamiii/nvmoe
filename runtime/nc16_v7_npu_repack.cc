@@ -4537,6 +4537,15 @@ int nc16_v7_moe_prefetch_start(
         uint8_t* w2_dst = static_cast<uint8_t*>(ctx->moe_p_w2d[slot]);
         int rc = DecodeV7ExpertSlabDenseFast(ctx, slab_ptr, rs.slab_bytes,
                                              w1_dst, w2_dst);
+        if (rc == 0) {
+          // Honest zero-CPU telemetry: the legacy CPU MoE decode touches the
+          // compressed slab + both GemmB buffers on CPU. The NPU HUF_PAIR v2
+          // kernels must drive this counter to ~0.
+          ctx->stat_cpu_wt_bytes.fetch_add(
+              static_cast<uint64_t>(rs.slab_bytes) + kW1BytesBg +
+                  kW2AliveBytesBg,
+              std::memory_order_relaxed);
+        }
         pf.prof_dec_us.fetch_add(static_cast<uint64_t>((NowSec() - td0) * 1e6),
                                  std::memory_order_relaxed);
         {
@@ -4670,6 +4679,12 @@ int nc16_v7_moe_run_prefetched(
         uint8_t* w2_dst = static_cast<uint8_t*>(ctx->moe_p_w2d[slot]);
         int rc = DecodeV7ExpertSlabDenseFast(ctx, slab_ptr, rs.slab_bytes,
                                              w1_dst, w2_dst);
+        if (rc == 0) {
+          // Honest zero-CPU telemetry (same accounting as prefetch_start).
+          ctx->stat_cpu_wt_bytes.fetch_add(
+              static_cast<uint64_t>(rs.slab_bytes) + kW1Bytes + kW2AliveBytes,
+              std::memory_order_relaxed);
+        }
         const double td1 = NowSec();
         pf.prof_dec_us.fetch_add(static_cast<uint64_t>((td1 - td0) * 1e6),
                                  std::memory_order_relaxed);
@@ -6770,6 +6785,191 @@ int nc16_v7_prepare_huf_w2_npu_group32(void* handle, uint32_t moe_idx,
     wp += clen_w;
   }
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// #1092 follow-up: kh_huf_w1/kh_huf_w2 NPU decode output -> fast MoE GEMM B
+// scatter, proven bit-exact offline against DecodeV7ExpertSlabDenseFast.
+//
+// Why this exists: the compiled 32-core HUF_PAIR kernels emit per-row (W1) /
+// per-column (W2) contiguous 9-B/1-B blocks, while the fast GEMM B operands
+// are row-interleaved ([.., 32_s, 16_r, 9_B]: a row's blocks sit at 144-B
+// stride for W1; W2 blocks gather 8 on-disk columns + 1 host-attached E8M0
+// exponent). These scatters are the exact relocation the live wiring needs.
+// They are NOT yet dispatched from the MoE prefetch path: at one dispatch per
+// 32 rows/cols an expert costs 256 dispatches (~48 us CPU submit each measured
+// on this HAL -> ~6 s CPU/layer vs the 1.99 s CPU decode they would replace),
+// so production needs multi-wave v2 kernels (see verification report).
+// ---------------------------------------------------------------------------
+
+// W1: relocates each kernel 9-B block j (exp + 8 mantissas, already bit-exact
+// vs EmitW1RowMantToGemmB's scale rule) of alive row `row` to its GemmB slot.
+// Dead original rows stay zero (memset covers ZeroW1DeadRowGemmB's set).
+static int ScatterHufW1ExpertGemmB(const uint8_t* slab_ptr, size_t slab_bytes,
+                                   const uint8_t* waves_out, uint8_t* w1_out) {
+  if (slab_bytes < sizeof(nc16_expert_slab_hdr_t)) return -60;
+  nc16_expert_slab_hdr_t hdr{};
+  std::memcpy(&hdr, slab_ptr, sizeof(hdr));
+  if (hdr.magic != NC16_SLAB_MAGIC) return -61;
+  const uint32_t n_alive = hdr.n_alive;
+  if (n_alive == 0 || n_alive > 4096U) return -62;
+  const uint16_t* orig_col =
+      reinterpret_cast<const uint16_t*>(slab_ptr + hdr.w1_orig_col_off);
+  const uint32_t n_waves = (n_alive + 31U) / 32U;
+
+  std::memset(w1_out, 0, NC16_V7_NPU_W1_EBS8_BYTES);
+  for (uint32_t w = 0; w < n_waves; ++w) {
+    const uint8_t* wave = waves_out + static_cast<size_t>(w) * 32U * 896U;
+    for (uint32_t ln = 0; ln < 32U; ++ln) {
+      const uint32_t row = w * 32U + ln;
+      if (row >= n_alive) break;
+      const uint32_t oc = orig_col[row];
+      if (oc >= 4096U) continue;
+      const size_t nb = oc >> 10;
+      const size_t col = (oc >> 7) & 7U;
+      const size_t st = (oc >> 4) & 7U;
+      const size_t r16 = oc & 15U;
+      const size_t col_nb_base = (col * 4U + nb) * 3U;
+      const uint8_t* core = wave + static_cast<size_t>(ln) * 896U;
+      for (uint32_t j = 0; j < 96U; ++j) {
+        // j = b*4 + sub (b = 32-weight scale block, sub = 8-weight block);
+        // GemmB wants kb = j>>5, s = j&31 at 144-B stride (EmitW1RowMantToGemmB).
+        uint8_t* dst = w1_out + ((col_nb_base + (j >> 5)) * 8U + st) * 32U * 144U +
+                       (j & 31U) * 144U + r16 * 9U;
+        std::memcpy(dst, core + static_cast<size_t>(j) * 9U, 9U);
+      }
+    }
+  }
+  return 0;
+}
+
+// W2: gathers each GemmB block (row r, K-block step8) from the 8 on-disk
+// columns step8*8..+7 of the kernel's raw int8 mantissa output and attaches
+// the exponent byte exactly like EmitW2Step8ToGemmB / the DenseFast emit:
+// exp = min(w2_scales[r][step8>>2] + 2, 255) when any of the 8 mantissas is
+// nonzero, else the whole 9-B block is zero. Inactive columns (clen_w == 0)
+// decode to all-zero mantissas in both paths.
+static int ScatterHufW2ExpertGemmB(const V7RepackContext* ctx,
+                                   const uint8_t* slab_ptr, size_t slab_bytes,
+                                   const uint8_t* grps_out, uint8_t* w2_out) {
+  if (slab_bytes < sizeof(nc16_expert_slab_hdr_t)) return -70;
+  nc16_expert_slab_hdr_t hdr{};
+  std::memcpy(&hdr, slab_ptr, sizeof(hdr));
+  if (hdr.magic != NC16_SLAB_MAGIC) return -71;
+  const uint64_t slab_align =
+      (hdr.flags & NC16_SLAB_FLAG_V7_ALIGN512) ? 512ULL : 4096ULL;
+  const uint64_t w1_ext = AlignUp(hdr.payload_bytes, slab_align);
+  if (w1_ext + sizeof(nc16_v6_w2_hdr_t) > slab_bytes) return -72;
+  nc16_v6_w2_hdr_t w2h{};
+  std::memcpy(&w2h, slab_ptr + w1_ext, sizeof(w2h));
+  if (w2h.magic != NC16_V6_W2_MAGIC) return -73;
+
+  alignas(64) uint8_t w2_scales[768 * 128];
+  const uint8_t* w2_base_ptr = slab_ptr + w1_ext;
+  if (w2h.scales_codec == 1U) {
+    auto it_sc = ctx->e8m0_tbls.find(hdr.tbl_w2_scale);
+    if (it_sc == ctx->e8m0_tbls.end()) return -74;
+    const uint8_t* w2sc = w2_base_ptr + w2h.scales_off;
+    if (tans_v5_decode_scales_w64(
+            it_sc->second.get(), it_sc->second.get(), 1536U, 0U, 255U, w2sc,
+            reinterpret_cast<const uint16_t*>(w2sc + 64U),
+            (w2h.scales_len - 64U) / 2U, w2_scales) != 0) {
+      return -75;
+    }
+  } else {
+    std::memcpy(w2_scales, w2_base_ptr + w2h.scales_off, sizeof(w2_scales));
+  }
+
+  // Cols 6..7 (padded rows 768..1023) stay zero, matching EnsureMoeFastBos.
+  std::memset(w2_out, 0, kMoeW2DenseEbs8Bytes);
+  for (uint32_t step8 = 0; step8 < 512U; ++step8) {
+    const size_t kb = step8 >> 5;
+    const size_t s = step8 & 31U;
+    const uint32_t sb = step8 >> 2;
+    const uint32_t c0 = step8 * 8U;
+    for (size_t col = 0; col < 6U; ++col) {
+      const size_t col_kb_base = (col * 16U + kb) * 8U;
+      for (size_t st = 0; st < 8U; ++st) {
+        uint8_t* dst_s = w2_out + ((col_kb_base + st) * 32U + s) * 144U;
+        const size_t r_base = col * 128U + st * 16U;
+        for (size_t r16 = 0; r16 < 16U; ++r16) {
+          const size_t r = r_base + r16;
+          uint8_t m[8];
+          uint32_t any = 0;
+          for (uint32_t j = 0; j < 8U; ++j) {
+            const uint32_t c = c0 + j;
+            m[j] = grps_out[static_cast<size_t>(c >> 5) * 32U * 768U +
+                            static_cast<size_t>(c & 31U) * 768U + r];
+            any |= m[j];
+          }
+          uint8_t* dst = dst_s + r16 * 9U;
+          if (any != 0U) {
+            const uint32_t sc_p2 =
+                static_cast<uint32_t>(w2_scales[r * 128U + sb]) + 2U;
+            dst[0] = static_cast<uint8_t>(sc_p2 > 255U ? 255U : sc_p2);
+            std::memcpy(dst + 1, m, 8U);
+          }
+          // else: block stays zero from the memset (exp 0 + zero mantissas).
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+// Offline hook: pread one real expert slab (plain pread, 0 device FDs).
+static int OfflinePreadExpertSlab(V7RepackContext* ctx, uint32_t moe_idx,
+                                 uint32_t expert_idx,
+                                 std::vector<uint8_t>& slab_out) {
+  const uint32_t key = (moe_idx << 16) | expert_idx;
+  auto eit = ctx->expert_map.find(key);
+  if (eit == ctx->expert_map.end()) return -10;
+  const auto& ed = ctx->expert_toc[eit->second];
+  slab_out.assign(ed.slab_bytes + 64U, 0U);
+  if (PreadAll(ctx->fd, ed.file_offset, slab_out.data(), ed.slab_bytes) != 0) {
+    return -11;
+  }
+  return 0;
+}
+
+int nc16_v7_offline_decode_expert_densefast(void* handle, uint32_t moe_idx,
+                                             uint32_t expert_idx,
+                                             uint8_t* w1_out, uint8_t* w2_out) {
+  if (!handle || !w1_out || !w2_out) return -1;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  std::vector<uint8_t> slab;
+  int rc = OfflinePreadExpertSlab(ctx, moe_idx, expert_idx, slab);
+  if (rc != 0) return rc;
+  std::memset(w1_out, 0, NC16_V7_NPU_W1_EBS8_BYTES);
+  std::memset(w2_out, 0, kMoeW2DenseEbs8Bytes);
+  return DecodeV7ExpertSlabDenseFast(ctx, slab.data(), slab.size() - 64U,
+                                     w1_out, w2_out);
+}
+
+int nc16_v7_offline_scatter_huf_w1_gemmb(void* handle, uint32_t moe_idx,
+                                         uint32_t expert_idx,
+                                         const uint8_t* waves_out,
+                                         uint8_t* w1_out) {
+  if (!handle || !waves_out || !w1_out) return -1;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  std::vector<uint8_t> slab;
+  int rc = OfflinePreadExpertSlab(ctx, moe_idx, expert_idx, slab);
+  if (rc != 0) return rc;
+  return ScatterHufW1ExpertGemmB(slab.data(), slab.size() - 64U, waves_out,
+                                 w1_out);
+}
+
+int nc16_v7_offline_scatter_huf_w2_gemmb(void* handle, uint32_t moe_idx,
+                                         uint32_t expert_idx,
+                                         const uint8_t* grps_out,
+                                         uint8_t* w2_out) {
+  if (!handle || !grps_out || !w2_out) return -1;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  std::vector<uint8_t> slab;
+  int rc = OfflinePreadExpertSlab(ctx, moe_idx, expert_idx, slab);
+  if (rc != 0) return rc;
+  return ScatterHufW2ExpertGemmB(ctx, slab.data(), slab.size() - 64U,
+                                 grps_out, w2_out);
 }
 
 int nc16_v7_clamped_relu2_npu(void* handle, const char* hal_so_path,
