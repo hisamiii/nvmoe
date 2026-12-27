@@ -36,12 +36,12 @@ int DecodeContext::DispatchK1V7Fused(
       int v = std::atoi(e);
       if (v >= 0 && v <= 4096) return static_cast<uint32_t>(v);
     }
-    return 280u;  // 7 WGs/CU x 40 CUs = 1,120 wave32s (87.5% occ + 16 KiB/WGP headroom for Wave 5 e8m0!)
+    return 160u;  // live A/B (#1088): 160/KS=5 beats 280/KS=4 by ~2% p50 on warm K=1
   }();
   const uint32_t tot_wave_tiles = tot_waves * ks;
   const uint32_t n_wg_direct = (tot_wave_tiles + 3u) / 4u;
   // Hybrid persistent rule: launch directly when <= 200 WGs or <= max_pers_wg
-  // (0 work-steal atomics on small/medium ops); clamp to max_pers_wg (280) for
+  // (0 work-steal atomics on small/medium ops); clamp to max_pers_wg (160) for
   // large multi-wave dispatches (gdp_multi/mlp_w1).
   const uint32_t n_wg =
       (max_pers_wg > 0u && n_wg_direct > 200u && n_wg_direct > max_pers_wg)
@@ -1221,12 +1221,12 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
     }
     return def_v;
   };
-  const uint32_t v7_mlp_w1_ks = env_ks("NC16_V7_MLP_W1_KS", 4u, 16u);
-  const uint32_t v7_gdp_multi_ks = env_ks("NC16_V7_GDP_MULTI_KS", 4u, 12u);
-  const uint32_t v7_gdp_wo_ks = env_ks("NC16_V7_GDP_WO_KS", 4u, 12u);
-  const uint32_t v7_dsa_multi_ks = env_ks("NC16_V7_DSA_MULTI_KS", 4u, 12u);
-  const uint32_t v7_dsa_wo_ks = env_ks("NC16_V7_DSA_WO_KS", 4u, 12u);
-  const uint32_t v7_shared_w1_ks = env_ks("NC16_V7_SHARED_W1_KS", 4u, 12u);
+  const uint32_t v7_mlp_w1_ks = env_ks("NC16_V7_MLP_W1_KS", 5u, 16u);
+  const uint32_t v7_gdp_multi_ks = env_ks("NC16_V7_GDP_MULTI_KS", 5u, 12u);
+  const uint32_t v7_gdp_wo_ks = env_ks("NC16_V7_GDP_WO_KS", 5u, 12u);
+  const uint32_t v7_dsa_multi_ks = env_ks("NC16_V7_DSA_MULTI_KS", 5u, 12u);
+  const uint32_t v7_dsa_wo_ks = env_ks("NC16_V7_DSA_WO_KS", 5u, 12u);
+  const uint32_t v7_shared_w1_ks = env_ks("NC16_V7_SHARED_W1_KS", 5u, 12u);
   const uint32_t v7_step_a_ks = env_ks("NC16_V7_STEP_A_KS", 16u, 24u);
   const uint32_t v7_moe_up_ks = env_ks("NC16_V7_MOE_UP_KS", 4u, 8u);
 

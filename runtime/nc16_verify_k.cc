@@ -446,7 +446,7 @@ int DecodeContext::VkDispatchV7Shk2Fused(
       int v = std::atoi(e);
       if (v >= 0 && v <= 4096) return static_cast<uint32_t>(v);
     }
-    return 280u;
+    return 160u;  // live A/B (#1088): 160/KS=5 beats 280/KS=4 by ~2% p50 on warm K=1
   }();
   void* kk = kernels.v7_shk2_ksplit_fused_vk4_b128;
   uint32_t kt = 4u;
