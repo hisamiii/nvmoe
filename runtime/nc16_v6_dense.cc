@@ -676,6 +676,34 @@ int DecodeContext::VkMaybeCaptureTap(uint32_t tok_idx, int32_t tap_slot,
                   offs, lens, 2, barrier_after);
 }
 
+int DecodeContext::VkCaptureTapRows(uint32_t k_cur, int32_t tap_slot,
+                                    int barrier_after) {
+  if (!tap_capture_enabled || tap_slot < 0 || tap_slot > 4) return 0;
+  if (!vk_ws_buf || !kernels.tap_copy || gpu_tap_xnorm_off == 0) return 0;
+  const uint32_t n_cap = std::min<uint32_t>(std::max<uint32_t>(k_cur, 1u), 16u);
+  if (gpu_vk_tap_xnorm_off == 0) {
+    return VkMaybeCaptureTap(0u, tap_slot, barrier_after);
+  }
+  tap_valid_mask |= (1u << static_cast<uint32_t>(tap_slot));
+  const uint64_t row_bytes = static_cast<uint64_t>(dim) * 4ULL;
+  const uint64_t sc[1] = {static_cast<uint64_t>(dim)};
+  void* const bufs[2] = {vk_ws_buf, k1_aux_buf};
+  const uint64_t lens[2] = {row_bytes, 3072ULL * 4ULL};
+  for (uint32_t t = 0; t < n_cap; ++t) {
+    const uint64_t offs[2] = {
+        vk.x_norm.off + static_cast<uint64_t>(t) * row_bytes,
+        gpu_vk_tap_xnorm_off +
+            (static_cast<uint64_t>(t) * 5ULL + static_cast<uint64_t>(tap_slot)) *
+                3072ULL * 4ULL};
+    const int bar = (t + 1u == n_cap) ? barrier_after : 0;
+    if (Dispatch(kernels.tap_copy, (dim + 255u) / 256u, 1, 1, sc, 1, bufs, offs,
+                 lens, 2, bar) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
 int32_t DecodeContext::TapSlotForSubIdx(int32_t sub_idx) {
   switch (sub_idx) {
     case 5: return 0;

@@ -21,12 +21,11 @@ export NC16_URING_MULTI_ISSUER=1
 export NC16_V7_WIDE=1
 export NC16_TAP_CAPTURE=1
 export NC16_GPU_VK_PREFILL="${NC16_GPU_VK_PREFILL:-1}"
-# Opt-in fast FD-isolated pure-NPU prefill (verified standalone L=2048 at 85.8 tok/s;
-# set NC16_NPU_CHILD_PACK_FN=engine.npu_prefill_child:pack_v7_npu_prefill to enable):
-# export NC16_NPU_CHILD_PACK_FN="engine.npu_prefill_child:pack_v7_npu_prefill"
-# export NC16_NPU_PREFILL_MIN_TOKENS="${NC16_NPU_PREFILL_MIN_TOKENS:-256}"
-# Opt-in live XDNA2 tlwu daemon (set NC16_TLWU_LIVE=1 after fixing read_taps()):
-# export NC16_TLWU_LIVE=1
+# Fast FD-isolated pure-NPU prefill (#1085; /dev/accel/accel0 in isolated child, kfd=0)
+# and live XDNA2 tlwu drafter daemon (cleanly serialized around NPU prefill):
+export NC16_NPU_CHILD_PACK_FN="${NC16_NPU_CHILD_PACK_FN:-engine.npu_prefill_child:pack_v7_npu_prefill}"
+export NC16_NPU_PREFILL_MIN_TOKENS="${NC16_NPU_PREFILL_MIN_TOKENS:-256}"
+export NC16_TLWU_LIVE="${NC16_TLWU_LIVE:-1}"
 export OMP_NUM_THREADS=1
 
 CHILD_PID=""

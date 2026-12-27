@@ -274,11 +274,19 @@ def check_npu_available(require_gpu_idle: bool = True) -> Tuple[bool, str]:
     fuser_r = subprocess.run(
         ["fuser", str(accel)], capture_output=True, text=True, check=False
     )
-    holders = [
-        p.strip()
-        for p in fuser_r.stdout.split()
-        if p.strip() and p.strip().isdigit() and p.strip() != my_pid
-    ]
+    _PASSIVE_MONITORS = frozenset({"btop", "nvtop", "amdgpu_top", "radeontop", "htop", "top"})
+    holders = []
+    for p in fuser_r.stdout.split():
+        ps = p.strip()
+        if not (ps and ps.isdigit() and ps != my_pid):
+            continue
+        try:
+            comm = Path(f"/proc/{ps}/comm").read_text().strip()
+        except OSError:
+            comm = ""
+        if comm in _PASSIVE_MONITORS:
+            continue
+        holders.append(ps)
     if holders:
         return False, f"/dev/accel/accel0 held by PIDs: {','.join(holders)}"
 

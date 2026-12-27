@@ -1140,7 +1140,7 @@ int DecodeContext::VkRecordNonMoeBlock(uint32_t k_cur, const nc16_block_desc_t& 
     if (VkDispatchReadStreamsRmsNorm(k_cur, b.ffn_read_logit, b.ffn_norm_w,
                                      vk.x_norm, 1) != 0)
       return -1;
-    if (VkMaybeCaptureTap(0u, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
+    if (VkCaptureTapRows(k_cur, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
     if (k1b && k1b->mlp_w1_ks.valid) {
       if (VkDispatchV6Shk2KsplitOnly(k_cur, b.mlp_w1, k1b->mlp_w1_ks, vk.x_norm,
                                      vk.zskip_partial, 1) != 0)
@@ -1224,7 +1224,7 @@ int DecodeContext::VkRecordNonMoeBlock(uint32_t k_cur, const nc16_block_desc_t& 
     if (VkDispatchReadStreamsRmsNorm(k_cur, b.attn_read_logit, b.attn_norm_w,
                                      vk.x_norm, 1) != 0)
       return -1;
-    if (VkMaybeCaptureTap(0u, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
+    if (VkCaptureTapRows(k_cur, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
     if (k1b && k1b->gdp_multi.valid &&
         (k1b->gdp_multi.is_v6 || k1b->gdp_multi.is_v7) &&
         k1b->gdp_wo_ks.valid) {
@@ -2782,7 +2782,7 @@ int DecodeContext::VkRecordFinalReadoutAndLmHead(uint32_t k_cur, int32_t mode,
   if (VkDispatchReadStreamsRmsNorm(k_cur, final_read_logit, final_norm_w,
                                    vk.x_norm, 1) != 0)
     return -1;
-  if (VkMaybeCaptureTap(0u, 4, 1) != 0) return -1;
+  if (VkCaptureTapRows(k_cur, 4, 1) != 0) return -1;
   return VkRecordLmHeadFromXNorm(k_cur, mode, cs_margin, out_used_pen);
 }
 
@@ -3388,6 +3388,7 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
     if (VkDispatchReadStreamsRmsNorm(k_cur, b.attn_read_logit, b.attn_norm_w,
                                      vk.x_norm, 1) != 0)
       return -1;
+    if (VkCaptureTapRows(k_cur, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
   } else {
     if (n_hit > 0) {
       if (VkDispatchUniqueExpertsW1W2(k_cur, hit_exps, n_hit, /*do_w1=*/true,
@@ -3397,6 +3398,7 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
     if (VkDispatchReadStreamsRmsNorm(k_cur, b.attn_read_logit, b.attn_norm_w,
                                      vk.x_norm, 1) != 0)
       return -1;
+    if (VkCaptureTapRows(k_cur, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
     if (n_hit > 0) {
       if (VkDispatchUniqueExpertsW1W2(k_cur, hit_exps, n_hit, /*do_w1=*/false,
                                       /*do_w2=*/true, 0) != 0)
@@ -3599,7 +3601,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
     if (VkDispatchReadStreamsRmsNorm(k_init, b.attn_read_logit, b.attn_norm_w,
                                      vk.x_norm, 1) != 0)
       return -1;
-    if (VkMaybeCaptureTap(0u, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
+    if (VkCaptureTapRows(k_init, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
 
     // Wave 2+3: transpose routed_in once (for K>=5) -> moe_gate || moe_down -> combine
     if (use_xt) {
@@ -5732,6 +5734,25 @@ int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
       }
     }
     c->rls->EndToken();
+  }
+
+  // 4. Publish exact last-accepted token's 5-layer taps into gpu_tap_xnorm_off
+  //    so TLWU always drafts from the true accepted anchor token (never stale t=0!).
+  if (c->tap_capture_enabled && c->k1_aux_host && c->gpu_tap_xnorm_off != 0 &&
+      c->gpu_vk_tap_xnorm_off != 0 && n_accepted_inputs > 0) {
+    const uint32_t last_t = std::min<uint32_t>(n_accepted_inputs - 1u, 15u);
+    std::memcpy(
+        c->k1_aux_host + c->gpu_tap_xnorm_off,
+        c->k1_aux_host + c->gpu_vk_tap_xnorm_off +
+            static_cast<uint64_t>(last_t) * 5ULL * 3072ULL * sizeof(float),
+        5ULL * 3072ULL * sizeof(float));
+    if (c->gpu_tap_meta_off != 0) {
+      int32_t* meta =
+          reinterpret_cast<int32_t*>(c->k1_aux_host + c->gpu_tap_meta_off);
+      meta[0] = c->vk_input_tokens[last_t];
+      meta[1] = token_pos_start + static_cast<int32_t>(last_t);
+      meta[2] = static_cast<int32_t>(c->tap_valid_mask);
+    }
   }
 
   c->perf.tokens_stepped += n_accepted_inputs;

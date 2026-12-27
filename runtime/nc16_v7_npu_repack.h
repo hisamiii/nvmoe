@@ -53,6 +53,20 @@ int nc16_v7_decode_dense_bf16(void* ctx, const char* tensor_name,
                               uint16_t* dst_bf16, size_t max_elems,
                               uint32_t* out_n, uint32_t* out_k);
 
+// Issues POSIX_FADV_WILLNEED readahead on dense weights in v7.nc16.
+void nc16_v7_prefetch_dense(void* ctx, const char* const* weight_names,
+                            uint32_t n_weights);
+
+// Zero-Python-overhead dense linear Y[M, N_tot] = X[M, K] @ W[N_tot, K]^T on
+// /dev/accel/accel0 using #1078 0-ERT VShare BF16-C kernels
+// (nc16_4k_dense_m{M}_n{N_tile}_k{K_chunk}, 4 bindings: A, B_ev, B_od, C_bf16).
+int nc16_v7_run_dense_linear_npu_4k(
+    void* ctx, const char* const* weight_names, uint32_t n_weights,
+    const float* x_f32, uint32_t M, uint32_t K, uint32_t m_chunk,
+    uint32_t n_tile, uint32_t k_chunk, uint32_t k_blk, void* kh_4k,
+    const char* hal_so_path, void* xdna_ctx, float* y_out_f32,
+    uint64_t* out_dispatches);
+
 // Zero-Python-overhead dense linear Y[M, N_tot] = X[M, K] @ W[N_tot, K]^T on
 // /dev/accel/accel0: decodes weight_names[0..n_weights-1] (concatenated along N)
 // directly into a reusable BF16 scratch buffer, packs directly to AIE2P
@@ -100,17 +114,33 @@ int nc16_v7_run_moe_layer_npu(
     void* xdna_ctx, void* kh_w1, void* kh_w2,
     nc16_v7_moe_layer_stats_t* out_stats);
 
-// Fast zero-drop MoE runner using dense large-M weight-reused AIE2P GEMMs:
-//   kh_w1_gemm = nc16_gemm_ws_m64_nt1024_k768_nb4_kb256  (0.17 ms/call)
-//   kh_w2_gemm = nc16_gemm_ws_m64_nt1024_k4096_nb1_kb256 (0.17 ms/call, 1-pass 0-drop)
-// with 32-thread branchless HUF_PAIR decode straight into a 12-slot XDNA BO ring
-// and fused clamped_relu2 -> bfp16ebs8 activation bridge.
+// Fast zero-drop MoE runner using io_uring O_DIRECT + 4/8-way ILP branchless
+// HUF_PAIR decode into a 32-slot XDNA BO ring + adaptive M=64/256 NPU GEMMs.
 int nc16_v7_run_moe_layer_npu_fast(
     void* ctx, uint32_t moe_idx, const int32_t* topk_ids,
     const float* topk_weights, uint32_t n_tokens, uint32_t topk,
     const float* h_lat_f32, float* routed_sum_out, float clamp_relu2,
     const char* hal_so_path, void* xdna_ctx, void* kh_w1_gemm,
     void* kh_w2_gemm, nc16_v7_moe_layer_stats_t* out_stats);
+
+// Asynchronous MoE prefetch: starts io_uring O_DIRECT (QD=24) + 16-thread
+// 4/8-way ILP HUF_PAIR decode of all LBA-sorted active experts into the
+// 32-slot XDNA BO ring so dense/GDP/DSA/shared-expert compute overlaps NVMe!
+int nc16_v7_moe_prefetch_start(
+    void* ctx, uint32_t moe_idx, const int32_t* topk_ids,
+    const float* topk_weights, uint32_t n_tokens, uint32_t topk,
+    const char* hal_so_path, void* xdna_ctx);
+
+// Consumes a prefetched MoE layer (or runs synchronously if not prefetched)
+// with multi-bucket adaptive M=64 / M=256 AIE2P W1+W2 dispatches.
+// kh_w1_m256 / kh_w2_m256 may be NULL to fall back to M=64 only.
+int nc16_v7_moe_run_prefetched(
+    void* ctx, const float* h_lat_f32, float* routed_sum_out, float clamp_relu2,
+    void* xdna_ctx, void* kh_w1_m64, void* kh_w2_m64, void* kh_w1_m256,
+    void* kh_w2_m256, nc16_v7_moe_layer_stats_t* out_stats);
+
+// Cancels and joins any active background MoE prefetch safely.
+void nc16_v7_moe_prefetch_cancel(void* ctx);
 
 // Multi-threaded exact FP32 GDP recurrence matching XdnaNpuPrefillDriver's
 // _gdp_step_tail_fp32 bit-for-bit across all 24 heads (or a head subset).
@@ -160,6 +190,26 @@ int nc16_v7_router_top10_f32(void* ctx, const float* logits,
 int nc16_v7_clamped_relu2_f32(void* ctx, float* x_io, size_t n_elems,
                               float clamp_val);
 
+// Zero-copy strided GDP packer + exact bad_heads detector directly from
+// contiguous proj[L, 18528] = [gate(1536), v(4608), k(9216), q(3072), beta(72), decay(24)].
+// Writes out_bad_mask bitmask (bit h = 1 iff max_chunk_g[h] > 6.0) and masks
+// bad heads cleanly in the packed NPU stream so NPU + CPU bad_heads run in parallel!
+int nc16_v7_pack_gdp_inputs_proj(
+    void* ctx, uint32_t L, const float* proj_18528, const float* cw_v,
+    const float* cw_k, const float* cw_q, const float* a_log,
+    const float* dt_bias, const float* o_norm, uint8_t* dst_raw_u8,
+    uint32_t* out_bad_mask);
+
+// Zero-copy strided exact FP32 GDP recurrence reading directly from contiguous
+// proj[n_tokens, 18528] (eliminates 150 MB Python slice copies per layer!).
+int nc16_v7_gdp_recurrence_proj_f32(
+    void* ctx, uint32_t n_tokens, const int32_t* head_ids, uint32_t n_heads,
+    const float* proj_18528, const float* cw_v, const float* cw_k,
+    const float* cw_q, const float* a_log, const float* dt_bias,
+    const float* o_norm, float* S_io, float* cv_io, float* ck_io, float* cq_io,
+    uint32_t ckpt_after_step, float* ckpt_S_out, float* ckpt_cv_out,
+    float* ckpt_ck_out, float* ckpt_cq_out, float* y_out);
+
 // Multi-threaded C++ GDP AIE2P input packer & output unpacker (writes directly
 // into/from XDNA BO host pointers; eliminates 3.4s Python pack overhead!).
 int nc16_v7_pack_gdp_inputs(void* ctx, uint32_t L, const float* v_raw,
@@ -172,6 +222,33 @@ int nc16_v7_pack_gdp_inputs(void* ctx, uint32_t L, const float* v_raw,
 
 int nc16_v7_unpack_gdp_outputs(void* ctx, uint32_t L, const uint8_t* raw_u8,
                                float* y_out, float* S_out);
+
+// Multi-threaded RMSNorm + BF16 round: out[t, d] = bf16(x[t, d] * inv_rms * norm_w[d]).
+int nc16_v7_rmsnorm_bf16_f32(void* ctx, const float* x, const float* norm_w,
+                             uint32_t L, uint32_t D, float rms_eps,
+                             float* out_f32);
+
+// Fused bf16(a) + bf16(b) -> hc_write_inplace on 3-stream [L, 3, 3072].
+int nc16_v7_bf16_add_hc_write_f32(void* ctx, float* streams_io, const float* a,
+                                  const float* b, const float* write_logit,
+                                  const float* ret_logit, uint32_t L,
+                                  float max_forget);
+
+// Multi-threaded C++ DSA AIE2P packers & 4K-fast unpacker (writes directly
+// into/from XDNA BO host pointers; eliminates 1.5s Python pack/unpack!).
+// scale = 1/16 for legacy nc16_dsa_attn_32core, or (1/16)*log2(e) for nc16_4k_dsa!
+int nc16_v7_pack_dsa_q(void* ctx, const float* Q, uint32_t L_real,
+                       uint32_t L_pad, float q_scale, uint8_t* dst_u8);
+
+int nc16_v7_pack_dsa_kv_causal(void* ctx, const float* K, const float* V,
+                               uint32_t L_real, uint32_t L_pad,
+                               uint8_t* dst_u8);
+
+int nc16_v7_unpack_fast_dsa_o(void* ctx, const uint8_t* raw_u8, uint32_t L_pad,
+                              uint32_t L_real, float* O_out);
+
+// Multi-threaded AVX2 round-to-nearest-even BF16 in FP32 container (src == dst allowed).
+int nc16_v7_bf16_round_f32(void* ctx, const float* src, float* dst, size_t n_elems);
 
 #ifdef __cplusplus
 }  // extern "C"

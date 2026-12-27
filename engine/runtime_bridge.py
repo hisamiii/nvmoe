@@ -1943,6 +1943,23 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
         ctypes.c_uint32,
     ]
     lib.nc16_decode_read_dflash_taps.restype = ctypes.c_uint32
+    if hasattr(lib, "nc16_decode_read_taps"):
+        lib.nc16_decode_read_taps.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        lib.nc16_decode_read_taps.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_read_taps_h"):
+        lib.nc16_decode_read_taps_h.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.nc16_decode_read_taps_h.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_tap_capture_bytes"):
+        lib.nc16_decode_tap_capture_bytes.argtypes = []
+        lib.nc16_decode_tap_capture_bytes.restype = ctypes.c_uint64
     lib.nc16_decode_get_perf_stats.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(Nc16DecodePerfStats),
@@ -1995,6 +2012,15 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.nc16_decode_v6_moe_probe.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_v6_moe_probe_dump"):
+        lib.nc16_decode_v6_moe_probe_dump.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+        ]
+        lib.nc16_decode_v6_moe_probe_dump.restype = ctypes.c_int
 
     if so_path == DECODE_SO:
         _DECODE_LIB = lib
@@ -2183,7 +2209,7 @@ class DecodeStepBridge:
     def run_block(self, block_idx: int, token_pos: int, abliterate: bool = False) -> None:
         rc = int(
             self._lib.nc16_decode_run_block(
-                self._handle, int(block_idx), int(token_pos), 1 if abliterate else 0
+                self._handle, int(block_idx), int(token_pos), int(abliterate)
             )
         )
         if rc != 0:
@@ -2229,7 +2255,7 @@ class DecodeStepBridge:
                 self._handle,
                 int(token_id),
                 int(token_pos),
-                1 if abliterate else 0,
+                int(abliterate),
                 int(mode),
                 ctypes.c_float(cs_margin),
                 ctypes.byref(out_tok),
@@ -2278,7 +2304,7 @@ class DecodeStepBridge:
                 toks.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                 k,
                 int(token_pos_start),
-                1 if abliterate else 0,
+                int(abliterate),
                 int(mode),
                 ctypes.c_float(cs_margin),
                 int(match_len),

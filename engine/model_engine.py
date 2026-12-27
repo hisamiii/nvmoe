@@ -415,6 +415,7 @@ class NemoChonkEngine:
         self.tlwu_lm_head_mode = str(tlwu_lm_head_mode)
         self._tlwu_driver = None
         self._tlwu_daemon = None
+        self._tlwu_spawner_pool = None
         self._tlwu_dynk = None
         self._tlwu_step_id = 0
         self._tlwu_lm_head_note = ""
@@ -976,6 +977,12 @@ class NemoChonkEngine:
             except Exception:
                 pass
             self._tlwu_daemon = None
+        if self._tlwu_spawner_pool is not None:
+            try:
+                self._tlwu_spawner_pool.shutdown(wait=False)
+            except Exception:
+                pass
+            self._tlwu_spawner_pool = None
         if self._tlwu_driver is not None:
             self._tlwu_driver.close()
             self._tlwu_driver = None
@@ -2843,7 +2850,11 @@ class NemoChonkEngine:
                     for j in range(tpp):
                         page_u8[j] = _fp8_e4m3_pack_kv(hk[j], hv[j])
                 handles.append(self.radix_cache.write_kv_page(d, p_idx, tpp, page_u8))
-            if n_tok <= self.max_hot_kv_tokens:
+            # Only read hot_tail_chunks from the circular _dsa_hot_kv_buf when
+            # the full prompt fits without wrap-around; for len(token_ids) >
+            # max_hot_kv_tokens (e.g. 2100-tok Vibe prompt with n_tok=2048),
+            # slots 0..(len-max_hot-1) were already overwritten by the tail!
+            if len(token_ids) <= self.max_hot_kv_tokens and n_tok <= self.max_hot_kv_tokens:
                 slots_all = np.arange(n_tok, dtype=np.int64)
                 hk_all, hv_all = self._read_hot_dsa_kv_slots(d, slots_all)
                 hot_tail_chunks.append(np.ascontiguousarray(hk_all, dtype=np.float32).view(np.uint8).ravel())
@@ -4192,6 +4203,25 @@ class NemoChonkEngine:
         saved_exact_ckpt = False
         if len(prefill_ids) > start_pos:
             delta_tokens = len(prefill_ids) - start_pos
+            ckpt_target = (
+                (len(prefill_ids) // 128) * 128
+                if (use_prefix_cache and len(prefill_ids) >= 128)
+                else 0
+            )
+            if ckpt_target >= 256 and len(prefill_ids) > 1 and prefill_ids[0] == 1:
+                # Align checkpoint before the current [INST] (id=3) turn when a
+                # short user message just crossed a 128-token boundary, so new
+                # sessions / sibling `vibe -p` turns sharing the exact system +
+                # tools prefix hit ExactRadixStateCache instead of missing!
+                for _i in range(len(prefill_ids) - 1, 127, -1):
+                    if prefill_ids[_i] == 3:
+                        _pre_inst_ckpt = (_i // 128) * 128
+                        if (
+                            _pre_inst_ckpt > start_pos
+                            and 0 < (ckpt_target - _pre_inst_ckpt) <= 256
+                        ):
+                            ckpt_target = _pre_inst_ckpt
+                        break
             npu_pack_fn = os.environ.get("NC16_NPU_CHILD_PACK_FN", "").strip()
             use_fd_npu = (
                 self.prefill_backend == "npu"
@@ -4204,11 +4234,6 @@ class NemoChonkEngine:
                 # Parent holds /dev/kfd only; child holds /dev/accel/accel0 only.
                 # nc16_tlwu_daemon is cleanly stopped while the child runs so
                 # prefill and tlwu never contend on /dev/accel/accel0.
-                ckpt_target = (
-                    (len(prefill_ids) // 128) * 128
-                    if (use_prefix_cache and len(prefill_ids) >= 128)
-                    else 0
-                )
                 fd_result = self.run_fd_isolated_npu_prefill(
                     prefill_ids,
                     n_kv_tokens=delta_tokens,
@@ -4270,11 +4295,7 @@ class NemoChonkEngine:
                 assert pf.gpu_dispatches == 0, "XdnaNpuPrefillDriver must have 0 GPU dispatches"
             else:
                 gpu_steps = 0
-                ckpt_boundary = (
-                    (len(prefill_ids) // 128) * 128
-                    if (use_prefix_cache and len(prefill_ids) >= 128)
-                    else 0
-                )
+                ckpt_boundary = ckpt_target
                 gpu_ckpt_gdp: Optional[bytes] = None
                 use_gpu_vk_prefill = (
                     self.backend == "loom_gpu"
@@ -4765,17 +4786,30 @@ class NemoChonkEngine:
         self._npu_device_lock so prefill and tlwu never contend on accel0.
         """
         if self._tlwu_daemon is not None:
-            return self._tlwu_daemon
+            _p = getattr(self._tlwu_daemon, "_proc", None)
+            if _p is None or _p.poll() is None:
+                return self._tlwu_daemon
+            try:
+                self._tlwu_daemon.close()
+            except Exception:
+                pass
+            self._tlwu_daemon = None
         if self.draft_mode != "tlwu" or self.archive is None:
             return None
-        # Opt-in guard until read_taps() segfault under verify_k is resolved:
-        # set NC16_TLWU_LIVE=1 to activate the live XDNA2 tlwu daemon + GPU Penumbra hook.
         if os.environ.get("NC16_TLWU_LIVE", "0") != "1":
             return None
         with self._npu_device_lock:
             if self._tlwu_daemon is not None:
-                return self._tlwu_daemon
+                _p = getattr(self._tlwu_daemon, "_proc", None)
+                if _p is None or _p.poll() is None:
+                    return self._tlwu_daemon
+                try:
+                    self._tlwu_daemon.close()
+                except Exception:
+                    pass
+                self._tlwu_daemon = None
             try:
+                from concurrent.futures import ThreadPoolExecutor
                 from .tlwu_daemon_client import (
                     TlwuDaemonClient,
                     default_model_path,
@@ -4796,6 +4830,14 @@ class NemoChonkEngine:
                     or not hal_so.is_file()
                 ):
                     return None
+                if self._tlwu_spawner_pool is None:
+                    # Persistent owner thread: Linux PR_SET_PDEATHSIG(SIGTERM) binds
+                    # to the spawning *thread*, not the process, so spawning from a
+                    # short-lived ThreadingHTTPServer worker kills the daemon as soon
+                    # as that HTTP request finishes!
+                    self._tlwu_spawner_pool = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="tlwu-owner"
+                    )
                 client = TlwuDaemonClient(
                     model_path=model_path,
                     daemon_bin=daemon_bin,
@@ -4807,7 +4849,7 @@ class NemoChonkEngine:
                     strict=False,
                     ready_timeout_s=30.0,
                 )
-                client.start()
+                self._tlwu_spawner_pool.submit(client.start).result()
                 self._tlwu_daemon = client
                 return self._tlwu_daemon
             except Exception as exc:
@@ -5133,7 +5175,17 @@ class NemoChonkEngine:
             "v7_wide_active": self.v7_wide_active(),
             "verify_k_cap": self.vk_max_k,
             "crystalball_active": self.crystalball_head is not None,
-            "tlwu_daemon_pid": self._tlwu_daemon.pid if self._tlwu_daemon is not None else None,
+            "tlwu_daemon_pid": (
+                self._tlwu_daemon.pid
+                if (
+                    self._tlwu_daemon is not None
+                    and (
+                        getattr(self._tlwu_daemon, "_proc", None) is None
+                        or self._tlwu_daemon._proc.poll() is None
+                    )
+                )
+                else None
+            ),
             "gdp_ring_enabled": bool(self.enable_gdp_ring),
             "npu_prefill_mode": self.npu_driver.mode,
             "dpm_level": sensors["dpm_level"],

@@ -1336,10 +1336,11 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
   (void)alloc_aux(1024ULL * sizeof(int32_t));  // gpu_v7_ctrl1_off
   if (tap_capture) {
     // 0-FLOP tap capture area: [5][3072] f32 x_norm slots + [8] i32 meta
-    // + [28][16] i32 router mirror (normal-path host top-k copy target).
+    // + [28][16] i32 router mirror + [16][5][3072] f32 verify_k per-pos taps.
     (void)alloc_aux(5ULL * 3072ULL * sizeof(float));
     (void)alloc_aux(8ULL * sizeof(int32_t));
     (void)alloc_aux(28ULL * 16ULL * sizeof(int32_t));
+    (void)alloc_aux(16ULL * 5ULL * 3072ULL * sizeof(float));
   }
   return nc16_align_up(std::max<uint64_t>(cur, 4096ULL), NC16_PAGE_ALIGN);
 }
@@ -2043,6 +2044,8 @@ int nc16_decode_init_k1_fast_path(void* ctx, void* k1_aux_buf,
       c->gpu_tap_xnorm_off = alloc_tail(5ULL * 3072ULL * sizeof(float));
       c->gpu_tap_meta_off = alloc_tail(8ULL * sizeof(int32_t));
       c->gpu_tap_router_off = alloc_tail(28ULL * 16ULL * sizeof(int32_t));
+      c->gpu_vk_tap_xnorm_off =
+          alloc_tail(16ULL * 5ULL * 3072ULL * sizeof(float));
     }
   }
   c->k1_aux_ready = true;

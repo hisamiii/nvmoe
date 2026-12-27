@@ -408,6 +408,7 @@ uint64_t nc16_decode_tap_capture_bytes(void) {
   alloc(5ULL * 3072ULL * sizeof(float));
   alloc(8ULL * sizeof(int32_t));
   alloc(28ULL * 16ULL * sizeof(int32_t));
+  alloc(16ULL * 5ULL * 3072ULL * sizeof(float));
   return cur;
 }
 

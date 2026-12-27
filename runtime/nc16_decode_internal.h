@@ -628,6 +628,7 @@ struct DecodeContext {
   uint64_t gpu_tap_xnorm_off = 0;      // [5][3072] float (61,440 B)
   uint64_t gpu_tap_meta_off = 0;       // [8] int32 (32 B)
   uint64_t gpu_tap_router_off = 0;      // [28][16] int32 (1,792 B, host mirror)
+  uint64_t gpu_vk_tap_xnorm_off = 0;   // [16][5][3072] float (983,040 B, verify_k per-pos)
   int32_t tap_router_host[28][16] = {};  // normal-path top-k mirror (host RAM)
   // Normal-path MoE latent mirror: the exact bf16-rounded h_lat[768] that the
   // router and the RLS predictor see, copied host-side (0 GPU dispatches).
@@ -1175,6 +1176,7 @@ struct DecodeContext {
   // warm reusable 1-CB).
   int MaybeCaptureTap(int32_t tap_slot, int barrier_after);
   int VkMaybeCaptureTap(uint32_t tok_idx, int32_t tap_slot, int barrier_after);
+  int VkCaptureTapRows(uint32_t k_cur, int32_t tap_slot, int barrier_after);
 
   // Maps a block's sub_idx to its tap slot, or -1 when not a tap sublayer.
   static int32_t TapSlotForSubIdx(int32_t sub_idx);

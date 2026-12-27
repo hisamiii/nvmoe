@@ -206,7 +206,7 @@ target_compile_options(nc16_v7_npu_repack PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=native -Wall -Wextra>
   $<$<COMPILE_LANGUAGE:C>:-O3 -march=native -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L>
 )
-target_link_libraries(nc16_v7_npu_repack PUBLIC Threads::Threads dl m)
+target_link_libraries(nc16_v7_npu_repack PUBLIC Threads::Threads dl m uring)
 
 # Pure hrx-loom 0.3.0 (iree_hal + libamdf) GPU HAL shared library (rdna://0?completion_spin_ns=0)
 option(NC16_BUILD_LOOM_HAL "Build pure hrx-loom 0.3.0 gfx1151 GPU HAL bridge" ON)
