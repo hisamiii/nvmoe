@@ -78,6 +78,8 @@ OFF_DRAFT_CONF = 128
 OFF_CTX_TOKENS = 192
 OFF_TAP_HIDDEN = 16576
 SHM_BYTES = OFF_TAP_HIDDEN + TAP_AREA_BYTES  # 114,880 B == sizeof(TlwuShmRing)
+EXT_HIDDEN_BYTES = MAX_DRAFT_K * HIDDEN_DIM * 2  # 98,304 B ([16, 3072] BF16)
+SHM_EXT_BYTES = SHM_BYTES + EXT_HIDDEN_BYTES     # 213,184 B
 
 STATUS_OK = 0
 STATUS_BAD_REQUEST = 1
@@ -209,6 +211,12 @@ class TlwuDaemonClient:
         model_path: str,
         daemon_bin: str | None = None,
         *,
+        backend: str = "cpu_stub",
+        xdna_elf: str | None = None,
+        hal_so: str | None = None,
+        nc16_path: str | None = None,
+        mask_token_id: int = 999,
+        return_hidden: bool = False,
         touch_payload: bool = False,
         strict: bool = True,
         ready_timeout_s: float = 60.0,
@@ -221,10 +229,17 @@ class TlwuDaemonClient:
                 "nc16_tlwu_daemon not found; build it (cmake --build runtime/build "
                 "--target nc16_tlwu_daemon) or set NC16_TLWU_DAEMON_BIN"
             )
+        self.backend = backend
+        self.xdna_elf = xdna_elf
+        self.hal_so = hal_so
+        self.nc16_path = nc16_path
+        self.mask_token_id = mask_token_id
+        self.return_hidden = return_hidden
         self.touch_payload = touch_payload
         self.strict = strict
         self.ready_timeout_s = ready_timeout_s
         self.renice = renice
+        self._shm_size = SHM_EXT_BYTES if return_hidden else SHM_BYTES
 
         self._fd: int | None = None
         self._mm: mmap.mmap | None = None
@@ -251,9 +266,9 @@ class TlwuDaemonClient:
         if self._proc is not None:
             raise RuntimeError("client already started")
         self._fd = os.memfd_create("nc16-tlwu-shm", flags=0)
-        os.ftruncate(self._fd, SHM_BYTES)
+        os.ftruncate(self._fd, self._shm_size)
         self._mm = mmap.mmap(
-            self._fd, SHM_BYTES, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE
+            self._fd, self._shm_size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE
         )
         struct.pack_into("<II", self._mm, OFF_MAGIC, SHM_MAGIC, SHM_VERSION)
         # Keep the ctypes views alive for the lifetime of the mapping.
@@ -262,7 +277,20 @@ class TlwuDaemonClient:
         self._req_addr = ctypes.addressof(self._req_word)
         self._resp_addr = ctypes.addressof(self._resp_word)
 
-        cmd = [self.daemon_bin, "--model", self.model_path, "--shm-fd", str(self._fd)]
+        cmd = [
+            self.daemon_bin,
+            "--model", self.model_path,
+            "--shm-fd", str(self._fd),
+            "--backend", self.backend,
+        ]
+        if self.xdna_elf:
+            cmd += ["--xdna-elf", self.xdna_elf]
+        if self.hal_so:
+            cmd += ["--hal-so", self.hal_so]
+        if self.nc16_path:
+            cmd += ["--nc16", self.nc16_path]
+        if self.mask_token_id != 999:
+            cmd += ["--mask-token-id", str(self.mask_token_id)]
         if self.touch_payload:
             cmd.append("--touch-payload")
         if not self.strict:
@@ -321,10 +349,23 @@ class TlwuDaemonClient:
             raise RuntimeError(
                 f"shm layout drift: daemon shm_bytes={info.get('shm_bytes')} != client {SHM_BYTES}"
             )
-        if info.get("kfd_open") != "0" or info.get("accel_open") != "0":
+        if info.get("kfd_open") != "0":
             self.close()
-            raise RuntimeError("daemon reports a forbidden device fd open")
+            raise RuntimeError("daemon reports /dev/kfd open")
+        if self.backend == "cpu_stub" and info.get("accel_open") != "0":
+            self.close()
+            raise RuntimeError("cpu_stub daemon reports /dev/accel open")
+        if self.backend == "xdna2" and info.get("accel_open") != "1":
+            self.close()
+            raise RuntimeError("xdna2 daemon did not open /dev/accel/accel0")
         return info
+
+    def last_hidden_bf16(self) -> bytes:
+        """Returns the raw [16, 3072] BF16 (98,304 B) hidden states from the
+        most recent propose() call when constructed with return_hidden=True."""
+        if not self.return_hidden or self._mm is None:
+            raise RuntimeError("client not started with return_hidden=True")
+        return bytes(self._mm[SHM_BYTES : SHM_BYTES + EXT_HIDDEN_BYTES])
 
     def close(self) -> None:
         """Graceful teardown: shutdown_flag + req_seq bump + futex wake, then

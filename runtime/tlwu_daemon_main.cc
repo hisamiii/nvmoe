@@ -27,9 +27,11 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <memory>
 #include <string>
 
 #include "tlwu_npu_daemon.h"
+#include "tlwu_xdna2_backend.h"
 
 namespace {
 
@@ -64,7 +66,8 @@ uint64_t ReadSelfVmHwmKiB() {
 int Usage(const char* argv0) {
   fprintf(stderr,
           "usage: %s --model PATH [--shm-fd N | --shm-path P] "
-          "[--touch-payload] [--no-strict]\n",
+          "[--backend cpu_stub|xdna2] [--xdna-elf PATH] [--hal-so PATH] "
+          "[--nc16 PATH] [--mask-token-id N] [--touch-payload] [--no-strict]\n",
           argv0);
   return 2;
 }
@@ -80,6 +83,8 @@ int main(int argc, char** argv) {
 
   std::string model_path;
   std::string shm_path;
+  std::string backend_name = "cpu_stub";
+  nc16::Xdna2BackendOptions xdna_opts;
   int shm_fd = -1;
   bool touch_payload = false;
   bool strict = true;
@@ -92,6 +97,16 @@ int main(int argc, char** argv) {
       shm_fd = atoi(argv[++i]);
     } else if (strcmp(a, "--shm-path") == 0 && i + 1 < argc) {
       shm_path = argv[++i];
+    } else if (strcmp(a, "--backend") == 0 && i + 1 < argc) {
+      backend_name = argv[++i];
+    } else if (strcmp(a, "--xdna-elf") == 0 && i + 1 < argc) {
+      xdna_opts.elf_path = argv[++i];
+    } else if (strcmp(a, "--hal-so") == 0 && i + 1 < argc) {
+      xdna_opts.hal_so_path = argv[++i];
+    } else if (strcmp(a, "--nc16") == 0 && i + 1 < argc) {
+      xdna_opts.nc16_path = argv[++i];
+    } else if (strcmp(a, "--mask-token-id") == 0 && i + 1 < argc) {
+      xdna_opts.mask_token_id = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
     } else if (strcmp(a, "--touch-payload") == 0) {
       touch_payload = true;
     } else if (strcmp(a, "--no-strict") == 0) {
@@ -105,6 +120,12 @@ int main(int argc, char** argv) {
   if (model_path.empty() || (shm_fd < 0 && shm_path.empty())) {
     return Usage(argv[0]);
   }
+  if (backend_name != "cpu_stub" && backend_name != "xdna2") {
+    fprintf(stderr, "FATAL: unknown --backend '%s' (expected cpu_stub or xdna2)\n",
+            backend_name.c_str());
+    return 2;
+  }
+  const bool use_xdna2 = (backend_name == "xdna2");
 
   // Arm PDEATHSIG before anything else; close the classic race where the
   // parent dies between fork and prctl by re-checking getppid().
@@ -148,32 +169,49 @@ int main(int argc, char** argv) {
     }
   }
 
-  nc16::CpuStubBackend backend(model.info().vocab_size);
-  daemon.SetBackend(&backend);
+  std::unique_ptr<nc16::ITlwuBackend> backend;
+  if (use_xdna2) {
+    auto xdna = std::make_unique<nc16::Xdna2LoomBackend>();
+    if (!xdna->Init(&model, xdna_opts, &err)) {
+      fprintf(stderr, "FATAL: xdna2 backend init failed: %s\n", err.c_str());
+      return 6;
+    }
+    backend = std::move(xdna);
+  } else {
+    backend = std::make_unique<nc16::CpuStubBackend>(model.info().vocab_size);
+  }
+  daemon.SetBackend(backend.get());
 
-  // Re-verify FD hygiene after all opens (model mmap, shm map): still clean.
-  if (nc16::TlwuForbiddenDeviceFdOpen(&bad_fd)) {
+  // Re-verify FD hygiene after all opens: /dev/kfd is ALWAYS forbidden;
+  // /dev/accel/* is only permitted in --backend xdna2 mode.
+  if (nc16::TlwuForbiddenDeviceFdOpen(&bad_fd, /*allow_accel=*/use_xdna2)) {
     fprintf(stderr, "FATAL: forbidden device fd open at ready: %s\n",
             bad_fd.c_str());
     return 3;
   }
+  const int accel_open =
+      nc16::TlwuForbiddenDeviceFdOpen(nullptr, /*allow_accel=*/false) ? 1 : 0;
 
   const nc16::TlwuModelInfo& info = model.info();
   printf("TLWU_DAEMON_READY pid=%d params=%llu tensors=%zu payload_bytes=%llu "
          "dir_len=%llu total_bytes=%llu hidden=%u ffn=%u q_heads=%u kv_heads=%u "
-         "layers=%u vocab=%u quant_scheme=%s kfd_open=0 accel_open=0 backend=%s "
+         "layers=%u vocab=%u quant_scheme=%s kfd_open=0 accel_open=%d backend=%s "
          "shm_bytes=%zu touch_payload=%d touch_checksum=%llu\n",
          (int)getpid(), (unsigned long long)info.num_params,
          info.tensors.size(), (unsigned long long)info.payload_bytes,
          (unsigned long long)info.dir_len,
          (unsigned long long)info.total_bytes, info.hidden_size, info.ffn_dim,
          info.num_query_heads, info.num_kv_heads, info.num_layers,
-         info.vocab_size, info.quant_scheme.c_str(), backend.name(),
+         info.vocab_size, info.quant_scheme.c_str(), accel_open, backend->name(),
          sizeof(nc16::TlwuShmRing), (int)touch_payload,
          (unsigned long long)touch_checksum);
   fflush(stdout);
 
   const int rc = daemon.Run();
+  // Explicitly tear down backend before printing BYE so /dev/accel/accel0 is
+  // already released when the parent sees exit.
+  daemon.SetBackend(nullptr);
+  backend.reset();
 
   printf("TLWU_DAEMON_BYE rc=%d served=%llu vmhwm_kib=%llu\n", rc,
          (unsigned long long)daemon.served_requests(),

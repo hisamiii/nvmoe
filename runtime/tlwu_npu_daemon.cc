@@ -696,6 +696,10 @@ int TlwuDaemon::Run() {
     TlwuResponseView resp;
     resp.draft_tokens = shm_->draft_tokens;
     resp.draft_conf = shm_->draft_conf;
+    if (shm_len_ >= sizeof(TlwuShmRing) + kTlwuExtHiddenBytes) {
+      resp.out_hidden_bf16 = reinterpret_cast<uint16_t*>(
+          reinterpret_cast<uint8_t*>(shm_) + sizeof(TlwuShmRing));
+    }
 
     const bool valid = req.n_taps <= kTlwuMaxTaps &&
                        req.n_ctx <= kTlwuMaxCtxTokens &&
@@ -753,7 +757,7 @@ int TlwuFutexWake(volatile uint32_t* addr, int wake_count) {
   return (int)r;
 }
 
-bool TlwuForbiddenDeviceFdOpen(std::string* detail) {
+bool TlwuForbiddenDeviceFdOpen(std::string* detail, bool allow_accel) {
   DIR* dir = opendir("/proc/self/fd");
   if (!dir) return false;
   bool found = false;
@@ -767,7 +771,7 @@ bool TlwuForbiddenDeviceFdOpen(std::string* detail) {
     if (n <= 0) continue;
     target[n] = '\0';
     if (strncmp(target, "/dev/kfd", 8) == 0 ||
-        strncmp(target, "/dev/accel", 10) == 0) {
+        (!allow_accel && strncmp(target, "/dev/accel", 10) == 0)) {
       if (detail) *detail = target;
       found = true;
       break;

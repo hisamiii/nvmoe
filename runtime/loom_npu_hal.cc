@@ -4,15 +4,21 @@
 
 #include "loom_npu_hal.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -20,12 +26,32 @@
 #include "iree/base/api.h"
 #include "iree/hal/api.h"
 #include "iree/hal/driver/amd/registration/driver_module.h"
+#include "iree/hal/driver/amd/xdna/executable_storage.h"
 #include "iree/tooling/device_util.h"
 #include "loom/tooling/execution/hal/runtime.h"
 
 namespace {
 
 thread_local std::string g_xdna_last_error;
+
+// Continuation tracking for multi-invocation HRX array_program executables
+// (e.g. 4-row cascade dense with LOOM_EXP_PANEL_GROUPS). When the exact same
+// function runs back-to-back and publishes >=2 invocations, invocation 1 skips
+// the ~0.78 ms tile-program setup and executes compute directly.
+using ContKey = std::tuple<const void*, uint64_t, uint64_t>;
+std::map<ContKey, amdf_xdna_kernel_command_t> g_cont_cmd_map;
+const void* g_last_cont_fn = nullptr;
+uint64_t g_last_cont_ns = 0;
+// Linux amdxdna runtime autosuspend defaults to 5000 ms, which power-gates
+// the AIE2P array and wipes tile PMEM. Invalidate the continuation cache after
+// 2000 ms of inactivity so the first dispatch after any idle pause reloads
+// column programs cleanly instead of hitting FIRMWARE status 0x8.
+constexpr uint64_t kContMaxIdleNs = 2000000000ULL;
+
+void ResetContinuationState() {
+  g_last_cont_fn = nullptr;
+  g_last_cont_ns = 0;
+}
 
 void SetError(const std::string& msg) { g_xdna_last_error = msg; }
 
@@ -106,6 +132,90 @@ void EnsureDriversRegistered() {
 }  // namespace
 
 extern "C" {
+
+iree_status_t __real_iree_hal_amd_xdna_executable_storage_query_invocation(
+    const iree_hal_amd_xdna_image_t* image, uint32_t entry_ordinal,
+    iree_host_size_t storage_count,
+    const iree_hal_amd_xdna_executable_storage_t* storage,
+    amdf_xdna_kernel_command_t* out_command);
+
+iree_status_t __wrap_iree_hal_amd_xdna_executable_storage_query_invocation(
+    const iree_hal_amd_xdna_image_t* image, uint32_t entry_ordinal,
+    iree_host_size_t storage_count,
+    const iree_hal_amd_xdna_executable_storage_t* storage,
+    amdf_xdna_kernel_command_t* out_command) {
+  iree_status_t st =
+      __real_iree_hal_amd_xdna_executable_storage_query_invocation(
+          image, entry_ordinal, storage_count, storage, out_command);
+  if (!iree_status_is_ok(st)) return st;
+  const iree_hal_amd_xdna_image_tables_t* tables =
+      iree_hal_amd_xdna_image_tables(image);
+  const iree_xdna_elf_entry_record_t entry =
+      iree_hal_amd_xdna_image_tables_entry(tables, entry_ordinal);
+  if (entry.invocation_count >= 2) {
+    const iree_xdna_elf_invocation_record_t inv =
+        iree_hal_amd_xdna_image_tables_invocation(tables,
+                                                  entry.first_invocation + 1);
+    if (inv.allocation_use < storage_count) {
+      const uint32_t alloc_ord = iree_hal_amd_xdna_image_tables_allocation_use(
+          tables, entry.first_allocation_use + inv.allocation_use);
+      const iree_xdna_elf_allocation_record_t allocation =
+          iree_hal_amd_xdna_image_tables_allocation(tables, alloc_ord);
+      const iree_hal_amd_xdna_executable_storage_t* backing =
+          &storage[inv.allocation_use];
+      amdf_xdna_kernel_command_t cont_cmd = *out_command;
+      cont_cmd.memory = backing->memory;
+      cont_cmd.access_ordinal = backing->access_ordinal;
+      cont_cmd.controller_mask =
+          (allocation.flags & IREE_XDNA_ELF_ALLOCATION_FLAG_COLUMN_PROGRAMS)
+              ? iree_xdna_elf_column_controller_mask(
+                    tables->header.column_count)
+              : 0;
+      cont_cmd.byte_offset = backing->memory_byte_offset + inv.byte_offset;
+      cont_cmd.byte_length = inv.byte_length;
+      ContKey key{out_command->memory, out_command->byte_offset,
+                  out_command->byte_length};
+      g_cont_cmd_map[key] = cont_cmd;
+    }
+  }
+  return st;
+}
+
+iree_status_t __real_iree_hal_amd_xdna_function_prepare(
+    void* function, void* bindings, void** out_invocation,
+    amdf_xdna_kernel_command_t* out_command);
+
+iree_status_t __wrap_iree_hal_amd_xdna_function_prepare(
+    void* function, void* bindings, void** out_invocation,
+    amdf_xdna_kernel_command_t* out_command) {
+  iree_status_t st = __real_iree_hal_amd_xdna_function_prepare(
+      function, bindings, out_invocation, out_command);
+  if (!iree_status_is_ok(st)) {
+    ResetContinuationState();
+    return st;
+  }
+  const char* env_cont = std::getenv("NC16_XDNA_CONTINUATION");
+  const bool allow_cont = (!env_cont || env_cont[0] != '0');
+  const uint64_t now_ns = NowMonotonicNs();
+  if (g_last_cont_fn != nullptr &&
+      (now_ns < g_last_cont_ns || (now_ns - g_last_cont_ns) >= kContMaxIdleNs)) {
+    ResetContinuationState();
+  }
+  ContKey key{out_command->memory, out_command->byte_offset,
+              out_command->byte_length};
+  auto it = g_cont_cmd_map.find(key);
+  if (allow_cont && it != g_cont_cmd_map.end()) {
+    if (function == g_last_cont_fn) {
+      *out_command = it->second;
+    } else {
+      g_last_cont_fn = function;
+    }
+    g_last_cont_ns = now_ns;
+  } else {
+    ResetContinuationState();
+  }
+  return st;
+}
 
 const char* nc16_xdna_last_error(void) { return g_xdna_last_error.c_str(); }
 
@@ -195,6 +305,7 @@ void* nc16_xdna_open(const char* device_uri) {
 
 void nc16_xdna_close(void* handle) {
   if (!handle) return;
+  ResetContinuationState();
   auto* c = static_cast<XdnaContext*>(handle);
   if (c->timeline_sem && c->next_signal > c->completed_signal) {
     iree_status_t st = loom_run_hal_semaphore_wait(
@@ -486,6 +597,7 @@ void* nc16_xdna_load_elf(void* ctx, const char* elf_path) {
 
 void nc16_xdna_unload_elf(void* ctx, void* exec_handle) {
   if (!ctx || !exec_handle) return;
+  ResetContinuationState();
   auto* c = static_cast<XdnaContext*>(ctx);
   auto* ex = static_cast<XdnaExecutable*>(exec_handle);
   c->executables.erase(ex);
@@ -637,6 +749,96 @@ int nc16_xdna_dispatch_sync(void* ctx, void* kernel_handle,
   return 0;
 }
 
+int nc16_xdna_dispatch_async(void* ctx, void* kernel_handle,
+                             void* const* buf_handles,
+                             const uint64_t* buf_offsets,
+                             const uint64_t* buf_lengths,
+                             const uint32_t* buf_access_flags,
+                             uint32_t n_bufs, int auto_flush_inputs,
+                             uint64_t* out_signal_value) {
+  if (!ctx || !kernel_handle) {
+    SetError("nc16_xdna_dispatch_async: invalid args");
+    return -1;
+  }
+  auto* c = static_cast<XdnaContext*>(ctx);
+  auto* k = static_cast<XdnaKernel*>(kernel_handle);
+
+  if (n_bufs != k->binding_count || n_bufs > 64) {
+    SetError("nc16_xdna_dispatch_async: binding count mismatch");
+    return -1;
+  }
+
+  iree_hal_buffer_ref_t refs[64];
+  for (uint32_t i = 0; i < n_bufs; ++i) {
+    auto* hb = static_cast<XdnaBuffer*>(buf_handles[i]);
+    if (!hb || !hb->buffer) {
+      SetError("nc16_xdna_dispatch_async: null buffer handle");
+      return -1;
+    }
+    const uint64_t off = buf_offsets ? buf_offsets[i] : 0;
+    const uint64_t len =
+        (buf_lengths && buf_lengths[i] > 0) ? buf_lengths[i]
+                                            : (hb->byte_length - off);
+    if (auto_flush_inputs) {
+      const uint32_t acc = buf_access_flags ? buf_access_flags[i] : 3u;
+      if (acc & 1u) {
+        nc16_xdna_flush_buffer(hb, off, len);
+      }
+    }
+    refs[i] = iree_hal_make_buffer_ref(hb->buffer,
+                                       static_cast<iree_device_size_t>(off),
+                                       static_cast<iree_device_size_t>(len));
+  }
+
+  const iree_hal_dispatch_config_t cfg =
+      iree_hal_make_static_dispatch_config(1, 1, 1);
+  const iree_hal_buffer_ref_list_t blist = {n_bufs, refs};
+
+  uint64_t wait_val = c->next_signal;
+  uint64_t sig_val = ++c->next_signal;
+  iree_hal_semaphore_list_t wait_list = iree_hal_semaphore_list_empty();
+  if (wait_val > c->completed_signal) {
+    wait_list.count = 1;
+    wait_list.semaphores = &c->timeline_sem;
+    wait_list.payload_values = &wait_val;
+  }
+  const iree_hal_semaphore_list_t sig_list = {
+      .count = 1,
+      .semaphores = &c->timeline_sem,
+      .payload_values = &sig_val,
+  };
+
+  iree_status_t st = iree_hal_queue_dispatch(
+      c->rt.dispatch_queue, wait_list, sig_list, k->executable, k->function,
+      cfg, iree_const_byte_span_empty(), blist, /*barriers=*/nullptr,
+      IREE_HAL_DISPATCH_FLAG_BORROW_RESOURCE_LIFETIMES);
+  if (!iree_status_is_ok(st)) {
+    --c->next_signal;
+    SetStatusError("nc16_xdna_dispatch_async", st);
+    return -1;
+  }
+  c->total_dispatches += 1;
+  if (out_signal_value) *out_signal_value = sig_val;
+  return 0;
+}
+
+int nc16_xdna_wait_signal(void* ctx, uint64_t target_signal_value) {
+  if (!ctx) return -1;
+  auto* c = static_cast<XdnaContext*>(ctx);
+  uint64_t target =
+      (target_signal_value == 0) ? c->next_signal : target_signal_value;
+  if (target <= c->completed_signal) return 0;
+  iree_status_t st = loom_run_hal_semaphore_wait(
+      c->timeline_sem, target, iree_infinite_timeout(),
+      IREE_ASYNC_WAIT_FLAG_NONE);
+  if (!iree_status_is_ok(st)) {
+    SetStatusError("nc16_xdna_wait_signal", st);
+    return -1;
+  }
+  c->completed_signal = target;
+  return 0;
+}
+
 void nc16_xdna_stats(void* ctx, uint64_t* out_dispatches,
                      uint64_t* out_total_exec_ns,
                      uint64_t* out_allocated_bytes,
@@ -647,6 +849,101 @@ void nc16_xdna_stats(void* ctx, uint64_t* out_dispatches,
   if (out_total_exec_ns) *out_total_exec_ns = c->total_exec_ns;
   if (out_allocated_bytes) *out_allocated_bytes = c->total_allocated_bytes;
   if (out_imported_bytes) *out_imported_bytes = c->total_imported_bytes;
+}
+
+int nc16_xdna_get_clock_info(const char* accel_path,
+                             nc16_xdna_clock_info_c_t* out_info) {
+  if (!out_info) return -1;
+  std::memset(out_info, 0, sizeof(*out_info));
+  const char* path =
+      (accel_path && accel_path[0]) ? accel_path : "/dev/accel/accel0";
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  if (fd < 0) {
+    SetError(std::string("nc16_xdna_get_clock_info open failed: ") +
+             std::strerror(errno));
+    return -1;
+  }
+  struct XdnaGetInfo {
+    uint32_t param;
+    uint32_t buffer_size;
+    uint64_t buffer;
+  };
+  constexpr unsigned long kIoctlGetInfo = _IOWR('d', 0x40 + 7, XdnaGetInfo);
+
+  // 1. Power mode (DRM_AMDXDNA_GET_POWER_MODE = 9)
+  uint8_t pm_buf[8] = {};
+  XdnaGetInfo gi = {9u, sizeof(pm_buf), reinterpret_cast<uint64_t>(pm_buf)};
+  if (ioctl(fd, kIoctlGetInfo, &gi) == 0) {
+    out_info->power_mode = pm_buf[0];
+  }
+
+  // 2. Clock metadata (DRM_AMDXDNA_QUERY_CLOCK_METADATA = 3)
+  struct XdnaClock {
+    char name[16];
+    uint32_t freq_mhz;
+    uint32_t pad;
+  };
+  struct XdnaClockMeta {
+    XdnaClock mp_npu;
+    XdnaClock h_clk;
+  } cm = {};
+  gi = {3u, sizeof(cm), reinterpret_cast<uint64_t>(&cm)};
+  if (ioctl(fd, kIoctlGetInfo, &gi) == 0) {
+    out_info->mp_npu_mhz = cm.mp_npu.freq_mhz;
+    out_info->h_clock_mhz = cm.h_clk.freq_mhz;
+  }
+
+  // 3. Resource info (DRM_AMDXDNA_QUERY_RESOURCE_INFO = 12)
+  struct XdnaResInfo {
+    uint64_t clk_max;
+    uint64_t tops_max;
+    uint64_t task_max;
+    uint64_t tops_curr;
+    uint64_t task_curr;
+  } ri = {};
+  gi = {12u, sizeof(ri), reinterpret_cast<uint64_t>(&ri)};
+  if (ioctl(fd, kIoctlGetInfo, &gi) == 0) {
+    out_info->clk_max_mhz = ri.clk_max;
+    out_info->tops_max = ri.tops_max;
+    out_info->tops_curr = ri.tops_curr;
+    out_info->task_curr = ri.task_curr;
+  }
+
+  close(fd);
+  return 0;
+}
+
+int nc16_xdna_set_power_mode(const char* accel_path, uint32_t power_mode) {
+  if (power_mode > 4u) {
+    SetError("nc16_xdna_set_power_mode: power_mode must be in [0..4]");
+    return -1;
+  }
+  const char* path =
+      (accel_path && accel_path[0]) ? accel_path : "/dev/accel/accel0";
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  if (fd < 0) {
+    SetError(std::string("nc16_xdna_set_power_mode open failed: ") +
+             std::strerror(errno));
+    return -1;
+  }
+  struct XdnaSetState {
+    uint32_t param;
+    uint32_t buffer_size;
+    uint64_t buffer;
+  };
+  constexpr unsigned long kIoctlSetState = _IOWR('d', 0x40 + 8, XdnaSetState);
+  uint8_t pm_buf[8] = {};
+  pm_buf[0] = static_cast<uint8_t>(power_mode);
+  XdnaSetState ss = {0u, sizeof(pm_buf), reinterpret_cast<uint64_t>(pm_buf)};
+  int rc = ioctl(fd, kIoctlSetState, &ss);
+  int saved_err = errno;
+  close(fd);
+  if (rc != 0) {
+    SetError(std::string("nc16_xdna_set_power_mode ioctl failed: ") +
+             std::strerror(saved_err));
+    return -1;
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
