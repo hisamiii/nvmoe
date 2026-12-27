@@ -72,12 +72,69 @@ DEFAULT_RMS_EPS = 1e-5
 DEFAULT_THETA_FULL = 0.60
 DEFAULT_THETA_W1 = 0.35
 
-# Calibrated flowz13 v6 HUF_PAIR slab bytes & NVMe constants
-MEAN_FULL_SLAB_BYTES = int(round(2.755 * 1024 * 1024))  # 2,888,827 B (~2.755 MiB)
-MEAN_W1_SLAB_BYTES = int(round(1.390 * 1024 * 1024))    # 1,457,521 B (~1.390 MiB)
+# Mean expert slab bytes measured from the real `nemochonk-nano-95b-mxfp4-v7.nc16`
+# expert TOC (14,336 entries, plain-pread 4096 B header + TOC parse, 2026-12-27):
+#   full slab : mean(TOC slab_bytes)                                 = 2,958,966 B (2.8219 MiB)
+#   w1-only   : mean(w1_stream_bytes + slab_bytes - payload_bytes)    = 1,461,751 B (1.3941 MiB)
+# v7 uses 512 B-aligned b128 split w1/w2 extents; the previous 2.755/1.390 MiB constants were
+# stale v6-era estimates (~2.4% low on the full slab vs both real v6 and v7 archives).
+# The engine re-calibrates these from the live archive TOC at boot (calibrate_slab_bytes).
+MEAN_FULL_SLAB_BYTES = 2_958_966                     # 2.8219 MiB (measured v7.nc16 TOC mean)
+MEAN_W1_SLAB_BYTES = 1_461_751                       # 1.3941 MiB (measured v7.nc16 TOC mean)
 DEFAULT_THERMAL_CAP_GBS = 5.20
 HOT_THERMAL_CAP_GBS = 4.20
 THERMAL_HOT_MC = 70_000
+
+
+def slab_byte_stats_from_expert_toc(descs: Sequence[object]) -> Tuple[int, int]:
+    """(mean_full_slab_bytes, mean_w1_slab_bytes) from parsed `Nc16ExpertDesc` TOC entries.
+
+    mean_full = mean(TOC slab_bytes): the whole split w1+w2 slab span.
+    mean_w1   = mean(w1_stream_bytes + slab_bytes - payload_bytes): the w1 entropy stream
+                plus per-slab header/alignment overhead (split w1/w2 extents, flag 0x8).
+    """
+    n = len(descs)
+    if n == 0:
+        return MEAN_FULL_SLAB_BYTES, MEAN_W1_SLAB_BYTES
+    full = sum(int(d.slab_bytes) for d in descs) / n
+    w1 = sum(int(d.w1_stream_bytes) + (int(d.slab_bytes) - int(d.payload_bytes)) for d in descs) / n
+    return int(round(full)), int(round(w1))
+
+
+def measure_slab_bytes_from_nc16_file(nc16_path: str | Path) -> Dict[str, object]:
+    """CPU-only plain-pread measurement of expert slab stats from an `.nc16` archive.
+
+    Reads ONLY the 4096 B global header + the expert TOC (no io_uring, no GPU/NPU, no slab
+    payloads). Lets #1018 tooling validate v7.nc16 geometry (72 layers / 28 MoE layers /
+    512 experts) and calibrate pacing slab bytes without opening the io_uring runtime.
+    """
+    from .archive import Nc16ExpertDesc, Nc16GlobalHeader
+
+    p = Path(nc16_path)
+    with open(p, "rb") as f:
+        hdr = Nc16GlobalHeader.from_buffer_copy(f.read(4096))
+        toc_off = int(hdr.expert_toc_offset)
+        toc_count = int(hdr.expert_toc_count)
+        f.seek(toc_off)
+        toc_raw = f.read(toc_count * ctypes.sizeof(Nc16ExpertDesc))
+    descs = [
+        Nc16ExpertDesc.from_buffer_copy(toc_raw, i * ctypes.sizeof(Nc16ExpertDesc))
+        for i in range(toc_count)
+    ]
+    mean_full, mean_w1 = slab_byte_stats_from_expert_toc(descs)
+    return {
+        "path": str(p),
+        "magic": bytes(hdr.magic).decode("ascii", "replace"),
+        "version": int(hdr.version),
+        "n_layers": int(hdr.n_layers),
+        "n_moe_layers": int(hdr.n_moe_layers),
+        "n_experts": int(hdr.n_experts),
+        "expert_toc_count": toc_count,
+        "mean_full_slab_bytes": mean_full,
+        "mean_w1_slab_bytes": mean_w1,
+        "mean_full_slab_mib": mean_full / (1024.0 * 1024.0),
+        "mean_w1_slab_mib": mean_w1 / (1024.0 * 1024.0),
+    }
 DEFAULT_TOKEN_BUCKET_BURST_BYTES = 16 * 1024 * 1024     # 16 MiB
 DEFAULT_HW_QD_TARGET = 4
 DEFAULT_STAGING_SLOTS = 64
@@ -424,8 +481,8 @@ class IoPriority(enum.IntEnum):
 
 
 class SlabReadMode(enum.IntEnum):
-    FULL = 0      # Full v6 HUF_PAIR slab (~2.755 MiB)
-    W1_ONLY = 1   # W1-only split slab (~1.390 MiB via PrepareW1Read)
+    FULL = 0      # Full split w1+w2 slab (mean 2.82 MiB on v7.nc16, calibrated at boot)
+    W1_ONLY = 1   # W1-only split slab extent (mean 1.39 MiB on v7.nc16, calibrated at boot)
 
 
 @dataclasses.dataclass
@@ -516,6 +573,8 @@ class CrystalBallHead:
             self.rms_eps = DEFAULT_RMS_EPS
             self.theta_full = DEFAULT_THETA_FULL
             self.theta_w1 = DEFAULT_THETA_W1
+            self.mean_full_slab_bytes = MEAN_FULL_SLAB_BYTES
+            self.mean_w1_slab_bytes = MEAN_W1_SLAB_BYTES
             self._vnni = None
             self.weight_ram_bytes = 0
             return
@@ -531,6 +590,8 @@ class CrystalBallHead:
         self.rms_eps = header.rms_eps
         self.theta_full = header.theta_full
         self.theta_w1 = header.theta_w1
+        self.mean_full_slab_bytes = MEAN_FULL_SLAB_BYTES
+        self.mean_w1_slab_bytes = MEAN_W1_SLAB_BYTES
 
         self.w_shared_i8 = np.ascontiguousarray(w_shared_i8, dtype=np.int8)
         self.w_shared_scale_f32 = np.ascontiguousarray(w_shared_scale, dtype=np.float32)
@@ -607,6 +668,17 @@ class CrystalBallHead:
     def disabled(cls) -> "CrystalBallHead":
         """Returns a zero-RAM no-op Crystal-Ball head (lossless golden untouched)."""
         return cls(enabled=False)
+
+    def calibrate_slab_bytes(self, mean_full_slab_bytes: int, mean_w1_slab_bytes: int) -> None:
+        """Overrides pacing slab-byte estimates (e.g. measured from the live v7.nc16 expert TOC).
+
+        `plan_prefetch` tags every candidate with these byte counts; the priority bridge's
+        draft byte budget and thermal token bucket consume them, so calibrating against the
+        real archive keeps #1073 pacing honest on v7.nc16 (512 B-aligned b128 slabs differ
+        from the v6 4 KiB-aligned HUF_PAIR layout).
+        """
+        self.mean_full_slab_bytes = int(mean_full_slab_bytes)
+        self.mean_w1_slab_bytes = int(mean_w1_slab_bytes)
 
     @classmethod
     def load_optional(
@@ -1090,10 +1162,10 @@ class CrystalBallHead:
         for (l, e), p in merged.items():
             if p >= th_full:
                 mode = SlabReadMode.FULL
-                nbytes = MEAN_FULL_SLAB_BYTES
+                nbytes = self.mean_full_slab_bytes
             elif p >= th_w1:
                 mode = SlabReadMode.W1_ONLY
-                nbytes = MEAN_W1_SLAB_BYTES
+                nbytes = self.mean_w1_slab_bytes
             else:
                 continue
             items.append(
