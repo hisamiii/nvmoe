@@ -612,6 +612,28 @@ class ExactRadixStateCache:
         if rc != 0:
             raise OSError(-rc, f"nc16_wradix_open_kv_backing failed: rc={rc}")
 
+    def configure_tiering(
+        self,
+        compression_mode: int = 3,
+        eviction_policy: int = 0,
+        spill_path: str | Path = "",
+        max_spill_bytes: int = 512 * 1024 * 1024,
+        spill_use_o_direct: bool = True,
+    ) -> None:
+        sp = str(spill_path).encode("utf-8") if spill_path else None
+        rc = int(
+            self._lib.nc16_wradix_configure_tiering(
+                self._handle,
+                int(compression_mode),
+                int(eviction_policy),
+                sp,
+                int(max_spill_bytes),
+                1 if spill_use_o_direct else 0,
+            )
+        )
+        if rc != 0:
+            raise OSError(-rc, f"nc16_wradix_configure_tiering failed: rc={rc}")
+
     def write_kv_page(
         self, layer_id: int, page_index: int, valid_tokens: int, page_data: np.ndarray
     ) -> DsaPageHandle:

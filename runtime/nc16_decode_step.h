@@ -693,6 +693,18 @@ int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
 // is active. Returns 0 on success.
 int nc16_decode_verify_abort(void* ctx);
 
+// Projects [k_tokens, 3072] BF16 hidden states (e.g. rows 1..k from XDNA2
+// nc16_tlwu_daemon return_hidden=True) through the GPU Penumbra / LM-head
+// into exact argmax draft token IDs (and optional argmax logits).
+// Mutates only vk.x_norm, vk.mlp_z, and vk.lmh_* scratch slices; safe to call
+// on the GPU thread between verify_k / verify_commit steps.
+int nc16_decode_project_lm_head_bf16(void* ctx,
+                                     const uint16_t* hidden_bf16,
+                                     uint32_t k_tokens,
+                                     float cs_margin,
+                                     int32_t* out_argmax_ids,
+                                     float* out_argmax_logits);
+
 // Boot order_table preloader + prefill-histogram warm seeding (#1060
 // follow-up): sequentially loads the given expert item ids into FREE slab-pool
 // slots (logical cache admission + synchronous O_DIRECT read straight into the

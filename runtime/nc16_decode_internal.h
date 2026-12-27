@@ -1441,6 +1441,9 @@ struct DecodeContext {
   int VkRecordMoeMergeAndWrite(uint32_t k_cur, const nc16_block_desc_t& b,
                                int32_t abliterate);
 
+  int VkRecordLmHeadFromXNorm(uint32_t k_cur, int32_t mode,
+                              float cs_margin, bool* out_used_pen);
+
   int VkRecordFinalReadoutAndLmHead(uint32_t k_cur, int32_t mode,
                                     float cs_margin, bool* out_used_pen);
 

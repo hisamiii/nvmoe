@@ -2783,6 +2783,14 @@ int DecodeContext::VkRecordFinalReadoutAndLmHead(uint32_t k_cur, int32_t mode,
                                    vk.x_norm, 1) != 0)
     return -1;
   if (VkMaybeCaptureTap(0u, 4, 1) != 0) return -1;
+  return VkRecordLmHeadFromXNorm(k_cur, mode, cs_margin, out_used_pen);
+}
+
+int DecodeContext::VkRecordLmHeadFromXNorm(uint32_t k_cur, int32_t mode,
+                                           float cs_margin,
+                                           bool* out_used_pen) {
+  *out_used_pen = false;
+  if (mode == NC16_DECODE_NO_LOGITS) return 0;
 
   if (pen_ready && mode == NC16_DECODE_GREEDY_CS && kernels.pen_eval_tau &&
       kernels.pen_collect && kernels.pen_eval_ids &&
@@ -5737,6 +5745,86 @@ int nc16_decode_verify_abort(void* ctx) {
   if (!ctx) return -1;
   auto* c = static_cast<DecodeContext*>(ctx);
   c->H1cWindowAbort();
+  return 0;
+}
+
+int nc16_decode_project_lm_head_bf16(void* ctx, const uint16_t* hidden_bf16,
+                                     uint32_t k_tokens, float cs_margin,
+                                     int32_t* out_argmax_ids,
+                                     float* out_argmax_logits) {
+  if (!ctx || !hidden_bf16 || !out_argmax_ids || k_tokens == 0) {
+    SetDecodeError("nc16_decode_project_lm_head_bf16: invalid args");
+    return -1;
+  }
+  auto* c = static_cast<DecodeContext*>(ctx);
+  if (!c->vk_ws_buf || !c->vk_ws_host || c->vk_max_k == 0) {
+    SetDecodeError(
+        "nc16_decode_project_lm_head_bf16: vk_ws_buf not initialized");
+    return -1;
+  }
+  if (k_tokens > c->vk_max_k) {
+    SetDecodeError("nc16_decode_project_lm_head_bf16: k_tokens > vk_max_k");
+    return -1;
+  }
+  if (!c->pen_ready && c->output_weight.s1_len == 0) {
+    SetDecodeError("nc16_decode_project_lm_head_bf16: no lm_head available");
+    return -1;
+  }
+
+  const size_t n_elems = static_cast<size_t>(k_tokens) * c->dim;
+  float* dst = c->VkF32(c->vk.x_norm);
+  for (size_t i = 0; i < n_elems; ++i) {
+    const uint32_t u = static_cast<uint32_t>(hidden_bf16[i]) << 16;
+    std::memcpy(&dst[i], &u, sizeof(float));
+  }
+
+  bool used_pen = false;
+  if (nc16_hal_batch_begin(c->hal) != 0) {
+    SetDecodeError(nc16_hal_last_error());
+    return -1;
+  }
+  if (c->VkRecordLmHeadFromXNorm(k_tokens, NC16_DECODE_GREEDY_CS, cs_margin,
+                                 &used_pen) != 0) {
+    return -1;
+  }
+  uint64_t sig = 0;
+  if (c->SubmitAsync(&sig) != 0) return -1;
+  if (c->WaitSignal(sig) != 0) return -1;
+
+  if (used_pen) {
+    const int32_t* oids = c->VkI32(c->vk.lmh_out_id);
+    const float* olgs = c->VkF32(c->vk.lmh_out_logit);
+    for (uint32_t t = 0; t < k_tokens; ++t) {
+      out_argmax_ids[t] = oids[t];
+      if (out_argmax_logits) out_argmax_logits[t] = olgs[t];
+    }
+    return 0;
+  }
+
+  const uint32_t V = c->pen_ready ? c->pen_vocab : c->output_weight.n_out;
+  if (c->output_weight.s1_len == 0 && c->pen_ready) {
+    for (uint32_t t = 0; t < k_tokens; ++t) {
+      if (c->ComputePenumbraFullLogits(
+              c->vk_ws_buf, c->vk.x_norm.off + static_cast<uint64_t>(t) * c->dim * 4ULL,
+              c->dim * 4ULL, c->vk_ws_buf,
+              c->vk.lmh_ub.off + static_cast<uint64_t>(t) * V * 4ULL) != 0) {
+        return -1;
+      }
+    }
+  }
+  for (uint32_t t = 0; t < k_tokens; ++t) {
+    const float* lg = c->VkF32(c->vk.lmh_ub) + static_cast<size_t>(t) * V;
+    int32_t best_id = 0;
+    float best_val = lg[0];
+    for (uint32_t i = 1; i < V; ++i) {
+      if (lg[i] > best_val) {
+        best_val = lg[i];
+        best_id = static_cast<int32_t>(i);
+      }
+    }
+    out_argmax_ids[t] = best_id;
+    if (out_argmax_logits) out_argmax_logits[t] = best_val;
+  }
   return 0;
 }
 

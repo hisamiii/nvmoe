@@ -202,6 +202,10 @@ def build_real_state(args: argparse.Namespace, config: ServerConfig, rss_guard: 
         # (TlwuSpeculativeDriver explicit_bin), not dflash2_bin_path.
         engine_kwargs["tlwu_bin_path"] = args.drafter_bin
     engine = NemoChonkEngine(**engine_kwargs)
+    if draft_mode == "tlwu" and args.backend == "loom_gpu":
+        # Eagerly start FD-isolated XDNA2 nc16_tlwu_daemon at boot (strictly
+        # serialized with NPU prefill via engine._npu_device_lock, kfd_fds=0).
+        engine._ensure_tlwu_daemon()
     tok_path = args.tokenizer if (args.tokenizer and args.tokenizer.is_file()) else None
     tokenizer = _TekkenAdapter(TekkenTokenizer(tok_path))
 

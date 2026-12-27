@@ -1907,6 +1907,15 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
     lib.nc16_decode_verify_commit.restype = ctypes.c_int
     lib.nc16_decode_verify_abort.argtypes = [ctypes.c_void_p]
     lib.nc16_decode_verify_abort.restype = ctypes.c_int
+    lib.nc16_decode_project_lm_head_bf16.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.c_uint32,
+        ctypes.c_float,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.nc16_decode_project_lm_head_bf16.restype = ctypes.c_int
     lib.nc16_decode_preload_experts.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_int32),
@@ -2334,6 +2343,41 @@ class DecodeStepBridge:
         rc = int(self._lib.nc16_decode_verify_abort(self._handle))
         if rc != 0:
             raise RuntimeError(f"nc16_decode_verify_abort failed: {self.last_error()}")
+
+    def project_lm_head_bf16(
+        self,
+        hidden_bf16: bytes | bytearray | memoryview | np.ndarray,
+        k_tokens: int,
+        cs_margin: float = -1e-4,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Projects [k_tokens, 3072] BF16 hidden states through the GPU Penumbra /
+        LM-head into exact argmax draft token IDs + logits."""
+        k = int(k_tokens)
+        if isinstance(hidden_bf16, np.ndarray):
+            h_u16 = np.ascontiguousarray(hidden_bf16.view(np.uint16)).ravel()
+        else:
+            h_u16 = np.ascontiguousarray(np.frombuffer(hidden_bf16, dtype=np.uint16))
+        if h_u16.size < k * 3072:
+            raise ValueError(
+                f"project_lm_head_bf16: expected >= {k * 3072} uint16s, got {h_u16.size}"
+            )
+        out_ids = np.empty(k, dtype=np.int32)
+        out_lgs = np.empty(k, dtype=np.float32)
+        rc = int(
+            self._lib.nc16_decode_project_lm_head_bf16(
+                self._handle,
+                h_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                k,
+                ctypes.c_float(cs_margin),
+                out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                out_lgs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"nc16_decode_project_lm_head_bf16 failed: {self.last_error()}"
+            )
+        return out_ids, out_lgs
 
     def preload_experts(self, item_ids) -> int:
         """Sequentially preloads expert item ids into free slab-pool slots

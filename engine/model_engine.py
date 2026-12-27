@@ -62,6 +62,7 @@ from .config import (
     MAX_DENSE_RAM_GIB,
     MIN_EXPERT_CACHE_GIB,
     ModelConfig,
+    REPO_ROOT,
     SublayerSpec,
     assert_rss_within_cap,
     check_gpu_available_for_live_run,
@@ -367,7 +368,7 @@ class NemoChonkEngine:
         enable_warm_prefill: bool = True,
         use_v5_rls_cache: bool = True,
         rls_burst_guard_reqs: int = 1120,
-        warm_prefill_radix_ram_mib: int = 32,
+        warm_prefill_radix_ram_mib: int = 96,
         warm_prefill_staging_mib: int = 64,
         enable_gdp_ring: bool = False,
         gdp_edit_ring_stride: int = 64,
@@ -418,7 +419,7 @@ class NemoChonkEngine:
         self._tlwu_step_id = 0
         self._tlwu_lm_head_note = ""
         self._npu_device_lock = threading.Lock()
-        self.npu_prefill_min_tokens = int(os.environ.get("NC16_NPU_PREFILL_MIN_TOKENS", "64"))
+        self.npu_prefill_min_tokens = int(os.environ.get("NC16_NPU_PREFILL_MIN_TOKENS", "256"))
         # Optional #1018 AVX-512 VNNI Crystal-Ball prefetch head (graceful no-op when absent)
         cb_env = os.environ.get("NC16_CRYSTALBALL_BIN", "").strip()
         cb_path = Path(crystalball_bin_path) if crystalball_bin_path else (Path(cb_env) if cb_env else None)
@@ -729,6 +730,25 @@ class NemoChonkEngine:
                     self.state_dir / "warm_radix_kv.bin",
                     use_o_direct=False,
                     truncate=True,
+                )
+            # Enable lossless AVX-512 FP32 byte-plane compression (mode=3 kAuto, 0-ULP CRC32C)
+            # + 512 MiB SSD spill tier so 128..4096+ tok checkpoints NEVER fail with -ENOSPC (-28).
+            spill_file = self.state_dir / "warm_radix_spill.bin"
+            try:
+                self.radix_cache.configure_tiering(
+                    compression_mode=3,
+                    eviction_policy=0,
+                    spill_path=spill_file,
+                    max_spill_bytes=512 * 1024 * 1024,
+                    spill_use_o_direct=(backend == "loom_gpu"),
+                )
+            except OSError:
+                self.radix_cache.configure_tiering(
+                    compression_mode=3,
+                    eviction_policy=0,
+                    spill_path=spill_file,
+                    max_spill_bytes=512 * 1024 * 1024,
+                    spill_use_o_direct=False,
                 )
             self.expert_pinner = DualHorizonExpertPinner(
                 n_layers=self.cfg.n_moe_layers,
@@ -2802,11 +2822,19 @@ class NemoChonkEngine:
             and dsa_kv_fp8_override.shape[2] == bpt
         )
         for d in range(self.cfg.n_dsa_layers):
+            hot_start = max(0, n_tok - self.max_hot_kv_tokens)
             for p_idx in range(n_pages):
                 tok0 = p_idx * tpp
                 if use_fp8_ovr:
                     page_u8 = np.ascontiguousarray(
                         dsa_kv_fp8_override[d, tok0 : tok0 + tpp], dtype=np.uint8
+                    )
+                elif tok0 < hot_start and self.kv_pager is not None:
+                    page_u8 = np.ascontiguousarray(
+                        self.kv_pager.gather_tokens(
+                            d, np.arange(tok0, tok0 + tpp, dtype=np.uint32)
+                        ),
+                        dtype=np.uint8,
                     )
                 else:
                     page_u8 = np.zeros((tpp, bpt), dtype=np.uint8)
@@ -2853,13 +2881,15 @@ class NemoChonkEngine:
         # 1. Rehydrate paged FP8 KV into SsdKvPager (and hot window if no FP32 hot tail)
         if restored.dsa_handles:
             pages_u8 = self.radix_cache.rehydrate_kv_pages(restored.dsa_handles)
+            hot_min_tp = max(0, n_tok - self.max_hot_kv_tokens)
+            need_fp8_hot = (restored.dsa_hot_tail_kv is None or len(restored.dsa_hot_tail_kv) == 0)
             for idx_h, h in enumerate(restored.dsa_handles):
                 pg = pages_u8[idx_h].reshape(tpp, self.cfg.dsa_kv_bytes_per_tok_per_layer)
                 base_tp = int(h.page_index) * tpp
                 for j in range(int(h.valid_tokens)):
                     tp = base_tp + j
                     self.kv_pager.append_token(int(h.layer_id), tp, pg[j])
-                    if restored.dsa_hot_tail_kv is None or len(restored.dsa_hot_tail_kv) == 0:
+                    if need_fp8_hot and tp >= hot_min_tp:
                         k_f32, v_f32 = _fp8_e4m3_unpack_kv(pg[j])
                         self._write_hot_dsa_kv(int(h.layer_id), tp % self.max_hot_kv_tokens, k_f32, v_f32)
 
@@ -4246,35 +4276,99 @@ class NemoChonkEngine:
                     else 0
                 )
                 gpu_ckpt_gdp: Optional[bytes] = None
+                use_gpu_vk_prefill = (
+                    self.backend == "loom_gpu"
+                    and self.decode_step is not None
+                    and self._vk_ws_buf is not None
+                    and self.vk_max_k >= 2
+                    and os.environ.get("NC16_GPU_VK_PREFILL", "1") != "0"
+                )
+                if use_gpu_vk_prefill:
+                    # Gear 1: Bit-exact GPU chunked verify_k (K=16, 8, 4, 2, 1) + verify_commit(k)
+                    # with abliterate=False and mode=NC16_DECODE_NO_LOGITS (0.0 ULP vs K=1).
+                    t_pf0 = time.monotonic()
+                    pos = start_pos
+                    end = len(prefill_ids)
+                    while pos < end:
+                        target_end = ckpt_boundary if (ckpt_boundary > pos) else end
+                        rem = target_end - pos
+                        k_chunk = 1
+                        for cand in (16, 8, 4, 2):
+                            if cand <= rem and cand <= self.vk_max_k:
+                                k_chunk = cand
+                                break
+                        if k_chunk == 1:
+                            self.decode_step.step_token(
+                                token_id=int(prefill_ids[pos]),
+                                token_pos=pos,
+                                abliterate=False,
+                                mode=NC16_DECODE_NO_LOGITS,
+                                cs_margin=-1e-4,
+                            )
+                            pos += 1
+                            gpu_steps += 1
+                        else:
+                            chunk_toks = [int(t) for t in prefill_ids[pos : pos + k_chunk]]
+                            k_exec, _, _, _ = self.decode_step.verify_k(
+                                chunk_toks,
+                                pos,
+                                abliterate=False,
+                                mode=NC16_DECODE_NO_LOGITS,
+                                cs_margin=-1e-4,
+                                match_len=0,
+                            )
+                            self.decode_step.verify_commit(int(k_exec), pos)
+                            pos += int(k_exec)
+                            gpu_steps += 1
+                        if (
+                            ckpt_boundary >= 128
+                            and pos == ckpt_boundary
+                            and ckpt_boundary > start_pos
+                            and not saved_exact_ckpt
+                        ):
+                            gpu_ckpt_gdp = self.serialize_gdp_state_fp32_bytes()
+                            if self.radix_cache is not None:
+                                self.save_warm_prefix_checkpoint(
+                                    prefill_ids[:ckpt_boundary],
+                                    gdp_fp32_override=gpu_ckpt_gdp,
+                                )
+                                saved_exact_ckpt = True
+                    pf = PrefillResult(
+                        final_streams=np.zeros((3, self.cfg.dim), dtype=np.float32),
+                        prompt_tokens=len(prefill_ids),
+                        cached_tokens=start_pos,
+                        computed_tokens=len(prefill_ids) - start_pos,
+                        elapsed_sec=time.monotonic() - t_pf0,
+                        driver_mode="gpu_vk16",
+                        gpu_dispatches=gpu_steps,
+                        npu_dispatches=0,
+                    )
+                else:
+                    def _prefill_step(tid: int, pos: int) -> np.ndarray:
+                        nonlocal gpu_steps, gpu_ckpt_gdp
+                        if self.backend == "cpu_mock":
+                            # Strictly post-prefill steering: prompt body never steered.
+                            res_s = self._step_cpu_mock(tid, pos, abliterate=False)
+                        else:
+                            # Explicit mock-only fallback on loom_gpu: honestly count GPU dispatches!
+                            gpu_steps += 1
+                            self.forward_token(tid, pos, abliterate=False, compute_logits=False)
+                            st_off, _ = self._ws["streams"]
+                            res_s = self._ws_buf.f32(st_off, 3 * self.cfg.dim).reshape(3, self.cfg.dim).copy()
+                        if ckpt_boundary >= 128 and (pos + 1) == ckpt_boundary and ckpt_boundary > start_pos:
+                            gpu_ckpt_gdp = self.serialize_gdp_state_fp32_bytes()
+                        return res_s
 
-                def _prefill_step(tid: int, pos: int) -> np.ndarray:
-                    nonlocal gpu_steps, gpu_ckpt_gdp
                     if self.backend == "cpu_mock":
-                        # Strictly post-prefill steering: prompt body never steered.
-                        res_s = self._step_cpu_mock(tid, pos, abliterate=False)
-                    else:
-                        # Explicit mock-only fallback on loom_gpu: honestly count GPU dispatches!
-                        gpu_steps += 1
-                        self.forward_token(tid, pos, abliterate=False, compute_logits=False)
-                        st_off, _ = self._ws["streams"]
-                        res_s = self._ws_buf.f32(st_off, 3 * self.cfg.dim).reshape(3, self.cfg.dim).copy()
-                    if ckpt_boundary >= 128 and (pos + 1) == ckpt_boundary and ckpt_boundary > start_pos:
-                        gpu_ckpt_gdp = self.serialize_gdp_state_fp32_bytes()
-                    return res_s
-
-                if self.backend == "cpu_mock":
-                    _prefill_step._nc16_cpu_only = True  # type: ignore[attr-defined]
-                pf = self.npu_driver.prefill(prefill_ids, start_pos, _prefill_step)
-                if gpu_steps > 0:
-                    pf.gpu_dispatches = gpu_steps
-                if gpu_ckpt_gdp is not None and self.radix_cache is not None:
-                    try:
+                        _prefill_step._nc16_cpu_only = True  # type: ignore[attr-defined]
+                    pf = self.npu_driver.prefill(prefill_ids, start_pos, _prefill_step)
+                    if gpu_steps > 0:
+                        pf.gpu_dispatches = gpu_steps
+                    if gpu_ckpt_gdp is not None and self.radix_cache is not None:
                         self.save_warm_prefix_checkpoint(
                             prefill_ids[:ckpt_boundary], gdp_fp32_override=gpu_ckpt_gdp
                         )
                         saved_exact_ckpt = True
-                    except OSError:
-                        pass
 
             stats.prefill_sec = pf.elapsed_sec
             stats.prefill_mode = pf.driver_mode
@@ -4338,11 +4432,30 @@ class NemoChonkEngine:
                 return None
             try:
                 x_taps, _r, _m = self.decode_step.read_taps()
+                if int(_m[2]) != 0x1F:
+                    return None
                 u32 = np.ascontiguousarray(x_taps, dtype=np.float32).view(np.uint32)
                 bf16 = (u32 >> 16).astype(np.uint16)
                 return [bf16[i].tobytes() for i in range(min(5, bf16.shape[0]))]
             except Exception:
                 return None
+
+        def _project_tlwu_hidden(k_draft: int) -> Optional[List[int]]:
+            """Projects rows 1..k_draft of tlwu's [16, 3072] BF16 hidden states
+            through the GPU Penumbra / LM-head into exact draft token IDs."""
+            if tlwu_daemon is None or self.decode_step is None or k_draft <= 0:
+                return None
+            raw_h = tlwu_daemon.last_hidden_bf16()
+            row_bytes = int(self.cfg.dim) * 2  # 6,144 B per BF16 row
+            end_off = (k_draft + 1) * row_bytes
+            if not raw_h or len(raw_h) < end_off:
+                return None
+            # Row 0 is the anchor output; rows 1..k_draft are the k_draft drafts!
+            rows_1_to_k = raw_h[row_bytes:end_off]
+            ids_arr, _ = self.decode_step.project_lm_head_bf16(
+                rows_1_to_k, k_draft, cs_margin=-1e-4
+            )
+            return [int(t) for t in ids_arr[:k_draft]]
 
         try:
             while emitted_total < max_new:
@@ -4368,7 +4481,7 @@ class NemoChonkEngine:
                             prop_tokens = list(prop.tokens)
                             prop_match_len = prop.match_len
                             prop_source = "omnisuffix"
-                        # Hybrid OmniSuffix -> FD-isolated XDNA2 nc16_tlwu_daemon + PEARL + DynK!
+                        # Hybrid OmniSuffix -> FD-isolated XDNA2 nc16_tlwu_daemon + GPU Penumbra + PEARL + DynK!
                         if prop_dlen == 0 and tlwu_daemon is not None:
                             dyn_k = (
                                 int(self._tlwu_dynk.choose_k())
@@ -4377,18 +4490,22 @@ class NemoChonkEngine:
                             )
                             dyn_k = max(1, min(dyn_k, self.vk_max_k - 1 if self.vk_max_k > 1 else 15))
                             d_res = None
+                            d_k = dyn_k
                             if pearl_fut is not None:
-                                fut_anchor, fut_obj = pearl_fut
+                                fut_anchor, fut_k, fut_obj = pearl_fut
                                 pearl_fut = None
-                                if fut_anchor == cur_tok:
-                                    try:
-                                        d_res = fut_obj.result(timeout=2.0)
-                                    except Exception:
-                                        d_res = None
+                                # Always drain background PEARL propose() before touching shm!
+                                try:
+                                    fut_res = fut_obj.result(timeout=2.0)
+                                except Exception:
+                                    fut_res = None
+                                if fut_res is not None and fut_anchor == cur_tok:
+                                    d_res = fut_res
+                                    d_k = fut_k
                             if d_res is None:
                                 taps_bf16 = _read_taps_bf16()
                                 if taps_bf16 is not None:
-                                    ctx_tail = (self.token_history[-255:] + [cur_tok])[-256:]
+                                    ctx_tail = (self.token_history[-4095:] + [cur_tok])[-4096:]
                                     try:
                                         d_res = tlwu_daemon.propose(
                                             taps_bf16,
@@ -4399,13 +4516,21 @@ class NemoChonkEngine:
                                             timeout_s=2.0,
                                         )
                                         self._tlwu_step_id += 1
+                                        d_k = dyn_k
                                     except Exception:
                                         d_res = None
-                            if d_res is not None and getattr(d_res, "status", 1) == 0 and d_res.tokens:
-                                prop_tokens = [int(t) for t in d_res.tokens[:dyn_k]]
-                                prop_dlen = len(prop_tokens)
-                                prop_match_len = 0
-                                prop_source = "tlwu_xdna2"
+                            if d_res is not None and getattr(d_res, "status", 1) == 0:
+                                proj_toks = _project_tlwu_hidden(d_k)
+                                if proj_toks:
+                                    prop_tokens = proj_toks
+                                    prop_dlen = len(prop_tokens)
+                                    prop_match_len = 0
+                                    prop_source = "tlwu_xdna2"
+                                elif d_res.tokens:
+                                    prop_tokens = [int(t) for t in d_res.tokens[:d_k]]
+                                    prop_dlen = len(prop_tokens)
+                                    prop_match_len = 0
+                                    prop_source = "tlwu_xdna2"
                     max_d = min(
                         prop_dlen,
                         max_new - emitted_total - 1,
@@ -4426,7 +4551,7 @@ class NemoChonkEngine:
                             taps_next = _read_taps_bf16()
                             if taps_next is not None:
                                 pred_anchor = int(batch_toks[-1])
-                                pred_ctx = (self.token_history[-252:] + batch_toks)[-256:]
+                                pred_ctx = (self.token_history[-4080:] + batch_toks)[-4096:]
                                 next_k = (
                                     int(self._tlwu_dynk.choose_k())
                                     if (self._tlwu_dynk is not None and hasattr(self._tlwu_dynk, "choose_k"))
@@ -4437,6 +4562,7 @@ class NemoChonkEngine:
                                 self._tlwu_step_id += 1
                                 pearl_fut = (
                                     pred_anchor,
+                                    next_k,
                                     pearl_pool.submit(
                                         tlwu_daemon.propose,
                                         taps_next,
@@ -4610,6 +4736,12 @@ class NemoChonkEngine:
                         break
                     cur_tok = next_tok
         finally:
+            if pearl_fut is not None:
+                try:
+                    pearl_fut[2].result(timeout=2.0)
+                except Exception:
+                    pass
+                pearl_fut = None
             if pearl_pool is not None:
                 pearl_pool.shutdown(wait=False)
             if exact_rng is not None:
@@ -4624,43 +4756,67 @@ class NemoChonkEngine:
     # ------------------------------------------------------------------
 
     def _ensure_tlwu_daemon(self):
-        """Lazily start the FD-isolated XDNA2 nc16_tlwu_daemon (#1064).
+        """Start (or reuse) the FD-isolated XDNA2 nc16_tlwu_daemon (#1064) with
+        return_hidden=True so GPU Penumbra projects real [k, 3072] BF16 hidden
+        states into exact draft token IDs.
 
         Strictly FD-isolated: parent holds /dev/kfd only; child daemon holds
-        /dev/accel/accel0 only (HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="").
-        Returns None cleanly if the daemon binary / ELF / model is unavailable.
+        /dev/accel/accel0 only (kfd_fds=0). Serialized with NPU prefill via
+        self._npu_device_lock so prefill and tlwu never contend on accel0.
         """
         if self._tlwu_daemon is not None:
             return self._tlwu_daemon
         if self.draft_mode != "tlwu" or self.archive is None:
             return None
-        try:
-            from .tlwu_daemon_client import (
-                TlwuDaemonClient,
-                default_model_path,
-                find_daemon_bin,
-            )
-            daemon_bin = find_daemon_bin()
-            model_path = str(self.tlwu_bin_path) if (self.tlwu_bin_path and self.tlwu_bin_path.is_file()) else default_model_path()
-            xdna_elf = REPO_ROOT / "kernels" / "npu" / "nc16_tlwu_dflash2_b16.xdna"
-            hal_so = REPO_ROOT / "runtime" / "build" / "libnc16_xdna_hal.so"
-            if not daemon_bin or not Path(model_path).is_file() or not xdna_elf.is_file() or not hal_so.is_file():
-                return None
-            client = TlwuDaemonClient(
-                model_path=model_path,
-                daemon_bin=daemon_bin,
-                backend="xdna2",
-                xdna_elf=str(xdna_elf),
-                hal_so=str(hal_so),
-                nc16_path=str(self.archive.path),
-                strict=False,
-                ready_timeout_s=30.0,
-            )
-            client.start()
-            self._tlwu_daemon = client
-            return self._tlwu_daemon
-        except Exception:
+        # Opt-in guard until read_taps() segfault under verify_k is resolved:
+        # set NC16_TLWU_LIVE=1 to activate the live XDNA2 tlwu daemon + GPU Penumbra hook.
+        if os.environ.get("NC16_TLWU_LIVE", "0") != "1":
             return None
+        with self._npu_device_lock:
+            if self._tlwu_daemon is not None:
+                return self._tlwu_daemon
+            try:
+                from .tlwu_daemon_client import (
+                    TlwuDaemonClient,
+                    default_model_path,
+                    find_daemon_bin,
+                )
+                daemon_bin = find_daemon_bin()
+                model_path = (
+                    str(self.tlwu_bin_path)
+                    if (self.tlwu_bin_path and self.tlwu_bin_path.is_file())
+                    else default_model_path()
+                )
+                xdna_elf = REPO_ROOT / "kernels" / "npu" / "nc16_tlwu_dflash2_b16.xdna"
+                hal_so = REPO_ROOT / "runtime" / "build" / "libnc16_xdna_hal.so"
+                if (
+                    not daemon_bin
+                    or not Path(model_path).is_file()
+                    or not xdna_elf.is_file()
+                    or not hal_so.is_file()
+                ):
+                    return None
+                client = TlwuDaemonClient(
+                    model_path=model_path,
+                    daemon_bin=daemon_bin,
+                    backend="xdna2",
+                    xdna_elf=str(xdna_elf),
+                    hal_so=str(hal_so),
+                    nc16_path=str(self.archive.path),
+                    return_hidden=True,
+                    strict=False,
+                    ready_timeout_s=30.0,
+                )
+                client.start()
+                self._tlwu_daemon = client
+                return self._tlwu_daemon
+            except Exception as exc:
+                print(
+                    f"[tlwu] warning: nc16_tlwu_daemon start failed: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return None
 
     def _ensure_tlwu_driver(self):
         """Lazily auto-locate + load the tlwu Q3_G64 drafter (164.85 MiB bin +
