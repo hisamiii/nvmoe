@@ -158,6 +158,13 @@ def resolve_verify_dispatch(archive_version: Optional[int]) -> VerifyDispatch:
             (),
             ("nc16_verify_k_v6.loom 1x-weight-read K=4/8/16 exports wired",),
         )
+    if v == 7:
+        return VerifyDispatch(
+            v,
+            "native",
+            (),
+            ("nc16_v7_wide_bitstream.loom + nc16_verify_k_v6.loom b128 K=4/8/16 exports wired",),
+        )
     return VerifyDispatch(
         v,
         "sequential",

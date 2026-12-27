@@ -310,6 +310,7 @@ typedef struct nc16_decode_kernels {
   void* v7_shk2_ksplit_vk8_b128;
   void* v7_shk2_ksplit_vk16_b128;
   void* v7_huf_pair_w1_vk_b128;
+  void* v7_huf_pair_w2_zskip_g16_b128;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {

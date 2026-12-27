@@ -14,7 +14,11 @@ bool DecodeContext::UseV7FusedKsplit(const nc16_dense_lin_desc_t& d) const {
     const char* e = std::getenv("NC16_V7_FUSED");
     return !(e && e[0] == '0' && e[1] == '\0');
   }();
-  if (!enabled) return false;
+  static const bool fused_small = []() {
+    const char* e = std::getenv("NC16_V7_FUSED_SMALL");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  if (!enabled || !fused_small) return false;
   return d.codec == NC16_CODEC_BF16_SHK2_4W &&
          (d.flags & NC16_TD_FLAG_V7_SHK2_B128) != 0;
 }
@@ -32,13 +36,17 @@ int DecodeContext::DispatchK1V7Fused(
       int v = std::atoi(e);
       if (v >= 0 && v <= 4096) return static_cast<uint32_t>(v);
     }
-    return 320u;  // 8 WGs/CU x 40 CUs = 1,280 concurrent wave32s (16/16 occ!)
+    return 160u;  // 4 WGs/CU x 40 CUs = 640 concurrent wave32s (exact 1-wave resident fit!)
   }();
   const uint32_t tot_wave_tiles = tot_waves * ks;
   const uint32_t n_wg_direct = (tot_wave_tiles + 3u) / 4u;
+  // Hybrid persistent rule: launch directly when <= 200 WGs (eliminates tail
+  // wavefront bubble on dsa_multi=180 & zero atomic overhead on small ops);
+  // clamp to max_pers_wg (160) only for large multi-wave dispatches (gdp_multi/mlp_w1).
   const uint32_t n_wg =
-      (max_pers_wg > 0u && n_wg_direct > max_pers_wg) ? max_pers_wg
-                                                      : n_wg_direct;
+      (max_pers_wg > 0u && n_wg_direct > 200u && n_wg_direct > max_pers_wg)
+          ? max_pers_wg
+          : n_wg_direct;
   const uint64_t p_len =
       static_cast<uint64_t>(ks) * static_cast<uint64_t>(tot_y) * 4ULL;
   const uint64_t ctrl_off =
@@ -376,7 +384,7 @@ int DecodeContext::DispatchK1E8m0Batch(const SlotDispatchInfo* subset, uint32_t 
   const uint64_t offs[4] = {desc_off, 0ULL, 0ULL, ws.v5_w1_scales.off};
   const uint64_t lens[4] = {static_cast<uint64_t>(n_it) * 40ULL,
                             dense_buf_bytes, slab_pool_bytes, out_total};
-  return Dispatch(kernels.k1_e8m0_batch, n_it, 1, 1, sc, 2, bufs, offs, lens,
+  return Dispatch(kernels.k1_e8m0_batch, n_it, 2, 1, sc, 2, bufs, offs, lens,
                   4, barrier_after);
 }
 
@@ -481,8 +489,22 @@ int DecodeContext::DispatchK1MoeW2Batch(const SlotDispatchInfo* subset, uint32_t
     }
   }
   const uint64_t sc[2] = {topk, slab_pool_bytes};
-  const uint64_t slot_out_len = static_cast<uint64_t>(topk) * 8ULL * 768ULL * 4ULL;
   if (is_v6) {
+    static const bool w2_v6_force = []() {
+      const char* e = std::getenv("NC16_V7_W2_V6");
+      return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    static const bool w2_g16_on = []() {
+      const char* e = std::getenv("NC16_V7_W2_G16");
+      return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    const bool use_g16 =
+        v7_wide_active() && !w2_v6_force && w2_g16_on &&
+        kernels.v7_huf_pair_w2_zskip_g16_b128 != nullptr &&
+        ws.slot_out.len >= static_cast<uint64_t>(topk) * 16ULL * 768ULL * 4ULL;
+    const uint32_t gx_w2 = use_g16 ? 16u : 8u;
+    const uint64_t slot_out_len =
+        static_cast<uint64_t>(topk) * static_cast<uint64_t>(gx_w2) * 768ULL * 4ULL;
     void* const bufs[7] = {ws_buf, ws_buf, ws_buf, dense_buf, slab_pool_buf,
                            ws_buf, ws_buf};
     const uint64_t offs[7] = {ws.h_act.off, ws.top_w.off, desc_off, 0ULL,
@@ -493,15 +515,17 @@ int DecodeContext::DispatchK1MoeW2Batch(const SlotDispatchInfo* subset, uint32_t
                               ws.v5_w2_scales.len, slot_out_len};
     cur_moe_is_v6 = true;
     cur_moe_is_k1_batched = true;
-    cur_moe_combine_slots = topk * 8u;
-    void* w2_kern =
-        (v7_wide_active() && kernels.v7_huf_pair_w2_zskip_b128 &&
-         !(std::getenv("NC16_V7_W2_V6") && std::getenv("NC16_V7_W2_V6")[0] == '1'))
-            ? kernels.v7_huf_pair_w2_zskip_b128
-            : kernels.k1_huf_pair_w2_zskip_batch;
-    return Dispatch(w2_kern, 8, count, 1, sc, 2, bufs, offs, lens, 7,
+    cur_moe_combine_slots = topk * gx_w2;
+    void* w2_kern = use_g16
+                        ? kernels.v7_huf_pair_w2_zskip_g16_b128
+                        : ((v7_wide_active() && kernels.v7_huf_pair_w2_zskip_b128 &&
+                            !w2_v6_force)
+                               ? kernels.v7_huf_pair_w2_zskip_b128
+                               : kernels.k1_huf_pair_w2_zskip_batch);
+    return Dispatch(w2_kern, gx_w2, count, 1, sc, 2, bufs, offs, lens, 7,
                     barrier_after);
   }
+  const uint64_t slot_out_len = static_cast<uint64_t>(topk) * 8ULL * 768ULL * 4ULL;
   void* const bufs[7] = {ws_buf, ws_buf, ws_buf, dense_buf, ws_buf,
                          slab_pool_buf, ws_buf};
   const uint64_t offs[7] = {ws.h_act.off, ws.top_w.off, desc_off, 0ULL,
@@ -746,7 +770,7 @@ int DecodeContext::DispatchK1E8m0BatchPrebuilt(uint32_t count, int barrier_after
                             ws.v5_w1_scales.off};
   const uint64_t lens[4] = {static_cast<uint64_t>(n_it) * 40ULL,
                             dense_buf_bytes, slab_pool_bytes, out_total};
-  return Dispatch(kernels.k1_e8m0_batch, n_it, 1, 1, sc, 2, bufs, offs, lens,
+  return Dispatch(kernels.k1_e8m0_batch, n_it, 2, 1, sc, 2, bufs, offs, lens,
                   4, barrier_after);
 }
 
@@ -773,9 +797,22 @@ int DecodeContext::DispatchK1MoeW1BatchPrebuilt(uint32_t count, int barrier_afte
 
 int DecodeContext::DispatchK1MoeW2BatchPrebuilt(uint32_t count, int barrier_after) {
   const uint64_t sc[2] = {topk, slab_pool_bytes};
-  const uint64_t slot_out_len =
-      static_cast<uint64_t>(topk) * 8ULL * 768ULL * 4ULL;
   if (Nc16IsV6Family(archive_version)) {
+    static const bool w2_v6_force = []() {
+      const char* e = std::getenv("NC16_V7_W2_V6");
+      return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    static const bool w2_g16_on = []() {
+      const char* e = std::getenv("NC16_V7_W2_G16");
+      return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    const bool use_g16 =
+        v7_wide_active() && !w2_v6_force && w2_g16_on &&
+        kernels.v7_huf_pair_w2_zskip_g16_b128 != nullptr &&
+        ws.slot_out.len >= static_cast<uint64_t>(topk) * 16ULL * 768ULL * 4ULL;
+    const uint32_t gx_w2 = use_g16 ? 16u : 8u;
+    const uint64_t slot_out_len =
+        static_cast<uint64_t>(topk) * static_cast<uint64_t>(gx_w2) * 768ULL * 4ULL;
     void* const bufs[7] = {ws_buf, ws_buf, ws_buf, dense_buf, slab_pool_buf,
                            ws_buf, ws_buf};
     const uint64_t offs[7] = {ws.h_act.off, ws.top_w.off, ws.k1_w2_desc.off,
@@ -787,15 +824,18 @@ int DecodeContext::DispatchK1MoeW2BatchPrebuilt(uint32_t count, int barrier_afte
                               ws.v5_w2_scales.len, slot_out_len};
     cur_moe_is_v6 = true;
     cur_moe_is_k1_batched = true;
-    cur_moe_combine_slots = topk * 8u;
-    void* w2_kern =
-        (v7_wide_active() && kernels.v7_huf_pair_w2_zskip_b128 &&
-         !(std::getenv("NC16_V7_W2_V6") && std::getenv("NC16_V7_W2_V6")[0] == '1'))
-            ? kernels.v7_huf_pair_w2_zskip_b128
-            : kernels.k1_huf_pair_w2_zskip_batch;
-    return Dispatch(w2_kern, 8, count, 1, sc, 2, bufs, offs, lens, 7,
+    cur_moe_combine_slots = topk * gx_w2;
+    void* w2_kern = use_g16
+                        ? kernels.v7_huf_pair_w2_zskip_g16_b128
+                        : ((v7_wide_active() && kernels.v7_huf_pair_w2_zskip_b128 &&
+                            !w2_v6_force)
+                               ? kernels.v7_huf_pair_w2_zskip_b128
+                               : kernels.k1_huf_pair_w2_zskip_batch);
+    return Dispatch(w2_kern, gx_w2, count, 1, sc, 2, bufs, offs, lens, 7,
                     barrier_after);
   }
+  const uint64_t slot_out_len =
+      static_cast<uint64_t>(topk) * 8ULL * 768ULL * 4ULL;
   void* const bufs[7] = {ws_buf, ws_buf, ws_buf, dense_buf, ws_buf,
                          slab_pool_buf, ws_buf};
   const uint64_t offs[7] = {ws.h_act.off, ws.top_w.off, ws.k1_w2_desc.off,
@@ -1174,14 +1214,14 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
     }
     return def_v;
   };
-  const uint32_t v7_mlp_w1_ks = env_ks("NC16_V7_MLP_W1_KS", 4u, 16u);
-  const uint32_t v7_gdp_multi_ks = env_ks("NC16_V7_GDP_MULTI_KS", 4u, 12u);
-  const uint32_t v7_gdp_wo_ks = env_ks("NC16_V7_GDP_WO_KS", 4u, 12u);
-  const uint32_t v7_dsa_multi_ks = env_ks("NC16_V7_DSA_MULTI_KS", 6u, 12u);
-  const uint32_t v7_dsa_wo_ks = env_ks("NC16_V7_DSA_WO_KS", 4u, 12u);
-  const uint32_t v7_shared_w1_ks = env_ks("NC16_V7_SHARED_W1_KS", 4u, 12u);
-  const uint32_t v7_step_a_ks = env_ks("NC16_V7_STEP_A_KS", 8u, 24u);
-  const uint32_t v7_moe_up_ks = env_ks("NC16_V7_MOE_UP_KS", 2u, 8u);
+  const uint32_t v7_mlp_w1_ks = env_ks("NC16_V7_MLP_W1_KS", 5u, 16u);
+  const uint32_t v7_gdp_multi_ks = env_ks("NC16_V7_GDP_MULTI_KS", 5u, 12u);
+  const uint32_t v7_gdp_wo_ks = env_ks("NC16_V7_GDP_WO_KS", 5u, 12u);
+  const uint32_t v7_dsa_multi_ks = env_ks("NC16_V7_DSA_MULTI_KS", 5u, 12u);
+  const uint32_t v7_dsa_wo_ks = env_ks("NC16_V7_DSA_WO_KS", 5u, 12u);
+  const uint32_t v7_shared_w1_ks = env_ks("NC16_V7_SHARED_W1_KS", 5u, 12u);
+  const uint32_t v7_step_a_ks = env_ks("NC16_V7_STEP_A_KS", 16u, 24u);
+  const uint32_t v7_moe_up_ks = env_ks("NC16_V7_MOE_UP_KS", 4u, 8u);
 
   for (size_t i = 0; i < blocks.size(); ++i) {
     const auto& b = blocks[i];

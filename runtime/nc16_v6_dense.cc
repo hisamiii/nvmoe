@@ -6,6 +6,15 @@
 namespace nc16_decode_internal {
 
 uint32_t DecodeContext::Dwz48Ks() const {
+  static const uint32_t env_ks = []() -> uint32_t {
+    if (const char* e = std::getenv("NC16_DWZ48_KS")) {
+      int v = std::atoi(e);
+      if (v >= 128 && v <= 512 && (v % 4) == 0) return static_cast<uint32_t>(v);
+    }
+    return 320u;
+  }();
+  const uint64_t need = static_cast<uint64_t>((env_ks + 3u) / 4u) * 3072ULL * 4ULL;
+  if (ws.k1_ks_partial.len >= need) return env_ks;
   return (ws.k1_ks_partial.len >= 80ULL * 3072ULL * 4ULL) ? 320u : 128u;
 }
 
