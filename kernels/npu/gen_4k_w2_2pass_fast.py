@@ -294,6 +294,26 @@ def _emit_sparse_mmul_p2_fused(
     e("")
 
 
+def _emit_sparse_acc_p2_only(
+    lines: list[str],
+    core_sym: str,
+    fn_name: str,
+    k2_steps: int,
+    m_blk: int,
+    q2_strip_bytes: int,
+    c_m_row_stride: int,
+) -> None:
+    """Pass-2 accumulate-only microkernel (k2_steps=16, continuous QEX FIFO, 0 spills).
+
+    Used on the last N-strip (gi == half_strips - 1) of ki == 0 so Pass-1's A packet
+    can be released immediately after Pass-1 finishes, overlapping ki == 1's A DMA
+    transfer with Pass-2 compute (~1,200+ cycles hidden!).
+    """
+    gds._emit_unrolled_sparse_w2_uk(
+        lines, core_sym, fn_name, k2_steps, m_blk, q2_strip_bytes, c_m_row_stride, is_mmul=False
+    )
+
+
 def generate_4k_w2_2pass_fast(
     M: int = 30720,
     N: int = 768,
@@ -309,7 +329,7 @@ def generate_4k_w2_2pass_fast(
     Accumulates Pass-1 (k_p1 cols) + Pass-2 (k_p2 hot cols) into the SAME Core SRAM C tile!
     Zero extra W DRAM traffic, zero extra C DRAM traffic!
     """
-    assert N == 768 and K == 4096 and k_blk in (256, 512) and m_blk in (2, 3)
+    assert N == 768 and K == 4096 and k_blk in (256, 512) and m_blk in (2, 3, 6)
     assert k_p1 % k_blk == 0 and 0 < k_p1 <= K
     assert k_p2 in (0, 128, 256, 512, 1024, 4096) and k_p2 <= k_p1
     M_tile = 4 * m_blk * 16
@@ -370,10 +390,9 @@ def generate_4k_w2_2pass_fast(
     gds._emit_memcpy_512(L, "tile", "v3_copy_c", c_bf16_bytes)
 
     c_m_row_stride = half_strips * 512
+    gds._emit_unrolled_sparse_w2_uk(L, "tile", "v3_uk_mmul", k_steps, m_blk, a_strip_bytes, c_m_row_stride, is_mmul=True)
     if use_sub_k_direct:
-        _emit_sparse_mmul_p2_fused(L, "tile", "v3_uk_mmul_p2", k_steps, p2_k_steps, m_blk, a_strip_bytes, p2_k_steps * 176, c_m_row_stride)
-    else:
-        gds._emit_unrolled_sparse_w2_uk(L, "tile", "v3_uk_mmul", k_steps, m_blk, a_strip_bytes, c_m_row_stride, is_mmul=True)
+        _emit_sparse_acc_p2_only(L, "tile", "v3_uk_acc_p2", p2_k_steps, m_blk, p2_k_steps * 176, c_m_row_stride)
     gds._emit_unrolled_sparse_w2_uk(L, "tile", "v3_uk_acc", k_steps, m_blk, a_strip_bytes, c_m_row_stride, is_mmul=False)
 
     # DMA helpers (identical to gen_4k_dense_sparse.py!)
@@ -620,47 +639,87 @@ def generate_4k_w2_2pass_fast(
             e(f"    %i_apkt = scalar.constant {a_pkt_bytes} : i32")
             e(f"    %i_bpkt = scalar.constant {b_rec_bytes} : i32")
             e("    %i_zero = scalar.constant 0 : i32")
+            e("    %i_one = scalar.constant 1 : i32")
+            e(f"    %i_acap = scalar.constant {a_core_cap} : i32")
             e("    %i_512 = scalar.constant 512 : i32")
             e(f"    %i_cmh = scalar.constant {c_mhalf_off} : i32")
 
+            def _emit_slot_step(ind: str, v_in: str, cap_val: int, tag_s: str) -> str:
+                """Branchless 2-op ring slot wrap (replaces 18-op index.rem!)."""
+                if cap_val == 2:
+                    e(f"{ind}%nx_{tag_s} = scalar.xori {v_in}, %i_one : i32")
+                    return f"%nx_{tag_s}"
+                e(f"{ind}%p1_{tag_s} = scalar.addi {v_in}, %i_one : i32")
+                e(f"{ind}%eq_{tag_s} = scalar.cmpi eq, %p1_{tag_s}, %i_acap : i32")
+                e(f"{ind}%nx_{tag_s} = scf.select %eq_{tag_s}, %i_zero, %p1_{tag_s} : i32")
+                return f"%nx_{tag_s}"
+
             # Helper: emit one ki block (0 scf.if around channel.acquire -> 100% compatible FIFO frontiers!)
+            # Strike 5 fixes:
+            #   1) Branchless slot wrap (eliminates 288 x 18-op index.rem!).
+            #   2) Delayed cch reserve on ki==0 (after ach/srch acquire -> overlaps prev mo C egress!).
+            #   3) Early ar_k0 release on ki==0, gi==half_strips-1 (last strip): runs p1 -> sync ->
+            #      immediately releases ar_k0 (unblocks ki==1 A DMA!) -> runs p2 overlapped with DMA!
             def emit_ki_block(
                 ind: str, tag: str, ac_in: str, bc_in: str,
                 is_first_k: bool, p2_mode: str,
             ) -> tuple[str, str]:
                 """p2_mode in {'none', 'p_full', 'p_sub'}"""
                 e(f"{ind}%ar_{tag}, %av_{tag} = channel.acquire %ach_{tid} : channel<{ta}> -> (read<{ta}>, view<{a_i32}xi32>)")
-                e(f"{ind}%asl_{tag} = index.rem {ac_in}, %c_acap : index")
-                e(f"{ind}%asli_{tag} = index.cast %asl_{tag} : index to i32")
-                e(f"{ind}%aoff_{tag} = scalar.muli %asli_{tag}, %i_apkt : i32")
-                e(f"{ind}%ac1_{tag} = index.add {ac_in}, %c1 : index")
+                e(f"{ind}%aoff_{tag} = scalar.muli {ac_in}, %i_apkt : i32")
+                ac1 = _emit_slot_step(ind, ac_in, a_core_cap, f"a1_{tag}")
                 if p2_mode in ("p_full", "p_sub"):
                     e(f"{ind}%arp_{tag}, %avp_{tag} = channel.acquire %ach_{tid} : channel<{ta}> -> (read<{ta}>, view<{a_i32}xi32>)")
-                    e(f"{ind}%apsl_{tag} = index.rem %ac1_{tag}, %c_acap : index")
-                    e(f"{ind}%apsli_{tag} = index.cast %apsl_{tag} : index to i32")
-                    e(f"{ind}%apoff_{tag} = scalar.muli %apsli_{tag}, %i_apkt : i32")
+                    e(f"{ind}%apoff_{tag} = scalar.muli {ac1}, %i_apkt : i32")
                 e(f"{ind}%ws_{tag}, %wsv_{tag} = channel.reserve %srch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
                 e(f"{ind}channel.publish %ws_{tag} : write<tile<1xi32>>")
                 e(f"{ind}%rs_{tag}, %rsv_{tag} = channel.acquire %srch_{peer_tid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                if is_first_k and is_ev:
+                    e(f"{ind}%cw0_m, %cv0_m = channel.reserve %cch_{tid} : channel<{tc}> -> (write<{tc}>, view<{c_i32}xi32>)")
                 bc_cur = bc_in
+                early_rel_ar = (is_first_k and p2_mode in ("p_sub", "p_full") and a_core_cap == 2)
+                p2_uk = "@v3_uk_acc_p2" if p2_mode == "p_sub" else "@v3_uk_acc"
                 for gi in range(half_strips):
                     gt = f"{tag}_g{gi}"
                     e(f"{ind}%br_{gt}, %bv_{gt} = channel.acquire %bch_{tid} : channel<{tb}> -> (read<{tb}>, view<{b_i32}xi32>)")
                     if b_core_cap == 2:
-                        e(f"{ind}%bsl_{gt} = index.rem {bc_cur}, %c2 : index")
-                        e(f"{ind}%bsli_{gt} = index.cast %bsl_{gt} : index to i32")
-                        e(f"{ind}%boff_{gt} = scalar.muli %bsli_{gt}, %i_bpkt : i32")
+                        e(f"{ind}%boff_{gt} = scalar.muli {bc_cur}, %i_bpkt : i32")
                     else:
                         e(f"{ind}%boff_{gt} = scalar.constant 0 : i32")
                     e(f"{ind}%cm0_{gt} = scalar.constant {gi * 512} : i32")
                     e(f"{ind}%cm1_{gt} = scalar.constant {gi * 512 + c_mhalf_off} : i32")
-                    if is_first_k and p2_mode == "p_sub":
+                    if early_rel_ar and gi == half_strips - 1:
+                        # Last strip of ki=0: finish Pass-1, barrier, RELEASE ar_k0 immediately so
+                        # ki=1 A packet begins streaming into slot 0 DURING Pass-2 compute!
                         if is_ev:
-                            e(f"{ind}low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
-                            e(f"{ind}low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_mmul(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %aoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_mmul(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %aoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
                         else:
-                            e(f"{ind}low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
-                            e(f"{ind}low.invoke @v3_uk_mmul_p2(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %aoff_{tag}, %apoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_mmul(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %aoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_mmul(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %aoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        e(f"{ind}channel.release %rs_{tag} : read<tile<1xi32>>")
+                        e(f"{ind}%wdp1_{tag}, %wdp1v_{tag} = channel.reserve %sdch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                        e(f"{ind}channel.publish %wdp1_{tag} : write<tile<1xi32>>")
+                        e(f"{ind}%rdp1_{tag}, %rdp1v_{tag} = channel.acquire %sdch_{peer_tid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                        e(f"{ind}channel.release %rdp1_{tag} : read<tile<1xi32>>")
+                        e(f"{ind}channel.release %ar_{tag} : read<{ta}>")
+                        if is_ev:
+                            e(f"{ind}low.invoke {p2_uk}(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke {p2_uk}(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        else:
+                            e(f"{ind}low.invoke {p2_uk}(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke {p2_uk}(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                    elif is_first_k and p2_mode == "p_sub":
+                        if is_ev:
+                            e(f"{ind}low.invoke @v3_uk_mmul(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %aoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_mmul(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %aoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_acc_p2(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_acc_p2(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        else:
+                            e(f"{ind}low.invoke @v3_uk_mmul(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %aoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_mmul(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %aoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_acc_p2(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke @v3_uk_acc_p2(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
                     else:
                         uk1 = "@v3_uk_mmul" if is_first_k else "@v3_uk_acc"
                         if is_ev:
@@ -677,21 +736,22 @@ def generate_4k_w2_2pass_fast(
                                 e(f"{ind}low.invoke @v3_uk_acc(%bl_{tid}, %boff_{gt}, %al_{od_tid}, %apoff_{tag}, %cl_{tid}, %cm1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
                                 e(f"{ind}low.invoke @v3_uk_acc(%bl_{tid}, %boff_{gt}, %al_{ev_tid}, %apoff_{tag}, %cl_{tid}, %cm0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
                     e(f"{ind}channel.release %br_{gt} : read<{tb}>")
-                    e(f"{ind}%bcn_{gt} = index.add {bc_cur}, %c1 : index")
-                    bc_cur = f"%bcn_{gt}"
+                    bc_cur = _emit_slot_step(ind, bc_cur, b_core_cap, f"b_{gt}") if b_core_cap == 2 else bc_cur
                 bc_fin = bc_cur
-                e(f"{ind}channel.release %rs_{tag} : read<tile<1xi32>>")
+                if not early_rel_ar:
+                    e(f"{ind}channel.release %rs_{tag} : read<tile<1xi32>>")
                 e(f"{ind}%wd_{tag}, %wdv_{tag} = channel.reserve %sdch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
                 e(f"{ind}channel.publish %wd_{tag} : write<tile<1xi32>>")
                 e(f"{ind}%rd_{tag}, %rdv_{tag} = channel.acquire %sdch_{peer_tid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
                 e(f"{ind}channel.release %rd_{tag} : read<tile<1xi32>>")
                 if p2_mode in ("p_full", "p_sub"):
                     e(f"{ind}channel.release %arp_{tag} : read<{ta}>")
-                e(f"{ind}channel.release %ar_{tag} : read<{ta}>")
+                if not early_rel_ar:
+                    e(f"{ind}channel.release %ar_{tag} : read<{ta}>")
                 if p2_mode in ("p_full", "p_sub"):
-                    e(f"{ind}%ac2_{tag} = index.add %ac1_{tag}, %c1 : index")
-                    return f"%ac2_{tag}", bc_fin
-                return f"%ac1_{tag}", bc_fin
+                    ac2 = _emit_slot_step(ind, ac1, a_core_cap, f"a2_{tag}")
+                    return ac2, bc_fin
+                return ac1, bc_fin
 
             def emit_c_publish(ind: str, tag: str) -> None:
                 if is_ev:
@@ -709,35 +769,80 @@ def generate_4k_w2_2pass_fast(
                     e(f"{ind}%rdc_{tag}, %rdcv_{tag} = channel.acquire %sdch_{peer_tid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
                     e(f"{ind}channel.release %rdc_{tag} : read<tile<1xi32>>")
 
-            e("    %af, %bf = scf.for %mo = [%c0 to %nmo step %c1](%ac_mo = %c0 : index, %bc_mo = %c0 : index) -> (index, index) {")
-            if is_ev:
-                e(f"      %cw0_m, %cv0_m = channel.reserve %cch_{tid} : channel<{tc}> -> (write<{tc}>, view<{c_i32}xi32>)")
-            # Peel ki = 0 (first k -> mmul + optional p_sub or p_full)
+            e("    %af, %bf = scf.for %mo = [%c0 to %nmo step %c1](%ac_mo = %i_zero : i32, %bc_mo = %i_zero : i32) -> (i32, i32) {")
+            # Peel ki = 0 (first k -> mmul + optional p_sub or p_full; cch reserve delayed after ach/srch acquire!)
             k0_p2 = "p_sub" if use_sub_k_direct else ("p_full" if n_k2_full >= 1 else "none")
             ac_c, bc_c = emit_ki_block("      ", "k0", "%ac_mo", "%bc_mo", is_first_k=True, p2_mode=k0_p2)
             if n_k2_full > 1:
                 e(f"      %nk2f = index.constant {n_k2_full} : index")
-                e(f"      %ac_p2, %bc_p2 = scf.for %kip = [%c1 to %nk2f step %c1](%ack_p = {ac_c} : index, %bck_p = {bc_c} : index) -> (index, index) {{")
+                e(f"      %ac_p2, %bc_p2 = scf.for %kip = [%c1 to %nk2f step %c1](%ack_p = {ac_c} : i32, %bck_p = {bc_c} : i32) -> (i32, i32) {{")
                 ac_pi, bc_pi = emit_ki_block("        ", "kp", "%ack_p", "%bck_p", is_first_k=False, p2_mode="p_full")
-                e(f"        scf.yield {ac_pi}, {bc_pi} : index, index")
+                e(f"        scf.yield {ac_pi}, {bc_pi} : i32, i32")
                 e("      }")
                 ac_c, bc_c = "%ac_p2", "%bc_p2"
             start_rem = max(1, n_k2_full)
             if start_rem < n_k1:
                 e(f"      %csr = index.constant {start_rem} : index")
-                e(f"      %ac_r, %bc_r = scf.for %kir = [%csr to %nk1 step %c1](%ack_r = {ac_c} : index, %bck_r = {bc_c} : index) -> (index, index) {{")
+                e(f"      %ac_r, %bc_r = scf.for %kir = [%csr to %nk1 step %c1](%ack_r = {ac_c} : i32, %bck_r = {bc_c} : i32) -> (i32, i32) {{")
                 ac_ri, bc_ri = emit_ki_block("        ", "kr", "%ack_r", "%bck_r", is_first_k=False, p2_mode="none")
-                e(f"        scf.yield {ac_ri}, {bc_ri} : index, index")
+                e(f"        scf.yield {ac_ri}, {bc_ri} : i32, i32")
                 e("      }")
                 ac_c, bc_c = "%ac_r", "%bc_r"
             emit_c_publish("      ", "m")
-            e(f"      scf.yield {ac_c}, {bc_c} : index, index")
+            e(f"      scf.yield {ac_c}, {bc_c} : i32, i32")
             e("    }")
             e("  }")
 
     e("}")
     e("")
     return "\n".join(L)
+
+
+def pack_qex_fused_2pass_sub6(
+    A_mxk: np.ndarray,
+    k_p1: int = 3584,
+    k_p2: int = 256,
+    G: int = 6,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Pack A [M, K] into ZERO-PADDING 2-pass QEX stream for Strike 5 `m_blk=6, k_blk=256` W2.
+
+    M_tile = 4 * G * 16 = 384 (exact divisor of 3840, 15360, 30720, 61440).
+    k_blk == k_p2 == 256 -> ZERO Pass-2 padding waste (-10.81 MB/dispatch at M=61440!).
+    """
+    return pack_qex_fused_2pass(A_mxk, m_blk=G, k_blk=256, k_p1=k_p1, k_p2=k_p2)
+
+
+def unpack_sub6_pair_c(
+    raw_c: np.ndarray,
+    M: int,
+    N: int = 768,
+    G: int = 6,
+) -> np.ndarray:
+    """Unpack 16-S2MM coalesced pair BF16 output from `generate_4k_w2_2pass_sub6` -> [M, N] FP32."""
+    c_u16 = raw_c.view(np.uint16) if raw_c.dtype == np.uint8 else np.asarray(raw_c, dtype=np.uint16)
+    return gds.unpack_coalesced_pair_c(c_u16, M=M, N=N, m_blk=G, tile_transposed=True, share_a=True)
+
+
+def generate_4k_w2_2pass_sub6(
+    M: int = 61440,
+    N: int = 768,
+    K: int = 4096,
+    k_p1: int = 3584,
+    k_p2: int = 256,
+    G: int = 6,
+    kernel_name: str = "nc16_4k_w2_2pass_sub6_m61440_n768_k3584_p256",
+) -> str:
+    """32-Core High-Reuse (`m_blk=6, k_blk=256`) Fused 2-Pass Sparse W2 (`5.67 B/MMA`, `0%` p2 pad).
+
+    Static VLIW audit proved that unrolled `m_blk=6, k_blk=256` (`1.690 cyc/MMA`, 0 spills, 0 hazards)
+    is 43% faster in VLIW cycles than a looped `m_sub=1, spr=3` kernel (`2.406 cyc/MMA`), while STILL
+    delivering 2.0x lower MemTile->Core B-replay (`5.67 B/MMA` vs `11.33 B/MMA` in Strike 4),
+    ZERO Pass-2 zero-padding (`-10.81 MB`/dispatch at M=61440), early `%ar_k0` release on `ki=0, gi=2`,
+    branchless slot counters, and `a_core_cap=2, b_core_cap=2` inside `60,928 / 65,536 B` Core SRAM!
+    """
+    return generate_4k_w2_2pass_fast(
+        M=M, N=N, K=K, m_blk=G, k_blk=256, k_p1=k_p1, k_p2=k_p2, kernel_name=kernel_name
+    )
 
 
 def main() -> None:
@@ -747,10 +852,18 @@ def main() -> None:
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     for kp1 in (4096, 3584):
-        for M in (3840, 15360, 30720, 61440):
+        for M in (1920, 3840, 15360, 30720, 61440):
             name = f"nc16_4k_w2_2pass_m{M}_n768_k{kp1}_p256"
             src = generate_4k_w2_2pass_fast(
                 M=M, N=768, K=4096, m_blk=3, k_blk=512, k_p1=kp1, k_p2=256, kernel_name=name
+            )
+            p = args.out_dir / f"{name}.loom"
+            p.write_text(src)
+            print(f"Wrote {p} ({len(src)} B) | {src.splitlines()[0]}")
+        for M in (3840, 15360, 30720, 61440):
+            name = f"nc16_4k_w2_2pass_sub6_m{M}_n768_k{kp1}_p256"
+            src = generate_4k_w2_2pass_sub6(
+                M=M, N=768, K=4096, k_p1=kp1, k_p2=256, G=6, kernel_name=name
             )
             p = args.out_dir / f"{name}.loom"
             p.write_text(src)

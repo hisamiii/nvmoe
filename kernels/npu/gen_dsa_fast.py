@@ -177,7 +177,7 @@ def _emit_fast_dsa_extra_low_ops(L: list[str], core_sym: str) -> None:
     e("}")
     e("")
 
-    # Fast 64 B/cycle copy for 8,192 B (128 cycles) and 16,384 B (256 cycles)
+    # Fast 64 B/cycle copy for 8,192 B (128 cycles) and 16,384 B (256 cycles), split across vlda+vldb!
     for fn_name, n_bytes in [("dsa_copy_8192", 8192), ("dsa_copy_16384", 16384)]:
         n_quad = n_bytes // 256
         e(f"low.func.def noinline target<amd.xdna.aie2p.core>(@{core_sym}) @{fn_name}(%src: reg<aie2p.ep>, %dst: reg<aie2p.ep>, %dst_off: reg<aie2p.er>) asm {{")
@@ -189,7 +189,8 @@ def _emit_fast_dsa_extra_low_ops(L: list[str], core_sym: str) -> None:
         e("  low.br ^cloop(%src: reg<aie2p.ep>, %dp0: reg<aie2p.ep>, %cnt: reg<aie2p.er>)")
         e("^cloop(%sp: reg<aie2p.ep>, %dp: reg<aie2p.ep>, %rem: reg<aie2p.er>):")
         for i in range(4):
-            e(f"  %v{i} = vlda.512.bf16x32 %sp, {i * 64}")
+            ld_op = "vlda.512.bf16x32" if (i & 1) == 0 else "vldb.512.bf16x32"
+            e(f"  %v{i} = {ld_op} %sp, {i * 64}")
         for i in range(4):
             e(f"  vst.512.bf16x32 %v{i}, %dp, {i * 64}")
         e("  %spn = padda.modifier %sp, %m256")
@@ -202,6 +203,130 @@ def _emit_fast_dsa_extra_low_ops(L: list[str], core_sym: str) -> None:
         e("  return")
         e("}")
         e("")
+
+    # Fused 4-head DSA Indexer (K=128 MMA + 1-cycle hardware vmax_lt.bf16 ReLU + weighted acc + BF16 store)!
+    # Eliminates 1,536 B/tile stack spills, 1,024 B/head c_tmp SRAM bounce, emulated FP32 maxnumf, and 4x calls!
+    e(
+        f"low.func.def noinline target<amd.xdna.aie2p.core>(@{core_sym}) @dsa_idx_4head_fused_low("
+        "%q_base: reg<aie2p.ep>, %k_base: reg<aie2p.ep>, %k_off: reg<aie2p.er>, "
+        "%wb_base: reg<aie2p.ep>, %out_base: reg<aie2p.ep>, %out_off: reg<aie2p.er>) asm {"
+    )
+    e("  set.rounding 12")
+    e("  %km = mov.modifier %k_off")
+    e("  %k_orig = padda.modifier %k_base, %km")
+    e("  %om = mov.modifier %out_off")
+    e("  %optr = padda.modifier %out_base, %om")
+    e("  %r1024 = mov.i32 1024")
+    e("  %m1024 = mov.modifier %r1024")
+    e("  %wb_iw = copy %wb_base : reg<aie2p.ep> -> reg<aie2p.ep>")
+    e("  %iwp0 = padda.modifier %wb_iw, %m1024")
+    e("  %m512 = mova.modifier 512")
+    e("  %acc_p = padda.modifier %wb_base, %m512")
+    e("  %r2304 = mov.i32 2304")
+    e("  %m2304 = mov.modifier %r2304")
+    e("  %m256 = mova.modifier 256")
+    e("  %ctrl = mova.i32 780")
+    e("  %ctrl0 = mova.i32 781")
+    e("  %m60 = mova.i32 60")
+    e("  %rz0 = mova.i32 0")
+    e("  %z512 = vbcst.32 %rz0")
+    e("  %one = mova.i32 1")
+    e("  %c3 = mova.i32 3")
+    e("  %h0 = mova.i32 0")
+    e("  low.br ^hloop(%q_base: reg<aie2p.ep>, %iwp0: reg<aie2p.ep>, %h0: reg<aie2p.er>)")
+    e("^hloop(%qp: reg<aie2p.ep>, %iwp: reg<aie2p.ep>, %h: reg<aie2p.er>):")
+    e("  %q_cur = copy %qp : reg<aie2p.ep> -> reg<aie2p.ep>")
+    e("  %k_cur = copy %k_orig : reg<aie2p.ep> -> reg<aie2p.ep>")
+    e("  %api = mov.load-fifo.pointer %q_cur")
+    e("  %aposi = mova.fifo.position 0")
+    e("  %ap_0, %af_0, %apos_0 = vlda.fill.512.empty %api, %aposi")
+    e("  %bpi = mov.load-fifo.pointer %k_cur")
+    e("  %bposi = mova.fifo.position 0")
+    e("  %bp_0, %bf_0, %bpos_0 = vldb.fill.512.empty %bpi, %bposi")
+    cap, caf, capos = "%ap_0", "%af_0", "%apos_0"
+    cbp, cbf, cbpos = "%bp_0", "%bf_0", "%bpos_0"
+    c00 = c01 = c10 = c11 = ""
+    for s in range(16):
+        if s > 0 and (s % 4 == 0):
+            e(f"  %apf_{s}, %aff_{s}, %aposf_{s} = vlda.fill.512 {cap}, {caf}, {capos}")
+            e(f"  %bpf_{s}, %bff_{s}, %bposf_{s} = vldb.fill.512 {cbp}, {cbf}, {cbpos}")
+            cap, caf, capos = f"%apf_{s}", f"%aff_{s}", f"%aposf_{s}"
+            cbp, cbf, cbpos = f"%bpf_{s}", f"%bff_{s}", f"%bposf_{s}"
+        aop0 = "vlda.pop.bfp16ebs8.buffered64" if (s % 4 == 0) else "vlda.pop.bfp16ebs8"
+        bop0 = "vldb.pop.bfp16ebs8.buffered64" if (s % 4 == 0) else "vldb.pop.bfp16ebs8"
+        e(f"  %a0_{s}, %ap0_{s}, %af0_{s}, %apos0_{s} = {aop0} {cap}, {caf}, {capos}")
+        e(f"  %a1_{s}, %ap1_{s}, %af1_{s}, %apos1_{s} = vlda.pop.bfp16ebs8 %ap0_{s}, %af0_{s}, %apos0_{s}")
+        e(f"  %b0_{s}, %bp0_{s}, %bf0_{s}, %bpos0_{s} = {bop0} {cbp}, {cbf}, {cbpos}")
+        e(f"  %b1_{s}, %bp1_{s}, %bf1_{s}, %bpos1_{s} = vldb.pop.bfp16ebs8 %bp0_{s}, %bf0_{s}, %bpos0_{s}")
+        cap, caf, capos = f"%ap1_{s}", f"%af1_{s}", f"%apos1_{s}"
+        cbp, cbf, cbpos = f"%bp1_{s}", f"%bf1_{s}", f"%bpos1_{s}"
+        if s == 0:
+            e(f"  %c00_{s} = mmul.bfp16ebs8.m8n8k8 %a0_{s}, %b0_{s}, %ctrl0")
+            e(f"  %c01_{s} = mmul.bfp16ebs8.m8n8k8 %a0_{s}, %b1_{s}, %ctrl0")
+            e(f"  %c10_{s} = mmul.bfp16ebs8.m8n8k8 %a1_{s}, %b0_{s}, %ctrl0")
+            e(f"  %c11_{s} = mmul.bfp16ebs8.m8n8k8 %a1_{s}, %b1_{s}, %ctrl0")
+        else:
+            e(f"  %c00_{s} = mma.bfp16ebs8.m8n8k8 {c00}, %a0_{s}, %b0_{s}, %ctrl")
+            e(f"  %c01_{s} = mma.bfp16ebs8.m8n8k8 {c01}, %a0_{s}, %b1_{s}, %ctrl")
+            e(f"  %c10_{s} = mma.bfp16ebs8.m8n8k8 {c10}, %a1_{s}, %b0_{s}, %ctrl")
+            e(f"  %c11_{s} = mma.bfp16ebs8.m8n8k8 {c11}, %a1_{s}, %b1_{s}, %ctrl")
+        c00, c01, c10, c11 = f"%c00_{s}", f"%c01_{s}", f"%c10_{s}", f"%c11_{s}"
+    # Hardware 1-cycle BF16 ReLU on all 4 tiles (frees all 4 DM regs before loading FP32 acc!)
+    for nm, val in [("00", c00), ("01", c01), ("10", c10), ("11", c11)]:
+        e(f"  %dl_{nm} = slice {val}[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms x2>")
+        e(f"  %dh_{nm} = slice {val}[2] : reg<aie2p.mbms x4> -> reg<aie2p.mbms x2>")
+        e(f"  %bl_{nm} = vconv.bf16.fp32 %dl_{nm}")
+        e(f"  %bh_{nm} = vconv.bf16.fp32 %dh_{nm}")
+        e(f"  %rl_{nm}, %du_l_{nm} = vmax_lt.bf16 %bl_{nm}, %z512")
+        e(f"  %rh_{nm}, %du_h_{nm} = vmax_lt.bf16 %bh_{nm}, %z512")
+        e(f"  %rb_{nm} = concat(%rl_{nm}, %rh_{nm}) : (reg<aie2p.vec256 x2>, reg<aie2p.vec256 x2>) -> reg<aie2p.vec256 x4>")
+    e("  %iw0l = vlda.512.bf16x32 %iwp, 0")
+    e("  %iw0h = vldb.512.bf16x32 %iwp, 64")
+    e("  %iw1l = vlda.512.bf16x32 %iwp, 128")
+    e("  %iw1h = vldb.512.bf16x32 %iwp, 192")
+    e("  %iw0 = concat(%iw0l, %iw0h) : (reg<aie2p.vec256 x2>, reg<aie2p.vec256 x2>) -> reg<aie2p.vec256 x4>")
+    e("  %iw1 = concat(%iw1l, %iw1h) : (reg<aie2p.vec256 x2>, reg<aie2p.vec256 x2>) -> reg<aie2p.vec256 x4>")
+    e("  low.cond_br %h, ^h_acc, ^h_first : reg<aie2p.er>")
+    e("^h_first:")
+    for nm, iw, boff in [("00", "%iw0", -512), ("01", "%iw0", -256), ("10", "%iw1", 0), ("11", "%iw1", 256)]:
+        e(f"  %f_{nm} = mmul.bf16bf16.m8n8k1 %rb_{nm}, {iw}, %m60")
+        for q in range(4):
+            e(f"  %fq_{nm}_{q} = slice %f_{nm}[{q}] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>")
+            e(f"  vst.acc %fq_{nm}_{q}, %acc_p, {boff + q * 64}")
+    e("  low.br ^h_next")
+    e("^h_acc:")
+    e("  %rem_last = sub %c3, %h")
+    e("  low.cond_br %rem_last, ^h_mid, ^h_last : reg<aie2p.er>")
+    e("^h_mid:")
+    for nm, iw, boff in [("00", "%iw0", -512), ("01", "%iw0", -256), ("10", "%iw1", 0), ("11", "%iw1", 256)]:
+        for q in range(4):
+            e(f"  %mq_{nm}_{q} = vlda.acc %acc_p, {boff + q * 64}")
+        e(f"  %ma_{nm} = concat(%mq_{nm}_0, %mq_{nm}_1, %mq_{nm}_2, %mq_{nm}_3) : (reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>) -> reg<aie2p.mbms x4>")
+        e(f"  %mn_{nm} = mma.bf16bf16.m8n8k1 %ma_{nm}, %rb_{nm}, {iw}, %m60")
+        for q in range(4):
+            e(f"  %ms_{nm}_{q} = slice %mn_{nm}[{q}] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>")
+            e(f"  vst.acc %ms_{nm}_{q}, %acc_p, {boff + q * 64}")
+    e("  low.br ^h_next")
+    e("^h_last:")
+    for nm, iw, boff, ooff in [("00", "%iw0", -512, 0), ("01", "%iw0", -256, 128), ("10", "%iw1", 0, 256), ("11", "%iw1", 256, 384)]:
+        for q in range(4):
+            e(f"  %lq_{nm}_{q} = vlda.acc %acc_p, {boff + q * 64}")
+        e(f"  %la_{nm} = concat(%lq_{nm}_0, %lq_{nm}_1, %lq_{nm}_2, %lq_{nm}_3) : (reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>) -> reg<aie2p.mbms x4>")
+        e(f"  %ln_{nm} = mma.bf16bf16.m8n8k1 %la_{nm}, %rb_{nm}, {iw}, %m60")
+        e(f"  %llo_{nm} = slice %ln_{nm}[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms x2>")
+        e(f"  %lhi_{nm} = slice %ln_{nm}[2] : reg<aie2p.mbms x4> -> reg<aie2p.mbms x2>")
+        e(f"  %lbl_{nm} = vconv.bf16.fp32 %llo_{nm}")
+        e(f"  %lbh_{nm} = vconv.bf16.fp32 %lhi_{nm}")
+        e(f"  vst.512.bf16x32 %lbl_{nm}, %optr, {ooff}")
+        e(f"  vst.512.bf16x32 %lbh_{nm}, %optr, {ooff + 64}")
+    e("  return")
+    e("^h_next:")
+    e("  %qpn = padda.modifier %qp, %m2304")
+    e("  %iwpn = padda.modifier %iwp, %m256")
+    e("  %hn = add.rr %h, %one")
+    e("  low.br ^hloop(%qpn: reg<aie2p.ep>, %iwpn: reg<aie2p.ep>, %hn: reg<aie2p.er>)")
+    e("}")
+    e("")
 
     # Fused 16-dp PV loop (4x unrolled -> continuous V FIFO across 4 dp blocks, 4x fewer cold FIFO fills,
     # port-A O load overlapped with port-B V FIFO refill, P fill overlapped with O decay mmuls!)
@@ -297,12 +422,6 @@ def _emit_fast_dsa_extra_low_ops(L: list[str], core_sym: str) -> None:
     e("  %m60 = mova.i32 60")
     e("  %m8 = mova.i32 8")
     e("  %m9 = mova.i32 9")
-    e("  %m10 = mova.i32 10")
-    e("  %m12 = mova.i32 12")
-    e("  %m32 = mova.i32 32")
-    e("  %m33 = mova.i32 33")
-    e("  %m52 = mova.i32 52")
-    e("  %m53 = mova.i32 53")
     e("  %m256 = mova.modifier 256")
     e("  %m512 = mova.modifier 512")
     # 1. 512 -> 16 BF16 rowmax via 1-cycle vmax_lt.bf16 (ZERO FP32 emulated maxnumf!)
@@ -392,6 +511,8 @@ def _emit_fast_dsa_extra_low_ops(L: list[str], core_sym: str) -> None:
     e("  %ah1m = mov.modifier %ah1_off")
     e("  %wb_ah1 = copy %w_buf : reg<aie2p.ep> -> reg<aie2p.ep>")
     e("  %ah1p = padda.modifier %wb_ah1, %ah1m")
+    e("  %m52 = mova.i32 52")
+    e("  %m53 = mova.i32 53")
     e("  %ac0 = vshuffle %ax, %ax, %m8")
     e("  %a0lo = vshuffle %ac0, %ac0, %m52")
     e("  %a0hi = vshuffle %ac0, %ac0, %m53")
@@ -468,6 +589,10 @@ def _emit_fast_dsa_extra_low_ops(L: list[str], core_sym: str) -> None:
             e(f"  %pq_{h_i}_{q} = slice {ps_sym}[{q}] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>")
             e(f"  %pv_{h_i}_{q} = vmov.accumulator512.to.vector512 %pq_{h_i}_{q}")
     # Stage 0: 8 -> 4 cols for all 16 heads in ONE vadd.f32x64!
+    e("  %m10 = mova.i32 10")
+    e("  %m12 = mova.i32 12")
+    e("  %m32 = mova.i32 32")
+    e("  %m33 = mova.i32 33")
     lo_a, hi_a = [], []
     for h_i in range(2):
         for pair, (q0, q1) in enumerate([(0, 1), (2, 3)]):
@@ -1253,26 +1378,10 @@ def generate_dsa_fast_module(
             e("            %kp_i = index.cast %kp : index to i32")
             e("            %kp_b = scalar.muli %kp_i, %i2304 : i32")
             e("            %k_off = scalar.addi %kslot_b, %kp_b : i32")
-            e("            %a00, %a01, %a10, %a11 = scf.for %h = [%c0 to %c4 step %c1](%c00 = %z64f : vector<64xf32>, %c01 = %z64f : vector<64xf32>, %c10 = %z64f : vector<64xf32>, %c11 = %z64f : vector<64xf32>) -> (vector<64xf32>, vector<64xf32>, vector<64xf32>, vector<64xf32>) {")
-            e("              %h_i = index.cast %h : index to i32")
-            e("              %q_off = scalar.muli %h_i, %i2304 : i32")
-            e(f"              low.invoke @mma_2x2_k128_idx(%qb_{tid}, %q_off, %kb_{ev_tid}, %k_off, %wb_{tid}, %i0) : (buffer, i32, buffer, i32, buffer, i32)")
-            e("              %h2 = index.mul %h, %c2 : index")
-            e("              %h2p1 = index.add %h2, %c1 : index")
-            e("              %iw0 = vector.load %iw_8x8[%h2, %c0] : view<8x64xbf16> -> vector<64xbf16>")
-            e("              %iw1 = vector.load %iw_8x8[%h2p1, %c0] : view<8x64xbf16> -> vector<64xbf16>")
-            for idx_c, off_c, acc_s, iw_s in [("00", "%c0", "%c00", "%iw0"), ("01", "%c64", "%c01", "%iw0"), ("10", "%c128", "%c10", "%iw1"), ("11", "%c192", "%c11", "%iw1")]:
-                e(f"              %d{idx_c} = vector.load %c_tmp[{off_c}] : view<256xf32> -> vector<64xf32>")
-                e(f"              %r{idx_c} = vector.maxnumf<nnan|ninf|nsz> %d{idx_c}, %z64f : vector<64xf32>")
-                e(f"              %rb{idx_c} = low.invoke @vtrunc_f32x64_bf16(%r{idx_c}) : (vector<64xf32>) -> (vector<64xbf16>)")
-                e(f"              %n{idx_c} = low.invoke @vmac_bf16x64_f32({acc_s}, %rb{idx_c}, {iw_s}) : (vector<64xf32>, vector<64xbf16>, vector<64xbf16>) -> (vector<64xf32>)")
-            e("              scf.yield %n00, %n01, %n10, %n11 : vector<64xf32>, vector<64xf32>, vector<64xf32>, vector<64xf32>")
-            e("            }")
             e("            %kp_off = index.madd %kp, %c256, %sub_off : index")
-            for idx_c, off_c in [("00", "%c0"), ("01", "%c64"), ("10", "%c128"), ("11", "%c192")]:
-                e(f"            %b{idx_c} = low.invoke @vtrunc_f32x64_bf16(%a{idx_c}) : (vector<64xf32>) -> (vector<64xbf16>)")
-                e(f"            %o{idx_c} = index.add %kp_off, {off_c} : index")
-                e(f"            vector.store %b{idx_c}, %out_bf[%o{idx_c}] : vector<64xbf16>, view<8192xbf16>")
+            e("            %kp_off_i = index.cast %kp_off : index to i32")
+            e("            %out_boff = scalar.shli %kp_off_i, %i1 : i32")
+            e(f"            low.invoke @dsa_idx_4head_fused_low(%qb_{tid}, %kb_{ev_tid}, %k_off, %wb_{tid}, %ob_{tid}, %out_boff) : (buffer, buffer, i32, buffer, buffer, i32)")
             e("          }")
             if is_ev:
                 e(f"          %rkd, %rkdv = channel.acquire %sdch_{od_tid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")

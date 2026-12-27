@@ -163,9 +163,12 @@ def _emit_unrolled_dense_uk(
     c_m_row_stride: int,
     is_mmul: bool,
 ) -> None:
-    """Unrolled m_blk x 1-B-strip dense microkernel (continuous A FIFO + split VLDA/VLDB C loads)."""
+    """Unrolled m_blk x 1-B-strip dense microkernel (continuous A FIFO + split VLDA/VLDB C loads).
+
+    Uses inline padda for C pointer progression across m=0..m_blk-1 so m_blk=3,4 stays 0-spill!
+    """
     assert k_steps % 4 == 0 and k_steps >= 4
-    cont_a_fifo = (strip_bytes % 64 == 0) and (not is_mmul)
+    cont_a_fifo = (strip_bytes % 64 == 0)
     e = lines.append
     e(
         f"low.func.def noinline target<amd.xdna.aie2p.core>(@{core_sym}) @{fn_name}("
@@ -179,21 +182,13 @@ def _emit_unrolled_dense_uk(
     e("  %bm = mov.modifier %b_slot_off")
     e("  %b_ptr = padda.modifier %b_base, %bm")
     e("  %cm = mov.modifier %c_st_off")
-    e("  %cp_cur0 = padda.modifier %c_base, %cm")
+    e("  %cp_0 = padda.modifier %c_base, %cm")
     e("  %ctrl = mova.i32 780")
     if not cont_a_fifo:
         e(f"  %r_sb = mov.i32 {strip_bytes}")
         e("  %m_sb = mov.modifier %r_sb")
     e(f"  %rc_m = mov.i32 {c_m_row_stride}")
     e("  %mc_m = mov.modifier %rc_m")
-    for m in range(m_blk):
-        if not cont_a_fifo:
-            e(f"  %ap_sv{m} = copy %ap_cur{m} : reg<aie2p.ep> -> reg<aie2p.ep>")
-        e(f"  %cp_sv{m} = copy %cp_cur{m} : reg<aie2p.ep> -> reg<aie2p.ep>")
-        if m + 1 < m_blk:
-            if not cont_a_fifo:
-                e(f"  %ap_cur{m+1} = padda.modifier %ap_cur{m}, %m_sb")
-            e(f"  %cp_cur{m+1} = padda.modifier %cp_cur{m}, %mc_m")
 
     cap = caf = capos = ""
     if cont_a_fifo:
@@ -204,7 +199,7 @@ def _emit_unrolled_dense_uk(
 
     for m in range(m_blk):
         if not cont_a_fifo:
-            e(f"  %a_u{m} = copy %ap_sv{m} : reg<aie2p.ep> -> reg<aie2p.ep>")
+            e(f"  %a_u{m} = copy %ap_cur{m} : reg<aie2p.ep> -> reg<aie2p.ep>")
             e(f"  %ap_i{m} = mov.load-fifo.pointer %a_u{m}")
             e(f"  %apos_i{m} = mova.fifo.position 0")
             e(f"  %ap_{m}_0, %af_{m}_0, %apos_{m}_0 = vlda.fill.512.empty %ap_i{m}, %apos_i{m}")
@@ -216,8 +211,8 @@ def _emit_unrolled_dense_uk(
         if not is_mmul:
             for ti in range(4):
                 o0 = ti * 128
-                e(f"  %cb_{m}_{ti}_lo = vlda.512.bf16x32 %cp_sv{m}, {o0}")
-                e(f"  %cb_{m}_{ti}_hi = vldb.512.bf16x32 %cp_sv{m}, {o0 + 64}")
+                e(f"  %cb_{m}_{ti}_lo = vlda.512.bf16x32 %cp_{m}, {o0}")
+                e(f"  %cb_{m}_{ti}_hi = vldb.512.bf16x32 %cp_{m}, {o0 + 64}")
                 e(f"  %cf_{m}_{ti}_lo = vconv.fp32.bf16 %cb_{m}_{ti}_lo")
                 e(f"  %cf_{m}_{ti}_hi = vconv.fp32.bf16 %cb_{m}_{ti}_hi")
                 e(f"  %c_{m}_{ti}_init = concat(%cf_{m}_{ti}_lo, %cf_{m}_{ti}_hi) : (reg<aie2p.mbms x2>, reg<aie2p.mbms x2>) -> reg<aie2p.mbms x4>")
@@ -267,8 +262,12 @@ def _emit_unrolled_dense_uk(
             e(f"  %co_{m}_{ti}_hi = slice {cv}[2] : reg<aie2p.mbms x4> -> reg<aie2p.mbms x2>")
             e(f"  %bo_{m}_{ti}_lo = vconv.bf16.fp32 %co_{m}_{ti}_lo")
             e(f"  %bo_{m}_{ti}_hi = vconv.bf16.fp32 %co_{m}_{ti}_hi")
-            e(f"  vst.512.bf16x32 %bo_{m}_{ti}_lo, %cp_sv{m}, {o0}")
-            e(f"  vst.512.bf16x32 %bo_{m}_{ti}_hi, %cp_sv{m}, {o0 + 64}")
+            e(f"  vst.512.bf16x32 %bo_{m}_{ti}_lo, %cp_{m}, {o0}")
+            e(f"  vst.512.bf16x32 %bo_{m}_{ti}_hi, %cp_{m}, {o0 + 64}")
+        if m + 1 < m_blk:
+            if not cont_a_fifo:
+                e(f"  %ap_cur{m+1} = padda.modifier %ap_cur{m}, %m_sb")
+            e(f"  %cp_{m+1} = padda.modifier %cp_{m}, %mc_m")
     e("  return")
     e("}")
     e("")
@@ -458,11 +457,14 @@ def _generate_vshare_gemm_common(
     mt_b_half_bytes = n_b_half_recs * b_rec_bytes
     mt_b_bytes = 2 * mt_b_half_bytes
 
-    a_core_cap = 2 if (2 * a_pkt_bytes + 2 * b_rec_bytes + c_bf16_bytes <= 64000) else 1
-    b_core_cap = 2 if (a_core_cap * a_pkt_bytes + 2 * b_rec_bytes + c_bf16_bytes <= 64000) else 1
-    c_core_cap = 2 if (a_core_cap * a_pkt_bytes + b_core_cap * b_rec_bytes + 2 * c_bf16_bytes <= 64000) else 1
+    # Allow up to 64,768 B Core SRAM (AIE2P core data memory = 65,536 B; leaves >= 768 B for stack/sync)
+    # so m_blk=3, k_blk=384, N=768 (64,512 B: a=2, b=2, c=1, 100% bank-disjoint bl in Bank 3!) compiles!
+    core_cap_limit = 64768
+    a_core_cap = 2 if (2 * a_pkt_bytes + 2 * b_rec_bytes + c_bf16_bytes <= core_cap_limit) else 1
+    b_core_cap = 2 if (a_core_cap * a_pkt_bytes + 2 * b_rec_bytes + c_bf16_bytes <= core_cap_limit) else 1
+    c_core_cap = 2 if (a_core_cap * a_pkt_bytes + b_core_cap * b_rec_bytes + 2 * c_bf16_bytes <= core_cap_limit) else 1
     core_tot = a_core_cap * a_pkt_bytes + b_core_cap * b_rec_bytes + c_core_cap * c_bf16_bytes
-    assert core_tot <= 64000, f"Core overflow: {core_tot}"
+    assert core_tot <= core_cap_limit, f"Core overflow: {core_tot}"
 
     # Only cols 2..5 hold mt_a; all 8 cols hold 2 pair C channels
     mt_c_cap = 2 if (mt_b_bytes + 2 * a_pkt_bytes + 4 * c_bf16_bytes <= 524288) else 1
@@ -859,6 +861,14 @@ def main() -> None:
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     specs = [
+        # Strike 5 high-utilization dense N=768 (m_blk=3, k_blk=384 -> B/MMA=6.00 vs 9.00, a=2, b=2, Bank-3 disjoint!)
+        # Exact multiples of M_tile=192 for both 72L prefill AND #1085 grouped multi-expert slabs (M=1920..49152)!
+        ("nc16_4k_dense_m1920_n768_k3072", generate_4k_dense_vshare(1920, 768, 3072, 3, 384, "nc16_4k_dense_m1920_n768_k3072")),
+        ("nc16_4k_dense_m3840_n768_k3072", generate_4k_dense_vshare(3840, 768, 3072, 3, 384, "nc16_4k_dense_m3840_n768_k3072")),
+        ("nc16_4k_dense_m15360_n768_k3072", generate_4k_dense_vshare(15360, 768, 3072, 3, 384, "nc16_4k_dense_m15360_n768_k3072")),
+        ("nc16_4k_dense_m30720_n768_k3072", generate_4k_dense_vshare(30720, 768, 3072, 3, 384, "nc16_4k_dense_m30720_n768_k3072")),
+        ("nc16_4k_dense_m49152_n768_k3072", generate_4k_dense_vshare(49152, 768, 3072, 3, 384, "nc16_4k_dense_m49152_n768_k3072")),
+        # Legacy N=1024 shapes retained for clean A/B comparison
         ("nc16_4k_dense_m4096_n1024_k3072", generate_4k_dense_vshare(4096, 1024, 3072, 2, 512, "nc16_4k_dense_m4096_n1024_k3072")),
         ("nc16_4k_dense_m16384_n1024_k3072", generate_4k_dense_vshare(16384, 1024, 3072, 2, 512, "nc16_4k_dense_m16384_n1024_k3072")),
         ("nc16_4k_dense_m32768_n1024_k3072", generate_4k_dense_vshare(32768, 1024, 3072, 2, 512, "nc16_4k_dense_m32768_n1024_k3072")),

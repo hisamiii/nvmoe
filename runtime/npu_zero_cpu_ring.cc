@@ -1456,70 +1456,132 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   };
 
   // Load Dense GEMM kernel
-  // #1005 4-row hardware accumulator cascade dense (MP=4, NP=8, ks=(34,34,34,26), passes=3,
-  // BF16 C via hardware-fused vlda.convert/vst.convert, continuation invocation 1), isolated on
-  // its own XDNA hwctx so hrx-v route state never collides with loom-main v3 kernels.
-  // #1011 cold_active cascade gate: the right answer is a mode switch on NVMe activity, not a
-  // shape threshold. Cold (NVMe streaming) -> cascade: immune to interference (-0.05% vs -6.02%),
-  // +2.72% net. Warm -> legacy m49152: 43.82 TF vs 42.96 TF, and no 3x W refetch (-106 ms).
-  // NC16_USE_CASCADE_DENSE env overrides the gate (0=legacy, 1=cascade) for clean interleaved A/B.
+  // #1005/#1011 cold_active cascade gate + Strike 5 modes:
+  //   NC16_DENSE_MODE={n1024, n768, cas_n1024, cas_n640, cas_n768}
+  //   NC16_STRIKE5=1 enables n768 (warm) / cas_n640 (cold), W2 sub6 k3584, and wide-N HCWR
+  //   unless overridden by individual env vars. Existing NC16_USE_CASCADE_DENSE stays 100% compatible.
   const bool cold_active = (!cfg->measure_npu_only && cfg->cold_slabs_total > 0);
+  const char* env_s5 = std::getenv("NC16_STRIKE5");
+  const bool strike5_on = (env_s5 != nullptr && env_s5[0] != '0');
+  const char* env_dense_mode = std::getenv("NC16_DENSE_MODE");
   const char* env_cas_dense = std::getenv("NC16_USE_CASCADE_DENSE");
+  const char* env_dense_n768 = std::getenv("NC16_DENSE_N768");
+
+  enum class DenseMode { kLegacyN1024, kVShareN768, kCasN1024, kCasN640, kCasN768 };
+  DenseMode dense_mode = DenseMode::kLegacyN1024;
+  if (B >= 4096) {
+    if (env_dense_mode && env_dense_mode[0]) {
+      if (strcmp(env_dense_mode, "n768") == 0) dense_mode = DenseMode::kVShareN768;
+      else if (strcmp(env_dense_mode, "cas_n640") == 0) dense_mode = DenseMode::kCasN640;
+      else if (strcmp(env_dense_mode, "cas_n768") == 0) dense_mode = DenseMode::kCasN768;
+      else if (strcmp(env_dense_mode, "cas_n1024") == 0) dense_mode = DenseMode::kCasN1024;
+      else dense_mode = DenseMode::kLegacyN1024;
+    } else if (env_dense_n768 && env_dense_n768[0] != '0') {
+      dense_mode = DenseMode::kVShareN768;
+    } else if (env_cas_dense) {
+      dense_mode = (env_cas_dense[0] != '0') ? DenseMode::kCasN1024 : DenseMode::kLegacyN1024;
+    } else if (strike5_on) {
+      dense_mode = cold_active ? DenseMode::kCasN640 : DenseMode::kVShareN768;
+    } else if (cold_active) {
+      dense_mode = DenseMode::kCasN1024;
+    }
+  } else if (B >= 512 && ((env_dense_mode && strcmp(env_dense_mode, "n768") == 0) ||
+                          (env_dense_n768 && env_dense_n768[0] != '0') || strike5_on)) {
+    dense_mode = DenseMode::kVShareN768;
+  }
+
   const bool use_cascade_dense =
-      (B >= 4096) &&
-      (env_cas_dense ? (env_cas_dense[0] != '0') : cold_active);
+      (dense_mode == DenseMode::kCasN1024 || dense_mode == DenseMode::kCasN640 ||
+       dense_mode == DenseMode::kCasN768);
   const bool dense_is_4bind = (B >= 512) && !use_cascade_dense;
+  const uint64_t dense_N =
+      (dense_mode == DenseMode::kVShareN768 || dense_mode == DenseMode::kCasN768)
+          ? 768ULL
+          : ((dense_mode == DenseMode::kCasN640) ? 640ULL : 1024ULL);
+  const uint64_t dense_b_half_bytes = (dense_N == 768ULL) ? 1327104ULL : 1769472ULL;
+
   const uint64_t cas_dense_nb = (B >= 16384) ? 256ULL : 64ULL;
-  const uint64_t cas_dense_a_bytes = cas_dense_nb * 12ULL * 18560ULL;
-  const uint64_t cas_dense_w_bytes = 8ULL * 3ULL * 8ULL * 18560ULL;
+  uint64_t cas_mp = 4ULL, cas_np = 8ULL, cas_passes = 3ULL, cas_sum_slabs = 18560ULL;
+  if (dense_mode == DenseMode::kCasN640) {
+    cas_mp = 6ULL; cas_np = 5ULL; cas_passes = 3ULL; cas_sum_slabs = 18560ULL;
+  } else if (dense_mode == DenseMode::kCasN768) {
+    cas_mp = 8ULL; cas_np = 6ULL; cas_passes = 4ULL; cas_sum_slabs = 13952ULL;
+  }
+  const uint64_t cas_dense_m = 16ULL * cas_mp * cas_dense_nb;
+  const uint64_t cas_dense_a_bytes = cas_dense_nb * cas_passes * cas_mp * cas_sum_slabs;
+  const uint64_t cas_dense_w_bytes = 8ULL * cas_passes * cas_np * cas_sum_slabs;
+
+  uint64_t dense_M = 1024ULL;
   if (use_cascade_dense) {
+    dense_M = cas_dense_m;
     xdna_cas = nc16_xdna_open("xdna://0?columns=8");
     if (!xdna_cas) {
       SetErr(std::string("failed to open cascade XDNA hwctx: ") +
              nc16_xdna_last_error());
       return -1;
     }
-    const uint64_t cas_m = 64ULL * cas_dense_nb;
     const std::string cas_name =
-        "nc16_4k_cascade_dense_m" + std::to_string(cas_m) + "_n1024_k3072";
+        "nc16_4k_cascade_dense_m" + std::to_string(cas_dense_m) + "_n" +
+        std::to_string(dense_N) + "_k3072";
     if (!LoadKernel(xdna_cas, kdir + "/" + cas_name + ".xdna",
                     cas_name.c_str(), &k_dense)) {
       cleanup_kernels();
       return -1;
     }
+  } else if (dense_mode == DenseMode::kVShareN768) {
+    dense_M = use_xl ? 49152ULL : (use_m32k ? 30720ULL : (use_m16k ? 15360ULL : 3840ULL));
+    const std::string dn_name =
+        "nc16_4k_dense_m" + std::to_string(dense_M) + "_n768_k3072";
+    if (!LoadKernel(ctx->xdna, kdir + "/" + dn_name + ".xdna",
+                    dn_name.c_str(), &k_dense))
+      return -1;
   } else if (use_xl) {
+    dense_M = 49152ULL;
     if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_dense_m49152_n1024_k3072.xdna",
                     "nc16_4k_dense_m49152_n1024_k3072", &k_dense))
       return -1;
   } else if (use_m32k) {
+    dense_M = 32768ULL;
     if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_dense_m32768_n1024_k3072.xdna",
                     "nc16_4k_dense_m32768_n1024_k3072", &k_dense))
       return -1;
   } else if (use_m16k) {
+    dense_M = 16384ULL;
     if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_dense_m16384_n1024_k3072.xdna",
                     "nc16_4k_dense_m16384_n1024_k3072", &k_dense))
       return -1;
   } else if (use_m4k) {
+    dense_M = 4096ULL;
     if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_dense_m4096_n1024_k3072.xdna",
                     "nc16_4k_dense_m4096_n1024_k3072", &k_dense))
       return -1;
   } else {
+    dense_M = 1024ULL;
     if (!LoadKernel(ctx->xdna, kdir + "/gemm_m1024_n1024_k3072.xdna",
                     "gemm_m1024_n1024_k3072", &k_dense))
       return -1;
   }
 
   // Load REAL Single-Kernel Fused Exact 2-Pass 2:4 Sparse W2 kernel (0.0% drop, ZERO fake 1.025x multiplier!)
-  // Default: k_p1=4096, k_p2=256 (general 0.0%-drop). Set NC16_W2_2PASS_K3584=1 for ReLU^2 cold-K skip (k_p1=3584, k_p2=256).
+  // Default: k_p1=4096, k_p2=256 (general 0.0%-drop). Set NC16_W2_2PASS_K3584=1 (or NC16_STRIKE5=1) for
+  // ReLU^2 cold-K skip (k_p1=3584, k_p2=256) with Strike 5 stall-fixed k_blk=512, m_blk=3 (1.425 cyc/MMA).
+  // Set NC16_W2_SUB6=1 (or NC16_W2_M6_K256=1) to A/B test Strike 5 high-reuse m_blk=6, k_blk=256
+  // (5.67 B/MMA B-replay, 0% p2 padding, 1.690 cyc/MMA).
   const bool w2_is_4bind = (B >= 512);
-  const bool w2_k3584 = (std::getenv("NC16_W2_2PASS_K3584") != nullptr &&
-                         std::getenv("NC16_W2_2PASS_K3584")[0] == '1');
+  const char* env_w2_k3584 = std::getenv("NC16_W2_2PASS_K3584");
+  const bool w2_k3584 = env_w2_k3584 ? (env_w2_k3584[0] == '1') : strike5_on;
+  const char* env_w2_sub6 = std::getenv("NC16_W2_SUB6");
+  const char* env_w2_m6 = std::getenv("NC16_W2_M6_K256");
+  const bool w2_sub6 =
+      w2_is_4bind &&
+      ((env_w2_sub6 && env_w2_sub6[0] != '0') || (env_w2_m6 && env_w2_m6[0] != '0'));
   const uint64_t w2_k_tag = w2_k3584 ? 3584ULL : 4096ULL;
   if (w2_is_4bind) {
     const uint64_t w2_m =
         use_xl ? 61440ULL : (use_m32k ? 30720ULL : (use_m16k ? 15360ULL : 3840ULL));
+    const std::string w2_prefix = w2_sub6 ? "nc16_4k_w2_2pass_sub6_m" : "nc16_4k_w2_2pass_m";
     const std::string w2_name =
-        "nc16_4k_w2_2pass_m" + std::to_string(w2_m) + "_n768_k" +
+        w2_prefix + std::to_string(w2_m) + "_n768_k" +
         std::to_string(w2_k_tag) + "_p256";
     if (!LoadKernel(ctx->xdna, kdir + "/" + w2_name + ".xdna", w2_name.c_str(),
                     &k_w2)) {
@@ -1535,20 +1597,39 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   }
 
   // Load Fused wo Dense GEMM + HC-Write + HC-Read-RMSNorm kernels (40 wo layers when B >= 1024)
+  // Set NC16_HCWR_WIDE=1 (or NC16_STRIKE5=1) for Strike 5 Wide-N spr=2 (GDP N=1536, DSA N=1024: -5.6 GB DRAM!).
+  const char* env_hcwr_wide = std::getenv("NC16_HCWR_WIDE");
+  const bool use_hcwr_wide =
+      use_fused_hcwr && (B >= 4096) &&
+      (env_hcwr_wide ? (env_hcwr_wide[0] != '0') : strike5_on);
   if (use_fused_hcwr) {
-    const std::string gdp_wo_name =
-        use_hcwr_large ? "nc16_4k_dense_hcwr_m11520_n1024_k1536"
-                       : "nc16_4k_dense_hcwr_m3840_n1024_k1536";
-    if (!LoadKernel(ctx->xdna, kdir + "/" + gdp_wo_name + ".xdna",
-                    gdp_wo_name.c_str(), &k_hcwr_gdp)) {
-      cleanup_kernels();
-      return -1;
-    }
-    if (!LoadKernel(ctx->xdna,
-                    kdir + "/nc16_4k_dense_hcwr_m15360_n512_k3072.xdna",
-                    "nc16_4k_dense_hcwr_m15360_n512_k3072", &k_hcwr_dsa)) {
-      cleanup_kernels();
-      return -1;
+    if (use_hcwr_wide) {
+      const std::string gdp_wo_name = "nc16_4k_dense_hcwr_wide_m4096_n1536_k1536";
+      const std::string dsa_wo_name =
+          (B >= 8192) ? "nc16_4k_dense_hcwr_wide_m8192_n1024_k3072"
+                      : "nc16_4k_dense_hcwr_wide_m4096_n1024_k3072";
+      if (!LoadKernel(ctx->xdna, kdir + "/" + gdp_wo_name + ".xdna",
+                      gdp_wo_name.c_str(), &k_hcwr_gdp) ||
+          !LoadKernel(ctx->xdna, kdir + "/" + dsa_wo_name + ".xdna",
+                      dsa_wo_name.c_str(), &k_hcwr_dsa)) {
+        cleanup_kernels();
+        return -1;
+      }
+    } else {
+      const std::string gdp_wo_name =
+          use_hcwr_large ? "nc16_4k_dense_hcwr_m11520_n1024_k1536"
+                         : "nc16_4k_dense_hcwr_m3840_n1024_k1536";
+      if (!LoadKernel(ctx->xdna, kdir + "/" + gdp_wo_name + ".xdna",
+                      gdp_wo_name.c_str(), &k_hcwr_gdp)) {
+        cleanup_kernels();
+        return -1;
+      }
+      if (!LoadKernel(ctx->xdna,
+                      kdir + "/nc16_4k_dense_hcwr_m15360_n512_k3072.xdna",
+                      "nc16_4k_dense_hcwr_m15360_n512_k3072", &k_hcwr_dsa)) {
+        cleanup_kernels();
+        return -1;
+      }
     }
   }
 
@@ -1620,7 +1701,7 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     void* hp = nullptr;
     b_cas_a = nc16_xdna_alloc_buffer(xdna_cas, cas_dense_a_bytes, 4096, &hp);
     b_cas_w = nc16_xdna_alloc_buffer(xdna_cas, cas_dense_w_bytes, 4096, &hp);
-    b_cas_c = nc16_xdna_alloc_buffer(xdna_cas, (64ULL * cas_dense_nb) * 1024ULL * 2ULL, 4096, &hp);
+    b_cas_c = nc16_xdna_alloc_buffer(xdna_cas, cas_dense_m * dense_N * 2ULL, 4096, &hp);
     if (!b_cas_a || !b_cas_w || !b_cas_c) {
       SetErr("4k_fuse cascade scratch alloc failed");
       if (b_cas_a) nc16_xdna_free_buffer(xdna_cas, b_cas_a);
@@ -1640,22 +1721,32 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   const double total_dense_flops_needed = 7.5246e9 * static_cast<double>(B);
   const double sparse_flops_needed = 2.7682e9 * static_cast<double>(B) * (w2_is_4bind ? 1.0 : 1.025);
 
-  const uint64_t hcwr_gdp_M = use_hcwr_large ? 11520ULL : 3840ULL;
-  const double hcwr_gdp_flops = 2.0 * static_cast<double>(hcwr_gdp_M) * 1024.0 * 1536.0;
-  const double hcwr_dsa_flops = 2.0 * 15360.0 * 512.0 * 3072.0;
+  const uint64_t hcwr_gdp_M =
+      use_hcwr_wide ? 4096ULL : (use_hcwr_large ? 11520ULL : 3840ULL);
+  const uint64_t hcwr_gdp_N = use_hcwr_wide ? 1536ULL : 1024ULL;
+  const uint64_t hcwr_dsa_M =
+      use_hcwr_wide ? ((B >= 8192) ? 8192ULL : 4096ULL) : 15360ULL;
+  const uint64_t hcwr_dsa_N = use_hcwr_wide ? 1024ULL : 512ULL;
+  const double hcwr_gdp_flops =
+      2.0 * static_cast<double>(hcwr_gdp_M) * static_cast<double>(hcwr_gdp_N) * 1536.0;
+  const double hcwr_dsa_flops =
+      2.0 * static_cast<double>(hcwr_dsa_M) * static_cast<double>(hcwr_dsa_N) * 3072.0;
   uint32_t n_hcwr_gdp = 0;
   uint32_t n_hcwr_dsa = 0;
   double fused_wo_flops_exec = 0.0;
   if (use_fused_hcwr) {
-    // 32L GDP wo (3072x1536 = 3 slices of N=1024, K=1536 per layer -> 96 slices/tok)
+    // 32L GDP wo (3072x1536): 2 slices of N=1536 (wide) or 3 slices of N=1024 (legacy) -> 64 or 96 slices/tok
+    const double gdp_slices = use_hcwr_wide ? 64.0 : 96.0;
     n_hcwr_gdp = std::max<uint32_t>(
         1, static_cast<uint32_t>(
-               std::llround((96.0 * static_cast<double>(B)) /
+               std::llround((gdp_slices * static_cast<double>(B)) /
                             static_cast<double>(hcwr_gdp_M))));
-    // 8L DSA wo (3072x3072 = 6 slices of N=512, K=3072 per layer -> 48 slices/tok)
+    // 8L DSA wo (3072x3072): 3 slices of N=1024 (wide) or 6 slices of N=512 (legacy) -> 24 or 48 slices/tok
+    const double dsa_slices = use_hcwr_wide ? 24.0 : 48.0;
     n_hcwr_dsa = std::max<uint32_t>(
         1, static_cast<uint32_t>(
-               std::llround((48.0 * static_cast<double>(B)) / 15360.0)));
+               std::llround((dsa_slices * static_cast<double>(B)) /
+                            static_cast<double>(hcwr_dsa_M))));
     fused_wo_flops_exec =
         static_cast<double>(n_hcwr_gdp) * hcwr_gdp_flops +
         static_cast<double>(n_hcwr_dsa) * hcwr_dsa_flops;
@@ -1663,15 +1754,8 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
 
   const double rem_dense_flops_needed =
       std::max(0.0, total_dense_flops_needed - fused_wo_flops_exec);
-  const uint64_t dense_M =
-      use_cascade_dense
-          ? (64ULL * cas_dense_nb)
-          : (use_xl ? 49152ULL
-                    : (use_m32k ? 32768ULL
-                                : (use_m16k ? 16384ULL
-                                            : (use_m4k ? 4096ULL : 1024ULL))));
   const double dense_kernel_flops =
-      2.0 * static_cast<double>(dense_M) * 1024.0 * 3072.0;
+      2.0 * static_cast<double>(dense_M) * static_cast<double>(dense_N) * 3072.0;
   const uint64_t sparse_M =
       use_xl ? 61440ULL
              : (use_m32k ? 30720ULL : (use_m16k ? 15360ULL : (use_m4k ? 3840ULL : 256ULL)));
@@ -1710,7 +1794,7 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
       void* h3[3] = {b_cas_a, b_cas_w, b_cas_c};
       uint64_t o3[3] = {0, 0, 0};
       uint64_t l3[3] = {cas_dense_a_bytes, cas_dense_w_bytes,
-                        dense_M * 1024ULL * 2ULL};
+                        dense_M * dense_N * 2ULL};
       uint32_t f3[3] = {1, 1, 2};
       nc16_xdna_dispatch_async(xdna_cas, k_dense.kernel, h3, o3, l3, f3, 3, 0,
                                &sig);
@@ -1718,8 +1802,8 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     } else if (dense_is_4bind) {
       void* h4[4] = {b_a, b_wev, b_wod, b_c};
       uint64_t o4[4] = {0, 0, 0, 0};
-      uint64_t l4[4] = {dense_M * 3072ULL * 9ULL / 8ULL, 1769472ULL, 1769472ULL,
-                        dense_M * 1024ULL * 2ULL};
+      uint64_t l4[4] = {dense_M * 3072ULL * 9ULL / 8ULL, dense_b_half_bytes,
+                        dense_b_half_bytes, dense_M * dense_N * 2ULL};
       uint32_t f4[4] = {1, 1, 1, 2};
       nc16_xdna_dispatch_async(ctx->xdna, k_dense.kernel, h4, o4, l4, f4, 4, 0,
                                &sig);
@@ -1850,7 +1934,7 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     if (use_cascade_dense) {
       void* h[3] = {b_cas_a, b_cas_w, b_cas_c};
       uint64_t l[3] = {cas_dense_a_bytes, cas_dense_w_bytes,
-                       dense_M * 1024ULL * 2ULL};
+                       dense_M * dense_N * 2ULL};
       uint64_t cas_sigs[kMaxInflight] = {};
       uint32_t cas_pos = 0;
       uint64_t cas_last = 0;
@@ -1891,8 +1975,8 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
       xdna_cas = nullptr;
     } else if (dense_is_4bind) {
       void* h[4] = {b_a, b_wev, b_wod, b_c};
-      uint64_t l[4] = {dense_M * 3072ULL * 9ULL / 8ULL, 1769472ULL, 1769472ULL,
-                       dense_M * 1024ULL * 2ULL};
+      uint64_t l[4] = {dense_M * 3072ULL * 9ULL / 8ULL, dense_b_half_bytes,
+                       dense_b_half_bytes, dense_M * dense_N * 2ULL};
       for (uint32_t i = 0; i < n_dense_dispatches; ++i) {
         if (!submit_pipelined(k_dense.kernel, h, o4, l, f4, 4)) break;
       }
@@ -1913,20 +1997,41 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   t0 = NowMs();
   if (use_fused_hcwr) {
     void* h[4] = {b_a, b_wev, b_s, b_c};
-    const uint64_t lg_a = hcwr_gdp_M * 1536ULL * 9ULL / 8ULL;
-    const uint64_t lg_b = 1024ULL * 1536ULL * 9ULL / 8ULL;
-    const uint64_t lg_s =
-        use_hcwr_large ? 70852608ULL : 23666688ULL;
-    const uint64_t lg_o =
-        use_hcwr_large ? 88473600ULL : 29491200ULL;
-    uint64_t lg[4] = {lg_a, lg_b, lg_s, lg_o};
-    for (uint32_t i = 0; i < n_hcwr_gdp; ++i) {
-      if (!submit_pipelined(k_hcwr_gdp.kernel, h, o4, lg, f4, 4)) break;
-    }
-    uint64_t ld[4] = {15360ULL * 3072ULL * 9ULL / 8ULL,
-                      512ULL * 3072ULL * 9ULL / 8ULL, 47259648ULL, 58982400ULL};
-    for (uint32_t i = 0; i < n_hcwr_dsa; ++i) {
-      if (!submit_pipelined(k_hcwr_dsa.kernel, h, o4, ld, f4, 4)) break;
+    if (use_hcwr_wide) {
+      // Wide-N spr=2: GDP M=4096, N=1536, K=1536 (n_mo=32, ep_chunks=12, S_rec=3072, O_pkt=3776)
+      const uint64_t lg_a = hcwr_gdp_M * 1536ULL * 9ULL / 8ULL;
+      const uint64_t lg_b = 1536ULL * 1536ULL * 9ULL / 8ULL;
+      const uint64_t lg_s = 8ULL * (4ULL + (hcwr_gdp_M / 128ULL) * 12ULL * 4ULL) * 3072ULL;
+      const uint64_t lg_o = 16ULL * (hcwr_gdp_M / 128ULL) * 12ULL * 2ULL * 3776ULL;
+      uint64_t lg[4] = {lg_a, lg_b, lg_s, lg_o};
+      for (uint32_t i = 0; i < n_hcwr_gdp; ++i) {
+        if (!submit_pipelined(k_hcwr_gdp.kernel, h, o4, lg, f4, 4)) break;
+      }
+      // Wide-N spr=2: DSA M={4096,8192}, N=1024, K=3072 (n_mo=M/128, ep_chunks=8, S_rec=3072, O_pkt=3776)
+      const uint64_t ld_a = hcwr_dsa_M * 3072ULL * 9ULL / 8ULL;
+      const uint64_t ld_b = 1024ULL * 3072ULL * 9ULL / 8ULL;
+      const uint64_t ld_s = 8ULL * (4ULL + (hcwr_dsa_M / 128ULL) * 8ULL * 4ULL) * 3072ULL;
+      const uint64_t ld_o = 16ULL * (hcwr_dsa_M / 128ULL) * 8ULL * 2ULL * 3776ULL;
+      uint64_t ld[4] = {ld_a, ld_b, ld_s, ld_o};
+      for (uint32_t i = 0; i < n_hcwr_dsa; ++i) {
+        if (!submit_pipelined(k_hcwr_dsa.kernel, h, o4, ld, f4, 4)) break;
+      }
+    } else {
+      const uint64_t lg_a = hcwr_gdp_M * 1536ULL * 9ULL / 8ULL;
+      const uint64_t lg_b = 1024ULL * 1536ULL * 9ULL / 8ULL;
+      const uint64_t lg_s =
+          use_hcwr_large ? 70852608ULL : 23666688ULL;
+      const uint64_t lg_o =
+          use_hcwr_large ? 88473600ULL : 29491200ULL;
+      uint64_t lg[4] = {lg_a, lg_b, lg_s, lg_o};
+      for (uint32_t i = 0; i < n_hcwr_gdp; ++i) {
+        if (!submit_pipelined(k_hcwr_gdp.kernel, h, o4, lg, f4, 4)) break;
+      }
+      uint64_t ld[4] = {15360ULL * 3072ULL * 9ULL / 8ULL,
+                        512ULL * 3072ULL * 9ULL / 8ULL, 47259648ULL, 58982400ULL};
+      for (uint32_t i = 0; i < n_hcwr_dsa; ++i) {
+        if (!submit_pipelined(k_hcwr_dsa.kernel, h, o4, ld, f4, 4)) break;
+      }
     }
     drain_pipelined();
   }
@@ -1956,7 +2061,8 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   t0 = NowMs();
   {
     if (w2_is_4bind) {
-      const uint64_t a_k_equiv = w2_k3584 ? 4096ULL : 4608ULL;
+      // sub6 has ZERO p2 padding (k_blk=256 == k_p2=256 -> k_p1 + 256); legacy k_blk=512 pads p2 to 512 (k_p1 + 512).
+      const uint64_t a_k_equiv = w2_sub6 ? (w2_k_tag + 256ULL) : (w2_k_tag + 512ULL);
       const uint64_t b_half_bytes = w2_k3584 ? 1462272ULL : 1671168ULL;
       void* h[4] = {b_a, b_wev, b_wod, b_c};
       uint64_t l[4] = {sparse_M * a_k_equiv * 11ULL / 16ULL, b_half_bytes,
