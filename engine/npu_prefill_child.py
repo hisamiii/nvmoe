@@ -72,9 +72,9 @@ def assert_v7_nc16_archive(nc16_path: str | Path) -> int:
         hdr = f.read(16)
     if len(hdr) < 16:
         raise ValueError(f"{p}: truncated nc16 header ({len(hdr)} B)")
-    magic, version = struct.unpack_from("<4sI", hdr, 0)
-    if magic != NC16_FILE_MAGIC:
-        raise ValueError(f"{p}: bad nc16 magic {magic!r} (expected {NC16_FILE_MAGIC!r})")
+    magic, version = struct.unpack_from("<8sI", hdr, 0)
+    if magic != b"NC16\x00\x00\x00\x01":
+        raise ValueError(f"{p}: bad nc16 magic {magic!r} (expected b'NC16\\x00\\x00\\x00\\x01')")
     if int(version) != NC16_VERSION_V7:
         raise ValueError(
             f"{p}: unsupported nc16 version v{version} (NCAB v2 #1086 requires v7.nc16 ONLY; "
