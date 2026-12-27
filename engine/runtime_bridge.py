@@ -1758,6 +1758,9 @@ class Nc16DecodePerfStats(ctypes.Structure):
         ("spec_prefetch_hits_ready", ctypes.c_uint64),
         ("spec_prefetch_hits_inflight", ctypes.c_uint64),
         ("spec_prefetch_wasted", ctypes.c_uint64),
+        ("gpu_dispatches", ctypes.c_uint64),
+        ("gpu_barriers", ctypes.c_uint64),
+        ("vk_megakernel_blocks", ctypes.c_uint64),
     ]
 
 
@@ -2494,6 +2497,9 @@ class DecodeStepBridge:
             "spec_prefetch_hits_ready": int(st.spec_prefetch_hits_ready),
             "spec_prefetch_hits_inflight": int(st.spec_prefetch_hits_inflight),
             "spec_prefetch_wasted": int(st.spec_prefetch_wasted),
+            "gpu_dispatches": int(st.gpu_dispatches),
+            "gpu_barriers": int(st.gpu_barriers),
+            "vk_megakernel_blocks": int(st.vk_megakernel_blocks),
         }
 
     def reset_perf_stats(self) -> None:

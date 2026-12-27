@@ -233,6 +233,7 @@ int DecodeContext::DispatchMoeV6E8m0Scales(const SlotDispatchInfo* subset, uint3
     }
   }
   if (barrier_after) {
+    perf.gpu_barriers++;  // #1091: explicit barrier recording
     if (nc16_hal_batch_barrier(hal) != 0) {
       SetDecodeError(nc16_hal_last_error());
       return -1;
@@ -454,6 +455,7 @@ int DecodeContext::DispatchMoeV6HufPairW2(const SlotDispatchInfo* subset, uint32
       SetDecodeError("missing nc16_v6_transpose_w2_scales kernel");
       return -1;
     }
+    perf.gpu_barriers++;  // #1091: explicit barrier recording
     if (nc16_hal_batch_barrier(hal) != 0) {
       SetDecodeError(nc16_hal_last_error());
       return -1;
@@ -895,6 +897,7 @@ int DecodeContext::DispatchMoeV5E8m0Scales(const SlotDispatchInfo* subset, uint3
     }
   }
   if (any_v5 && barrier_after && !ProfActive()) {
+    perf.gpu_barriers++;  // #1091: explicit barrier recording
     if (nc16_hal_batch_barrier(hal) != 0) {
       SetDecodeError(nc16_hal_last_error());
       return -1;

@@ -418,7 +418,13 @@ int DecodeContext::VkDispatchV6Shk2KsplitOnly(
 bool DecodeContext::UseVkMegakernel() const {
   static const bool enabled = []() {
     const char* e = std::getenv("NC16_VK_MEGAKERNEL");
-    return !(e && e[0] == '0' && e[1] == '\0');
+    // Opt-in only (#1091): the a5645aea live gate on 56eb3e6 measured
+    // +9.6%..+19.0% latency regression on ALL K with the old default-ON,
+    // while gpu_submits stayed identical because it counts CB submissions
+    // and cannot see dispatch/barrier fusion recorded inside one CB.
+    // Re-enable default-ON only after a live A/B that reads the new
+    // gpu_dispatches / gpu_barriers / vk_megakernel_blocks perf counters.
+    return e && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
   }();
   return enabled && v7_wide_active() && gpu_v7_ctrl0_off != 0 &&
          kernels.v7_shk2_ksplit_fused_vk4_b128 != nullptr &&
@@ -1356,7 +1362,8 @@ int DecodeContext::VkRecordNonMoeBlock(uint32_t k_cur, const nc16_block_desc_t& 
           : nullptr;
   if (b.ltype == NC16_BLOCK_MLP) {
     const bool use_mega = UseVkMegakernel() && k1b && k1b->mlp_w1_ks.valid &&
-                          !tap_capture_enabled && k_cur <= 16u;
+                          !tap_capture_enabled && k_cur >= 2u && k_cur <= 16u;
+    if (use_mega) perf.vk_megakernel_blocks++;
     const uint32_t kt_pad = (k_cur <= 8u) ? 8u : 16u;
     const bool can_direct_xt =
         use_mega && (k_cur >= 5u) && (vk_max_k >= kt_pad);
@@ -1463,7 +1470,8 @@ int DecodeContext::VkRecordNonMoeBlock(uint32_t k_cur, const nc16_block_desc_t& 
   } else if (b.ltype == NC16_BLOCK_LINEAR_ATTN) {
     const bool use_mega = UseVkMegakernel() && k1b && k1b->gdp_multi.valid &&
                           k1b->gdp_multi.is_v7 && k1b->gdp_wo_ks.valid &&
-                          !tap_capture_enabled && k_cur <= 16u;
+                          !tap_capture_enabled && k_cur >= 2u && k_cur <= 16u;
+    if (use_mega) perf.vk_megakernel_blocks++;
     const uint32_t kt_pad = (k_cur <= 8u) ? 8u : 16u;
     const bool can_direct_xt =
         use_mega && (k_cur >= 5u) && (vk_max_k >= kt_pad);
@@ -3850,7 +3858,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
   }
 
   const bool use_xt = (k_init >= 5u && kernels.vk_v6_transpose_x);
-  const bool use_mega = UseVkMegakernel() && k_init <= 16u;
+  const bool use_mega = UseVkMegakernel() && k_init >= 2u && k_init <= 16u;
   const uint32_t kt_pad = (k_init <= 8u) ? 8u : 16u;
   const bool direct_xt =
       use_mega && use_xt && (vk_max_k >= kt_pad) && !tap_capture_enabled;
@@ -3877,6 +3885,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
     }
 
     if (use_mega) {
+      perf.vk_megakernel_blocks++;
       // =====================================================================
       // PERSISTENT MEGAKERNEL VERIFY-K 1-CB PATH (NC16_VK_MEGAKERNEL=1):
       //   - Wave 1: 1-dispatch fused dual HC-read+RMSNorm (+ direct x_T)

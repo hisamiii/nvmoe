@@ -573,6 +573,17 @@ typedef struct nc16_decode_perf_stats {
   uint64_t spec_prefetch_hits_ready;
   uint64_t spec_prefetch_hits_inflight;
   uint64_t spec_prefetch_wasted;
+  // #1091: intra-CB fusion visibility. gpu_submits counts CB submissions and
+  // structurally cannot see dispatch/barrier fusion recorded inside a single
+  // CB (the NC16_VK_MEGAKERNEL fusion lives inside the 1-CB verify-K path).
+  // gpu_dispatches/gpu_barriers count recorded dispatches at the
+  // DecodeContext::Dispatch choke point (barrier_after != 0 counts as one
+  // barrier); vk_megakernel_blocks counts blocks that actually took the
+  // megakernel path, so a live gate can prove activation instead of silently
+  // falling back when a fused kernel handle failed to load.
+  uint64_t gpu_dispatches;
+  uint64_t gpu_barriers;
+  uint64_t vk_megakernel_blocks;
 } nc16_decode_perf_stats_t;
 
 const char* nc16_decode_last_error(void);
