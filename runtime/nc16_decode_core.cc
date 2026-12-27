@@ -127,6 +127,12 @@ int DecodeContext::Dispatch(void* kernel, uint32_t gx, uint32_t gy, uint32_t gz,
              const uint64_t* scalars, uint32_t n_scalars, void* const* bufs,
              const uint64_t* offs, const uint64_t* lens, uint32_t n_bufs,
              int barrier_after) {
+  // #1091: count recorded dispatches/barriers here (single choke point) so
+  // intra-CB fusion is measurable; gpu_submits only counts CB submissions.
+  // Note: reusable-CB replays (cached_1cb) submit without re-recording, so
+  // replayed steps do not re-increment these counters.
+  perf.gpu_dispatches++;
+  if (barrier_after) perf.gpu_barriers++;
   int rc = nc16_hal_batch_dispatch(hal, kernel, gx, gy, gz, scalars,
                                    n_scalars, bufs, offs, lens, n_bufs,
                                    barrier_after);

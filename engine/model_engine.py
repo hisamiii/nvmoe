@@ -1387,7 +1387,8 @@ class NemoChonkEngine:
                 and self.archive.is_v7
                 and os.environ.get("NC16_V7_WIDE", "1") != "0",
             ),
-            # v7 verify-K persistent megakernel fusions (optional; gated by NC16_VK_MEGAKERNEL=1)
+            # v7 verify-K persistent megakernel fusions (optional; OPT-IN via
+            # NC16_VK_MEGAKERNEL=1, default OFF since #1091 live regression)
             "vk_megakernel": (
                 "nc16_vk_megakernel.hsaco",
                 [
@@ -1444,6 +1445,36 @@ class NemoChonkEngine:
             self.hal.load_hsaco(tag, p)
             for sym in exports:
                 self.kernels[sym] = self.hal.lookup_kernel(tag, sym)
+
+        # #1091: NC16_VK_MEGAKERNEL is opt-in and UseVkMegakernel() silently
+        # falls back to the baseline path when any fused handle is 0 (missing
+        # hsaco or symbol). If the user explicitly asked for the megakernel,
+        # make a failed activation LOUD instead of silently running baseline
+        # (the a5645aea live gate could not tell which happened from
+        # gpu_submits alone; watch perf vk_megakernel_blocks too).
+        if os.environ.get("NC16_VK_MEGAKERNEL", "0") not in ("", "0"):
+            mega_syms = [
+                "nc16_v7_shk2_ksplit_fused_vk4_b128",
+                "nc16_v7_shk2_ksplit_fused_vk8_b128",
+                "nc16_v7_shk2_ksplit_fused_vk16_b128",
+                "nc16_vk_hc_read_norm_dual",
+                "nc16_vk_hc_read_norm_xt",
+                "nc16_vk_w2_combine_rmsnorm_xt",
+                "nc16_vk_gdp_step_xt",
+                "nc16_vk_dsa_kv_append",
+                "nc16_vk_dsa_decode_causal",
+            ]
+            missing = [s for s in mega_syms if not self.kernels.get(s)]
+            if missing:
+                print(
+                    "WARNING: NC16_VK_MEGAKERNEL is set but the megakernel path "
+                    "will NOT activate (UseVkMegakernel() falls back to baseline "
+                    f"silently). missing kernel handles: {missing}. "
+                    "build nc16_vk_megakernel.hsaco + nc16_v7_wide_bitstream.hsaco "
+                    "into hsaco_dir, or unset NC16_VK_MEGAKERNEL.",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         # 2. Stream dense BF16 tANS section straight into ONE unified HAL buffer
         #    (excluding output.weight for Penumbra AND excluding 32 raw w2 tensors for K1 ZSKIP!)

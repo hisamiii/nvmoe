@@ -255,6 +255,8 @@ def mode_parity(eng: NemoChonkEngine) -> int:
         "verify_k_unique_experts", "verify_k_unique_cold_misses",
         "gpu_submits", "gpu_waits", "zero_copy_slab_reads", "bounce_slab_reads",
         "penumbra_lmh_hits", "penumbra_lmh_fallbacks",
+        # #1091: intra-CB fusion visibility (gpu_submits alone cannot see it)
+        "gpu_dispatches", "gpu_barriers", "vk_megakernel_blocks",
     ) if k in stats}
     summary = {"mode": "parity", "prompt": prompt, "ref": ref,
                "ref_is_golden": ref[:10] == GOLDEN12[:10], "rows": rows,
@@ -316,6 +318,9 @@ def run_genstream(eng: NemoChonkEngine, prompt: list[int], use_spec: bool,
         "verify_k_mid_truncations": delta("verify_k_mid_truncations"),
         "gpu_submits": delta("gpu_submits"),
         "gpu_waits": delta("gpu_waits"),
+        "gpu_dispatches": delta("gpu_dispatches"),
+        "gpu_barriers": delta("gpu_barriers"),
+        "vk_megakernel_blocks": delta("vk_megakernel_blocks"),
         "penumbra_lmh_hits": delta("penumbra_lmh_hits"),
         "penumbra_lmh_fallbacks": delta("penumbra_lmh_fallbacks"),
         "rss": rss_swap(),
