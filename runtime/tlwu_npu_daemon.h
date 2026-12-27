@@ -81,6 +81,12 @@ constexpr uint32_t kTlwuStatusBackendError = 2u;
 constexpr uint32_t kTlwuTapDtypeBf16 = 0u;
 constexpr uint32_t kTlwuTapDtypeF32 = 1u;
 
+// Optional extended shm tail immediately following TlwuShmRing (offset 114,880):
+// [16, 3072] BF16 final hidden states (98,304 B) written by Xdna2LoomBackend
+// when the parent creates the shm object with size >= sizeof(TlwuShmRing) +
+// kTlwuExtHiddenBytes. Backward-compatible with sizeof(TlwuShmRing) == 114,880.
+constexpr uint32_t kTlwuExtHiddenBytes = kTlwuMaxDraftK * kTlwuHiddenDim * 2u;
+
 // Exact #1030 expectations for models/dflash2-tlwu/dflash2_tlwu_q3.bin.
 constexpr uint64_t kTlwuExpectedTotalBytes = 172857976ull;  // 20 + 12388 + 172845568
 constexpr uint64_t kTlwuExpectedDirLen = 12388ull;
@@ -225,8 +231,9 @@ struct TlwuResponseView {
   uint32_t status = kTlwuStatusOk;
   uint32_t n_draft = 0;
   uint32_t latency_us = 0;
-  int32_t* draft_tokens = nullptr;  // capacity kTlwuMaxDraftK, points into shm
-  float* draft_conf = nullptr;      // capacity kTlwuMaxDraftK, points into shm
+  int32_t* draft_tokens = nullptr;      // capacity kTlwuMaxDraftK, points into shm
+  float* draft_conf = nullptr;          // capacity kTlwuMaxDraftK, points into shm
+  uint16_t* out_hidden_bf16 = nullptr;  // optional [16, 3072] BF16 tail in shm
 };
 
 class ITlwuBackend {
@@ -302,9 +309,9 @@ int TlwuFutexWait(volatile uint32_t* addr, uint32_t expected,
 int TlwuFutexWake(volatile uint32_t* addr, int wake_count);
 
 // Scans /proc/self/fd and returns true if any open fd targets /dev/kfd or
-// /dev/accel/* (the daemon must never hold GPU/NPU device fds; #1030 FD
-// isolation). `detail` receives the offending target when true.
-bool TlwuForbiddenDeviceFdOpen(std::string* detail);
+// (when allow_accel == false) /dev/accel/*. /dev/kfd is ALWAYS forbidden in
+// the drafter daemon. `detail` receives the offending target when true.
+bool TlwuForbiddenDeviceFdOpen(std::string* detail, bool allow_accel = false);
 
 }  // namespace nc16
 

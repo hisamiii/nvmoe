@@ -571,11 +571,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tlwu_daemon_main.cc")
   add_executable(nc16_tlwu_daemon
     tlwu_daemon_main.cc
     tlwu_npu_daemon.cc
+    tlwu_xdna2_backend.cc
   )
   target_include_directories(nc16_tlwu_daemon PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
   )
-  target_compile_options(nc16_tlwu_daemon PRIVATE -O2 -Wall -Wextra -Wpedantic)
-  target_link_libraries(nc16_tlwu_daemon PRIVATE Threads::Threads m)
+  target_compile_options(nc16_tlwu_daemon PRIVATE -O3 -Wall -Wextra -Wpedantic)
+  target_link_libraries(nc16_tlwu_daemon PRIVATE Threads::Threads dl m)
 endif()
