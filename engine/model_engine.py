@@ -26,6 +26,7 @@ import math
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
@@ -416,6 +417,8 @@ class NemoChonkEngine:
         self._tlwu_dynk = None
         self._tlwu_step_id = 0
         self._tlwu_lm_head_note = ""
+        self._npu_device_lock = threading.Lock()
+        self.npu_prefill_min_tokens = int(os.environ.get("NC16_NPU_PREFILL_MIN_TOKENS", "64"))
         # Optional #1018 AVX-512 VNNI Crystal-Ball prefetch head (graceful no-op when absent)
         cb_env = os.environ.get("NC16_CRYSTALBALL_BIN", "").strip()
         cb_path = Path(crystalball_bin_path) if crystalball_bin_path else (Path(cb_env) if cb_env else None)
@@ -2766,14 +2769,23 @@ class NemoChonkEngine:
                 self._cpu_gdp_conv_q[g] = f32[pos : pos + cq_n].reshape(24, 128, 3)
                 pos += cq_n
 
-    def save_warm_prefix_checkpoint(self, token_ids: Sequence[int]) -> int:
+    def save_warm_prefix_checkpoint(
+        self,
+        token_ids: Sequence[int],
+        gdp_fp32_override: Optional[bytes] = None,
+        dsa_kv_fp8_override: Optional[np.ndarray] = None,
+    ) -> int:
         """Saves 0-ULP FP32 GDP state + full 8-layer DSA KV pages into ExactRadixStateCache (#886)."""
         if self.radix_cache is None or len(token_ids) < 128:
             return 0
         n_tok = (len(token_ids) // 128) * 128
         if n_tok <= 0:
             return 0
-        gdp_fp32 = self.serialize_gdp_state_fp32_bytes()
+        gdp_fp32 = (
+            gdp_fp32_override
+            if gdp_fp32_override is not None
+            else self.serialize_gdp_state_fp32_bytes()
+        )
         tpp = self.cfg.dsa_kv_tokens_per_page  # 64
         bpt = self.cfg.dsa_kv_bytes_per_tok_per_layer  # 512
         n_pages = n_tok // tpp
@@ -2782,14 +2794,26 @@ class NemoChonkEngine:
         # AND persist paged FP8 DSA KV pages via radix_cache.write_kv_page!
         hot_tail_chunks: List[np.ndarray] = []
         idx_tail_chunks: List[np.ndarray] = []
+        use_fp8_ovr = (
+            dsa_kv_fp8_override is not None
+            and dsa_kv_fp8_override.ndim == 3
+            and dsa_kv_fp8_override.shape[0] == self.cfg.n_dsa_layers
+            and dsa_kv_fp8_override.shape[1] >= n_tok
+            and dsa_kv_fp8_override.shape[2] == bpt
+        )
         for d in range(self.cfg.n_dsa_layers):
             for p_idx in range(n_pages):
                 tok0 = p_idx * tpp
-                page_u8 = np.zeros((tpp, bpt), dtype=np.uint8)
-                slots = np.arange(tok0, tok0 + tpp, dtype=np.int64) % self.max_hot_kv_tokens
-                hk, hv = self._read_hot_dsa_kv_slots(d, slots)
-                for j in range(tpp):
-                    page_u8[j] = _fp8_e4m3_pack_kv(hk[j], hv[j])
+                if use_fp8_ovr:
+                    page_u8 = np.ascontiguousarray(
+                        dsa_kv_fp8_override[d, tok0 : tok0 + tpp], dtype=np.uint8
+                    )
+                else:
+                    page_u8 = np.zeros((tpp, bpt), dtype=np.uint8)
+                    slots = np.arange(tok0, tok0 + tpp, dtype=np.int64) % self.max_hot_kv_tokens
+                    hk, hv = self._read_hot_dsa_kv_slots(d, slots)
+                    for j in range(tpp):
+                        page_u8[j] = _fp8_e4m3_pack_kv(hk[j], hv[j])
                 handles.append(self.radix_cache.write_kv_page(d, p_idx, tpp, page_u8))
             if n_tok <= self.max_hot_kv_tokens:
                 slots_all = np.arange(n_tok, dtype=np.int64)
@@ -3935,14 +3959,15 @@ class NemoChonkEngine:
         return os.path.exists("/dev/accel/accel0")
 
     def import_handoff_state(
-        self, state: HandoffState, token_ids: Sequence[int]
+        self, state: HandoffState, token_ids: Sequence[int], start_pos: int = 0
     ) -> str:
         """Imports a deserialized FD-isolated HandoffState (8L DSA FP8 KV + 32L
         GDP FP32 recurrent state + final streams + prompt position) into the
-        GPU v6 decode buffers so K=1 / tlwu decode starts at token prompt_len.
+        GPU decode buffers so K=1 / tlwu decode starts cleanly at prompt_len.
 
         Bit-exact: the GDP FP32 blob is restored via restore_gdp_state_fp32_bytes
-        (0.0 drift) and the streams via the workspace / CPU mirror."""
+        (0.0 drift), streams via the workspace / CPU mirror, and all 8 DSA layers'
+        FP8 KV pages into both kv_pager and _dsa_hot_kv_buf (hot sliding window)."""
         assert_fd_isolated()  # redline: no kfd+accel coexistence in this process
         n_gdp = int(self.cfg.n_gdp_layers)
         expected_gdp = n_gdp * 247296  # GDP_LAYER_ELEMS
@@ -3955,6 +3980,41 @@ class NemoChonkEngine:
             self._ws_buf.f32(st_off, 3 * int(self.cfg.dim))[:] = state.streams.ravel()
         else:
             self._cpu_streams[:] = state.streams
+
+        # 8L DSA FP8 KV -> SsdKvPager + hot ring buffer (_dsa_hot_kv_buf / _dsa_hot_k,v)!
+        n_kv = int(state.n_kv_tokens)
+        if n_kv > 0 and state.dsa_kv_fp8 is not None and state.dsa_kv_fp8.size > 0:
+            n_d = min(int(self.cfg.n_dsa_layers), int(state.dsa_kv_fp8.shape[0]))
+            kv_u8 = np.ascontiguousarray(state.dsa_kv_fp8, dtype=np.uint8)
+            if self.kv_pager is not None:
+                for d in range(n_d):
+                    for i in range(n_kv):
+                        self.kv_pager.append_token(d, int(start_pos) + i, kv_u8[d, i])
+            lut = _e4m3_lut()
+            max_hot = int(self.max_hot_kv_tokens)
+            # Only the most recent max_hot tokens need to sit in the hot ring.
+            i_start = max(0, n_kv - max_hot)
+            k_f32 = lut[kv_u8[:n_d, i_start:n_kv, : self.cfg.dsa_head_dim]]
+            v_f32 = lut[kv_u8[:n_d, i_start:n_kv, self.cfg.dsa_head_dim :]]
+            tps = np.arange(int(start_pos) + i_start, int(start_pos) + n_kv, dtype=np.int64)
+            slots = tps % max_hot
+            if self.backend == "loom_gpu" and self._dsa_hot_kv_buf is not None:
+                layer_floats = max_hot * int(self.cfg.dsa_head_dim)
+                all_f32 = self._dsa_hot_kv_buf.f32(0, int(self.cfg.n_dsa_layers) * 2 * layer_floats)
+                for d in range(n_d):
+                    hk = all_f32[(d * 2) * layer_floats : (d * 2 + 1) * layer_floats].reshape(
+                        max_hot, int(self.cfg.dsa_head_dim)
+                    )
+                    hv = all_f32[(d * 2 + 1) * layer_floats : (d * 2 + 2) * layer_floats].reshape(
+                        max_hot, int(self.cfg.dsa_head_dim)
+                    )
+                    hk[slots] = k_f32[d]
+                    hv[slots] = v_f32[d]
+            elif self._dsa_hot_k.size:
+                for d in range(n_d):
+                    self._dsa_hot_k[d, slots] = k_f32[d]
+                    self._dsa_hot_v[d, slots] = v_f32[d]
+
         self.token_history = list(token_ids)
         self.seq_len = int(state.prompt_len)
         self.last_prefill_handoff = state
@@ -3969,17 +4029,21 @@ class NemoChonkEngine:
         child_argv: Optional[Sequence[str]] = None,
         env_extra: Optional[Dict[str, str]] = None,
         timeout_sec: float = 600.0,
+        start_pos: int = 0,
+        ckpt_pos: int = 0,
+        req_bytes: Optional[bytes] = None,
     ):
         """Runs the pure solo NPU prefill in an ISOLATED child process and returns
         the deserialized HandoffState. The parent never opens /dev/accel/accel0;
         the child never opens /dev/kfd; the parent only reads the shared memfd
         after wait() confirms the child (and its NPU fd) has exited.
 
-        child_argv defaults to `python -m engine.npu_prefill_bridge`, which reads
-        the pack function from NC16_NPU_CHILD_PACK_FN. Returns IsolatedPrefillResult.
-        """
+        Cleanly serializes /dev/accel/accel0 with nc16_tlwu_daemon via
+        self._npu_device_lock + _suspend_tlwu_daemon() so prefill and tlwu
+        never fight over /dev/accel/accel0!"""
         from .npu_prefill_bridge import compute_handoff_layout
 
+        has_ckpt_gdp = int(ckpt_pos) > int(start_pos) and int(ckpt_pos) < len(prompt_ids)
         layout = compute_handoff_layout(
             n_gdp_layers=int(self.cfg.n_gdp_layers),
             n_dsa_layers=int(self.cfg.n_dsa_layers),
@@ -3987,21 +4051,68 @@ class NemoChonkEngine:
             n_kv_tokens=int(n_kv_tokens),
             vocab_size=int(vocab_size),
             has_logits=bool(with_logits),
+            has_ckpt_gdp=has_ckpt_gdp,
         )
         if child_argv is None:
             child_argv = [sys.executable, "-m", "engine.npu_prefill_bridge"]
-        orchestrator = FdIsolatedNpuPrefill(timeout_sec=timeout_sec)
-        result = orchestrator.run_isolated(
-            total_bytes=layout.total_bytes,
-            child_argv=child_argv,
-            env_extra=env_extra,
-        )
+        if req_bytes is None and self.archive is not None:
+            from .npu_prefill_child import pack_prefill_request
+
+            init_gdp = None
+            init_kv = None
+            if int(start_pos) > 0:
+                init_gdp = np.frombuffer(
+                    self.serialize_gdp_state_fp32_bytes(), dtype=np.float32
+                ).copy()
+                # Pack up to last max_hot_kv_tokens of past DSA KV for warm continuation
+                n_past_kv = min(int(start_pos), int(self.max_hot_kv_tokens))
+                p0 = int(start_pos) - n_past_kv
+                init_kv = np.empty(
+                    (int(self.cfg.n_dsa_layers), n_past_kv, int(self.cfg.dsa_kv_bytes_per_tok_per_layer)),
+                    dtype=np.uint8,
+                )
+                slots = np.arange(p0, int(start_pos), dtype=np.int64) % int(self.max_hot_kv_tokens)
+                for d in range(int(self.cfg.n_dsa_layers)):
+                    hk, hv = self._read_hot_dsa_kv_slots(d, slots)
+                    for j in range(n_past_kv):
+                        init_kv[d, j] = _fp8_e4m3_pack_kv(hk[j], hv[j])
+            req_bytes = pack_prefill_request(
+                nc16_path=self.archive.path,
+                prompt_ids=prompt_ids,
+                start_pos=int(start_pos),
+                ckpt_pos=int(ckpt_pos),
+                init_gdp_f32=init_gdp,
+                init_dsa_kv_fp8=init_kv,
+            )
+
+        with self._npu_device_lock:
+            self._suspend_tlwu_daemon()
+            orchestrator = FdIsolatedNpuPrefill(timeout_sec=timeout_sec)
+            result = orchestrator.run_isolated(
+                total_bytes=layout.total_bytes,
+                child_argv=child_argv,
+                env_extra=env_extra,
+                req_bytes=req_bytes,
+            )
         if result.child_exit_code != 0:
             raise RuntimeError(
                 f"FD-isolated NPU prefill child pid {result.child_pid} "
                 f"exited rc={result.child_exit_code}"
             )
         return result
+
+    def _suspend_tlwu_daemon(self) -> None:
+        """Cleanly stops nc16_tlwu_daemon so /dev/accel/accel0 has 0 holders
+        before spawning the FD-isolated NPU prefill child."""
+        if self._tlwu_daemon is not None:
+            try:
+                self._tlwu_daemon.shutdown(timeout_s=5.0)
+            except Exception:
+                try:
+                    self._tlwu_daemon.close()
+                except Exception:
+                    pass
+            self._tlwu_daemon = None
 
     def generate_stream(
         self,
@@ -4048,39 +4159,73 @@ class NemoChonkEngine:
         # stay 100% shared and bit-exact between abliterate=False/True requests
         # (prefix checkpoints are keyed on token_ids only, no steer flag).
         prefill_ids = list(prompt_ids[:-1])
+        saved_exact_ckpt = False
         if len(prefill_ids) > start_pos:
-            if (
+            delta_tokens = len(prefill_ids) - start_pos
+            npu_pack_fn = os.environ.get("NC16_NPU_CHILD_PACK_FN", "").strip()
+            use_fd_npu = (
                 self.prefill_backend == "npu"
                 and self._npu_available
-                and bool(os.environ.get("NC16_NPU_CHILD_PACK_FN"))
-            ):
-                # FD-isolated pure-NPU prefill -> GPU v6 decode bridge (#1011/#1005).
-                # The pure solo NPU prefill runs in an ISOLATED child process: the
-                # parent never opens /dev/accel/accel0 and the child never opens
-                # /dev/kfd, so the two device nodes never coexist in one process.
-                # The parent imports KV + GDP state only after wait() confirms the
-                # child (and its NPU fd) has exited, then starts K=1 decode at
-                # token prompt_len.
+                and bool(npu_pack_fn)
+                and delta_tokens >= self.npu_prefill_min_tokens
+            )
+            if use_fd_npu:
+                # FD-isolated pure-NPU prefill -> GPU v7 decode bridge (#1085).
+                # Parent holds /dev/kfd only; child holds /dev/accel/accel0 only.
+                # nc16_tlwu_daemon is cleanly stopped while the child runs so
+                # prefill and tlwu never contend on /dev/accel/accel0.
+                ckpt_target = (
+                    (len(prefill_ids) // 128) * 128
+                    if (use_prefix_cache and len(prefill_ids) >= 128)
+                    else 0
+                )
                 fd_result = self.run_fd_isolated_npu_prefill(
                     prefill_ids,
-                    n_kv_tokens=min(
-                        len(prefill_ids) - start_pos, int(self.max_hot_kv_tokens)
-                    ),
+                    n_kv_tokens=delta_tokens,
                     vocab_size=int(self.cfg.vocab_size),
                     with_logits=False,
+                    start_pos=start_pos,
+                    ckpt_pos=ckpt_target,
                 )
-                self.import_handoff_state(fd_result.state, prefill_ids)
+                self.import_handoff_state(fd_result.state, prefill_ids, start_pos=start_pos)
                 pf = PrefillResult(
                     final_streams=fd_result.state.streams.copy(),
                     prompt_tokens=len(prefill_ids),
                     cached_tokens=start_pos,
-                    computed_tokens=len(prefill_ids) - start_pos,
+                    computed_tokens=delta_tokens,
                     elapsed_sec=fd_result.wall_sec,
                     driver_mode="fd_isolated_npu",
                     gpu_dispatches=0,
-                    npu_dispatches=0,
+                    npu_dispatches=int(fd_result.state.npu_dispatches),
                     handoff_mode="fd_isolated_memfd",
                 )
+                if use_prefix_cache and ckpt_target >= 128 and ckpt_target > start_pos:
+                    gdp_ovr = None
+                    if ckpt_target == len(prefill_ids):
+                        gdp_ovr = fd_result.state.gdp_state_f32.tobytes()
+                    elif (
+                        fd_result.state.ckpt_gdp_f32 is not None
+                        and fd_result.state.ckpt_pos == ckpt_target
+                    ):
+                        gdp_ovr = fd_result.state.ckpt_gdp_f32.tobytes()
+                    if gdp_ovr is not None:
+                        kv_ovr = (
+                            fd_result.state.dsa_kv_fp8[:, :ckpt_target, :]
+                            if start_pos == 0 and fd_result.state.n_kv_tokens >= ckpt_target
+                            else None
+                        )
+                        try:
+                            if self.radix_cache is not None:
+                                self.save_warm_prefix_checkpoint(
+                                    prefill_ids[:ckpt_target],
+                                    gdp_fp32_override=gdp_ovr,
+                                    dsa_kv_fp8_override=kv_ovr,
+                                )
+                            elif ckpt_target == len(prefill_ids):
+                                self.save_prefix_checkpoint(prefill_ids)
+                            saved_exact_ckpt = True
+                        except OSError:
+                            pass
             elif isinstance(self.npu_driver, XdnaNpuPrefillDriver) and os.environ.get("NC16_NPU_DIRECT_SMOKE", "0") == "1":
                 # Real /dev/accel/accel0 NPU prefill: NEVER calls self.forward_token() on GPU!
                 pf: PrefillResult = self.npu_driver.prefill(prefill_ids, start_pos, step_fn=None)
@@ -4095,23 +4240,41 @@ class NemoChonkEngine:
                 assert pf.gpu_dispatches == 0, "XdnaNpuPrefillDriver must have 0 GPU dispatches"
             else:
                 gpu_steps = 0
+                ckpt_boundary = (
+                    (len(prefill_ids) // 128) * 128
+                    if (use_prefix_cache and len(prefill_ids) >= 128)
+                    else 0
+                )
+                gpu_ckpt_gdp: Optional[bytes] = None
 
                 def _prefill_step(tid: int, pos: int) -> np.ndarray:
-                    nonlocal gpu_steps
+                    nonlocal gpu_steps, gpu_ckpt_gdp
                     if self.backend == "cpu_mock":
                         # Strictly post-prefill steering: prompt body never steered.
-                        return self._step_cpu_mock(tid, pos, abliterate=False)
-                    # Explicit mock-only fallback on loom_gpu: honestly count GPU dispatches!
-                    gpu_steps += 1
-                    self.forward_token(tid, pos, abliterate=False, compute_logits=False)
-                    st_off, _ = self._ws["streams"]
-                    return self._ws_buf.f32(st_off, 3 * self.cfg.dim).reshape(3, self.cfg.dim).copy()
+                        res_s = self._step_cpu_mock(tid, pos, abliterate=False)
+                    else:
+                        # Explicit mock-only fallback on loom_gpu: honestly count GPU dispatches!
+                        gpu_steps += 1
+                        self.forward_token(tid, pos, abliterate=False, compute_logits=False)
+                        st_off, _ = self._ws["streams"]
+                        res_s = self._ws_buf.f32(st_off, 3 * self.cfg.dim).reshape(3, self.cfg.dim).copy()
+                    if ckpt_boundary >= 128 and (pos + 1) == ckpt_boundary and ckpt_boundary > start_pos:
+                        gpu_ckpt_gdp = self.serialize_gdp_state_fp32_bytes()
+                    return res_s
 
                 if self.backend == "cpu_mock":
                     _prefill_step._nc16_cpu_only = True  # type: ignore[attr-defined]
                 pf = self.npu_driver.prefill(prefill_ids, start_pos, _prefill_step)
                 if gpu_steps > 0:
                     pf.gpu_dispatches = gpu_steps
+                if gpu_ckpt_gdp is not None and self.radix_cache is not None:
+                    try:
+                        self.save_warm_prefix_checkpoint(
+                            prefill_ids[:ckpt_boundary], gdp_fp32_override=gpu_ckpt_gdp
+                        )
+                        saved_exact_ckpt = True
+                    except OSError:
+                        pass
 
             stats.prefill_sec = pf.elapsed_sec
             stats.prefill_mode = pf.driver_mode
@@ -4120,10 +4283,10 @@ class NemoChonkEngine:
             self.seq_len = len(prefill_ids)
 
             # Persist exact FP32 GDP + DSA KV prefix checkpoint at 128-token boundary
-            if use_prefix_cache and self.seq_len >= 128:
+            if use_prefix_cache and self.seq_len >= 128 and not saved_exact_ckpt:
                 if self.seq_len % 128 == 0:
                     self.save_prefix_checkpoint(self.token_history)
-                elif self.radix_cache is not None:
+                elif self.radix_cache is not None and self.seq_len % 128 == 0:
                     self.save_warm_prefix_checkpoint(self.token_history)
         else:
             stats.prefill_mode = self.npu_driver.mode

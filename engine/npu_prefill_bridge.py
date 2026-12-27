@@ -78,7 +78,11 @@ class HandoffHeader(ctypes.Structure):
         ("logits_bytes", ctypes.c_uint64),
         ("total_bytes", ctypes.c_uint64),
         ("payload_crc32", ctypes.c_uint32),    # zlib.crc32 of payload region
-        ("reserved", ctypes.c_uint32 * 33),    # pad to 256 B
+        ("ckpt_pos", ctypes.c_uint32),         # exact 128-tok boundary checkpoint pos (0 = none)
+        ("ckpt_gdp_off", ctypes.c_uint64),     # offset of optional ckpt 32L FP32 GDP state
+        ("ckpt_gdp_bytes", ctypes.c_uint64),   # bytes of optional ckpt 32L FP32 GDP state
+        ("npu_dispatches", ctypes.c_uint64),   # live NPU dispatch count reported by child
+        ("reserved", ctypes.c_uint32 * 26),    # pad to 256 B
     ]
 
 
@@ -87,6 +91,7 @@ assert ctypes.sizeof(HandoffHeader) == HANDOFF_HEADER_BYTES, (
 )
 
 HANDOFF_FLAG_HAS_LOGITS = 0x1
+HANDOFF_FLAG_HAS_CKPT_GDP = 0x2
 
 # GDP per-layer FP32 element counts (must match engine/warm_prefill.py +
 # NemoChonkEngine.serialize_gdp_state_fp32_bytes exactly).
@@ -124,6 +129,9 @@ class HandoffLayout:
     logits_off: int
     logits_bytes: int
     total_bytes: int
+    ckpt_gdp_off: int = 0
+    ckpt_gdp_bytes: int = 0
+    has_ckpt_gdp: bool = False
 
 
 def compute_handoff_layout(
@@ -133,12 +141,14 @@ def compute_handoff_layout(
     n_kv_tokens: int = 0,
     vocab_size: int = 0,
     has_logits: bool = False,
+    has_ckpt_gdp: bool = False,
 ) -> HandoffLayout:
     """Computes the exact byte layout. All sections 256 B aligned; total 4 KiB aligned."""
     streams_bytes = 3 * dim * 4  # [3, dim] FP32
     gdp_bytes = n_gdp_layers * GDP_LAYER_ELEMS * 4  # FP32
     dsa_kv_bytes = n_dsa_layers * n_kv_tokens * DSA_KV_BYTES_PER_TOK_PER_LAYER
     logits_bytes = (vocab_size * 4) if (has_logits and vocab_size > 0) else 0
+    ckpt_gdp_bytes = gdp_bytes if has_ckpt_gdp else 0
 
     off = HANDOFF_HEADER_BYTES
     streams_off = off
@@ -149,6 +159,9 @@ def compute_handoff_layout(
     off = _align_up(dsa_kv_off + dsa_kv_bytes, 256)
     logits_off = off
     off = _align_up(logits_off + logits_bytes, 256)
+    ckpt_gdp_off = off if has_ckpt_gdp else 0
+    if has_ckpt_gdp:
+        off = _align_up(ckpt_gdp_off + ckpt_gdp_bytes, 256)
     total_bytes = max(HANDOFF_HEADER_BYTES, _align_up(off, 4096))
 
     return HandoffLayout(
@@ -167,6 +180,9 @@ def compute_handoff_layout(
         logits_off=logits_off,
         logits_bytes=logits_bytes,
         total_bytes=total_bytes,
+        ckpt_gdp_off=ckpt_gdp_off,
+        ckpt_gdp_bytes=ckpt_gdp_bytes,
+        has_ckpt_gdp=bool(has_ckpt_gdp and ckpt_gdp_bytes > 0),
     )
 
 
@@ -182,6 +198,9 @@ class HandoffState:
     logits: Optional[np.ndarray]  # [vocab_size] FP32 or None
     layout: HandoffLayout
     payload_crc32: int
+    ckpt_pos: int = 0
+    ckpt_gdp_f32: Optional[np.ndarray] = None
+    npu_dispatches: int = 0
 
 
 def _crc32(data: bytes) -> int:
@@ -203,6 +222,9 @@ def serialize_handoff(
     n_gdp_layers: int = 32,
     n_dsa_layers: int = 8,
     dim: int = 3072,
+    ckpt_pos: int = 0,
+    ckpt_gdp_f32: Optional[np.ndarray] = None,
+    npu_dispatches: int = 0,
 ) -> bytes:
     """Serializes one handoff buffer bit-exactly.
 
@@ -212,6 +234,7 @@ def serialize_handoff(
     dsa_kv_fp8: [n_dsa_layers, n_kv_tokens, 512] uint8 FP8-packed KV pages.
     prompt_len: sequence position the GPU decode starts at.
     logits_f32: optional [vocab_size] FP32 last-token logits.
+    ckpt_pos / ckpt_gdp_f32: optional exact 128-token boundary GDP snapshot.
     """
     streams = np.ascontiguousarray(streams_f32, dtype=np.float32)
     assert streams.shape == (3, dim), f"streams shape {streams.shape} != (3, {dim})"
@@ -225,6 +248,7 @@ def serialize_handoff(
     n_kv_tokens = int(kv.shape[1])
     has_logits = logits_f32 is not None
     vocab_size = int(logits_f32.shape[0]) if has_logits else 0
+    has_ckpt = ckpt_gdp_f32 is not None and int(ckpt_pos) > 0
 
     layout = compute_handoff_layout(
         n_gdp_layers=n_gdp_layers,
@@ -233,6 +257,7 @@ def serialize_handoff(
         n_kv_tokens=n_kv_tokens,
         vocab_size=vocab_size,
         has_logits=has_logits,
+        has_ckpt_gdp=has_ckpt,
     )
 
     buf = bytearray(layout.total_bytes)
@@ -245,6 +270,10 @@ def serialize_handoff(
     if layout.has_logits:
         logits = np.ascontiguousarray(logits_f32, dtype=np.float32)
         buf[layout.logits_off : layout.logits_off + layout.logits_bytes] = logits.tobytes()
+    if layout.has_ckpt_gdp:
+        cg = np.ascontiguousarray(ckpt_gdp_f32, dtype=np.float32).ravel()
+        assert cg.size == expected_gdp, f"ckpt_gdp elems {cg.size} != {expected_gdp}"
+        buf[layout.ckpt_gdp_off : layout.ckpt_gdp_off + layout.ckpt_gdp_bytes] = cg.tobytes()
 
     # CRC over the whole payload region (everything after the header).
     payload = bytes(buf[HANDOFF_HEADER_BYTES : layout.total_bytes])
@@ -261,7 +290,10 @@ def serialize_handoff(
     hdr.prompt_len = int(prompt_len)
     hdr.n_kv_tokens = n_kv_tokens
     hdr.vocab_size = vocab_size
-    hdr.flags = HANDOFF_FLAG_HAS_LOGITS if layout.has_logits else 0
+    flags = HANDOFF_FLAG_HAS_LOGITS if layout.has_logits else 0
+    if layout.has_ckpt_gdp:
+        flags |= HANDOFF_FLAG_HAS_CKPT_GDP
+    hdr.flags = flags
     hdr.streams_off = layout.streams_off
     hdr.streams_bytes = layout.streams_bytes
     hdr.gdp_off = layout.gdp_off
@@ -272,6 +304,10 @@ def serialize_handoff(
     hdr.logits_bytes = layout.logits_bytes
     hdr.total_bytes = layout.total_bytes
     hdr.payload_crc32 = crc
+    hdr.ckpt_pos = int(ckpt_pos) if layout.has_ckpt_gdp else 0
+    hdr.ckpt_gdp_off = layout.ckpt_gdp_off
+    hdr.ckpt_gdp_bytes = layout.ckpt_gdp_bytes
+    hdr.npu_dispatches = int(npu_dispatches)
     buf[0:HANDOFF_HEADER_BYTES] = bytes(hdr)
     return bytes(buf)
 
@@ -304,6 +340,7 @@ def deserialize_handoff(buf: bytes) -> HandoffState:
         n_kv_tokens=int(hdr.n_kv_tokens),
         vocab_size=int(hdr.vocab_size),
         has_logits=bool(hdr.flags & HANDOFF_FLAG_HAS_LOGITS),
+        has_ckpt_gdp=bool(hdr.flags & HANDOFF_FLAG_HAS_CKPT_GDP),
     )
     if layout.total_bytes != total:
         raise ValueError(f"layout total {layout.total_bytes} != header {total}")
@@ -325,6 +362,11 @@ def deserialize_handoff(buf: bytes) -> HandoffState:
     if layout.has_logits:
         logits = np.frombuffer(buf, dtype=np.float32, count=int(hdr.vocab_size),
                                offset=layout.logits_off).copy()
+    ckpt_gdp = None
+    if layout.has_ckpt_gdp:
+        ckpt_gdp = np.frombuffer(buf, dtype=np.float32,
+                                 count=int(hdr.n_gdp_layers) * GDP_LAYER_ELEMS,
+                                 offset=layout.ckpt_gdp_off).copy()
 
     return HandoffState(
         prompt_len=int(hdr.prompt_len),
@@ -335,6 +377,9 @@ def deserialize_handoff(buf: bytes) -> HandoffState:
         logits=logits,
         layout=layout,
         payload_crc32=crc,
+        ckpt_pos=int(hdr.ckpt_pos) if layout.has_ckpt_gdp else 0,
+        ckpt_gdp_f32=ckpt_gdp,
+        npu_dispatches=int(hdr.npu_dispatches),
     )
 
 
@@ -459,49 +504,77 @@ class FdIsolatedNpuPrefill:
         child_argv: Sequence[str],
         env_extra: Optional[Dict[str, str]] = None,
         on_parent_before_wait: Optional[Callable[[], None]] = None,
+        req_bytes: Optional[bytes] = None,
     ) -> IsolatedPrefillResult:
         """Spawns the NPU child, passing the memfd; waits for exit; reads back.
 
         child_argv: the child command. The memfd number is appended as the last
         argument and also exported as NC16_HANDOFF_FD. The child must write a
         valid serialized handoff (serialize_handoff) into the memfd, then exit.
+        req_bytes: optional input payload passed to the child via a second
+        memfd exported as NC16_PREFILL_REQ_FD (avoids argv length limits on
+        multi-thousand-token prompts and warm-prefix init states).
         on_parent_before_wait: optional hook run in the parent after spawn
         (used by tests to assert the parent holds no accel fd while child runs).
         """
         assert_fd_isolated()  # parent must be clean before spawning
         fd = self._create_shared_buffer(total_bytes)
+        req_fd: Optional[int] = None
+        pass_fds_list = [fd]
         env = dict(os.environ)
         env["NC16_HANDOFF_FD"] = str(fd)
         env["HIP_VISIBLE_DEVICES"] = ""
         env["ROCR_VISIBLE_DEVICES"] = ""
+        if req_bytes is not None:
+            req_fd = os.memfd_create("nc16_prefill_req", flags=0)
+            os.ftruncate(req_fd, len(req_bytes))
+            os.pwrite(req_fd, req_bytes, 0)
+            os.lseek(req_fd, 0, os.SEEK_SET)
+            env["NC16_PREFILL_REQ_FD"] = str(req_fd)
+            pass_fds_list.append(req_fd)
         if env_extra:
             env.update(env_extra)
 
         t0 = time.monotonic()
-        # pass_fds keeps the memfd open across exec in the child.
+        # pass_fds keeps the memfds open across exec in the child (close_fds=True
+        # closes any parent /dev/kfd fd so the child is strictly FD-isolated).
         proc = subprocess.Popen(
             list(child_argv) + [str(fd)],
-            pass_fds=(fd,),
+            pass_fds=tuple(pass_fds_list),
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
         parent_accel_during: List[str] = []
+        stderr_tail = ""
         try:
             if on_parent_before_wait is not None:
                 on_parent_before_wait()
             parent_accel_during = scan_device_fds()["accel"]
-            rc = proc.wait(timeout=self.timeout_sec)
+            _, err_b = proc.communicate(timeout=self.timeout_sec)
+            rc = proc.returncode
+            if err_b:
+                stderr_tail = err_b.decode("utf-8", errors="replace")[-2000:]
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.wait()
+            proc.communicate()
             os.close(fd)
+            if req_fd is not None:
+                os.close(req_fd)
             raise RuntimeError(f"NPU prefill child pid {proc.pid} timed out")
         wall = time.monotonic() - t0
+        if req_fd is not None:
+            os.close(req_fd)
 
         # Child has exited -> its /dev/accel/accel0 fd is released. Now safe to read.
         assert_fd_isolated()  # parent still clean (no accel, no kfd yet)
+        if rc != 0:
+            os.close(fd)
+            raise RuntimeError(
+                f"FD-isolated NPU prefill child pid {proc.pid} exited rc={rc}"
+                + (f": {stderr_tail.strip()}" if stderr_tail.strip() else "")
+            )
         # The memfd open file description (and thus its offset) is shared with the
         # child via pass_fds; the child's write left the offset at end-of-buffer.
         # Seek back to 0 before reading the full handoff.

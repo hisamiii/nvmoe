@@ -182,6 +182,32 @@ target_compile_options(nc16_npu_repack PRIVATE
 )
 target_link_libraries(nc16_npu_repack PUBLIC PkgConfig::LIBURING Threads::Threads m)
 
+# Multi-threaded C++20 v7.nc16 decoder, AIE2P bfp16ebs8/16 repacker, bounded-ring
+# overlapped MoE NPU runner, and exact FP32 GDP/DSA tail helpers (#1085).
+# Strictly FD-isolated: never links or opens /dev/kfd or /dev/accel/accel0.
+add_library(nc16_v7_npu_repack SHARED
+  nc16_v7_npu_repack.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/../packer/tans_codec.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../packer/shannon_fast_codec.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../packer/dense_w2_zskip_codec.c
+)
+set_source_files_properties(
+  ${CMAKE_CURRENT_SOURCE_DIR}/../packer/tans_codec.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../packer/shannon_fast_codec.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../packer/dense_w2_zskip_codec.c
+  PROPERTIES LANGUAGE C
+)
+target_include_directories(nc16_v7_npu_repack PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../packer
+)
+target_compile_options(nc16_v7_npu_repack PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=native -Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:C>:-O3 -march=native -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L>
+)
+target_link_libraries(nc16_v7_npu_repack PUBLIC Threads::Threads dl m)
+
 # Pure hrx-loom 0.3.0 (iree_hal + libamdf) GPU HAL shared library (rdna://0?completion_spin_ns=0)
 option(NC16_BUILD_LOOM_HAL "Build pure hrx-loom 0.3.0 gfx1151 GPU HAL bridge" ON)
 set(LOOM_BUILD_DIR "/home/q/Development/Scratch/loom-0.3/build" CACHE PATH "Path to loom-0.3 build dir")
