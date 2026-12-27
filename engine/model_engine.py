@@ -379,8 +379,9 @@ class NemoChonkEngine:
         enable_multiclass_slabs: bool = True,
         tap_capture: bool = False,
         tlwu_bin_path: Optional[str | Path] = None,
-        tlwu_max_draft_k: int = 8,
+        tlwu_max_draft_k: int = 3,
         tlwu_lm_head_mode: str = "auto",
+        crystalball_bin_path: Optional[str | Path] = None,
         boot_preload: Optional[bool] = None,
         warm_seed: Optional[bool] = None,
     ):
@@ -400,18 +401,32 @@ class NemoChonkEngine:
         self.draft_mode = str(draft_mode or "off")
         if self.draft_mode == "off" and enable_suffix_spec:
             self.draft_mode = "suffix"
-        # tlwu mode drafts via engine/tlwu_spec.py + generate_speculative()
-        # (exact sequential verify); it does NOT use the native batched
-        # verify_k machinery, so it must not enable_suffix_spec.
+        # Unified v7 flight path: draft_mode="tlwu" uses FD-isolated XDNA2
+        # nc16_tlwu_daemon (#1064) + OmniSuffix + PEARL + DynK (#1071) +
+        # batched GPU verify_k (capped at K<=4 on v7.nc16 unless NC16_V7_ALLOW_K8=1).
         self.enable_suffix_spec = bool(
-            enable_suffix_spec or (self.draft_mode != "off" and self.draft_mode != "tlwu")
+            enable_suffix_spec or (self.draft_mode != "off")
         )
         self.dflash2_bin_path = Path(dflash2_bin_path) if dflash2_bin_path else None
         self.tlwu_bin_path = Path(tlwu_bin_path) if tlwu_bin_path else None
         self.tlwu_max_draft_k = max(1, min(int(tlwu_max_draft_k), 15))
         self.tlwu_lm_head_mode = str(tlwu_lm_head_mode)
         self._tlwu_driver = None
+        self._tlwu_daemon = None
+        self._tlwu_dynk = None
+        self._tlwu_step_id = 0
         self._tlwu_lm_head_note = ""
+        # Optional #1018 AVX-512 VNNI Crystal-Ball prefetch head (graceful no-op when absent)
+        cb_env = os.environ.get("NC16_CRYSTALBALL_BIN", "").strip()
+        cb_path = Path(crystalball_bin_path) if crystalball_bin_path else (Path(cb_env) if cb_env else None)
+        self.crystalball_bin_path = cb_path
+        self.crystalball_head = None
+        if cb_path is not None and cb_path.is_file():
+            try:
+                from .crystalball_head import CrystalBallHead
+                self.crystalball_head = CrystalBallHead.from_file(cb_path)
+            except Exception:
+                self.crystalball_head = None
         self.suffix_max_draft_len = max(1, min(int(suffix_max_draft_len), NC16_VERIFY_MAX_K - 1))
         self.vk_max_k = (self.suffix_max_draft_len + 1) if self.enable_suffix_spec else 0
         self.suffix_use_repo_curve = bool(suffix_use_repo_curve)
@@ -800,6 +815,34 @@ class NemoChonkEngine:
         elif self.draft_mode == "tlwu":
             raise ValueError("draft_mode='tlwu' requires an .nc16 archive (nc16_path)")
 
+        # Flight safety cap: lock v7.nc16 verify-K to K<=4 (max 3 drafts) unless
+        # explicitly overridden with NC16_V7_ALLOW_K8=1.
+        if (
+            self.archive is not None
+            and getattr(self.archive, "is_v7", False)
+            and os.environ.get("NC16_V7_ALLOW_K8", "0") != "1"
+        ):
+            self.suffix_max_draft_len = min(self.suffix_max_draft_len, 3)
+            self.tlwu_max_draft_k = min(self.tlwu_max_draft_k, 3)
+            if self.vk_max_k > 4:
+                self.vk_max_k = 4
+            if self.omni_suffix is None and self.draft_mode == "tlwu":
+                ocfg = OmniSpecConfig(
+                    max_draft_len=self.suffix_max_draft_len,
+                    enable_speculation=True,
+                    use_repo_curve=self.suffix_use_repo_curve,
+                )
+                self.omni_suffix = OmniSuffixSpecEngine(ocfg)
+            if self.draft_mode == "tlwu":
+                try:
+                    from .dynk_controller import DynKController
+                    self._tlwu_dynk = DynKController(
+                        min_k=1,
+                        max_k=max(1, min(3, self.tlwu_max_draft_k)),
+                    )
+                except Exception:
+                    self._tlwu_dynk = None
+
         # Runtime stats
         self.total_tokens_decoded = 0
         self.total_decode_sec = 0.0
@@ -913,6 +956,12 @@ class NemoChonkEngine:
         if self.omni_suffix is not None:
             self.omni_suffix.close()
             self.omni_suffix = None
+        if self._tlwu_daemon is not None:
+            try:
+                self._tlwu_daemon.shutdown(timeout_s=3.0)
+            except Exception:
+                pass
+            self._tlwu_daemon = None
         if self._tlwu_driver is not None:
             self._tlwu_driver.close()
             self._tlwu_driver = None
@@ -4009,7 +4058,11 @@ class NemoChonkEngine:
         # (prefix checkpoints are keyed on token_ids only, no steer flag).
         prefill_ids = list(prompt_ids[:-1])
         if len(prefill_ids) > start_pos:
-            if self.prefill_backend == "npu" and self._npu_available:
+            if (
+                self.prefill_backend == "npu"
+                and self._npu_available
+                and bool(os.environ.get("NC16_NPU_CHILD_PACK_FN"))
+            ):
                 # FD-isolated pure-NPU prefill -> GPU v6 decode bridge (#1011/#1005).
                 # The pure solo NPU prefill runs in an ISOLATED child process: the
                 # parent never opens /dev/accel/accel0 and the child never opens
@@ -4037,7 +4090,7 @@ class NemoChonkEngine:
                     npu_dispatches=0,
                     handoff_mode="fd_isolated_memfd",
                 )
-            elif isinstance(self.npu_driver, XdnaNpuPrefillDriver):
+            elif isinstance(self.npu_driver, XdnaNpuPrefillDriver) and os.environ.get("NC16_NPU_DIRECT_SMOKE", "0") == "1":
                 # Real /dev/accel/accel0 NPU prefill: NEVER calls self.forward_token() on GPU!
                 pf: PrefillResult = self.npu_driver.prefill(prefill_ids, start_pos, step_fn=None)
                 if pf.handoff is not None:
@@ -4112,11 +4165,38 @@ class NemoChonkEngine:
                 seed=int(params.seed) if params.seed is not None else 0x5EED123456789ABC
             )
 
+        # Reset per-request TLWU NPU daemon context + DynK when draft_mode=="tlwu"
+        tlwu_daemon = self._ensure_tlwu_daemon() if (spec_on and self.draft_mode == "tlwu" and self.backend == "loom_gpu") else None
+        self._tlwu_step_id = 0
+        if self._tlwu_dynk is not None:
+            try:
+                self._tlwu_dynk.reset()
+            except Exception:
+                pass
+        pearl_pool = None
+        pearl_fut = None
+        if tlwu_daemon is not None:
+            from concurrent.futures import ThreadPoolExecutor
+            pearl_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pearl-npu")
+
+        def _read_taps_bf16() -> Optional[List[bytes]]:
+            if self.decode_step is None or not self.tap_capture:
+                return None
+            try:
+                x_taps, _r, _m = self.decode_step.read_taps()
+                u32 = np.ascontiguousarray(x_taps, dtype=np.float32).view(np.uint32)
+                bf16 = (u32 >> 16).astype(np.uint16)
+                return [bf16[i].tobytes() for i in range(min(5, bf16.shape[0]))]
+            except Exception:
+                return None
+
         try:
             while emitted_total < max_new:
                 did_spec = False
-                if spec_on and (spec_engine is not None or self.draft_minmax is not None) and (max_new - emitted_total) >= 2:
+                if spec_on and (spec_engine is not None or self.draft_minmax is not None or tlwu_daemon is not None) and (max_new - emitted_total) >= 2:
                     dm_prop = None
+                    prop = None
+                    prop_source = "suffix"
                     if self.draft_minmax is not None:
                         dm_prop = self.draft_minmax.propose()
                         prop_dlen = dm_prop.draft_len
@@ -4124,12 +4204,54 @@ class NemoChonkEngine:
                         prop_match_len = dm_prop.omni_match_len
                         prop_path_probs = dm_prop.path_probs
                     else:
-                        assert spec_engine is not None
-                        prop = spec_engine.propose()
-                        prop_dlen = prop.draft_len
-                        prop_tokens = list(prop.tokens)
-                        prop_match_len = prop.match_len
+                        prop_dlen = 0
+                        prop_tokens = []
+                        prop_match_len = 0
                         prop_path_probs = None
+                        if spec_engine is not None:
+                            prop = spec_engine.propose()
+                            prop_dlen = prop.draft_len
+                            prop_tokens = list(prop.tokens)
+                            prop_match_len = prop.match_len
+                            prop_source = "omnisuffix"
+                        # Hybrid OmniSuffix -> FD-isolated XDNA2 nc16_tlwu_daemon + PEARL + DynK!
+                        if prop_dlen == 0 and tlwu_daemon is not None:
+                            dyn_k = (
+                                int(self._tlwu_dynk.current_k)
+                                if (self._tlwu_dynk is not None and hasattr(self._tlwu_dynk, "current_k"))
+                                else min(3, self.tlwu_max_draft_k)
+                            )
+                            dyn_k = max(1, min(dyn_k, self.vk_max_k - 1 if self.vk_max_k > 1 else 3))
+                            d_res = None
+                            if pearl_fut is not None:
+                                fut_anchor, fut_obj = pearl_fut
+                                pearl_fut = None
+                                if fut_anchor == cur_tok:
+                                    try:
+                                        d_res = fut_obj.result(timeout=2.0)
+                                    except Exception:
+                                        d_res = None
+                            if d_res is None:
+                                taps_bf16 = _read_taps_bf16()
+                                if taps_bf16 is not None:
+                                    ctx_tail = (self.token_history[-255:] + [cur_tok])[-256:]
+                                    try:
+                                        d_res = tlwu_daemon.propose(
+                                            taps_bf16,
+                                            ctx_tail,
+                                            dyn_k,
+                                            tap_dtype="bf16",
+                                            step_id=self._tlwu_step_id,
+                                            timeout_s=2.0,
+                                        )
+                                        self._tlwu_step_id += 1
+                                    except Exception:
+                                        d_res = None
+                            if d_res is not None and getattr(d_res, "status", 1) == 0 and d_res.tokens:
+                                prop_tokens = [int(t) for t in d_res.tokens[:dyn_k]]
+                                prop_dlen = len(prop_tokens)
+                                prop_match_len = 0
+                                prop_source = "tlwu_xdna2"
                     max_d = min(
                         prop_dlen,
                         max_new - emitted_total - 1,
@@ -4144,6 +4266,28 @@ class NemoChonkEngine:
                             if (self.draft_minmax is not None and dm_prop is not None)
                             else 0
                         )
+                        # PEARL concurrent overlap: speculatively kick off next NPU draft
+                        # assuming full acceptance (using t-1 taps) while GPU verifies!
+                        if pearl_pool is not None and tlwu_daemon is not None and pearl_fut is None and prop_source == "tlwu_xdna2":
+                            taps_next = _read_taps_bf16()
+                            if taps_next is not None:
+                                pred_anchor = int(batch_toks[-1])
+                                pred_ctx = (self.token_history[-252:] + batch_toks)[-256:]
+                                next_k = max(1, min(self.vk_max_k - 1 if self.vk_max_k > 1 else 3, self.tlwu_max_draft_k))
+                                step_for_fut = self._tlwu_step_id
+                                self._tlwu_step_id += 1
+                                pearl_fut = (
+                                    pred_anchor,
+                                    pearl_pool.submit(
+                                        tlwu_daemon.propose,
+                                        taps_next,
+                                        pred_ctx,
+                                        next_k,
+                                        tap_dtype="bf16",
+                                        step_id=step_for_fut,
+                                        timeout_s=2.0,
+                                    ),
+                                )
 
                         if self.backend == "loom_gpu" and self.decode_step is not None and self._vk_ws_buf is not None:
                             try:
@@ -4231,14 +4375,19 @@ class NemoChonkEngine:
                                 auto_append=True,
                             )
                         elif self.omni_suffix is not None:
-                            self.omni_suffix.observe(
-                                prop.source, prop.match_len, k_exec - 1, acc, len(emitted)
-                            )
+                            if prop is not None:
+                                self.omni_suffix.observe(
+                                    prop.source, prop.match_len, k_exec - 1, acc, len(emitted)
+                                )
                             self.omni_suffix.append_session(emitted)
-                        else:
-                            assert self.suffix_spec is not None
+                        elif self.suffix_spec is not None:
                             self.suffix_spec.observe(prop_match_len, k_exec - 1, acc, len(emitted))
                             self.suffix_spec.append_session(emitted)
+                        if self._tlwu_dynk is not None:
+                            try:
+                                self._tlwu_dynk.observe(k_exec - 1, acc)
+                            except Exception:
+                                pass
                         stats.suffix_spec_steps += 1
                         stats.suffix_spec_drafted += (k_exec - 1)
                         stats.suffix_spec_accepted_draft += acc
@@ -4302,6 +4451,8 @@ class NemoChonkEngine:
                         break
                     cur_tok = next_tok
         finally:
+            if pearl_pool is not None:
+                pearl_pool.shutdown(wait=False)
             if exact_rng is not None:
                 exact_rng.close()
 
@@ -4312,6 +4463,45 @@ class NemoChonkEngine:
     # ------------------------------------------------------------------
     # tlwu Q3_G64 tap-fed speculative decoding (draft_mode="tlwu")
     # ------------------------------------------------------------------
+
+    def _ensure_tlwu_daemon(self):
+        """Lazily start the FD-isolated XDNA2 nc16_tlwu_daemon (#1064).
+
+        Strictly FD-isolated: parent holds /dev/kfd only; child daemon holds
+        /dev/accel/accel0 only (HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="").
+        Returns None cleanly if the daemon binary / ELF / model is unavailable.
+        """
+        if self._tlwu_daemon is not None:
+            return self._tlwu_daemon
+        if self.draft_mode != "tlwu" or self.archive is None:
+            return None
+        try:
+            from .tlwu_daemon_client import (
+                TlwuDaemonClient,
+                default_model_path,
+                find_daemon_bin,
+            )
+            daemon_bin = find_daemon_bin()
+            model_path = str(self.tlwu_bin_path) if (self.tlwu_bin_path and self.tlwu_bin_path.is_file()) else default_model_path()
+            xdna_elf = REPO_ROOT / "kernels" / "npu" / "nc16_tlwu_dflash2_b16.xdna"
+            hal_so = REPO_ROOT / "runtime" / "build" / "libnc16_xdna_hal.so"
+            if not daemon_bin or not Path(model_path).is_file() or not xdna_elf.is_file() or not hal_so.is_file():
+                return None
+            client = TlwuDaemonClient(
+                model_path=model_path,
+                daemon_bin=daemon_bin,
+                backend="xdna2",
+                xdna_elf=str(xdna_elf),
+                hal_so=str(hal_so),
+                nc16_path=str(self.archive.path),
+                strict=False,
+                ready_timeout_s=30.0,
+            )
+            client.start()
+            self._tlwu_daemon = client
+            return self._tlwu_daemon
+        except Exception:
+            return None
 
     def _ensure_tlwu_driver(self):
         """Lazily auto-locate + load the tlwu Q3_G64 drafter (164.85 MiB bin +
@@ -4625,6 +4815,11 @@ class NemoChonkEngine:
             ),
             "abliteration_loaded": self.abliteration is not None,
             "abliteration_bytes": self.abliteration.total_bytes if self.abliteration else 0,
+            "v7_wide_active": self.v7_wide_active(),
+            "verify_k_cap": self.vk_max_k,
+            "crystalball_active": self.crystalball_head is not None,
+            "tlwu_daemon_pid": self._tlwu_daemon.pid if self._tlwu_daemon is not None else None,
+            "gdp_ring_enabled": bool(self.enable_gdp_ring),
             "npu_prefill_mode": self.npu_driver.mode,
             "dpm_level": sensors["dpm_level"],
             "gpu_busy_percent": sensors["gpu_busy_percent"],

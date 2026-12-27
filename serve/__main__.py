@@ -51,7 +51,10 @@ DRAFTER_MAP = {
 }
 
 _FALLBACK_NC16 = Path(
-    "/home/q/Development/Projects/nemochonk-16g/models/nemochonk-nano-95b-mxfp4.nc16"
+    "/home/q/Development/Projects/nemochonk-16g/models/nemochonk-nano-95b-mxfp4-v7.nc16"
+)
+_DEFAULT_TLWU_BIN = Path(
+    "/home/q/Development/Projects/nemochonk-16g/models/dflash2-tlwu/dflash2_tlwu_q3.bin"
 )
 _FALLBACK_TEKKEN = Path(
     "/home/q/Downloads/NemoChonk-Nano-95B-A7B-MXFP4/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL/tekken.json"
@@ -95,10 +98,10 @@ class _TekkenAdapter:
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         prog="python -m serve",
-        description="nemochonk-16g openai-compatible server (v6.nc16 + tlwu drafter + pure-npu prefill)",
+        description="nemochonk-16g openai-compatible flight server (v7.nc16 + tlwu xdna2 + pure-npu prefill)",
     )
     ap.add_argument("--nc16", type=Path, default=_default_nc16_path(),
-                    help="path to the .nc16 archive (default: engine.config.DEFAULT_NC16_PATH)")
+                    help="path to the .nc16 archive (default: v7.nc16)")
     ap.add_argument("--tokenizer", type=Path, default=_default_tokenizer_path(),
                     help="path to tekken.json")
     ap.add_argument("--host", type=str, default="127.0.0.1")
@@ -108,18 +111,23 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--prefill-backend", choices=("npu", "gpu"), default="npu",
                     help="prefill backend: npu (xdna driver) or gpu (honest gpu prefill steps)")
     ap.add_argument("--drafter", choices=tuple(DRAFTER_MAP.keys()), default="off",
-                    help="speculative drafter: off/suffix/omni_suffix/hybrid_dflash2/tlwu")
-    ap.add_argument("--drafter-bin", type=Path, default=None,
+                    help="speculative drafter: off/suffix/omni_suffix/hybrid_dflash2/tlwu (scripts/start_flight.sh passes tlwu)")
+    ap.add_argument("--drafter-bin", type=Path,
+                    default=_DEFAULT_TLWU_BIN if _DEFAULT_TLWU_BIN.is_file() else None,
                     help="drafter bin path (dflash2/tlwu pack) for hybrid_dflash2/tlwu")
-    ap.add_argument("--suffix-max-draft", type=int, default=8)
-    # Default 9.5 GiB (measured on the v6 archive): the engine auto-clamp
-    # sizes the pool to fill the whole 16.00 GiB unified budget
-    # (chosen = min(request, 16.0 - live_rss - hal_dev - extra)), which left
-    # zero headroom for decode-time slab faulting: the default v6 launch
-    # tripped 503 rss_cap_exceeded at decode_step_1 with peak 16.089 GiB
-    # (VmRSS 10.523 + HAL 5.418). 9.5 GiB keeps the parent peak ~15.4-15.5
-    # GiB, i.e. <= 15.96 GiB combined with the 169.3 MiB tlwu daemon child.
-    ap.add_argument("--expert-cache-gib", type=float, default=9.5)
+    ap.add_argument("--suffix-max-draft", type=int, default=3,
+                    help="max draft tokens per verify step (default 3 -> K<=4 safe on v7.nc16)")
+    ap.add_argument("--crystalball-bin", type=Path,
+                    default=(Path(os.environ["NC16_CRYSTALBALL_BIN"])
+                             if os.environ.get("NC16_CRYSTALBALL_BIN") else None),
+                    help="optional #1018 AVX-512 VNNI Crystal-Ball prefetch head .bin (graceful no-op if absent)")
+    ap.add_argument("--ncab-v2-bin", type=Path,
+                    default=(Path(os.environ["NC16_NCAB_V2_BIN"])
+                             if os.environ.get("NC16_NCAB_V2_BIN") else None),
+                    help="optional NCAB v2 false-refusal steering vectors .bin/.npz")
+    ap.add_argument("--no-abliterate", action="store_true",
+                    help="default false-refusal steering OFF for 12/12 lossless golden exact mode")
+    ap.add_argument("--expert-cache-gib", type=float, default=9.2)
     ap.add_argument("--state-dir", type=Path, default=None)
     ap.add_argument("--device", type=str, default="rdna://0?completion_spin_ns=0")
     ap.add_argument("--max-rss-gib", type=float, default=HARD_RSS_CAP_GIB,
@@ -156,6 +164,8 @@ def build_real_state(args: argparse.Namespace, config: ServerConfig, rss_guard: 
     # engine (and its rings) are constructed. single-threaded benches leave
     # this unset and keep the proven SINGLE_ISSUER fast paths.
     os.environ.setdefault("NC16_URING_MULTI_ISSUER", "1")
+    os.environ.setdefault("NC16_HAL_SPIN_US", "0")
+    os.environ.setdefault("NC16_READY_FIRST_MOE", "1")
     try:
         from engine.model_engine import NemoChonkEngine, SamplingParams as EngineSamplingParams
         from engine.tokenizer import TekkenTokenizer
@@ -175,6 +185,9 @@ def build_real_state(args: argparse.Namespace, config: ServerConfig, rss_guard: 
         device_uri=args.device,
         max_rss_gib=float(args.max_rss_gib),
         enable_suffix_spec=(draft_mode != "off"),
+        enable_gdp_ring=True,
+        crystalball_bin_path=args.crystalball_bin,
+        ncab_v2_path=args.ncab_v2_bin,
     )
     if args.expert_cache_gib is not None:
         engine_kwargs["expert_cache_gib"] = float(args.expert_cache_gib)
@@ -214,6 +227,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         queue_slots=args.queue_slots,
         queue_timeout_s=args.queue_timeout_s,
         include_x_nemochonk=not args.no_x_nemochonk,
+        default_abliterate=not args.no_abliterate,
         verbose=args.verbose,
     )
     if args.mock:
@@ -241,7 +255,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"  rss_cap={args.max_rss_gib:.2f} GiB warn={args.warn_rss_gib:.2f} GiB "
           f"queue_slots={args.queue_slots}", flush=True)
     try:
-        httpd.serve_forever(poll_interval=0.1)
+        httpd.serve_forever(poll_interval=0.5)
     finally:
         state.begin_drain()
         httpd.server_close()

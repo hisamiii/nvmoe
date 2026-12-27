@@ -14,7 +14,7 @@ DEFAULT_SOURCE_MODEL_DIR = Path(
     "/home/q/Downloads/NemoChonk-Nano-95B-A7B-MXFP4/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL"
 )
 DEFAULT_NC16_PATH = Path(
-    "/home/q/Development/Projects/nemochonk-16g/models/nemochonk-nano-95b-mxfp4.nc16"
+    "/home/q/Development/Projects/nemochonk-16g/models/nemochonk-nano-95b-mxfp4-v7.nc16"
 )
 DEFAULT_TEKKEN_PATH = DEFAULT_SOURCE_MODEL_DIR / "tekken.json"
 DEFAULT_HSACO_DIR = REPO_ROOT / "runtime" / "build" / "kernels"

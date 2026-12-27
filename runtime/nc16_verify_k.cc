@@ -1139,6 +1139,7 @@ int DecodeContext::VkRecordNonMoeBlock(uint32_t k_cur, const nc16_block_desc_t& 
     if (VkDispatchReadStreamsRmsNorm(k_cur, b.ffn_read_logit, b.ffn_norm_w,
                                      vk.x_norm, 1) != 0)
       return -1;
+    if (VkMaybeCaptureTap(0u, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
     if (k1b && k1b->mlp_w1_ks.valid) {
       if (VkDispatchV6Shk2KsplitOnly(k_cur, b.mlp_w1, k1b->mlp_w1_ks, vk.x_norm,
                                      vk.zskip_partial, 1) != 0)
@@ -1222,6 +1223,7 @@ int DecodeContext::VkRecordNonMoeBlock(uint32_t k_cur, const nc16_block_desc_t& 
     if (VkDispatchReadStreamsRmsNorm(k_cur, b.attn_read_logit, b.attn_norm_w,
                                      vk.x_norm, 1) != 0)
       return -1;
+    if (VkMaybeCaptureTap(0u, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
     if (k1b && k1b->gdp_multi.valid && k1b->gdp_multi.is_v6 &&
         k1b->gdp_wo_ks.valid) {
       const int32_t gi = b.gdp_idx;
@@ -1258,11 +1260,19 @@ int DecodeContext::VkRecordMoeStepA(uint32_t k_cur, const nc16_block_desc_t& b) 
       static_cast<size_t>(b.block_idx) < k1_blocks.size()) {
     const auto& k1b = k1_blocks[static_cast<size_t>(b.block_idx)];
     if (k1b.moe_gate_ks.valid && k1b.moe_down_ks.valid) {
+      const bool use_xt = (k_cur >= 5u && kernels.vk_v6_transpose_x);
+      if (use_xt) {
+        if (VkDispatchV6TransposeX(k_cur, b.moe_gate.k_in, vk.routed_in,
+                                   vk.mlp_z, 1) != 0)
+          return -1;
+      }
       if (VkDispatchV6Shk2KsplitOnly(k_cur, b.moe_gate, k1b.moe_gate_ks,
-                                     vk.routed_in, vk.zskip_partial, 0) != 0)
+                                     use_xt ? vk.mlp_z : vk.routed_in,
+                                     vk.zskip_partial, 0, use_xt) != 0)
         return -1;
       if (VkDispatchV6Shk2KsplitOnly(k_cur, b.moe_down_proj, k1b.moe_down_ks,
-                                     vk.routed_in, vk.ks_partial2, 1) != 0)
+                                     use_xt ? vk.mlp_z : vk.routed_in,
+                                     vk.ks_partial2, 1, use_xt) != 0)
         return -1;
       if (VkDispatchV6Combine(k_cur, b.moe_gate.n_out, k1b.moe_gate_ks.ks, 0,
                               vk.zskip_partial, vk.upd, {}, {},
@@ -2770,6 +2780,7 @@ int DecodeContext::VkRecordFinalReadoutAndLmHead(uint32_t k_cur, int32_t mode,
   if (VkDispatchReadStreamsRmsNorm(k_cur, final_read_logit, final_norm_w,
                                    vk.x_norm, 1) != 0)
     return -1;
+  if (VkMaybeCaptureTap(0u, 4, 1) != 0) return -1;
 
   if (pen_ready && mode == NC16_DECODE_GREEDY_CS && kernels.pen_eval_tau &&
       kernels.pen_collect && kernels.pen_eval_ids &&
@@ -3578,6 +3589,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
     if (VkDispatchReadStreamsRmsNorm(k_init, b.attn_read_logit, b.attn_norm_w,
                                      vk.x_norm, 1) != 0)
       return -1;
+    if (VkMaybeCaptureTap(0u, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
 
     // Wave 2+3: transpose routed_in once (for K>=5) -> moe_gate || moe_down -> combine
     if (use_xt) {
@@ -5202,7 +5214,26 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
     SetDecodeError("nc16_decode_verify_k called without vk_ws_buf initialized");
     return -1;
   }
-  const uint32_t k_init = std::min<uint32_t>(k_tokens, c->vk_max_k);
+  uint32_t k_init = std::min<uint32_t>(k_tokens, c->vk_max_k);
+  if (c->v7_wide_active() && k_init > 4u) {
+    const char* allow_k8 = std::getenv("NC16_V7_ALLOW_K8");
+    if (!allow_k8 || allow_k8[0] != '1') {
+      k_init = 4u;
+    }
+  }
+  if (c->tap_capture_enabled && c->k1_aux_host && c->gpu_tap_meta_off != 0) {
+    c->tap_valid_mask = 0;
+    int32_t* meta =
+        reinterpret_cast<int32_t*>(c->k1_aux_host + c->gpu_tap_meta_off);
+    meta[0] = token_ids[0];
+    meta[1] = token_pos_start;
+    meta[2] = 0;
+    meta[3] = static_cast<int32_t>(c->topk);
+    meta[4] = 1;
+    meta[5] = 0;
+    meta[6] = 0;
+    meta[7] = 0;
+  }
   const uint64_t t_start = NowUs();
   c->WaitAsyncRlsReplay();
   c->DrainAllPrefetches();

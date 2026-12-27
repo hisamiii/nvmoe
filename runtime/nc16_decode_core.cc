@@ -1176,6 +1176,9 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
   if (const char* ev = std::getenv("NC16_SPEC_BACKFILL_QD")) {
     ctx->spec_backfill_qd = (std::atoi(ev) != 0);
   }
+  // Ready-first MoE out-of-order execution: default ON (0.0 ULP bit-exact;
+  // set NC16_READY_FIRST_MOE=0 to opt out).
+  ctx->ready_first_moe = true;
   if (const char* ev = std::getenv("NC16_READY_FIRST_MOE")) {
     ctx->ready_first_moe = (std::atoi(ev) != 0);
   }

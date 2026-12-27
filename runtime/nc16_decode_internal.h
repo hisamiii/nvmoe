@@ -1174,6 +1174,7 @@ struct DecodeContext {
   // exact pre-overwrite value in every execution path (normal, prelaunch,
   // warm reusable 1-CB).
   int MaybeCaptureTap(int32_t tap_slot, int barrier_after);
+  int VkMaybeCaptureTap(uint32_t tok_idx, int32_t tap_slot, int barrier_after);
 
   // Maps a block's sub_idx to its tap slot, or -1 when not a tap sublayer.
   static int32_t TapSlotForSubIdx(int32_t sub_idx);

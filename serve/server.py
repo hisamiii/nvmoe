@@ -381,6 +381,7 @@ class ServerConfig:
     max_tokens_cap: int = 4096
     max_body_bytes: int = 1 << 20
     include_x_nemochonk: bool = True
+    default_abliterate: bool = True
     drain_timeout_s: float = 5.0
     verbose: bool = False
 
@@ -620,6 +621,8 @@ class NemoChonkServer:
         use_prefix_cache = bool(req.get("use_prefix_cache", True))
         suffix_spec_raw = req.get("suffix_spec")
         use_suffix_spec = None if suffix_spec_raw is None else bool(suffix_spec_raw)
+        ablit_raw = req.get("abliterate")
+        abliterate = self.config.default_abliterate if ablit_raw is None else bool(ablit_raw)
 
         params = self.params_factory(
             temperature=temperature,
@@ -629,6 +632,7 @@ class NemoChonkServer:
             max_tokens=max_tokens,
             stop_token_ids=(int(self.tokenizer.eos_id),),
             seed=seed,
+            abliterate=abliterate,
         )
         prefix_matched = self.prefix_hook.longest_match(prompt_ids) if use_prefix_cache else 0
         try:
