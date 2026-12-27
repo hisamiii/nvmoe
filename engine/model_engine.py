@@ -1387,8 +1387,8 @@ class NemoChonkEngine:
                 and self.archive.is_v7
                 and os.environ.get("NC16_V7_WIDE", "1") != "0",
             ),
-            # v7 verify-K persistent megakernel fusions (optional; OPT-IN via
-            # NC16_VK_MEGAKERNEL=1, default OFF since #1091 live regression)
+            # v7 verify-K megakernel fusions (always-on for K>=2, #1091; required,
+            # hard error if missing, zero silent fallback)
             "vk_megakernel": (
                 "nc16_vk_megakernel.hsaco",
                 [
@@ -1399,7 +1399,10 @@ class NemoChonkEngine:
                     "nc16_vk_dsa_kv_append",
                     "nc16_vk_dsa_decode_causal",
                 ],
-                False,
+                self.archive is not None
+                and self.archive.is_v7
+                and self.enable_suffix_spec
+                and os.environ.get("NC16_V7_WIDE", "1") != "0",
             ),
             # v6/v7 1x-weight-read batched verify-K kernels (SHK2_4W, DWZ-48, HUF_PAIR, micro-ops)
             "verify_k_v6": (
@@ -1446,14 +1449,18 @@ class NemoChonkEngine:
             for sym in exports:
                 self.kernels[sym] = self.hal.lookup_kernel(tag, sym)
 
-        # #1091: NC16_VK_MEGAKERNEL is opt-in and UseVkMegakernel() silently
-        # falls back to the baseline path when any fused handle is 0 (missing
-        # hsaco or symbol). If the user explicitly asked for the megakernel,
-        # make a failed activation LOUD instead of silently running baseline
-        # (the a5645aea live gate could not tell which happened from
-        # gpu_submits alone; watch perf vk_megakernel_blocks too).
-        if os.environ.get("NC16_VK_MEGAKERNEL", "0") not in ("", "0"):
+        # #1091: v7 verify-K megakernel is always-on for K>=2 with zero silent
+        # fallback; fail hard if any required megakernel kernel handle is 0.
+        if (
+            self.archive is not None
+            and self.archive.is_v7
+            and self.enable_suffix_spec
+            and os.environ.get("NC16_V7_WIDE", "1") != "0"
+        ):
             mega_syms = [
+                "nc16_v7_shk2_ksplit_vk4_b128",
+                "nc16_v7_shk2_ksplit_vk8_b128",
+                "nc16_v7_shk2_ksplit_vk16_b128",
                 "nc16_v7_shk2_ksplit_fused_vk4_b128",
                 "nc16_v7_shk2_ksplit_fused_vk8_b128",
                 "nc16_v7_shk2_ksplit_fused_vk16_b128",
@@ -1466,14 +1473,9 @@ class NemoChonkEngine:
             ]
             missing = [s for s in mega_syms if not self.kernels.get(s)]
             if missing:
-                print(
-                    "WARNING: NC16_VK_MEGAKERNEL is set but the megakernel path "
-                    "will NOT activate (UseVkMegakernel() falls back to baseline "
-                    f"silently). missing kernel handles: {missing}. "
-                    "build nc16_vk_megakernel.hsaco + nc16_v7_wide_bitstream.hsaco "
-                    "into hsaco_dir, or unset NC16_VK_MEGAKERNEL.",
-                    file=sys.stderr,
-                    flush=True,
+                raise RuntimeError(
+                    "v7 verify-K megakernel requires compiled HSACO handles "
+                    f"(zero silent fallback); missing: {missing}"
                 )
 
         # 2. Stream dense BF16 tANS section straight into ONE unified HAL buffer

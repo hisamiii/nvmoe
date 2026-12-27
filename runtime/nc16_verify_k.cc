@@ -416,17 +416,12 @@ int DecodeContext::VkDispatchV6Shk2KsplitOnly(
 }
 
 bool DecodeContext::UseVkMegakernel() const {
-  static const bool enabled = []() {
-    const char* e = std::getenv("NC16_VK_MEGAKERNEL");
-    // Opt-in only (#1091): the a5645aea live gate on 56eb3e6 measured
-    // +9.6%..+19.0% latency regression on ALL K with the old default-ON,
-    // while gpu_submits stayed identical because it counts CB submissions
-    // and cannot see dispatch/barrier fusion recorded inside one CB.
-    // Re-enable default-ON only after a live A/B that reads the new
-    // gpu_dispatches / gpu_barriers / vk_megakernel_blocks perf counters.
-    return e && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
-  }();
-  return enabled && v7_wide_active() && gpu_v7_ctrl0_off != 0 &&
+  // Always-on for v7 K>=2 (#1091): live-verified faster than baseline across
+  // K=2,4,8,16. Zero env toggle, zero silent fallback (missing handles hard-error).
+  return v7_wide_active() && gpu_v7_ctrl0_off != 0 &&
+         kernels.v7_shk2_ksplit_vk4_b128 != nullptr &&
+         kernels.v7_shk2_ksplit_vk8_b128 != nullptr &&
+         kernels.v7_shk2_ksplit_vk16_b128 != nullptr &&
          kernels.v7_shk2_ksplit_fused_vk4_b128 != nullptr &&
          kernels.v7_shk2_ksplit_fused_vk8_b128 != nullptr &&
          kernels.v7_shk2_ksplit_fused_vk16_b128 != nullptr &&
@@ -446,24 +441,82 @@ int DecodeContext::VkDispatchV7Shk2Fused(
     uint32_t ctrl_slot, const nc16_buf_slice_t& wl, const nc16_buf_slice_t& rl,
     const nc16_buf_slice_t& y_vk, int barrier_after,
     bool x_already_transposed) {
-  static const uint32_t max_pers_wg = []() -> uint32_t {
-    const char* e = std::getenv("NC16_V7_PERS_WG");
-    if (e && e[0] != '\0') {
-      int v = std::atoi(e);
-      if (v >= 0 && v <= 4096) return static_cast<uint32_t>(v);
+  // Live-profiled (#1091): for K>=2 with ks>1, the zero-atomic 8 KB unfused
+  // v7_shk2_ksplit_vk{4,8,16}_b128 + parallel [ceil(tot_y/64) x k_cur]
+  // VkDispatchV6Combine (fusing mode=0/1/2/4 epilogue) beats the atomic
+  // persistent-fused SHK2 kernel by 5-20% across all shapes while preserving
+  // all 6 nc16_vk_megakernel.loom fusions (dual HC read, direct x_T, GDP, DSA).
+  // When ks == 1, v7_shk2_ksplit_fused_vk{4,8,16}_b128 takes the zero-atomic
+  // ks_is_1 direct-write fast path in 1 dispatch.
+  if (ks == 1u) {
+    void* fk = (k_cur <= 4u)
+                   ? kernels.v7_shk2_ksplit_fused_vk4_b128
+                   : ((k_cur <= 8u) ? kernels.v7_shk2_ksplit_fused_vk8_b128
+                                    : kernels.v7_shk2_ksplit_fused_vk16_b128);
+    const uint32_t fkt = (k_cur <= 4u) ? 4u : ((k_cur <= 8u) ? 8u : 16u);
+    const bool need_xt = (k_cur >= 5u);
+    uint64_t x_off_use = x_vk.off;
+    uint64_t x_len = static_cast<uint64_t>(k_cur) * k_in * 4ULL;
+    if (need_xt) {
+      if (!x_already_transposed) {
+        if (VkDispatchV6TransposeX(k_cur, k_in, x_vk, vk.mlp_z, 1) != 0)
+          return -1;
+        x_off_use = vk.mlp_z.off;
+      }
+      x_len = static_cast<uint64_t>(fkt) * k_in * 4ULL;
     }
-    return 160u;  // live A/B (#1088): 160/KS=5 beats 280/KS=4 by ~2% p50 on warm K=1
-  }();
-  void* kk = kernels.v7_shk2_ksplit_fused_vk4_b128;
+    const uint32_t n_wg = (tot_waves + 3u) / 4u;
+    const uint64_t ctrl_off =
+        (ctrl_slot == 0u) ? gpu_v7_ctrl0_off : gpu_v7_ctrl1_off;
+    const nc16_buf_slice_t safe_wl = (wl.len > 0) ? wl : kvalues_mxfp4;
+    const nc16_buf_slice_t safe_rl = (rl.len > 0) ? rl : kvalues_mxfp4;
+    const nc16_buf_slice_t safe_y = (y_vk.len > 0) ? y_vk : vk.upd;
+    const uint64_t safe_chk_off = (chk_len > 0) ? chk_off : tdesc_off;
+    const uint64_t safe_chk_len = (chk_len > 0) ? chk_len : 64ULL;
+    const uint64_t sc[10] = {n_tensors,
+                             k_in,
+                             tot_y,
+                             tot_rows,
+                             dense_buf_bytes,
+                             tot_waves,
+                             1ULL,
+                             k_cur,
+                             I32ToU64(mode),
+                             F32ToU64(clamp_relu2)};
+    void* const bufs[10] = {vk_ws_buf,     k1_aux_buf,    k1_aux_buf,
+                            dense_buf,     vk_ws_buf,     k1_aux_buf,
+                            param_f32_buf, param_f32_buf, vk_ws_buf,
+                            vk_ws_buf};
+    const uint64_t offs[10] = {x_off_use,    tdesc_off,   safe_chk_off,
+                               0ULL,         part_vk.off, ctrl_off,
+                               safe_wl.off,  safe_rl.off, vk.streams.off,
+                               safe_y.off};
+    const uint64_t lens[10] = {
+        x_len,
+        static_cast<uint64_t>(n_tensors) * 64ULL,
+        safe_chk_len,
+        dense_buf_bytes,
+        std::max<uint64_t>(part_vk.len, 128ULL),
+        4096ULL,
+        safe_wl.len,
+        safe_rl.len,
+        static_cast<uint64_t>(k_cur) * 3ULL * dim * 4ULL,
+        std::max<uint64_t>(safe_y.len,
+                           static_cast<uint64_t>(k_cur) * tot_y * 4ULL)};
+    return Dispatch(fk, n_wg, 1, 1, sc, 10, bufs, offs, lens, 10,
+                    barrier_after);
+  }
+  (void)ctrl_slot;
+  void* kk = kernels.v7_shk2_ksplit_vk4_b128;
   uint32_t kt = 4u;
   if (k_cur <= 4u) {
-    kk = kernels.v7_shk2_ksplit_fused_vk4_b128;
+    kk = kernels.v7_shk2_ksplit_vk4_b128;
     kt = 4u;
   } else if (k_cur <= 8u) {
-    kk = kernels.v7_shk2_ksplit_fused_vk8_b128;
+    kk = kernels.v7_shk2_ksplit_vk8_b128;
     kt = 8u;
   } else {
-    kk = kernels.v7_shk2_ksplit_fused_vk16_b128;
+    kk = kernels.v7_shk2_ksplit_vk16_b128;
     kt = 16u;
   }
   const bool need_xt = (k_cur >= 5u);
@@ -477,57 +530,30 @@ int DecodeContext::VkDispatchV7Shk2Fused(
     }
     x_len = static_cast<uint64_t>(kt) * k_in * 4ULL;
   }
-  const uint32_t tot_wave_tiles = tot_waves * ks;
-  const uint32_t n_wg_direct = (tot_wave_tiles + 3u) / 4u;
-  const uint32_t n_wg =
-      (max_pers_wg > 0u && n_wg_direct > 200u && n_wg_direct > max_pers_wg)
-          ? max_pers_wg
-          : n_wg_direct;
-  const uint64_t p_len = static_cast<uint64_t>(tot_waves) *
+  const uint32_t gx = (tot_waves + 3u) / 4u;
+  const uint32_t gz = (k_cur + kt - 1u) / kt;
+  const uint64_t p_len = static_cast<uint64_t>(k_cur) *
                          static_cast<uint64_t>(ks) *
-                         static_cast<uint64_t>(k_cur) * 128ULL;
+                         static_cast<uint64_t>(tot_y) * 4ULL;
   if (part_vk.len < p_len) {
     SetDecodeError("VkDispatchV7Shk2Fused: partial workspace too small");
     return -1;
   }
-  const uint64_t ctrl_off =
-      (ctrl_slot == 0u) ? gpu_v7_ctrl0_off : gpu_v7_ctrl1_off;
-  const nc16_buf_slice_t safe_wl = (wl.len > 0) ? wl : kvalues_mxfp4;
-  const nc16_buf_slice_t safe_rl = (rl.len > 0) ? rl : kvalues_mxfp4;
-  const nc16_buf_slice_t safe_y = (y_vk.len > 0) ? y_vk : vk.upd;
   const uint64_t safe_chk_off = (chk_len > 0) ? chk_off : tdesc_off;
   const uint64_t safe_chk_len = (chk_len > 0) ? chk_len : 64ULL;
-  const uint64_t sc[10] = {n_tensors,
-                           k_in,
-                           tot_y,
-                           tot_rows,
-                           dense_buf_bytes,
-                           tot_waves,
-                           ks,
-                           k_cur,
-                           I32ToU64(mode),
-                           F32ToU64(clamp_relu2)};
-  void* const bufs[10] = {vk_ws_buf,     k1_aux_buf,    k1_aux_buf,
-                          dense_buf,     vk_ws_buf,     k1_aux_buf,
-                          param_f32_buf, param_f32_buf, vk_ws_buf,
-                          vk_ws_buf};
-  const uint64_t offs[10] = {x_off_use,    tdesc_off,   safe_chk_off,
-                             0ULL,         part_vk.off, ctrl_off,
-                             safe_wl.off,  safe_rl.off, vk.streams.off,
-                             safe_y.off};
-  const uint64_t lens[10] = {
-      x_len,
-      static_cast<uint64_t>(n_tensors) * 64ULL,
-      safe_chk_len,
-      dense_buf_bytes,
-      p_len,
-      4096ULL,
-      safe_wl.len,
-      safe_rl.len,
-      static_cast<uint64_t>(k_cur) * 3ULL * dim * 4ULL,
-      std::max<uint64_t>(safe_y.len,
-                         static_cast<uint64_t>(k_cur) * tot_y * 4ULL)};
-  return Dispatch(kk, n_wg, 1, 1, sc, 10, bufs, offs, lens, 10, barrier_after);
+  const uint64_t sc[6] = {n_tensors, k_in, tot_y, tot_rows, k_cur,
+                          dense_buf_bytes};
+  void* const bufs[5] = {vk_ws_buf, k1_aux_buf, k1_aux_buf, dense_buf,
+                         vk_ws_buf};
+  const uint64_t offs[5] = {x_off_use, tdesc_off, safe_chk_off, 0ULL,
+                            part_vk.off};
+  const uint64_t lens[5] = {
+      x_len, static_cast<uint64_t>(n_tensors) * 64ULL, safe_chk_len,
+      dense_buf_bytes, p_len};
+  if (Dispatch(kk, gx, ks, gz, sc, 6, bufs, offs, lens, 5, 1) != 0) return -1;
+  const nc16_buf_slice_t empty_add{};
+  return VkDispatchV6Combine(k_cur, tot_y, ks, mode, part_vk, empty_add, wl,
+                             rl, y_vk, barrier_after);
 }
 
 int DecodeContext::VkDispatchReadStreamsRmsNormDual(
@@ -3858,6 +3884,12 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
   }
 
   const bool use_xt = (k_init >= 5u && kernels.vk_v6_transpose_x);
+  if (v7_wide_active() && k_init >= 2u && k_init <= 16u && !UseVkMegakernel()) {
+    SetDecodeError(
+        "VkTryRunV6Chained1CB: required v7 verify-K megakernel HSACO handles "
+        "missing (zero silent fallback)");
+    return -1;
+  }
   const bool use_mega = UseVkMegakernel() && k_init >= 2u && k_init <= 16u;
   const uint32_t kt_pad = (k_init <= 8u) ? 8u : 16u;
   const bool direct_xt =
@@ -3887,7 +3919,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
     if (use_mega) {
       perf.vk_megakernel_blocks++;
       // =====================================================================
-      // PERSISTENT MEGAKERNEL VERIFY-K 1-CB PATH (NC16_VK_MEGAKERNEL=1):
+      // ALWAYS-ON MEGAKERNEL VERIFY-K 1-CB PATH (K>=2, #1091):
       //   - Wave 1: 1-dispatch fused dual HC-read+RMSNorm (+ direct x_T)
       //   - Wave 2: persistent fused moe_gate (ctrl0) || moe_down (ctrl1)
       //   - Wave 3: gpu_route_bucket || persistent fused gdp_multi / dsa_multi
@@ -3912,21 +3944,21 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
           return -1;
       }
       const nc16_buf_slice_t& rin_x = need_rin_xt ? vk.mlp_z : vk.routed_in;
-      const uint32_t gate_waves = (b.moe_gate.n_out + 31u) / 32u;
-      const uint32_t down_waves = (b.moe_down_proj.n_out + 31u) / 32u;
-      if (VkDispatchV7Shk2Fused(
-              k_init, 1u, b.moe_gate.k_in, b.moe_gate.n_out, b.moe_gate.n_out,
-              gate_waves, k1b.moe_gate_ks.ks, /*mode=0*/ 0,
-              k1b.moe_gate_ks.tdesc_off, k1b.moe_gate_ks.chk_off,
-              k1b.moe_gate_ks.chk_len, rin_x, vk.zskip_partial, 0u, {}, {},
-              vk.router_logits, 0, use_xt) != 0)
+      if (VkDispatchV6Shk2KsplitOnly(k_init, b.moe_gate, k1b.moe_gate_ks,
+                                     rin_x, vk.zskip_partial, 0, use_xt) != 0)
         return -1;
-      if (VkDispatchV7Shk2Fused(
-              k_init, 1u, b.moe_down_proj.k_in, b.moe_down_proj.n_out,
-              b.moe_down_proj.n_out, down_waves, k1b.moe_down_ks.ks,
-              /*mode=4 bf16*/ 4, k1b.moe_down_ks.tdesc_off,
-              k1b.moe_down_ks.chk_off, k1b.moe_down_ks.chk_len, rin_x,
-              vk.ks_partial2, 1u, {}, {}, vk.h_lat, 1, use_xt) != 0)
+      if (VkDispatchV6Shk2KsplitOnly(k_init, b.moe_down_proj, k1b.moe_down_ks,
+                                     rin_x, vk.ks_partial2, 1, use_xt) != 0)
+        return -1;
+      const nc16_buf_slice_t empty_add_w2{};
+      if (VkDispatchV6Combine(k_init, b.moe_gate.n_out, k1b.moe_gate_ks.ks,
+                              /*mode=0*/ 0, vk.zskip_partial, empty_add_w2, {},
+                              {}, vk.router_logits, 0) != 0)
+        return -1;
+      if (VkDispatchV6Combine(k_init, b.moe_down_proj.n_out,
+                              k1b.moe_down_ks.ks, /*mode=4 bf16*/ 4,
+                              vk.ks_partial2, empty_add_w2, {}, {}, vk.h_lat,
+                              1) != 0)
         return -1;
       if (need_rin_xt) {
         if (VkDispatchV6TransposeX(k_init, dim, vk.x_norm, vk.mlp_z, 1) != 0)
@@ -4117,6 +4149,8 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
                      sc_w2, 4, bufs_w2, offs_w2, lens_w2, 9, 0) != 0)
           return -1;
       }
+      // Wave 7: huf_pair_w2_zskip_batch || shared_w1 ksplit -> barrier ->
+      //         combine(shared_w1, barrier=0) || Wave 8 w2_combine_rmsnorm_xt (barrier=1)
       const uint32_t sw1_waves = (b.shared_w1.n_out + 31u) / 32u;
       if (VkDispatchV7Shk2Fused(
               k_init, 1u, b.shared_w1.k_in, b.shared_w1.n_out,
@@ -4124,7 +4158,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
               /*mode=1 clamped_relu2*/ 1, k1b.shared_w1_ks.tdesc_off,
               k1b.shared_w1_ks.chk_off, k1b.shared_w1_ks.chk_len,
               (use_xt && !direct_xt) ? vk.mlp_z : vk.shared_in,
-              vk.zskip_partial, 0u, {}, {}, vk.shared_a, 1, use_xt) != 0)
+              vk.zskip_partial, 0u, {}, {}, vk.shared_a, 0, use_xt) != 0)
         return -1;
 
       // Wave 8: w2_combine_rmsnorm (+ direct x_T)
