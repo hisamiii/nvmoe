@@ -1412,6 +1412,41 @@ struct DecodeContext {
                                  const nc16_block_desc_t& b,
                                  int barrier_after);
 
+  bool UseVkMegakernel() const;
+
+  int VkDispatchV7Shk2Fused(uint32_t k_cur, uint32_t n_tensors, uint32_t k_in,
+                            uint32_t tot_y, uint32_t tot_rows,
+                            uint32_t tot_waves, uint32_t ks, int32_t mode,
+                            uint64_t tdesc_off, uint64_t chk_off,
+                            uint64_t chk_len, const nc16_buf_slice_t& x_vk,
+                            const nc16_buf_slice_t& part_vk, uint32_t ctrl_slot,
+                            const nc16_buf_slice_t& wl,
+                            const nc16_buf_slice_t& rl,
+                            const nc16_buf_slice_t& y_vk, int barrier_after,
+                            bool x_already_transposed = false);
+
+  int VkDispatchReadStreamsRmsNormDual(uint32_t k_cur, uint32_t kt_pad,
+                                       const nc16_buf_slice_t& rl0,
+                                       const nc16_buf_slice_t& nw0,
+                                       const nc16_buf_slice_t& rl1,
+                                       const nc16_buf_slice_t& nw1,
+                                       const nc16_buf_slice_t& out0,
+                                       const nc16_buf_slice_t& out1,
+                                       int barrier_after);
+
+  int VkDispatchReadStreamsRmsNormXt(uint32_t k_cur, uint32_t kt_pad,
+                                     const nc16_buf_slice_t& rl,
+                                     const nc16_buf_slice_t& nw,
+                                     const nc16_buf_slice_t& out_xt,
+                                     int barrier_after);
+
+  int VkDispatchGdpStepXt(int32_t gdp_idx, const nc16_block_desc_t& b,
+                          uint32_t n_steps, uint32_t kt_pad);
+
+  int VkDispatchDsaBatched(int32_t dsa_idx, uint32_t k_cur, uint32_t kt_pad,
+                           int32_t token_pos_start,
+                           const nc16_buf_slice_t& out_vk, int barrier_after);
+
   int VkTryRunV6Chained1Cb(uint32_t k_init, int32_t token_pos_start,
                            int32_t abliterate, int32_t mode, float cs_margin,
                            bool* out_completed, bool* out_used_pen);

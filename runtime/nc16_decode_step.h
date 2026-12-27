@@ -311,6 +311,16 @@ typedef struct nc16_decode_kernels {
   void* v7_shk2_ksplit_vk16_b128;
   void* v7_huf_pair_w1_vk_b128;
   void* v7_huf_pair_w2_zskip_g16_b128;
+  // v7 verify-K persistent megakernel fusions (appended last for ABI stability).
+  void* v7_shk2_ksplit_fused_vk4_b128;
+  void* v7_shk2_ksplit_fused_vk8_b128;
+  void* v7_shk2_ksplit_fused_vk16_b128;
+  void* vk_hc_read_norm_dual;
+  void* vk_hc_read_norm_xt;
+  void* vk_w2_combine_rmsnorm_xt;
+  void* vk_gdp_step_xt;
+  void* vk_dsa_kv_append;
+  void* vk_dsa_decode_causal;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {
