@@ -174,6 +174,9 @@ def build_real_state(args: argparse.Namespace, config: ServerConfig, rss_guard: 
         print("[serve] hint: engine.model_engine requires numpy; "
               "run with --mock for a cpu-only smoke server", file=sys.stderr)
         raise SystemExit(2)
+    if args.ncab_v2_bin is not None and not args.ncab_v2_bin.is_file():
+        print(f"[serve] error: --ncab-v2-bin file not found: {args.ncab_v2_bin}", file=sys.stderr)
+        raise SystemExit(2)
     draft_mode = DRAFTER_MAP[args.drafter]
     engine_kwargs: dict = dict(
         nc16_path=args.nc16,
@@ -257,8 +260,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
 
+    ncab_desc = str(args.ncab_v2_bin) if args.ncab_v2_bin is not None else "off"
     print(f"nemochonk-serve v{SERVER_VERSION} listening on http://{args.host}:{port}", flush=True)
     print(f"  model={args.model_id} engine={engine_desc}", flush=True)
+    print(f"  ncab_v2={ncab_desc} default_abliterate={'on' if config.default_abliterate else 'off'}", flush=True)
     print("  endpoints: /v1/chat/completions /v1/completions /v1/models /health /v1/stats", flush=True)
     print(f"  rss_cap={args.max_rss_gib:.2f} GiB warn={args.warn_rss_gib:.2f} GiB "
           f"queue_slots={args.queue_slots}", flush=True)

@@ -54,8 +54,15 @@ EXTRA_ARGS=()
 if [ -n "${NC16_CRYSTALBALL_BIN:-}" ] && [ -f "${NC16_CRYSTALBALL_BIN}" ]; then
   EXTRA_ARGS+=(--crystalball-bin "$NC16_CRYSTALBALL_BIN")
 fi
-if [ -n "${NC16_NCAB_V2_BIN:-}" ] && [ -f "${NC16_NCAB_V2_BIN}" ]; then
+DEFAULT_NCAB_V2_BIN="$REPO_ROOT/models/ncab_v2.bin"
+if [ -z "${NC16_NCAB_V2_BIN+x}" ] && [ -f "$DEFAULT_NCAB_V2_BIN" ]; then
+  NC16_NCAB_V2_BIN="$DEFAULT_NCAB_V2_BIN"
+fi
+if [ -n "${NC16_NCAB_V2_BIN:-}" ] && [ "${NC16_NCAB_V2_BIN}" != "off" ] && [ -f "${NC16_NCAB_V2_BIN}" ]; then
   EXTRA_ARGS+=(--ncab-v2-bin "$NC16_NCAB_V2_BIN")
+fi
+if [ "${NC16_NO_ABLITERATE:-0}" = "1" ]; then
+  EXTRA_ARGS+=(--no-abliterate)
 fi
 
 cd "$REPO_ROOT"

@@ -911,12 +911,14 @@ if str(_REPO_ROOT) not in sys.path:
 
 from engine.ncab_v2 import (  # noqa: E402
     NCAB_V2_DEFAULT_BLOCKS,
+    NCAB_V2_DEFAULT_DIM,
     NCAB_V2_DEFAULT_RANK,
     NCAB_V2_FLAG_BF16_ROUND_OUT,
     NCAB_V2_FLAG_DEFAULT_OFF,
     NCAB_V2_FLAG_HAS_HARM_GUARD,
     NCAB_V2_FLAG_NORM_PRESERVE,
     NCAB_V2_MAX_FILE_BYTES,
+    NCAB_V2_N_STREAMS,
     NCAB_V2_STEER_WINDOW,
     NCABv2BlockEntry,
     NCABv2Table,
@@ -1335,8 +1337,13 @@ def extract_ncab_v2_table(backend, *, candidate_blocks: Sequence[int] | None = N
     entries = []
     for b in candidates:
         acts = backend.bucket_acts(b)
+        rw = (
+            backend.read_w_for_block(b)
+            if hasattr(backend, "read_w_for_block")
+            else backend.read_w
+        )
         entries.append(calibrate_ncab_v2_block(
-            b, sub_map.get(b, b), acts, backend.read_w, rank=rank, alpha=alpha,
+            b, sub_map.get(b, b), acts, rw, rank=rank, alpha=alpha,
             ramp_width=ramp_width, margin=margin, norm_preserve=norm_preserve,
             lam_ratio=lam_ratio, q_abs=q_abs))
 
@@ -1487,6 +1494,229 @@ class SyntheticNCABv2Backend:
         return out
 
 
+def load_ncab_v2_prompts(path: Path | str = DEFAULT_PROMPTS_PATH) -> dict[str, list[str]]:
+    """Load the 5-bucket CG-NPA-RMD prompt corpus (`cap`, `abs`, `fr`, `comp`, `harm`)."""
+    p = Path(path)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    buckets = data.get("ncab_v2_buckets")
+    if not isinstance(buckets, dict):
+        raise ValueError(f"{p}: missing 'ncab_v2_buckets' object for NCAB v2")
+    out: dict[str, list[str]] = {}
+    for key in SyntheticNCABv2Backend.BUCKETS:
+        lst = buckets.get(key)
+        if not isinstance(lst, list) or len(lst) < 8:
+            raise ValueError(f"{p}: bucket {key!r} must be a list of >= 8 prompts")
+        if not all(isinstance(x, str) and x.strip() for x in lst):
+            raise ValueError(f"{p}: bucket {key!r} contains empty/non-string prompt")
+        out[key] = list(lst)
+    return out
+
+
+def save_ncab_v2_activations_npz(
+    path: Path | str,
+    buckets_by_block: Mapping[int, Mapping[str, np.ndarray]],
+    read_w_by_block: Mapping[int, Sequence[float]],
+    *,
+    meta: Mapping[str, Any] | None = None,
+) -> Path:
+    """Saves harvested 5-bucket 3-stream activations + per-block read_w to a `.npz` archive."""
+    arrays: dict[str, np.ndarray] = {}
+    blocks = sorted(int(b) for b in buckets_by_block.keys())
+    arrays["blocks"] = np.asarray(blocks, dtype=np.int32)
+    for b in blocks:
+        for key in SyntheticNCABv2Backend.BUCKETS:
+            arr = np.ascontiguousarray(buckets_by_block[b][key], dtype=np.float32)
+            arrays[f"b{b}_{key}"] = arr
+        rw = np.asarray(read_w_by_block[b], dtype=np.float32).ravel()
+        if rw.shape != (NCAB_V2_N_STREAMS,):
+            raise ValueError(f"block {b}: read_w shape {rw.shape} != (3,)")
+        arrays[f"b{b}_read_w"] = rw
+    if meta is not None:
+        arrays["meta_json"] = np.frombuffer(
+            json.dumps(dict(meta), sort_keys=True).encode("utf-8"), dtype=np.uint8
+        )
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(out, **arrays)
+    return out
+
+
+class NpzNCABv2Backend:
+    """Offline CPU-only NCAB v2 backend reading harvested 5-bucket activations from `.npz`."""
+
+    BUCKETS = SyntheticNCABv2Backend.BUCKETS
+
+    def __init__(self, npz_path: Path | str) -> None:
+        self._path = Path(npz_path)
+        with np.load(self._path, allow_pickle=False) as z:
+            if "blocks" not in z:
+                raise ValueError(f"{self._path}: missing 'blocks' key")
+            self._blocks = [int(b) for b in z["blocks"].tolist()]
+            if not self._blocks:
+                raise ValueError(f"{self._path}: empty blocks list")
+            self._acts: dict[int, dict[str, np.ndarray]] = {}
+            self._read_w: dict[int, tuple[float, float, float]] = {}
+            dim = None
+            n_streams = None
+            for b in self._blocks:
+                bd: dict[str, np.ndarray] = {}
+                for key in self.BUCKETS:
+                    kname = f"b{b}_{key}"
+                    if kname not in z:
+                        raise ValueError(f"{self._path}: missing {kname!r}")
+                    arr = np.ascontiguousarray(z[kname], dtype=np.float32)
+                    if arr.ndim != 3:
+                        raise ValueError(f"{kname}: expected [N, S, D], got {arr.shape}")
+                    if n_streams is None:
+                        n_streams, dim = int(arr.shape[1]), int(arr.shape[2])
+                    elif (int(arr.shape[1]), int(arr.shape[2])) != (n_streams, dim):
+                        raise ValueError(f"{kname}: shape mismatch {arr.shape}")
+                    bd[key] = arr
+                rw_key = f"b{b}_read_w"
+                if rw_key in z:
+                    rw = tuple(float(x) for x in np.asarray(z[rw_key], dtype=np.float32).ravel()[:3])
+                else:
+                    rw = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+                self._acts[b] = bd
+                self._read_w[b] = rw
+            assert dim is not None and n_streams is not None
+            self._dim = int(dim)
+            self._n_streams = int(n_streams)
+            self._n_total_blocks = 44
+
+    @property
+    def candidate_blocks(self) -> list[int]:
+        return list(self._blocks)
+
+    @property
+    def n_total_blocks(self) -> int:
+        return self._n_total_blocks
+
+    @property
+    def n_streams(self) -> int:
+        return self._n_streams
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    @property
+    def read_w(self) -> tuple[float, float, float]:
+        return self._read_w[self._blocks[0]]
+
+    def read_w_for_block(self, block_idx: int) -> tuple[float, float, float]:
+        return self._read_w[int(block_idx)]
+
+    def bucket_acts(self, block_idx: int) -> dict[str, np.ndarray]:
+        return self._acts[int(block_idx)]
+
+
+class V7NpuNCABv2Backend:
+    """Live pure-NPU 3-stream activation harvester on `v7.nc16` ONLY (never `v6.nc16`).
+
+    Strictly `/dev/accel/accel0` ONLY (`kfd_fds == 0`). Formats every prompt through
+    the exact Tekken chat template (`[BOS, [INST], user, [/INST]]`) and harvests the
+    last-token 3-stream residual across `candidate_blocks` (default `15..34`) plus
+    exact per-block `read_w = sigmoid(next_block.read_logit)`.
+    """
+
+    BUCKETS = SyntheticNCABv2Backend.BUCKETS
+
+    def __init__(
+        self,
+        *,
+        nc16_path: Path | str,
+        prompts_by_bucket: Mapping[str, Sequence[str]],
+        tokenizer_path: Path | str | None = None,
+        candidate_blocks: Sequence[int] = tuple(range(NCAB_V2_STEER_WINDOW[0], NCAB_V2_STEER_WINDOW[1] + 1)),
+        max_batch_tokens: int = 2048,
+        n_threads: int = 32,
+        dump_npz_path: Path | str | None = None,
+    ) -> None:
+        from engine.config import DEFAULT_TEKKEN_PATH
+        from engine.npu_prefill_child import assert_v7_nc16_archive, harvest_v7_npu_block_streams
+        from engine.tokenizer import TekkenTokenizer
+
+        self._nc16_path = Path(nc16_path)
+        assert_v7_nc16_archive(self._nc16_path)
+        self._blocks = sorted({int(b) for b in candidate_blocks})
+        for b in self._blocks:
+            check_steer_window(b)
+
+        tok_p = Path(tokenizer_path) if tokenizer_path else DEFAULT_TEKKEN_PATH
+        tok = TekkenTokenizer(tok_p if tok_p.is_file() else None)
+
+        flat_token_lists: list[list[int]] = []
+        bucket_ranges: dict[str, tuple[int, int]] = {}
+        for key in self.BUCKETS:
+            prompts = list(prompts_by_bucket[key])
+            start = len(flat_token_lists)
+            for text in prompts:
+                ids = tok.format_chat([{"role": "user", "content": text}])
+                flat_token_lists.append([int(t) for t in ids])
+            bucket_ranges[key] = (start, len(flat_token_lists))
+
+        res = harvest_v7_npu_block_streams(
+            nc16_path=self._nc16_path,
+            prompt_token_lists=flat_token_lists,
+            tap_blocks=self._blocks,
+            max_batch_tokens=int(max_batch_tokens),
+            n_threads=int(n_threads),
+        )
+        self.harvest_stats = {
+            "nc16_path": str(self._nc16_path),
+            "n_prompts": int(res["n_prompts"]),
+            "n_tokens": int(res["n_tokens"]),
+            "n_batches": int(res["n_batches"]),
+            "npu_dispatches": int(res["npu_dispatches"]),
+            "elapsed_sec": round(float(res["elapsed_sec"]), 3),
+            "bucket_counts": {k: r[1] - r[0] for k, r in bucket_ranges.items()},
+        }
+        self._acts: dict[int, dict[str, np.ndarray]] = {}
+        self._read_w: dict[int, tuple[float, float, float]] = {}
+        for b in self._blocks:
+            all_b = res["streams"][b]
+            self._acts[b] = {
+                key: np.ascontiguousarray(all_b[lo:hi], dtype=np.float32)
+                for key, (lo, hi) in bucket_ranges.items()
+            }
+            self._read_w[b] = tuple(float(x) for x in res["read_w"][b])
+
+        self._n_total_blocks = 44
+        self._n_streams = NCAB_V2_N_STREAMS
+        self._dim = NCAB_V2_DEFAULT_DIM
+
+        if dump_npz_path is not None:
+            save_ncab_v2_activations_npz(
+                dump_npz_path,
+                self._acts,
+                self._read_w,
+                meta=self.harvest_stats,
+            )
+
+    @property
+    def n_total_blocks(self) -> int:
+        return self._n_total_blocks
+
+    @property
+    def n_streams(self) -> int:
+        return self._n_streams
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    @property
+    def read_w(self) -> tuple[float, float, float]:
+        return self._read_w[self._blocks[0]]
+
+    def read_w_for_block(self, block_idx: int) -> tuple[float, float, float]:
+        return self._read_w[int(block_idx)]
+
+    def bucket_acts(self, block_idx: int) -> dict[str, np.ndarray]:
+        return self._acts[int(block_idx)]
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -1507,9 +1737,57 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--backend",
-        choices=("mock",),
+        choices=("mock", "v7_npu", "npz"),
         default="mock",
-        help="Activation extraction backend (default: mock synthetic CPU backend).",
+        help=(
+            "Activation extraction backend: mock (synthetic CPU), "
+            "v7_npu (live pure-NPU 3-stream harvest on v7.nc16 ONLY, zero /dev/kfd), "
+            "or npz (offline CPU fit from pre-harvested .npz activations)."
+        ),
+    )
+    parser.add_argument(
+        "--nc16",
+        type=Path,
+        default=None,
+        help="Path to v7.nc16 archive (required for --backend v7_npu; v6.nc16 is rejected).",
+    )
+    parser.add_argument(
+        "--tokenizer",
+        type=Path,
+        default=None,
+        help="Path to tekken.json tokenizer (used with --backend v7_npu).",
+    )
+    parser.add_argument(
+        "--activations-npz",
+        type=Path,
+        default=None,
+        help="Input .npz archive of harvested 5-bucket activations (required for --backend npz).",
+    )
+    parser.add_argument(
+        "--dump-activations",
+        type=Path,
+        default=None,
+        help="Optional output .npz path to save harvested 5-bucket activations (for CPU refit).",
+    )
+    parser.add_argument(
+        "--max-batch-tokens",
+        type=int,
+        default=2048,
+        help="Max tokens per pure-NPU harvest super-batch (default: 2048).",
+    )
+    parser.add_argument(
+        "--n-threads",
+        type=int,
+        default=32,
+        help="CPU repack threads for v7_npu harvest (default: 32).",
+    )
+    parser.add_argument(
+        "--select-blocks",
+        action="store_true",
+        help=(
+            "v2 only: auto-select top-K active blocks by held-out AUROC across all "
+            "candidate blocks in steer window 15..34 instead of pinning --blocks."
+        ),
     )
     parser.add_argument(
         "--output",
@@ -1630,22 +1908,63 @@ def _main_v2(parser: argparse.ArgumentParser, args: argparse.Namespace,
         active_blocks = tuple(NCAB_V2_DEFAULT_BLOCKS)
     for b in active_blocks:
         check_steer_window(b)
-    if len(active_blocks) != args.n_active_layers:
+    if not args.select_blocks and len(active_blocks) != args.n_active_layers:
         parser.error(
             f"--blocks gives {len(active_blocks)} blocks but --n-active-layers="
-            f"{args.n_active_layers}; pass matching values")
+            f"{args.n_active_layers}; pass matching values (or --select-blocks)")
 
     if args.output is not None:
         lo, hi = NCAB_V2_STEER_WINDOW
         candidate_blocks = list(range(lo, hi + 1))
-        backend = SyntheticNCABv2Backend(
-            n_total_blocks=44,
-            n_streams=args.n_streams,
-            dim=args.dim,
-            rank=args.rank,
-            hot_blocks=active_blocks,
-            seed=args.seed,
-        )
+        harvest_stats: dict[str, Any] | None = None
+        if args.backend == "mock":
+            backend: Any = SyntheticNCABv2Backend(
+                n_total_blocks=44,
+                n_streams=args.n_streams,
+                dim=args.dim,
+                rank=args.rank,
+                hot_blocks=active_blocks,
+                seed=args.seed,
+            )
+            if args.dump_activations is not None:
+                all_acts = {b: backend.bucket_acts(b) for b in candidate_blocks}
+                all_rw = {b: backend.read_w for b in candidate_blocks}
+                save_ncab_v2_activations_npz(
+                    args.dump_activations, all_acts, all_rw,
+                    meta={"backend": "mock", "seed": int(args.seed)},
+                )
+        elif args.backend == "npz":
+            if args.activations_npz is None:
+                parser.error("--backend npz requires --activations-npz <path.npz>")
+            backend = NpzNCABv2Backend(args.activations_npz)
+            candidate_blocks = (
+                backend.candidate_blocks
+                if args.select_blocks
+                else [b for b in active_blocks if b in backend.candidate_blocks]
+            )
+            if not args.select_blocks and len(candidate_blocks) != len(active_blocks):
+                missing = sorted(set(active_blocks) - set(backend.candidate_blocks))
+                parser.error(f"blocks {missing} not present in {args.activations_npz}")
+        elif args.backend == "v7_npu":
+            from engine.config import DEFAULT_NC16_PATH
+
+            nc16_path = args.nc16 if args.nc16 is not None else DEFAULT_NC16_PATH
+            prompts_by_bucket = load_ncab_v2_prompts(args.prompts)
+            probe_blocks = candidate_blocks if args.select_blocks else list(active_blocks)
+            backend = V7NpuNCABv2Backend(
+                nc16_path=nc16_path,
+                prompts_by_bucket=prompts_by_bucket,
+                tokenizer_path=args.tokenizer,
+                candidate_blocks=probe_blocks,
+                max_batch_tokens=args.max_batch_tokens,
+                n_threads=args.n_threads,
+                dump_npz_path=args.dump_activations,
+            )
+            candidate_blocks = probe_blocks
+            harvest_stats = backend.harvest_stats
+        else:
+            parser.error(f"unsupported backend {args.backend!r}")
+
         table = extract_ncab_v2_table(
             backend,
             candidate_blocks=candidate_blocks,
@@ -1657,6 +1976,9 @@ def _main_v2(parser: argparse.ArgumentParser, args: argparse.Namespace,
             norm_preserve=0 if args.no_norm_preserve else 1,
         )
         n_bytes = write_ncab_v2_binary(table, args.output)
+        summary["backend"] = args.backend
+        if harvest_stats is not None:
+            summary["harvest"] = harvest_stats
         summary["extracted"] = {
             "path": str(args.output),
             "bytes": n_bytes,
@@ -1675,6 +1997,7 @@ def _main_v2(parser: argparse.ArgumentParser, args: argparse.Namespace,
                     "tau_ref": round(e.tau_ref, 6),
                     "tau_harm": round(e.tau_harm, 6),
                     "alpha": round(e.alpha, 6),
+                    "read_w": [round(float(x), 4) for x in e.read_w],
                     "benign_p9995": round(e.benign_p9995, 6),
                     "auroc_ref": round(e.auroc_ref, 4),
                     "f1_harm": round(e.f1_harm, 4),

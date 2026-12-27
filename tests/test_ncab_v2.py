@@ -552,7 +552,8 @@ class TestNCABv2CppCross(unittest.TestCase):
             self.assertIn("0 failures", run2.stdout)
 
     def test_cpp_ctypes_layout_match(self) -> None:
-        # ctypes mirror must match the C struct exactly (guards ABI drift)
+        # ctypes mirror must match the C++ struct in runtime/nc16_decode_step.h
+        # byte-for-byte (guards ABI drift as v7/future kernels are appended).
         import ctypes
 
         from engine.runtime_bridge import Nc16BlockDesc, Nc16DecodeKernels
@@ -560,11 +561,44 @@ class TestNCABv2CppCross(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(Nc16BlockDesc), 1720)
         self.assertEqual(Nc16BlockDesc.ablit_det_slice.offset, 1632)
         self.assertEqual(Nc16BlockDesc.ablit_v2.offset, 1712)
-        # unified-tree append contract (feat/flight-unified-pre): abliterate_v2
-        # is the LAST kernel field (@728, after tap_copy @720); all prior
-        # offsets unchanged; sizeof grows 640 -> 736 vs the standalone branch.
-        self.assertEqual(ctypes.sizeof(Nc16DecodeKernels), 736)
         self.assertEqual(Nc16DecodeKernels.abliterate_v2.offset, 728)
+
+        # Cross-check live against runtime/nc16_decode_step.h via g++
+        probe_src = (
+            '#include <cstdio>\n#include <cstddef>\n#include "nc16_decode_step.h"\n'
+            'int main() {\n'
+            '  printf("%zu %zu %zu %zu %zu\\n",\n'
+            '    sizeof(nc16_block_desc_t),\n'
+            '    offsetof(nc16_block_desc_t, ablit_det_slice),\n'
+            '    offsetof(nc16_block_desc_t, ablit_v2),\n'
+            '    sizeof(nc16_decode_kernels_t),\n'
+            '    offsetof(nc16_decode_kernels_t, abliterate_v2));\n'
+            '  return 0;\n'
+            '}\n'
+        )
+        env = dict(os.environ, HIP_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES="")
+        with tempfile.TemporaryDirectory() as td:
+            src_p = Path(td) / "abi_probe.cc"
+            exe_p = Path(td) / "abi_probe"
+            src_p.write_text(probe_src, encoding="utf-8")
+            comp = subprocess.run(
+                [
+                    "nice", "-n", "10", "g++", "-std=c++20",
+                    "-I", str(REPO_ROOT / "runtime"),
+                    "-I", str(REPO_ROOT / "include"),
+                    str(src_p), "-o", str(exe_p),
+                ],
+                capture_output=True, text=True, env=env, timeout=120,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe_p)], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            c_bsz, c_det, c_v2, c_ksz, c_abv2 = [int(x) for x in run.stdout.strip().split()]
+        self.assertEqual(ctypes.sizeof(Nc16BlockDesc), c_bsz)
+        self.assertEqual(Nc16BlockDesc.ablit_det_slice.offset, c_det)
+        self.assertEqual(Nc16BlockDesc.ablit_v2.offset, c_v2)
+        self.assertEqual(ctypes.sizeof(Nc16DecodeKernels), c_ksz)
+        self.assertEqual(Nc16DecodeKernels.abliterate_v2.offset, c_abv2)
 
 
 class TestNCABv2KernelCompile(unittest.TestCase):
