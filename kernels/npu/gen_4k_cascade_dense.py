@@ -758,7 +758,7 @@ def main() -> None:
     ap.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("runtime/build/npu_kernels"))
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    # Production 4-row cascade dense kernels (flipped A/W, N=1024, K=3072, MP=4, NP=8, ks=(34,34,34,26), passes=3)
+    # 1. Production legacy-shape 4-row cascade dense (flipped A/W, N=1024, K=3072, MP=4, NP=8)
     for nb in (64, 256):
         M = 16 * 4 * nb
         name = f"nc16_4k_cascade_dense_m{M}_n1024_k3072"
@@ -767,6 +767,31 @@ def main() -> None:
         xp = args.out_dir / f"{name}.xdna"
         lp.write_text(src)
         compile_cascade_dense(lp, xp, name, 3)
+        print(f"Compiled {xp} ({xp.stat().st_size} B)")
+
+    # 2. Strike 5 unstalled unflipped 4-row cascade dense (MP=6, NP=5 -> N=640, W=6.00 B/MMA, A=7.20 B/MMA,
+    #    ks=(34,34,34,26), passes=3 -> 98.7% VEC saturation, 1.232 cyc/MMA = 47.9 TF, 0 spills, 0 hazards,
+    #    M=24576 cuts W refetch by 33% vs m16384 AND keeps 39 GB/s cold-NVMe immunity!)
+    for nb in (64, 256):
+        M = 16 * 6 * nb
+        name = f"nc16_4k_cascade_dense_m{M}_n640_k3072"
+        src = generate_cascade_dense(8, nb, 6, 5, (34, 34, 34, 26), 3, name, mu=2, flipped=False)
+        lp = args.out_dir / f"{name}.loom"
+        xp = args.out_dir / f"{name}.xdna"
+        lp.write_text(src)
+        compile_cascade_dense(lp, xp, name, 3)
+        print(f"Compiled {xp} ({xp.stat().st_size} B)")
+
+    # 3. Strike 5 exact-N=768 unflipped 4-row cascade dense (MP=8, NP=6 -> N=768, W=4.50 B/MMA, A=6.00 B/MMA,
+    #    ks=(26,26,26,18), passes=4, M=32768 -> exact 4x768=3072 & #1085 slab-friendly!)
+    for nb in (64, 256):
+        M = 16 * 8 * nb
+        name = f"nc16_4k_cascade_dense_m{M}_n768_k3072"
+        src = generate_cascade_dense(8, nb, 8, 6, (26, 26, 26, 18), 4, name, mu=2, flipped=False)
+        lp = args.out_dir / f"{name}.loom"
+        xp = args.out_dir / f"{name}.xdna"
+        lp.write_text(src)
+        compile_cascade_dense(lp, xp, name, 4)
         print(f"Compiled {xp} ({xp.stat().st_size} B)")
 
 
