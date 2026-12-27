@@ -36,19 +36,24 @@ int DecodeContext::DispatchK1V7Fused(
       int v = std::atoi(e);
       if (v >= 0 && v <= 4096) return static_cast<uint32_t>(v);
     }
-    return 160u;  // 4 WGs/CU x 40 CUs = 640 concurrent wave32s (exact 1-wave resident fit!)
+    return 280u;  // 7 WGs/CU x 40 CUs = 1,120 wave32s (87.5% occ + 16 KiB/WGP headroom for Wave 5 e8m0!)
   }();
   const uint32_t tot_wave_tiles = tot_waves * ks;
   const uint32_t n_wg_direct = (tot_wave_tiles + 3u) / 4u;
-  // Hybrid persistent rule: launch directly when <= 200 WGs (eliminates tail
-  // wavefront bubble on dsa_multi=180 & zero atomic overhead on small ops);
-  // clamp to max_pers_wg (160) only for large multi-wave dispatches (gdp_multi/mlp_w1).
+  // Hybrid persistent rule: launch directly when <= 200 WGs or <= max_pers_wg
+  // (0 work-steal atomics on small/medium ops); clamp to max_pers_wg (280) for
+  // large multi-wave dispatches (gdp_multi/mlp_w1).
   const uint32_t n_wg =
       (max_pers_wg > 0u && n_wg_direct > 200u && n_wg_direct > max_pers_wg)
           ? max_pers_wg
           : n_wg_direct;
+  // Wave-tiled contiguous partial[tot_waves, k_split, 32] (128 B = 1 cache line/split).
   const uint64_t p_len =
-      static_cast<uint64_t>(ks) * static_cast<uint64_t>(tot_y) * 4ULL;
+      static_cast<uint64_t>(tot_waves) * static_cast<uint64_t>(ks) * 128ULL;
+  if (part_ws.len < p_len) {
+    SetDecodeError("DispatchK1V7Fused: partial workspace too small for wave-tiled layout");
+    return -1;
+  }
   const uint64_t ctrl_off =
       (ctrl_slot == 0u) ? gpu_v7_ctrl0_off : gpu_v7_ctrl1_off;
   const nc16_buf_slice_t safe_wl = (wl.len > 0) ? wl : kvalues_mxfp4;
@@ -92,6 +97,8 @@ int DecodeContext::DispatchK1Multi(const K1MultiDesc& md, const nc16_buf_slice_t
                     const nc16_buf_slice_t& y_ws, int barrier_after) {
   const uint64_t p_len =
       static_cast<uint64_t>(md.ks) * static_cast<uint64_t>(md.tot_y) * 4ULL;
+  const uint64_t p_len_fused =
+      static_cast<uint64_t>(md.tot_grps) * static_cast<uint64_t>(md.ks) * 128ULL;
   if (md.is_v7) {
     static const bool v7_fused_on = []() {
       const char* e = std::getenv("NC16_V7_FUSED");
@@ -99,7 +106,7 @@ int DecodeContext::DispatchK1Multi(const K1MultiDesc& md, const nc16_buf_slice_t
     }();
     if (v7_fused_on && kernels.v7_shk2_ksplit_fused_b128 != nullptr &&
         gpu_v7_ctrl0_off != 0 && md.tot_grps >= 1u && md.tot_grps <= 1022u &&
-        md.chk_len > 0 && ws.k1_ks_partial.len >= p_len) {
+        md.chk_len > 0 && ws.k1_ks_partial.len >= p_len_fused) {
       return DispatchK1V7Fused(md.n_tensors, md.k_in, md.tot_y, md.tot_rows,
                                md.tot_grps, md.ks, /*mode=0*/ 0, md.tdesc_off,
                                md.chk_off, md.chk_len, x_ws, ws.k1_ks_partial,
@@ -492,11 +499,11 @@ int DecodeContext::DispatchK1MoeW2Batch(const SlotDispatchInfo* subset, uint32_t
   if (is_v6) {
     static const bool w2_v6_force = []() {
       const char* e = std::getenv("NC16_V7_W2_V6");
-      return !(e && e[0] == '0' && e[1] == '\0');
+      return (e && e[0] == '1' && e[1] == '\0');
     }();
     static const bool w2_g16_on = []() {
       const char* e = std::getenv("NC16_V7_W2_G16");
-      return !(e && e[0] == '0' && e[1] == '\0');
+      return (e && e[0] == '1' && e[1] == '\0');
     }();
     const bool use_g16 =
         v7_wide_active() && !w2_v6_force && w2_g16_on &&
@@ -800,11 +807,11 @@ int DecodeContext::DispatchK1MoeW2BatchPrebuilt(uint32_t count, int barrier_afte
   if (Nc16IsV6Family(archive_version)) {
     static const bool w2_v6_force = []() {
       const char* e = std::getenv("NC16_V7_W2_V6");
-      return !(e && e[0] == '0' && e[1] == '\0');
+      return (e && e[0] == '1' && e[1] == '\0');
     }();
     static const bool w2_g16_on = []() {
       const char* e = std::getenv("NC16_V7_W2_G16");
-      return !(e && e[0] == '0' && e[1] == '\0');
+      return (e && e[0] == '1' && e[1] == '\0');
     }();
     const bool use_g16 =
         v7_wide_active() && !w2_v6_force && w2_g16_on &&
@@ -1214,12 +1221,12 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
     }
     return def_v;
   };
-  const uint32_t v7_mlp_w1_ks = env_ks("NC16_V7_MLP_W1_KS", 5u, 16u);
-  const uint32_t v7_gdp_multi_ks = env_ks("NC16_V7_GDP_MULTI_KS", 5u, 12u);
-  const uint32_t v7_gdp_wo_ks = env_ks("NC16_V7_GDP_WO_KS", 5u, 12u);
-  const uint32_t v7_dsa_multi_ks = env_ks("NC16_V7_DSA_MULTI_KS", 5u, 12u);
-  const uint32_t v7_dsa_wo_ks = env_ks("NC16_V7_DSA_WO_KS", 5u, 12u);
-  const uint32_t v7_shared_w1_ks = env_ks("NC16_V7_SHARED_W1_KS", 5u, 12u);
+  const uint32_t v7_mlp_w1_ks = env_ks("NC16_V7_MLP_W1_KS", 4u, 16u);
+  const uint32_t v7_gdp_multi_ks = env_ks("NC16_V7_GDP_MULTI_KS", 4u, 12u);
+  const uint32_t v7_gdp_wo_ks = env_ks("NC16_V7_GDP_WO_KS", 4u, 12u);
+  const uint32_t v7_dsa_multi_ks = env_ks("NC16_V7_DSA_MULTI_KS", 4u, 12u);
+  const uint32_t v7_dsa_wo_ks = env_ks("NC16_V7_DSA_WO_KS", 4u, 12u);
+  const uint32_t v7_shared_w1_ks = env_ks("NC16_V7_SHARED_W1_KS", 4u, 12u);
   const uint32_t v7_step_a_ks = env_ks("NC16_V7_STEP_A_KS", 16u, 24u);
   const uint32_t v7_moe_up_ks = env_ks("NC16_V7_MOE_UP_KS", 4u, 8u);
 
