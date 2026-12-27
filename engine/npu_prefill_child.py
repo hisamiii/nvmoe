@@ -131,19 +131,6 @@ def unpack_prefill_request(raw: bytes) -> dict:
     }
 
 
-class _ZeroCpuStatsC(ctypes.Structure):
-    _fields_ = [
-        ("cpu_weight_bytes_touched", ctypes.c_uint64),
-        ("npu_shk2_dispatches", ctypes.c_uint64),
-        ("npu_huf_w1_dispatches", ctypes.c_uint64),
-        ("npu_huf_w2_dispatches", ctypes.c_uint64),
-        ("npu_relu2_dispatches", ctypes.c_uint64),
-        ("npu_aux_dispatches", ctypes.c_uint64),
-        ("moe_m64_dispatches", ctypes.c_uint64),
-        ("moe_large_m_dispatches", ctypes.c_uint64),
-    ]
-
-
 class _MoeLayerStatsC(ctypes.Structure):
     _fields_ = [
         ("active_experts", ctypes.c_uint32),
@@ -314,18 +301,6 @@ class V7NpuRepackLib:
         lib.nc16_v7_unpack_fast_dsa_o.restype = ctypes.c_int
         lib.nc16_v7_bf16_round_f32.argtypes = [vp, f32_p, f32_p, ctypes.c_size_t]
         lib.nc16_v7_bf16_round_f32.restype = ctypes.c_int
-        lib.nc16_v7_zero_cpu_enabled.argtypes = [vp]
-        lib.nc16_v7_zero_cpu_enabled.restype = ctypes.c_int
-        lib.nc16_v7_zero_cpu_set_kernels.argtypes = [vp, vp, vp, vp, vp]
-        lib.nc16_v7_zero_cpu_set_kernels.restype = None
-        lib.nc16_v7_zero_cpu_get_stats.argtypes = [vp, ctypes.POINTER(_ZeroCpuStatsC)]
-        lib.nc16_v7_zero_cpu_get_stats.restype = None
-        lib.nc16_v7_zero_cpu_note_aux_dispatch.argtypes = [vp, ctypes.c_uint64]
-        lib.nc16_v7_zero_cpu_note_aux_dispatch.restype = None
-        lib.nc16_v7_clamped_relu2_npu.argtypes = [
-            vp, ctypes.c_char_p, vp, f32_p, ctypes.c_size_t, ctypes.c_float
-        ]
-        lib.nc16_v7_clamped_relu2_npu.restype = ctypes.c_int
 
         self.lib = lib
         self._dense_plan_cache: Dict[Tuple[int, int, int], tuple] = {}
@@ -937,51 +912,6 @@ class V7NpuRepackLib:
             raise RuntimeError(f"clamped_relu2 rc={rc}")
         return a
 
-    def set_zero_cpu_kernels(
-        self, kh_shk2: int, kh_huf_w1: int, kh_huf_w2: int, kh_relu2: int
-    ) -> None:
-        self.lib.nc16_v7_zero_cpu_set_kernels(
-            self.ctx,
-            ctypes.c_void_p(kh_shk2),
-            ctypes.c_void_p(kh_huf_w1),
-            ctypes.c_void_p(kh_huf_w2),
-            ctypes.c_void_p(kh_relu2),
-        )
-
-    def zero_cpu_stats(self) -> dict:
-        st = _ZeroCpuStatsC()
-        self.lib.nc16_v7_zero_cpu_get_stats(self.ctx, ctypes.byref(st))
-        return {
-            "cpu_weight_bytes_touched": int(st.cpu_weight_bytes_touched),
-            "npu_shk2_dispatches": int(st.npu_shk2_dispatches),
-            "npu_huf_w1_dispatches": int(st.npu_huf_w1_dispatches),
-            "npu_huf_w2_dispatches": int(st.npu_huf_w2_dispatches),
-            "npu_relu2_dispatches": int(st.npu_relu2_dispatches),
-            "npu_aux_dispatches": int(st.npu_aux_dispatches),
-            "moe_m64_dispatches": int(st.moe_m64_dispatches),
-            "moe_large_m_dispatches": int(st.moe_large_m_dispatches),
-        }
-
-    def note_aux_dispatch(self, count: int = 1) -> None:
-        self.lib.nc16_v7_zero_cpu_note_aux_dispatch(self.ctx, int(count))
-
-    def clamped_relu2_npu(
-        self, xdna_ctx_ptr: int, x: np.ndarray, clamp_val: float = 16.0
-    ) -> np.ndarray:
-        a = x if (x.dtype == np.float32 and x.flags.c_contiguous) else np.ascontiguousarray(x, dtype=np.float32)
-        hal_so = str(REPO_ROOT / "runtime" / "build" / "libnc16_xdna_hal.so").encode()
-        rc = self.lib.nc16_v7_clamped_relu2_npu(
-            self.ctx,
-            hal_so,
-            ctypes.c_void_p(xdna_ctx_ptr),
-            a.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            int(a.size),
-            ctypes.c_float(float(clamp_val)),
-        )
-        if rc != 0:
-            raise RuntimeError(f"clamped_relu2_npu rc={rc}")
-        return a
-
     def pack_gdp_inputs_proj_into_ptr(
         self, L: int, proj: np.ndarray,
         cw_v: np.ndarray, cw_k: np.ndarray, cw_q: np.ndarray,
@@ -1327,33 +1257,17 @@ def run_v7_pure_npu_prefill(
         )
         kh_w1 = hal.load_kernel(elf_w1, sym_w1)
         kh_w2 = hal.load_kernel(elf_w2, sym_w2)
-        kdir = REPO_ROOT / "runtime" / "build" / "npu_kernels"
-        elf_w1_256 = kdir / "nc16_gemm_ws_m256_nt1024_k768_nb4_kb256.xdna"
-        elf_w2_256 = kdir / "nc16_gemm_ws_m256_nt1024_k4096_nb1_kb256.xdna"
-        kh_w1_256 = (
-            hal.load_kernel(elf_w1_256, "nc16_gemm_ws_m256_nt1024_k768_nb4_kb256")
-            if elf_w1_256.is_file()
-            else 0
+        elf_w1_256, sym_w1_256 = drv.kernel_cache.get_large_m_gemm_elf(
+            M=256, N_tile=1024, K=768, n_nb=4, k_blk=256
         )
-        kh_w2_256 = (
-            hal.load_kernel(elf_w2_256, "nc16_gemm_ws_m256_nt1024_k4096_nb1_kb256")
-            if elf_w2_256.is_file()
-            else 0
+        elf_w2_256, sym_w2_256 = drv.kernel_cache.get_large_m_gemm_elf(
+            M=256, N_tile=1024, K=4096, n_nb=1, k_blk=256
         )
-        zero_cpu = os.environ.get("NC16_ZERO_CPU_PREFILL", "1") != "0"
-        if zero_cpu:
-            def _try_load_k(fname: str, sym: str) -> int:
-                p = kdir / fname
-                if p.is_file():
-                    kh = hal.load_kernel(p, sym)
-                    return int(kh.value) if hasattr(kh, "value") else int(kh)
-                return 0
-
-            repack.set_zero_cpu_kernels(
-                _try_load_k("nc16_v7_shk2_decode_32core.xdna", "nc16_v7_shk2_decode_32core"),
-                _try_load_k("nc16_v7_huf_pair_w1_32core.xdna", "nc16_v7_huf_pair_w1_32core"),
-                _try_load_k("nc16_v7_huf_pair_w2_32core.xdna", "nc16_v7_huf_pair_w2_32core"),
-                _try_load_k("nc16_v7_clamped_relu2_32core.xdna", "nc16_v7_clamped_relu2_32core"),
+        kh_w1_256 = hal.load_kernel(elf_w1_256, sym_w1_256)
+        kh_w2_256 = hal.load_kernel(elf_w2_256, sym_w2_256)
+        if not kh_w1_256 or not kh_w2_256:
+            raise RuntimeError(
+                f"failed to load required M=256 MoE GEMM kernels: {elf_w1_256}, {elf_w2_256}"
             )
         xdna_ctx_ptr = hal._handle if isinstance(hal._handle, int) else int(hal._handle.value)
         # Bind async dispatch/wait on hal._lib for overlapping CPU GDP bad_heads with NPU GDP!
@@ -1630,16 +1544,6 @@ def run_v7_pure_npu_prefill(
                     )
                     O_npu = gd.unpack_dsa_o(o_buf.u8(0, o_bytes), L_pad)[:n_npu_tok]
                 if L > n_npu_tok:
-                    # L > 2048 tail stays on exact CPU causal (sliding window 2048).
-                    # NOT tileable onto nc16_4k_dsa_2048.xdna without a new .xdna
-                    # kernel: it has no past-KV binding / mask offset, its KV
-                    # capacity is exactly L_pad = 2048 tokens
-                    # (kv_bytes = n_qb*(n_qb+1)*18432), and a query block of
-                    # B >= 2 tokens needs a KV union of 2048 + B - 1 > 2048
-                    # tokens, so even with a mask offset only B = 1 would fit.
-                    # NPU tiling needs: past-KV binding + sliding-window mask
-                    # offset, or per-row log-sum-exp stats for flash-style
-                    # block merge (#1092 follow-up verdict, offline).
                     O_tail = repack.dsa_causal_f32(
                         Q[n_npu_tok:], K_new, V_new, n_past=n_npu_tok, max_window=2048
                     )
@@ -1660,39 +1564,6 @@ def run_v7_pure_npu_prefill(
             )
             return upd
 
-        def _hc_read_norm(st_in: np.ndarray, rl: np.ndarray, nw: np.ndarray) -> np.ndarray:
-            if zero_cpu:
-                repack.note_aux_dispatch(max(1, (st_in.shape[0] + 511) // 512))
-                return _run_aux_chunked_hc_read_rmsnorm(drv, st_in, rl, nw)
-            return repack.hc_read_rmsnorm(st_in, rl, nw, cfg.rms_eps)
-
-        def _hc_write(st_in: np.ndarray, u_in: np.ndarray, wl: np.ndarray, retl: np.ndarray) -> np.ndarray:
-            if zero_cpu:
-                repack.note_aux_dispatch(max(1, (st_in.shape[0] + 511) // 512))
-                return _run_aux_chunked_hc_write(drv, st_in, u_in, wl, retl)
-            return repack.hc_write_inplace(st_in, u_in, wl, retl, cfg.max_forget)
-
-        def _hc_write_read_norm(
-            st_in: np.ndarray, u_in: np.ndarray, wl: np.ndarray, retl: np.ndarray, rl: np.ndarray, nw: np.ndarray
-        ) -> Tuple[np.ndarray, np.ndarray]:
-            if zero_cpu:
-                repack.note_aux_dispatch(max(1, (st_in.shape[0] + 511) // 512))
-                return _run_aux_chunked_hc_write_read_rmsnorm(drv, st_in, u_in, wl, retl, rl, nw)
-            return repack.hc_write_read_rmsnorm_inplace(
-                st_in, u_in, wl, retl, rl, nw, cfg.max_forget, cfg.rms_eps
-            )
-
-        def _router_top10(r_log: np.ndarray, r_b: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-            if zero_cpu:
-                repack.note_aux_dispatch(max(1, (r_log.shape[0] + 511) // 512))
-                return _run_aux_chunked_router_top10(drv, r_log, r_b)
-            return repack.router_top10(r_log, r_b, cfg.route_scale)
-
-        def _relu2(x_in: np.ndarray) -> np.ndarray:
-            if zero_cpu:
-                return repack.clamped_relu2_npu(xdna_ctx_ptr, x_in, cfg.clamp_relu2)
-            return repack.clamped_relu2_inplace(x_in, cfg.clamp_relu2)
-
         # Stream all 44 blocks (72 sublayers) 1 block at a time!
         for spec in schedule:
             p = f"layers.{spec.sub_idx}."
@@ -1701,31 +1572,31 @@ def run_v7_pure_npu_prefill(
                 write_l = repack.dense_f32(p + "ffn_connection.writer.write_logit")
                 ret_l = repack.dense_f32(p + "ffn_connection.writer.discount.retention_logit")
                 norm_w = repack.dense_f32(p + "ffn_norm.weight")
-                x_norm = _hc_read_norm(streams, read_l, norm_w)
+                x_norm = repack.hc_read_rmsnorm(streams, read_l, norm_w, cfg.rms_eps)
                 z = repack.run_dense_linear_npu(drv, xdna_ctx_ptr, x_norm, [p + "ffn.ffn.w1.weight"], out_slot=0)
-                a = _relu2(z)
+                a = repack.clamped_relu2_inplace(z, cfg.clamp_relu2)
                 upd = repack.run_dense_linear_npu(drv, xdna_ctx_ptr, a, [p + "ffn.ffn.w2.weight"], out_slot=1)
                 del a
-                streams = _hc_write(streams, upd, write_l, ret_l)
+                streams = repack.hc_write_inplace(streams, upd, write_l, ret_l, cfg.max_forget)
 
             elif spec.ltype == "linear_attention":
                 read_l = repack.dense_f32(p + "attention_connection.reader.read_logit")
                 write_l = repack.dense_f32(p + "attention_connection.writer.write_logit")
                 ret_l = repack.dense_f32(p + "attention_connection.writer.discount.retention_logit")
                 norm_w = repack.dense_f32(p + "attention_norm.weight")
-                x_norm = _hc_read_norm(streams, read_l, norm_w)
+                x_norm = repack.hc_read_rmsnorm(streams, read_l, norm_w, cfg.rms_eps)
                 upd = _run_gdp_layer(x_norm, spec.sub_idx, spec.gdp_idx)
-                streams = _hc_write(streams, upd, write_l, ret_l)
+                streams = repack.hc_write_inplace(streams, upd, write_l, ret_l, cfg.max_forget)
 
             else:
                 assert spec.ltype in ("shortcut_moe_gdp", "shortcut_moe_attn")
                 sc_read = repack.dense_f32(p + "shortcut_moe_reader.read_logit")
                 sc_norm = repack.dense_f32(p + "shortcut_moe_pre_norm.weight")
-                routed_in = _hc_read_norm(streams, sc_read, sc_norm)
+                routed_in = repack.hc_read_rmsnorm(streams, sc_read, sc_norm, cfg.rms_eps)
 
-                # Run gate + routed_expert_down_proj together on NPU (always NPU when zero_cpu=1!)
+                # Run gate + routed_expert_down_proj together on NPU (or exact FP32 gate if disabled)
                 r_biases = repack.dense_f32(p + "router_biases")
-                if (zero_cpu or (os.environ.get("NC16_V7_NPU_GATE", "1") != "0" and computed >= 1024)):
+                if os.environ.get("NC16_V7_NPU_GATE", "1") != "0" and computed >= 1024:
                     gd_out = repack.run_dense_linear_npu(
                         drv, xdna_ctx_ptr, routed_in,
                         [p + "gate.weight", p + "routed_expert_down_proj.weight"],
@@ -1733,7 +1604,7 @@ def run_v7_pure_npu_prefill(
                     )
                     r_logits = gd_out[:, :512]
                     h_lat = repack.bf16_round_f32(gd_out[:, 512:])
-                    top_ids, top_w = _router_top10(r_logits, r_biases)
+                    top_ids, top_w = repack.router_top10(r_logits, r_biases, cfg.route_scale)
                     del gd_out, r_logits, r_biases
                 else:
                     gate_w = repack.dense_f32(p + "gate.weight")
@@ -1745,11 +1616,14 @@ def run_v7_pure_npu_prefill(
                             out_slot=0,
                         )
                     )
-                    top_ids, top_w = _router_top10(r_logits, r_biases)
+                    top_ids, top_w = repack.router_top10(r_logits, r_biases, cfg.route_scale)
                     del r_logits, r_biases
                 del routed_in
 
-                # ASYNC CROSS-SUBLAYER OVERLAP: kick off io_uring O_DIRECT (QD=24)
+                # ASYNC CROSS-SUBLAYER OVERLAP: kick off io_uring O_DIRECT (QD=24) +
+                # 14-thr L1D-resident 12-bit branchless HUF_PAIR decode of this block's routed experts
+                # IMMEDIATELY, then run Mixer (GDP/DSA) + Shared Experts on NPU while
+                # io_uring streams up to 96 experts (~280 MB) in the background!
                 repack.moe_prefetch_start(spec.moe_idx, top_ids, top_w, xdna_ctx_ptr)
                 del top_ids, top_w
 
@@ -1758,20 +1632,20 @@ def run_v7_pure_npu_prefill(
                 m_write = repack.dense_f32(p + "attention_connection.writer.write_logit")
                 m_ret = repack.dense_f32(p + "attention_connection.writer.discount.retention_logit")
                 attn_norm = repack.dense_f32(p + "attention_norm.weight")
-                mixer_in = _hc_read_norm(streams, m_read, attn_norm)
+                mixer_in = repack.hc_read_rmsnorm(streams, m_read, attn_norm, cfg.rms_eps)
                 if spec.ltype == "shortcut_moe_gdp":
                     m_upd = _run_gdp_layer(mixer_in, spec.sub_idx, spec.gdp_idx)
                 else:
                     m_upd = _run_dsa_layer(mixer_in, spec.sub_idx, spec.dsa_idx)
                 del mixer_in
 
-                # Fused mixer write + shared expert read + RMSNorm
+                # Fused mixer write + shared expert read + RMSNorm (in-place!)
                 f_read = repack.dense_f32(p + "ffn_connection.reader.read_logit")
                 f_write = repack.dense_f32(p + "ffn_connection.writer.write_logit")
                 f_ret = repack.dense_f32(p + "ffn_connection.writer.discount.retention_logit")
                 ffn_norm = repack.dense_f32(p + "ffn_norm.weight")
-                streams, shared_in = _hc_write_read_norm(
-                    streams, m_upd, m_write, m_ret, f_read, ffn_norm
+                streams, shared_in = repack.hc_write_read_rmsnorm_inplace(
+                    streams, m_upd, m_write, m_ret, f_read, ffn_norm, cfg.max_forget, cfg.rms_eps
                 )
                 del m_upd
 
@@ -1779,7 +1653,7 @@ def run_v7_pure_npu_prefill(
                     drv, xdna_ctx_ptr, shared_in, [p + "shared_experts.w1.weight"], out_slot=0
                 )
                 del shared_in
-                ash = _relu2(zsh)
+                ash = repack.clamped_relu2_inplace(zsh, cfg.clamp_relu2)
                 shared_out = repack.run_dense_linear_npu(
                     drv, xdna_ctx_ptr, ash, [p + "shared_experts.w2.weight"], out_slot=1
                 )
@@ -1799,14 +1673,9 @@ def run_v7_pure_npu_prefill(
                 )
                 del r_normed
 
-                if zero_cpu:
-                    comb_upd = repack.bf16_round_f32(routed_out) + repack.bf16_round_f32(shared_out)
-                    streams = _hc_write(streams, comb_upd, f_write, f_ret)
-                    del comb_upd
-                else:
-                    streams = repack.bf16_add_hc_write_inplace(
-                        streams, routed_out, shared_out, f_write, f_ret, cfg.max_forget
-                    )
+                streams = repack.bf16_add_hc_write_inplace(
+                    streams, routed_out, shared_out, f_write, f_ret, cfg.max_forget
+                )
                 del routed_out, shared_out
 
             # Keep RSS tightly bounded: evict per-block weight cache every block!
@@ -1826,8 +1695,6 @@ def run_v7_pure_npu_prefill(
             "ckpt_pos": int(ckpt_pos) if want_ckpt else 0,
             "ckpt_gdp_f32": ckpt_flat,
             "npu_dispatches": npu_dispatches,
-            "zero_cpu_prefill": bool(zero_cpu),
-            "zero_cpu_stats": repack.zero_cpu_stats(),
         }
     finally:
         repack.moe_prefetch_cancel()

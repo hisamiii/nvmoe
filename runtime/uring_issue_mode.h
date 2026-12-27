@@ -12,8 +12,8 @@
 // event-driven io_uring, which is safe to submit from any thread.
 // single-threaded benches leave the variable unset and keep the proven
 // SINGLE_ISSUER fast paths bit-for-bit.
+#include <cstdlib>
 #include <liburing.h>
-#include <stdlib.h>
 
 namespace nc16 {
 
