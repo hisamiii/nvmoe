@@ -130,12 +130,14 @@ void ZeroFileInfo(nc16_zcpu_file_info_t* info) {
   memset(info, 0, sizeof(*info));
 }
 
-// Parses the v6 NCV6 codec-table directory, counting each NC16_V6_TBL_CODEC_*.
+// Parses the v6/v7 NCV6 codec-table directory, counting each NC16_V6_TBL_CODEC_*.
 int ParseV6Tables(int fd, const nc16_global_header_t& hdr,
                   nc16_zcpu_file_info_t* info) {
   uint64_t off = hdr.tans_tables_offset;
   const uint64_t end = off + hdr.tans_tables_bytes;
   const uint32_t count = hdr.tans_tables_count;
+  const uint64_t tbl_align =
+      (hdr.version == NC16_VERSION_V7) ? NC16_V7_TABLE_ALIGN : NC16_PAGE_ALIGN;
   info->tans_tables_count = count;
   for (uint32_t i = 0; i < count && off < end; ++i) {
     nc16_v6_table_hdr_t th {};
@@ -149,7 +151,7 @@ int ParseV6Tables(int fd, const nc16_global_header_t& hdr,
       default: break;
     }
     off = off + sizeof(th) + th.meta_bytes + th.lut_bytes;
-    off = nc16_align_up(off, NC16_PAGE_ALIGN);
+    off = nc16_align_up(off, tbl_align);
   }
   return 0;
 }
@@ -225,7 +227,8 @@ int ParseNc16File(const char* path, nc16_zcpu_file_info_t* info) {
     if (PreadFull(fd, 0, &hdr, sizeof(hdr)) != 0) { rc = -3; break; }
     if (memcmp(hdr.magic, NC16_MAGIC_BYTES, 8) != 0) { rc = -4; break; }
     if (hdr.header_bytes != NC16_PAGE_ALIGN) { rc = -5; break; }
-    if (hdr.version != NC16_VERSION_V5 && hdr.version != NC16_VERSION_V6) {
+    if (hdr.version != NC16_VERSION_V5 && hdr.version != NC16_VERSION_V6 &&
+        hdr.version != NC16_VERSION_V7) {
       rc = -6; break;
     }
     info->version = hdr.version;
@@ -234,7 +237,7 @@ int ParseNc16File(const char* path, nc16_zcpu_file_info_t* info) {
     info->n_experts = hdr.n_experts;
     info->flags = hdr.flags;
 
-    if (hdr.version == NC16_VERSION_V6) {
+    if (hdr.version == NC16_VERSION_V6 || hdr.version == NC16_VERSION_V7) {
       if (hdr.flags & NC16_HDR_FLAG_V6_LMHEAD_EXTERNAL) info->v6_lmhead_external = 1;
       if (ParseV6Tables(fd, hdr, info) != 0) { rc = -7; break; }
     } else {
@@ -281,9 +284,14 @@ int LookupExpertExtentByPath(const char* path, uint16_t moe_idx,
       if (sh.magic != NC16_SLAB_MAGIC) { rc = -6; break; }
       if (sh.flags & NC16_SLAB_FLAG_V6_SPLIT_W1W2) {
         // v6 split: w1 extent at file_offset, w2 extent follows at the next
-        // 4 KiB boundary after the w1 payload.
+        // 4 KiB (v6) or 512 B (v7 ALIGN512) boundary after the w1 payload.
+        const uint64_t split_align =
+            ((sh.flags & NC16_SLAB_FLAG_V7_ALIGN512) ||
+             hdr.version == NC16_VERSION_V7)
+                ? NC16_V7_SLAB_ALIGN
+                : NC16_PAGE_ALIGN;
         const uint64_t w1_extent_bytes =
-            nc16_align_up(sh.payload_bytes, NC16_PAGE_ALIGN);
+            nc16_align_up(sh.payload_bytes, split_align);
         *out_w1_off = ed.file_offset;
         *out_w1_bytes = static_cast<uint32_t>(w1_extent_bytes);
         *out_w2_off = ed.file_offset + w1_extent_bytes;
@@ -1556,7 +1564,8 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
       use_seq2048 ? "/nc16_4k_dsa_2048.xdna" : "/nc16_4k_dsa_512.xdna";
   const std::string aux_elf =
       use_seq2048 ? "/nc16_npu_aux_2048.xdna" : "/nc16_npu_aux_prefill.xdna";
-  const uint32_t rt_seq = (B >= 8192) ? 8192U : (use_seq2048 ? 2048U : 512U);
+  const uint32_t rt_seq =
+      (B >= 32768) ? 32768U : ((B >= 8192) ? 8192U : (use_seq2048 ? 2048U : 512U));
   const std::string rt_name =
       "nc16_4k_router_top10_" + std::to_string(rt_seq);
 
