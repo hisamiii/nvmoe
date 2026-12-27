@@ -2450,6 +2450,7 @@ class XdnaNpuPrefillDriver(NpuPrefillDriver):
         s_init: Optional[np.ndarray] = None,
         conv_init: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
         past_kv: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+        route_hook: Optional[Callable[[int, np.ndarray, np.ndarray], None]] = None,
     ) -> Tuple[np.ndarray, Optional[PrefillStats]]:
         """Executes ONE complete NemoChonk-Nano block (MLP / GDP / Shortcut-MoE+GDP /
         Shortcut-MoE+DSA) 100% on `/dev/accel/accel0` (`gpu_dispatches == 0`, `0%` GPU)."""
@@ -2488,6 +2489,8 @@ class XdnaNpuPrefillDriver(NpuPrefillDriver):
             self.npu_dense_linear(routed_in, w.down_proj, cache_key=f"moe_down_{id(w)}")
         )
         top_ids, top_w = self.npu_aux_router_top10(r_logits, w.router_biases)
+        if route_hook is not None and w.moe_idx >= 0:
+            route_hook(int(w.moe_idx), top_ids, top_w)
 
         # 2. Routed MoE experts via #883 NpuPrefillStream (O_DIRECT QD=16, 0 decode evictions!)
         if w.expert_weight_fn is None:
@@ -2593,6 +2596,8 @@ class XdnaNpuPrefillDriver(NpuPrefillDriver):
         resident_masks: Optional[Dict[int, np.ndarray]] = None,
         use_radix_cache: bool = True,
         kv_pager=None,
+        route_hook: Optional[Callable[[int, np.ndarray, np.ndarray], None]] = None,
+        block_out_hook: Optional[Callable[[np.ndarray], None]] = None,
     ) -> PrefillResult:
         """Executes multi-layer real NPU prefill on `/dev/accel/accel0` with:
           - #878 `RadixPrefixCache` lookup & exact GDP + DSA page handle restore
@@ -2677,10 +2682,13 @@ class XdnaNpuPrefillDriver(NpuPrefillDriver):
                     s_init=s_init,
                     conv_init=conv_init,
                     past_kv=past_kv,
+                    route_hook=route_hook,
                 )
                 gpu_busy_max = max(gpu_busy_max, self._assert_gpu_clean(f"layer_{lw.ltype}"))
                 assert_rss_within_cap(self.max_rss_gib, tag=f"npu_prefill_{lw.ltype}")
 
+            if block_out_hook is not None:
+                block_out_hook(streams)
             handoff.streams[:] = streams[-1]
         else:
             # Exact full-prefix cache hit: streams remain from restored context
