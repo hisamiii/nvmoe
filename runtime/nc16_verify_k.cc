@@ -3357,10 +3357,10 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
     }
   }
 
-  // Zero vk.slot_out ONLY on v3 (v5/v6 zskip explicitly writes all 768 outputs
+  // Zero vk.slot_out ONLY on v3 (v5/v6/v7 zskip explicitly writes all 768 outputs
   // including zero-active chunks & empty streams -> 0 CPU memset!).
   if (archive_version != NC16_VERSION_V5 &&
-      archive_version != NC16_VERSION_V6) {
+      !Nc16IsV6Family(archive_version)) {
     std::memset(vk_ws_host + vk.slot_out.off, 0,
                 static_cast<uint64_t>(k_cur) * topk * 32ULL * 768ULL * 4ULL);
   }
@@ -3371,7 +3371,7 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
     return -1;
   }
   if (n_hit > 0 &&
-      (archive_version == NC16_VERSION_V5 || archive_version == NC16_VERSION_V6)) {
+      (archive_version == NC16_VERSION_V5 || Nc16IsV6Family(archive_version))) {
     if (VkDispatchUniqueExpertsW1W2(k_cur, hit_exps, n_hit, /*do_w1=*/true,
                                     /*do_w2=*/true, 0) != 0)
       return -1;
