@@ -1353,19 +1353,18 @@ def run_v7_pure_npu_prefill(
         )
         kh_w1 = hal.load_kernel(elf_w1, sym_w1)
         kh_w2 = hal.load_kernel(elf_w2, sym_w2)
-        kdir = REPO_ROOT / "runtime" / "build" / "npu_kernels"
-        elf_w1_256 = kdir / "nc16_gemm_ws_m256_nt1024_k768_nb4_kb256.xdna"
-        elf_w2_256 = kdir / "nc16_gemm_ws_m256_nt1024_k4096_nb1_kb256.xdna"
-        kh_w1_256 = (
-            hal.load_kernel(elf_w1_256, "nc16_gemm_ws_m256_nt1024_k768_nb4_kb256")
-            if elf_w1_256.is_file()
-            else 0
+        elf_w1_256, sym_w1_256 = drv.kernel_cache.get_large_m_gemm_elf(
+            M=256, N_tile=1024, K=768, n_nb=4, k_blk=256
         )
-        kh_w2_256 = (
-            hal.load_kernel(elf_w2_256, "nc16_gemm_ws_m256_nt1024_k4096_nb1_kb256")
-            if elf_w2_256.is_file()
-            else 0
+        elf_w2_256, sym_w2_256 = drv.kernel_cache.get_large_m_gemm_elf(
+            M=256, N_tile=1024, K=4096, n_nb=1, k_blk=256
         )
+        kh_w1_256 = hal.load_kernel(elf_w1_256, sym_w1_256)
+        kh_w2_256 = hal.load_kernel(elf_w2_256, sym_w2_256)
+        if not kh_w1_256 or not kh_w2_256:
+            raise RuntimeError(
+                f"failed to load required M=256 MoE GEMM kernels: {elf_w1_256}, {elf_w2_256}"
+            )
         xdna_ctx_ptr = hal._handle if isinstance(hal._handle, int) else int(hal._handle.value)
         # Bind async dispatch/wait on hal._lib for overlapping CPU GDP bad_heads with NPU GDP!
         _hlib = hal._lib
