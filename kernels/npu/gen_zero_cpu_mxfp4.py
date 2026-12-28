@@ -401,8 +401,7 @@ def _emit_mxfp4_unpack_core(lines: list[str], core_sym: str, n_blocks_per_tile: 
     e("  %m576 = mov.modifier %r576")
     e("  %m256 = mova.modifier 256")
     e("  %m8 = mova.modifier 8")
-    e("  %c_sh8 = mov.short 8")
-    e("  %c_sh16 = mov.short 16")
+    e("  %c_rep = mov.i32 16843009")
     e("  %np_0 = copy %in_ptr : reg<aie2p.ep> -> reg<aie2p.ep>")
     _emit_padda_const(e, "%in_ptr", "%sp_0", nib_bytes, "sc")
     e("  %op_0 = copy %out_ptr : reg<aie2p.ep> -> reg<aie2p.ep>")
@@ -414,13 +413,11 @@ def _emit_mxfp4_unpack_core(lines: list[str], core_sym: str, n_blocks_per_tile: 
     e("  %op_c = copy %op : reg<aie2p.ep> -> reg<aie2p.ep>")
     e("  %pst0 = mov.store-fifo.pointer %op_c")
     e("  %ppos0 = mova.fifo.store.position 0")
+    e("  %sp_c = copy %sp : reg<aie2p.ep> -> reg<aie2p.ep>")
+    e("  %sp_hi = padda.modifier %sp_c, %m8")
     fp, pp, posp = None, "%pst0", "%ppos0"
     # 8 sub-blocks x 64 weights = 512 weights -> exact 576 B (9 x 64 B) flushed cleanly per iteration!
     for sub in range(8):
-        if sub == 4:
-            e("  low.br ^sub_hi")
-            e("^sub_hi:")
-            e("  %sp_hi = padda.modifier %sp, %m8")
         sp_use = "%sp" if sub < 4 else "%sp_hi"
         sp_off = (sub if sub < 4 else sub - 4) * 2
         e(f"  %pk_{sub} = vlda.256.i8x32 %np, {sub * 32}")
@@ -428,14 +425,8 @@ def _emit_mxfp4_unpack_core(lines: list[str], core_sym: str, n_blocks_per_tile: 
         e(f"  %sb_{sub} = lda.u8 {sp_use}, {sp_off + 1}")
         e(f"  %ea_{sub} = add.nc.immediate %sa_{sub}, 2")
         e(f"  %eb_{sub} = add.nc.immediate %sb_{sub}, 2")
-        e(f"  %ea8_{sub} = lshl %ea_{sub}, %c_sh8")
-        e(f"  %ea2_{sub} = or %ea_{sub}, %ea8_{sub}")
-        e(f"  %ea16_{sub} = lshl %ea2_{sub}, %c_sh16")
-        e(f"  %ea4_{sub} = or %ea2_{sub}, %ea16_{sub}")
-        e(f"  %eb8_{sub} = lshl %eb_{sub}, %c_sh8")
-        e(f"  %eb2_{sub} = or %eb_{sub}, %eb8_{sub}")
-        e(f"  %eb16_{sub} = lshl %eb2_{sub}, %c_sh16")
-        e(f"  %eb4_{sub} = or %eb2_{sub}, %eb16_{sub}")
+        e(f"  %ea4_{sub} = mul %ea_{sub}, %c_rep")
+        e(f"  %eb4_{sub} = mul %eb_{sub}, %c_rep")
         _emit_e2m1_vec64_decode(e, f"s{sub}", f"%pk_{sub}", f"%mn_{sub}")
         e(f"  %mxa_{sub} = bfp.mantissas.from.vector512 %mn_{sub}")
         e(f"  %mxb_{sub} = bfp.exponents.low32.from.scalar %ea4_{sub}, %mxa_{sub}")

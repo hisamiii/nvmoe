@@ -31,7 +31,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import bench_npu_strike5_live as s5
 
 KDIR = ROOT / "runtime" / "build" / "npu_kernels"
-RES_JSON = ROOT / "results" / "npu_strike6_mega_live.json"
+RES_JSON = ROOT / "results" / "npu_strike7_live.json"
 
 STRIKE6_MEGA_KERNELS = [
     "nc16_4k_cascade_dense_m24576_n640_k3072",
@@ -70,8 +70,8 @@ def build_strike6_kernels(out_dir: pathlib.Path, jobs: int = 4) -> None:
         ("nc16_4k_w2_hcwr_mega_m7680_n768_k3584_p256", gb.generate_pair_w2_hcwr_mega(7680, 4096, 3584, 256, False, "nc16_4k_w2_hcwr_mega_m7680_n768_k3584_p256")),
         ("nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256", gb.generate_pair_w2_hcwr_mega(7680, 4096, 3584, 256, True, "nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256")),
         ("nc16_4k_w1_relu2_mega_m49152_n1024_k3072", gc.generate_4k_w1_relu2_bfp8_mega(49152, 1024, 3072, 2, 512, "nc16_4k_w1_relu2_mega_m49152_n1024_k3072")),
-        ("nc16_4k_gdp_2048", ggdp.generate_gdp_fast32_module(2048, warm=False, bfp8_in=True)),
-        ("mxfp4_unpack_p256", gmxfp4.generate_mxfp4_unpack_module(512, 8, "mxfp4_unpack_p256", n_passes=256)),
+        ("nc16_4k_gdp_2048", ggdp.generate_gdp_fast32_module(2048, warm=False, bfp8_in=False)),
+        ("mxfp4_unpack_p256", gmxfp4.generate_mxfp4_unpack_module(512, n_passes=256, cols=8, kernel_name="mxfp4_unpack_p256")),
     ]
     loom_jobs = []
     for nm, src in specs:

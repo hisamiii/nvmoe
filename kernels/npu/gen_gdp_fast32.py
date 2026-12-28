@@ -45,8 +45,8 @@ S_OUT_PKTS = gbase.S_OUT_PKTS
 TOK_BYTES_BFP8 = 896
 IN_PKT_BYTES_BFP8 = IN_TOKS_PER_PKT * TOK_BYTES_BFP8  # 3,584 B (896 i32)
 HDR_PKTS_PER_HEAD_BFP8 = 2                            # 2 x 3,584 = 7,168 B (6,400 B hdr + 72 B eye8_bfp8)
-SCR_EYE8_OFF = 13952                                  # 64B-aligned slot in scrb (free during stage1 & unused by WY)
-SCR_UNP_OFF = 14080                                   # 64B-aligned 6,400 B unpack buf [14080..20480) free during prep!
+SCR_EYE8_OFF = 36992                                  # 64B-aligned slot after hist [32768..36992), never clobbered!
+SCR_UNP_OFF = 7808                                    # HO_HALF_BYTES: reserved %hob slot 1 [7808..14208), 0 overlap!
 
 pack_gdp_fused_inputs = gbase.pack_gdp_fused_inputs
 unpack_gdp_fused_outputs = gbase.unpack_gdp_fused_outputs
@@ -131,21 +131,20 @@ def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
     e = L.append
 
     # Strike 7 hardware BFP16EBS8 -> BF16 4-token input dequantizer (0 spills, 0 hazards!):
-    # Unpacks 4 x 896 B (3,584 B) BFP16EBS8 tokens at in_base+in_off -> 4 x 1,600 B (6,400 B) BF16 at scr_base+14080.
+    # Unpacks 4 x 896 B (3,584 B) BFP16EBS8 tokens at in_base+in_off -> 4 x 1,600 B (6,400 B) BF16 at ho_base+7808.
     e(
         f"low.func.def noinline target<amd.xdna.aie2p.core>(@{core_sym}) @gdp_unpack_4tok_bfp8_low("
-        "%in_base: reg<aie2p.ep>, %in_off: reg<aie2p.er>, %scr_base: reg<aie2p.ep>) asm {"
+        "%in_base: reg<aie2p.ep>, %in_off: reg<aie2p.er>, %scr_base: reg<aie2p.ep>, %ho_base: reg<aie2p.ep>) asm {"
     )
     e("  set.rounding 12")
     e("  %im = mov.modifier %in_off")
     e("  %ip0 = padda.modifier %in_base, %im")
     e(f"  %reye = mov.i32 {SCR_EYE8_OFF}")
     e("  %meye = mov.modifier %reye")
-    e("  %sb_e = copy %scr_base : reg<aie2p.ep> -> reg<aie2p.ep>")
-    e("  %ep_eye = padda.modifier %sb_e, %meye")
+    e("  %ep_eye = padda.modifier %scr_base, %meye")
     e(f"  %runp = mov.i32 {SCR_UNP_OFF}")
     e("  %munp = mov.modifier %runp")
-    e("  %op0 = padda.modifier %scr_base, %munp")
+    e("  %op0 = padda.modifier %ho_base, %munp")
     e("  %ctrl780 = mova.i32 780")
     e("  %m256 = mova.modifier 256")
     # Load eye8_bfp8 (72 B) once into %eye_mxs
@@ -1465,7 +1464,7 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bo
     e(f"  %sz_ho = index.constant {HO_HALF_BYTES} : offset")
     e(f"  %sz_ho2 = index.constant {2 * HO_HALF_BYTES} : offset")
     e("  %sz_s = index.constant 9216 : offset")
-    e("  %sz_scratch = index.constant 36992 : offset")
+    e(f"  %sz_scratch = index.constant {37120 if bfp8_in else 36992} : offset")
     e(f"  %sz_c5_scr = index.constant {C5_SCRATCH_BYTES} : offset")
     e(f"  %sz_c5_u = index.constant {C5_U_BYTES} : offset")
 
@@ -1648,6 +1647,8 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bo
             e("      view.store %one_b, %m_blks_init[%c15, %id_i] : bf16, view<16x64xbf16>")
             e("    }")
             e("    scf.for %ck = [%c0 to %n_chunks step %c1] {")
+            if bfp8_in:
+                e(f"      %hw_a, %hv_a = channel.reserve %hoch_{h} : channel<{tho}> -> (write<{tho}>, view<{HO_HALF_I32}xi32>)")
             e("      scf.for %pk = [%c0 to %c2 step %c1] {")
             e(f"        %ir, %iv = channel.acquire %ich_{h} : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
             e("        %tk_b = index.mul %pk, %c4 : index")
@@ -1660,8 +1661,8 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bo
                     e("        %in_sl_i = index.cast %pk : index to i32")
                 e(f"        %i_in_pkt = scalar.constant {IN_PKT_BYTES_BFP8} : i32")
                 e("        %in_off_b = scalar.muli %in_sl_i, %i_in_pkt : i32")
-                e(f"        low.invoke @gdp_unpack_4tok_bfp8_low(%inb_{h}, %in_off_b, %scrb_{h}) : (buffer, i32, buffer)")
-                e(f"        func.call @gdp_prep_4tok(%scrb_{h}, %c0, %scrb_{h}, %tk_b) : (buffer, index, buffer, index)")
+                e(f"        low.invoke @gdp_unpack_4tok_bfp8_low(%inb_{h}, %in_off_b, %scrb_{h}, %hob_{h}) : (buffer, i32, buffer, buffer)")
+                e(f"        func.call @gdp_prep_4tok(%hob_{h}, %c0, %scrb_{h}, %tk_b) : (buffer, index, buffer, index)")
             elif warm:
                 e(f"        func.call @gdp_prep_4tok(%inb_{h}, %pk, %scrb_{h}, %tk_b) : (buffer, index, buffer, index)")
             else:
@@ -1670,7 +1671,8 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bo
             e(f"        channel.release %ir : read<{tin}>")
             e("      }")
             e(f"      func.call @gdp_chunk_meta(%scrb_{h}) : (buffer)")
-            e(f"      %hw_a, %hv_a = channel.reserve %hoch_{h} : channel<{tho}> -> (write<{tho}>, view<{HO_HALF_I32}xi32>)")
+            if not bfp8_in:
+                e(f"      %hw_a, %hv_a = channel.reserve %hoch_{h} : channel<{tho}> -> (write<{tho}>, view<{HO_HALF_I32}xi32>)")
             e(f"      func.call @gdp_wy_part1(%scrb_{h}, %hob_{h}) : (buffer, buffer)")
             e(f"      func.call @gdp_pack_ho_half0_meta(%scrb_{h}, %hob_{h}, %hv_a) : (buffer, buffer, view<{HO_HALF_I32}xi32>)")
             e(f"      channel.publish %hw_a : write<{tho}>")
