@@ -282,6 +282,20 @@ int nc16_v7_test_shk2_parity(void* handle, const char* tensor_name,
                              const char* hal_so_path, uint64_t* out_stats,
                              uint32_t mask_escapes);
 
+// Offline parity/microbenchmark entry points for internal MoE kernels.
+int nc16_v7_test_fused_w1_relu2_row(const float* c_raw, uint32_t row,
+                                    uint32_t m_strips, uint32_t n_real,
+                                    float clamp_val, uint8_t* w2_a_out);
+int nc16_v7_test_pack_dense_mx768_gather(const float* h_lat_f32,
+                                         const uint32_t* tok_ids,
+                                         const float* weights,
+                                         uint32_t m_strips, uint32_t n_real,
+                                         uint8_t* out);
+int nc16_v7_test_scatter_add_w2_col(const float* c_raw, uint32_t m_strips,
+                                    uint32_t col, const uint32_t* tok_ids,
+                                    const float* weights, uint32_t n_real,
+                                    float* routed_sum_out);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

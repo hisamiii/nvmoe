@@ -180,6 +180,119 @@ inline __m256 FastExp8Avx2(__m256 vx) {
 }
 #endif
 
+#if defined(__AVX512F__)
+
+// AVX-512 exact BF16 RNE round in FP32 container (bit-identical to Bf16RoundF32).
+inline __m512 Bf16RoundF32x16(__m512 v) {
+  const __m512i u = _mm512_castps_si512(v);
+  const __m512i exps = _mm512_and_si512(u, _mm512_set1_epi32(0x7F800000));
+  const __mmask16 nz =
+      _mm512_cmpneq_epi32_mask(exps, _mm512_setzero_si512());
+  const __m512i lsb =
+      _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+  __m512i r = _mm512_and_si512(
+      _mm512_add_epi32(
+          u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb)),
+      _mm512_set1_epi32(static_cast<int>(0xFFFF0000U)));
+  r = _mm512_maskz_mov_epi32(nz, r);
+  return _mm512_castsi512_ps(r);
+}
+
+// Exact (<1 ULP) register-only AVX-512 expf(x) for x in [-60, 60],
+// lane-for-lane identical to FastExp8Avx2.
+inline __m512 FastExp16Avx512(__m512 vx) {
+  const __m512 v_one = _mm512_set1_ps(1.0f);
+  const __m512 v_log2e = _mm512_set1_ps(1.4426950408889634f);
+  const __m512 v_ln2_hi = _mm512_set1_ps(0.693145751953125f);
+  const __m512 v_ln2_lo = _mm512_set1_ps(1.428606765330187e-6f);
+  const __m512 c6 = _mm512_set1_ps(0.0013888889f);
+  const __m512 c5 = _mm512_set1_ps(0.0083333338f);
+  const __m512 c4 = _mm512_set1_ps(0.041666668f);
+  const __m512 c3 = _mm512_set1_ps(0.16666667f);
+  const __m512 c2 = _mm512_set1_ps(0.5f);
+  const __m512i i127 = _mm512_set1_epi32(127);
+  const __m512 vk = _mm512_roundscale_ps(
+      _mm512_mul_ps(vx, v_log2e),
+      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m512 vr =
+      _mm512_fnmadd_ps(vk, v_ln2_lo, _mm512_fnmadd_ps(vk, v_ln2_hi, vx));
+  __m512 p = _mm512_fmadd_ps(c6, vr, c5);
+  p = _mm512_fmadd_ps(p, vr, c4);
+  p = _mm512_fmadd_ps(p, vr, c3);
+  p = _mm512_fmadd_ps(p, vr, c2);
+  p = _mm512_fmadd_ps(p, vr, v_one);
+  p = _mm512_fmadd_ps(p, vr, v_one);
+  const __m512i ki = _mm512_slli_epi32(
+      _mm512_add_epi32(_mm512_cvtps_epi32(vk), i127), 23);
+  return _mm512_mul_ps(p, _mm512_castsi512_ps(ki));
+}
+
+#if defined(__AVX512DQ__)
+inline int Bfp16MaxExp8(__m256i exps8) {
+  __m128i e_lo = _mm256_castsi256_si128(exps8);
+  __m128i e_hi = _mm256_extracti128_si256(exps8, 1);
+  __m128i em = _mm_max_epi32(e_lo, e_hi);
+  em = _mm_max_epi32(em, _mm_shuffle_epi32(em, 0x4E));
+  em = _mm_max_epi32(em, _mm_shuffle_epi32(em, 0xB1));
+  return _mm_cvtsi128_si32(em) >> 23;
+}
+
+inline void Bfp16Emit8(__m256i q, int me, uint8_t* __restrict out9) {
+  out9[0] = static_cast<uint8_t>(me);
+  const __m128i qlo = _mm256_castsi256_si128(q);
+  const __m128i qhi = _mm256_extracti128_si256(q, 1);
+  const __m128i q16 = _mm_packs_epi32(qlo, qhi);
+  const __m128i q8 = _mm_packs_epi16(q16, q16);
+  const uint64_t m8 = static_cast<uint64_t>(_mm_cvtsi128_si64(q8));
+  std::memcpy(out9 + 1, &m8, 8);
+}
+
+// Bit-exact pair BFP16EBS8 quantizer: processes two independent 8-element
+// blocks in one AVX-512 pass (identical bytes to two QuantBfp16Ebs8Vec calls).
+inline void QuantBfp16Ebs8Pair(__m256 vf0, __m256 vf1, uint8_t* __restrict out0,
+                               uint8_t* __restrict out1) {
+  const __m512 vf =
+      _mm512_insertf32x8(_mm512_castps256_ps512(vf0), vf1, 1);
+  const __m512i vi = _mm512_castps_si512(vf);
+  const __m512i exps =
+      _mm512_and_si512(vi, _mm512_set1_epi32(0x7F800000));
+  const __mmask16 nz =
+      _mm512_cmpgt_epi32_mask(exps, _mm512_setzero_si512());
+  const int me0 = Bfp16MaxExp8(_mm512_castsi512_si256(exps));
+  const int me1 = Bfp16MaxExp8(_mm512_extracti64x4_epi64(exps, 1));
+  if (me0 == 0 || me1 == 0) {
+    QuantBfp16Ebs8Vec(vf0, out0);
+    QuantBfp16Ebs8Vec(vf1, out1);
+    return;
+  }
+  auto scale_vec = [](int me) -> __m256 {
+    const int se = 127 + (133 - me);
+    if (__builtin_expect(se > 0 && se < 255, 1)) {
+      return _mm256_castsi256_ps(_mm256_set1_epi32(se << 23));
+    }
+    return _mm256_set1_ps(static_cast<float>(std::ldexp(1.0, 133 - me)));
+  };
+  const __m512 vscale = _mm512_insertf32x8(
+      _mm512_castps256_ps512(scale_vec(me0)), scale_vec(me1), 1);
+  const __m512 vx = _mm512_castsi512_ps(_mm512_maskz_mov_epi32(nz, vi));
+  __m512 vq_f = _mm512_roundscale_ps(
+      _mm512_mul_ps(vx, vscale),
+      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m512i vq = _mm512_cvtps_epi32(vq_f);
+  const __mmask16 ov =
+      _mm512_cmpgt_epi32_mask(vq, _mm512_set1_epi32(127)) |
+      _mm512_cmplt_epi32_mask(vq, _mm512_set1_epi32(-128));
+  if (__builtin_expect(ov != 0, 0)) {
+    QuantBfp16Ebs8Vec(vf0, out0);
+    QuantBfp16Ebs8Vec(vf1, out1);
+    return;
+  }
+  Bfp16Emit8(_mm512_castsi512_si256(vq), me0, out0);
+  Bfp16Emit8(_mm512_extracti64x4_epi64(vq, 1), me1, out1);
+}
+#endif  // __AVX512DQ__
+#endif  // __AVX512F__
+
 inline void QuantBfp16Ebs8(const float* __restrict vals,
                            uint8_t* __restrict out9) {
 #if defined(__AVX2__)
@@ -462,8 +575,8 @@ struct XdnaHalApi {
   const char* (*last_error)(void) = nullptr;
 };
 
-static constexpr int kMoeRingSlots = 96;  // 96 * 8.26 MiB = 793 MiB zero-memcpy XDNA BO ring
-static constexpr int kMoeIoSlots = 128;   // 128 * 4.5 MiB = 576 MiB persistent 4K-aligned io_uring ring
+static constexpr int kMoeRingSlots = 128;  // 128 * 8.26 MiB = 1057 MiB zero-memcpy XDNA BO ring
+static constexpr int kMoeIoSlots = 160;    // 160 * 4.5 MiB = 720 MiB persistent 4K-aligned io_uring ring
 static constexpr size_t kMoeIoSlotCap = 4718592ULL;  // 4.5 MiB (covers largest v7 slab + 4K lead/tail)
 static constexpr int kMoePipeWave = 8;    // 8 batches/wave -> QD=8..24 continuous XDNA2 stream
 static constexpr int kMoePipeBanks = 3;   // 3 banks -> mathematically ZERO queue drains!
@@ -527,6 +640,28 @@ struct MoePrefetchState {
   std::vector<std::thread> dec_threads;
 };
 
+struct DensePrefetchGroup {
+  uint32_t begin = 0;
+  uint32_t end = 0;
+  uint32_t N_tot = 0;
+  uint32_t K = 0;
+  uint32_t n_tile = 0;
+  uint32_t k_chunk = 0;
+  uint32_t k_blk = 0;
+  uint32_t n_nt = 0;
+  uint32_t n_kt = 0;
+  uint64_t b_half_bytes = 0;
+  std::vector<uint8_t> b_packed;
+};
+
+struct DensePrefetchSlot {
+  bool valid = false;
+  int err = 0;
+  std::vector<std::string> names;
+  std::vector<DensePrefetchGroup> groups;
+  std::thread thread;
+};
+
 struct V7RepackContext {
   int fd = -1;
   int fd_direct = -1;
@@ -553,6 +688,12 @@ struct V7RepackContext {
   // Reusable scratches for dense decode (zero per-call page faults!)
   std::vector<uint8_t> dense_raw_buf;
   std::vector<uint16_t> dense_bf16_buf;
+
+  // Async double-buffered dense block producer (decode + BFP16EBS8 B-pack).
+  DensePrefetchSlot dense_slot[2];
+  int dense_active_slot = -1;
+  int dense_pending_slot = -1;
+  std::unique_ptr<WorkerPool> prefetch_pool;
 
   // Persistent 4K-aligned io_uring slab bounce buffers (allocated once!)
   uint8_t* moe_io_bufs[kMoeIoSlots] = {};
@@ -622,6 +763,22 @@ struct V7RepackContext {
   // Cached XDNA HAL symbols (never owns xdna_ctx!)
   XdnaHalApi hal;
   bool hal_loaded = false;
+
+  void JoinDensePrefetch(bool clear = false) {
+    for (int s = 0; s < 2; ++s) {
+      if (dense_slot[s].thread.joinable()) dense_slot[s].thread.join();
+      if (clear) {
+        dense_slot[s].valid = false;
+        dense_slot[s].err = 0;
+        dense_slot[s].groups.clear();
+        dense_slot[s].names.clear();
+      }
+    }
+    if (clear) {
+      dense_active_slot = -1;
+      dense_pending_slot = -1;
+    }
+  }
 
   void JoinPrefetchIfActive() {
     if (!moe_pf || !moe_pf->active) return;
@@ -703,6 +860,7 @@ struct V7RepackContext {
   }
 
   ~V7RepackContext() {
+    JoinDensePrefetch(true);
     ReleaseXdnaBos();
     for (int i = 0; i < kMoeIoSlots; ++i) {
       if (moe_io_bufs[i]) {
@@ -787,7 +945,9 @@ inline uint32_t ReadShk2V7WaveWord(const uint32_t* __restrict s1, size_t w_base,
 }
 
 int DecodeShk2V7DenseMt(V7RepackContext* ctx, const nc16_tensor_desc_t& td,
-                        const uint8_t* raw, uint16_t* dst_bf16) {
+                        const uint8_t* raw, uint16_t* dst_bf16,
+                        WorkerPool* pool_override = nullptr) {
+  WorkerPool* pool = pool_override ? pool_override : ctx->pool.get();
   auto it = ctx->shk2_luts.find(static_cast<uint16_t>(td.table_id));
   if (it == ctx->shk2_luts.end() || it->second.size() != 2048U) {
     SetErr("missing SHK2 table " + std::to_string(td.table_id));
@@ -853,7 +1013,7 @@ int DecodeShk2V7DenseMt(V7RepackContext* ctx, const nc16_tensor_desc_t& td,
   const uint32_t* sm6 = reinterpret_cast<const uint32_t*>(raw + s2_off);
 
   std::atomic<int> err{0};
-  ctx->pool->ParallelFor(n_waves, [&](size_t w_idx_sz) {
+  pool->ParallelFor(n_waves, [&](size_t w_idx_sz) {
     if (err.load(std::memory_order_relaxed) != 0) return;
     const uint32_t w_idx = static_cast<uint32_t>(w_idx_sz);
     const size_t w_base = wave_off[w_idx];
@@ -1052,7 +1212,12 @@ int DecodeShk2V7DenseMt(V7RepackContext* ctx, const nc16_tensor_desc_t& td,
 int DecodeDenseBf16Internal(V7RepackContext* ctx, const char* tensor_name,
                             uint16_t* dst_bf16, size_t max_elems,
                             uint32_t* out_n, uint32_t* out_k,
-                            bool* out_was_f32_raw, float* dst_f32_direct) {
+                            bool* out_was_f32_raw, float* dst_f32_direct,
+                            WorkerPool* pool_override = nullptr,
+                            std::vector<uint8_t>* raw_buf_override = nullptr) {
+  WorkerPool* pool = pool_override ? pool_override : ctx->pool.get();
+  std::vector<uint8_t>& raw_buf =
+      raw_buf_override ? *raw_buf_override : ctx->dense_raw_buf;
   auto it = ctx->dense_map.find(tensor_name);
   if (it == ctx->dense_map.end()) {
     SetErr(std::string("dense tensor not found: ") + tensor_name);
@@ -1075,10 +1240,10 @@ int DecodeDenseBf16Internal(V7RepackContext* ctx, const char* tensor_name,
           ? static_cast<uint64_t>(td.stream0_bytes)
           : (nc16_tensor_stream2_off(&td) + static_cast<uint64_t>(td.stream2_bytes));
 
-  if (ctx->dense_raw_buf.size() < total_packed) {
-    ctx->dense_raw_buf.resize(total_packed);
+  if (raw_buf.size() < total_packed) {
+    raw_buf.resize(total_packed);
   }
-  uint8_t* raw = ctx->dense_raw_buf.data();
+  uint8_t* raw = raw_buf.data();
   if (PreadAll(ctx->fd, td.file_offset, raw, total_packed) != 0) {
     SetErr("pread failed for dense tensor " + std::string(tensor_name));
     return -12;
@@ -1109,7 +1274,7 @@ int DecodeDenseBf16Internal(V7RepackContext* ctx, const char* tensor_name,
   }
 
   if (td.codec == NC16_CODEC_BF16_SHK2_4W) {
-    return DecodeShk2V7DenseMt(ctx, td, raw, dst_bf16);
+    return DecodeShk2V7DenseMt(ctx, td, raw, dst_bf16, pool);
   }
 
   if (td.codec == NC16_CODEC_BF16_DWZ48) {
@@ -1142,7 +1307,7 @@ int DecodeDenseBf16Internal(V7RepackContext* ctx, const char* tensor_name,
     // [N, 64] scratch, then stream 128 B sequential writes to dst_bf16!
     // Eliminates 24 KiB column-stride cacheline & TLB thrashing (8x faster!).
     const uint32_t n_kblk = (K + 63U) / 64U;
-    ctx->pool->ParallelFor(n_kblk, [&](size_t kb_sz) {
+    pool->ParallelFor(n_kblk, [&](size_t kb_sz) {
       const uint32_t k0 = static_cast<uint32_t>(kb_sz) * 64U;
       const uint32_t kw = std::min<uint32_t>(64U, K - k0);
       std::vector<uint16_t> tile_buf(static_cast<size_t>(N) * 64U);
@@ -2223,7 +2388,74 @@ inline void FusedW1OutRelu2ToW2InRow(const float* __restrict c_raw,
               for (uint32_t rh = 0; rh < 2U; ++rh) {
                 const float* t88 = tile + (rh * 2U + ch) * 64U;
                 const uint32_t r16_0 = rh * 8U;
-                for (uint32_t r8 = 0; r8 < 8U; ++r8) {
+                uint32_t r8 = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                for (; r8 + 2U <= 8U && r16_0 + r8 + 1U < r16_lim;
+                     r8 += 2U) {
+                  const uint32_t r16 = r16_0 + r8;
+                  uint8_t* dst0 = dst_s + r16 * 9U;
+                  uint8_t* dst1 = dst0 + 9U;
+                  const __m512 vf = _mm512_loadu_ps(t88 + r8 * 8U);
+                  const __mmask16 pos = _mm512_cmp_ps_mask(
+                      vf, _mm512_setzero_ps(), _CMP_GT_OQ);
+                  if (pos == 0) {
+                    std::memset(dst0, 0, 9);
+                    std::memset(dst1, 0, 9);
+                    continue;
+                  }
+                  const __m512 vz = _mm512_maskz_mov_ps(pos, vf);
+                  const __m512 vx =
+                      _mm512_mul_ps(vz, _mm512_set1_ps(1.0f / clamp_val));
+                  const __m512 vx2 = _mm512_mul_ps(vx, vx);
+                  const __m512 poly = _mm512_fmadd_ps(
+                      _mm512_fmadd_ps(_mm512_set1_ps(0.13333334f), vx2,
+                                      _mm512_set1_ps(-0.33333334f)),
+                      vx2, _mm512_set1_ps(1.0f));
+                  __m512 vcl = _mm512_mul_ps(vz, poly);
+                  const __mmask16 gt = _mm512_cmp_ps_mask(
+                      vz, _mm512_set1_ps(0.25f * clamp_val), _CMP_GT_OQ);
+                  if (gt & 0x00FFU) {
+                    const __m256 vz0 = _mm512_castps512_ps256(vz);
+                    const __m256 varg = _mm256_max_ps(
+                        _mm256_mul_ps(vz0,
+                                      _mm256_set1_ps(-2.0f / clamp_val)),
+                        _mm256_set1_ps(-24.0f));
+                    const __m256 ve = FastExp8Avx2(varg);
+                    const __m256 one = _mm256_set1_ps(1.0f);
+                    const __m256 vth = _mm256_div_ps(
+                        _mm256_sub_ps(one, ve), _mm256_add_ps(one, ve));
+                    vcl = _mm512_insertf32x8(
+                        vcl, _mm256_mul_ps(_mm256_set1_ps(clamp_val), vth), 0);
+                  }
+                  if (gt & 0xFF00U) {
+                    const __m256 vz1 = _mm512_extractf32x8_ps(vz, 1);
+                    const __m256 varg = _mm256_max_ps(
+                        _mm256_mul_ps(vz1,
+                                      _mm256_set1_ps(-2.0f / clamp_val)),
+                        _mm256_set1_ps(-24.0f));
+                    const __m256 ve = FastExp8Avx2(varg);
+                    const __m256 one = _mm256_set1_ps(1.0f);
+                    const __m256 vth = _mm256_div_ps(
+                        _mm256_sub_ps(one, ve), _mm256_add_ps(one, ve));
+                    vcl = _mm512_insertf32x8(
+                        vcl, _mm256_mul_ps(_mm256_set1_ps(clamp_val), vth), 1);
+                  }
+                  const __m512i u = _mm512_castps_si512(vcl);
+                  const __m512i lsb = _mm512_and_si512(
+                      _mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+                  const __m512 vcl_bf = _mm512_castsi512_ps(
+                      _mm512_and_si512(
+                          _mm512_add_epi32(
+                              u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF),
+                                                  lsb)),
+                          _mm512_set1_epi32(
+                              static_cast<int>(0xFFFF0000U))));
+                  const __m512 va = _mm512_maskz_mul_ps(pos, vcl_bf, vcl_bf);
+                  QuantBfp16Ebs8Pair(_mm512_castps512_ps256(va),
+                                     _mm512_extractf32x8_ps(va, 1), dst0, dst1);
+                }
+#endif
+                for (; r8 < 8U; ++r8) {
                   const uint32_t r16 = r16_0 + r8;
                   uint8_t* dst9 = dst_s + r16 * 9U;
                   if (r16 >= r16_lim) {
@@ -2374,7 +2606,16 @@ inline void PackDenseMx768Gather(const float* __restrict h_lat_f32,
         for (size_t s = 0; s < ks; ++s) {
           const size_t k_base = static_cast<size_t>(kb) * 256U + s * 8U;
           uint8_t* dst_s = dst_ms + s * 144U;
-          for (uint32_t r16 = 0; r16 < r_lim; ++r16) {
+          uint32_t r16 = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+          for (; r16 + 1U < r_lim; r16 += 2U) {
+            QuantBfp16Ebs8Pair(
+                _mm256_loadu_ps(row_ptrs[r16] + k_base),
+                _mm256_loadu_ps(row_ptrs[r16 + 1U] + k_base),
+                dst_s + r16 * 9U, dst_s + (r16 + 1U) * 9U);
+          }
+#endif
+          for (; r16 < r_lim; ++r16) {
             QuantBfp16Ebs8(row_ptrs[r16] + k_base, dst_s + r16 * 9U);
           }
           if (r_lim < 16U) {
@@ -2407,6 +2648,26 @@ inline void ScatterAddW2DenseOutCol(const float* __restrict c_raw,
           const uint32_t r16_0 = rh * 8U;
           if (r16_0 >= r16_lim) break;
           const uint32_t r8_lim = std::min<uint32_t>(8U, r16_lim - r16_0);
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+          {
+            const float* t0 = tile + (rh * 2U + 0U) * 64U;
+            const float* t1 = tile + (rh * 2U + 1U) * 64U;
+            for (uint32_t r8 = 0; r8 < r8_lim; ++r8) {
+              const uint32_t bi = t_base + r16_0 + r8;
+              const float wt = refs[bi].weight;
+              float* dst =
+                  routed_sum_out + static_cast<size_t>(refs[bi].tok) * 768U +
+                  n_base;
+              const __m256 s0 = _mm256_loadu_ps(t0 + r8 * 8U);
+              const __m256 s1 = _mm256_loadu_ps(t1 + r8 * 8U);
+              const __m512 vs =
+                  _mm512_insertf32x8(_mm512_castps256_ps512(s0), s1, 1);
+              const __m512 vd = _mm512_loadu_ps(dst);
+              _mm512_storeu_ps(
+                  dst, _mm512_fmadd_ps(_mm512_set1_ps(wt), vs, vd));
+            }
+          }
+#else
           for (uint32_t ch = 0; ch < 2U; ++ch) {
             const float* t88 = tile + (rh * 2U + ch) * 64U;
             const uint32_t d_off = n_base + ch * 8U;
@@ -2427,6 +2688,7 @@ inline void ScatterAddW2DenseOutCol(const float* __restrict c_raw,
 #endif
             }
           }
+#endif
         }
       }
     }
@@ -4010,6 +4272,394 @@ void nc16_v7_prefetch_dense(void* handle, const char* const* weight_names,
   }
 }
 
+int nc16_v7_dense_prefetch_start(
+    void* handle, const char* const* weight_names, uint32_t n_weights,
+    const uint32_t* group_begin, const uint32_t* group_end,
+    const uint32_t* group_n_tile, const uint32_t* group_k_chunk,
+    const uint32_t* group_k_blk, uint32_t n_groups) {
+  if (!handle || !weight_names || !group_begin || !group_end ||
+      !group_n_tile || !group_k_chunk || !group_k_blk || n_groups == 0) {
+    SetErr("nc16_v7_dense_prefetch_start: invalid arg");
+    return -1;
+  }
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  if (ctx->dense_pending_slot >= 0) {
+    SetErr("nc16_v7_dense_prefetch_start: previous prefetch not activated");
+    return -3;
+  }
+  const int target = (ctx->dense_active_slot == 0) ? 1 : 0;
+  auto& slot = ctx->dense_slot[target];
+  if (slot.thread.joinable()) slot.thread.join();
+  slot.valid = false;
+  slot.err = 0;
+  slot.names.clear();
+  slot.groups.clear();
+  slot.names.reserve(n_weights);
+  for (uint32_t i = 0; i < n_weights; ++i) {
+    if (!weight_names[i]) {
+      SetErr("nc16_v7_dense_prefetch_start: null weight name");
+      return -1;
+    }
+    slot.names.emplace_back(weight_names[i]);
+  }
+  slot.groups.resize(n_groups);
+  for (uint32_t g = 0; g < n_groups; ++g) {
+    auto& grp = slot.groups[g];
+    grp.begin = group_begin[g];
+    grp.end = group_end[g];
+    grp.n_tile = group_n_tile[g];
+    grp.k_chunk = group_k_chunk[g];
+    grp.k_blk = group_k_blk[g];
+    if (grp.begin >= grp.end || grp.end > n_weights ||
+        grp.n_tile == 0 || (grp.n_tile % 256U) != 0 ||
+        grp.k_chunk == 0 || grp.k_blk == 0 ||
+        (grp.k_blk % 8U) != 0 || (grp.k_chunk % grp.k_blk) != 0) {
+      SetErr("nc16_v7_dense_prefetch_start: invalid group descriptor");
+      return -1;
+    }
+    uint32_t K = 0;
+    uint64_t N_tot = 0;
+    for (uint32_t i = grp.begin; i < grp.end; ++i) {
+      auto it = ctx->dense_map.find(slot.names[i]);
+      if (it == ctx->dense_map.end()) {
+        SetErr("nc16_v7_dense_prefetch_start: dense tensor not found: " +
+               slot.names[i]);
+        return -10;
+      }
+      const nc16_tensor_desc_t& td = ctx->dense_toc[it->second];
+      const uint32_t k = (td.ndim >= 2) ? td.shape[1] : 1U;
+      if (i == grp.begin) {
+        K = k;
+      } else if (k != K) {
+        SetErr("nc16_v7_dense_prefetch_start: K mismatch in group");
+        return -3;
+      }
+      N_tot += td.shape[0];
+    }
+    if (K == 0 || N_tot == 0 || N_tot > 0xFFFFFFFFULL) {
+      SetErr("nc16_v7_dense_prefetch_start: invalid shape");
+      return -3;
+    }
+    grp.K = K;
+    grp.N_tot = static_cast<uint32_t>(N_tot);
+    grp.n_nt = (grp.N_tot + grp.n_tile - 1U) / grp.n_tile;
+    const uint64_t K_pad = AlignUp(K, grp.k_chunk);
+    grp.n_kt = static_cast<uint32_t>(K_pad / grp.k_chunk);
+    grp.b_half_bytes =
+        static_cast<uint64_t>(grp.n_tile / 2U) * (grp.k_chunk / 8U) * 9ULL;
+    const uint64_t total_b =
+        static_cast<uint64_t>(grp.n_nt) * grp.n_kt * 2ULL * grp.b_half_bytes;
+    if (total_b == 0 || total_b > (1ULL << 40)) {
+      SetErr("nc16_v7_dense_prefetch_start: invalid B size");
+      return -4;
+    }
+    grp.b_packed.assign(static_cast<size_t>(total_b), 0);
+  }
+  if (!ctx->prefetch_pool) {
+    ctx->prefetch_pool = std::make_unique<WorkerPool>(6);
+  }
+  ctx->dense_pending_slot = target;
+  slot.thread = std::thread([ctx, target]() {
+    auto& s = ctx->dense_slot[target];
+    std::vector<uint8_t> raw_buf;
+    std::vector<uint16_t> bf16_buf;
+    for (auto& grp : s.groups) {
+      const size_t total_elems =
+          static_cast<size_t>(grp.N_tot) * grp.K;
+      bf16_buf.resize(total_elems);
+      size_t row_off = 0;
+      for (uint32_t i = grp.begin; i < grp.end; ++i) {
+        uint32_t wn = 0, wk = 0;
+        int rc = DecodeDenseBf16Internal(
+            ctx, s.names[i].c_str(),
+            bf16_buf.data() + row_off * grp.K,
+            total_elems - row_off * grp.K, &wn, &wk, nullptr, nullptr,
+            ctx->prefetch_pool.get(), &raw_buf);
+        if (rc == 0 && wk != grp.K) rc = -3;
+        if (rc != 0) {
+          s.err = rc;
+          return;
+        }
+        row_off += wn;
+      }
+      if (row_off != grp.N_tot) {
+        s.err = -3;
+        return;
+      }
+      for (uint32_t ki = 0; ki < grp.n_kt; ++ki) {
+        const uint32_t k0 = ki * grp.k_chunk;
+        for (uint32_t ni = 0; ni < grp.n_nt; ++ni) {
+          const size_t off =
+              (static_cast<size_t>(ki) * grp.n_nt + ni) * 2ULL *
+              grp.b_half_bytes;
+          Pack4kDenseBFromBf16Mt(
+              ctx->prefetch_pool.get(), bf16_buf.data(), grp.N_tot, grp.K,
+              ni * grp.n_tile, grp.n_tile, k0, grp.k_chunk, grp.k_blk,
+              grp.b_packed.data() + off,
+              grp.b_packed.data() + off + grp.b_half_bytes);
+        }
+      }
+    }
+    s.err = 0;
+    s.valid = true;
+  });
+  return 0;
+}
+
+int nc16_v7_dense_prefetch_activate(void* handle) {
+  if (!handle) return -1;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  const int target = ctx->dense_pending_slot;
+  if (target < 0) {
+    SetErr("nc16_v7_dense_prefetch_activate: no pending prefetch");
+    return -2;
+  }
+  auto& slot = ctx->dense_slot[target];
+  if (slot.thread.joinable()) slot.thread.join();
+  ctx->dense_pending_slot = -1;
+  if (slot.err != 0 || !slot.valid) {
+    const int rc = slot.err ? slot.err : -4;
+    SetErr("nc16_v7_dense_prefetch_activate: worker failed rc=" +
+           std::to_string(rc));
+    slot.valid = false;
+    return rc;
+  }
+  ctx->dense_active_slot = target;
+  return 0;
+}
+
+int nc16_v7_dense_prefetch_reset(void* handle) {
+  if (!handle) return -1;
+  static_cast<V7RepackContext*>(handle)->JoinDensePrefetch(true);
+  return 0;
+}
+
+uint32_t nc16_v7_dense_prefetch_group_count(void* handle) {
+  if (!handle) return 0;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  if (ctx->dense_active_slot < 0) return 0;
+  return static_cast<uint32_t>(
+      ctx->dense_slot[ctx->dense_active_slot].groups.size());
+}
+
+int nc16_v7_dense_prefetch_group_info(void* handle, uint32_t group_idx,
+                                      uint32_t* out_N_tot, uint32_t* out_K,
+                                      uint32_t* out_n_tile,
+                                      uint32_t* out_k_chunk,
+                                      uint32_t* out_k_blk, uint32_t* out_n_nt,
+                                      uint32_t* out_n_kt) {
+  if (!handle) return -1;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  if (ctx->dense_active_slot < 0) return -2;
+  const auto& groups =
+      ctx->dense_slot[ctx->dense_active_slot].groups;
+  if (group_idx >= groups.size()) return -3;
+  const auto& grp = groups[group_idx];
+  if (out_N_tot) *out_N_tot = grp.N_tot;
+  if (out_K) *out_K = grp.K;
+  if (out_n_tile) *out_n_tile = grp.n_tile;
+  if (out_k_chunk) *out_k_chunk = grp.k_chunk;
+  if (out_k_blk) *out_k_blk = grp.k_blk;
+  if (out_n_nt) *out_n_nt = grp.n_nt;
+  if (out_n_kt) *out_n_kt = grp.n_kt;
+  return 0;
+}
+
+int nc16_v7_dense_prefetch_copy_b(void* handle, uint32_t group_idx,
+                                  uint32_t ki, uint32_t ni, uint8_t* b_ev,
+                                  uint8_t* b_od) {
+  if (!handle) return -1;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  if (ctx->dense_active_slot < 0) return -2;
+  const auto& groups =
+      ctx->dense_slot[ctx->dense_active_slot].groups;
+  if (group_idx >= groups.size()) return -3;
+  const auto& grp = groups[group_idx];
+  if (ki >= grp.n_kt || ni >= grp.n_nt) return -3;
+  const size_t off =
+      (static_cast<size_t>(ki) * grp.n_nt + ni) * 2ULL * grp.b_half_bytes;
+  if (b_ev) std::memcpy(b_ev, grp.b_packed.data() + off, grp.b_half_bytes);
+  if (b_od) {
+    std::memcpy(b_od, grp.b_packed.data() + off + grp.b_half_bytes,
+                grp.b_half_bytes);
+  }
+  return 0;
+}
+
+}  // extern "C"
+
+namespace {
+
+template <typename UnpackFn>
+int RunDense4kPrepackedCore(V7RepackContext* ctx,
+                            const DensePrefetchGroup& grp,
+                            const float* x_f32, uint32_t M, uint32_t m_chunk,
+                            void* kh_4k, void* xdna_ctx, UnpackFn&& unpack_c,
+                            uint64_t* out_dispatches) {
+  if (!ctx || !x_f32 || !kh_4k || !xdna_ctx ||
+      (m_chunk % 128U) != 0U || (grp.n_tile % 256U) != 0U ||
+      (grp.k_chunk % grp.k_blk) != 0U || grp.N_tot == 0 || grp.K == 0) {
+    SetErr("RunDense4kPrepackedCore: invalid arg");
+    return -1;
+  }
+  const uint32_t N_tot = grp.N_tot;
+  const uint32_t K = grp.K;
+  const uint32_t n_tile = grp.n_tile;
+  const uint32_t k_chunk = grp.k_chunk;
+  const uint32_t k_blk = grp.k_blk;
+  const uint32_t M_pad = static_cast<uint32_t>(AlignUp(M, m_chunk));
+  const uint32_t n_mc = M_pad / m_chunk;
+  const uint32_t K_pad = static_cast<uint32_t>(AlignUp(K, k_chunk));
+  const uint32_t n_kt = K_pad / k_chunk;
+  const uint32_t n_nt = (N_tot + n_tile - 1U) / n_tile;
+  if (n_kt != grp.n_kt || n_nt != grp.n_nt) {
+    SetErr("RunDense4kPrepackedCore: plan mismatch");
+    return -3;
+  }
+  const uint64_t b_half_bytes = grp.b_half_bytes;
+  if (grp.b_packed.size() <
+      static_cast<size_t>(n_kt) * n_nt * 2ULL * b_half_bytes) {
+    SetErr("RunDense4kPrepackedCore: truncated B data");
+    return -3;
+  }
+  const uint64_t a_chunk_bytes =
+      static_cast<uint64_t>(m_chunk) * (k_chunk / 8U) * 9ULL;
+  const uint64_t a_total_bytes = static_cast<uint64_t>(n_mc) * a_chunk_bytes;
+  const uint64_t c_chunk_bytes =
+      static_cast<uint64_t>(m_chunk) * n_tile * 2ULL;
+  const uint64_t c_total_bytes = static_cast<uint64_t>(n_mc) * c_chunk_bytes;
+  if (!EnsureDenseBo(ctx, xdna_ctx, ctx->dense_bo_a, ctx->dense_p_a,
+                     ctx->dense_cap_a, a_total_bytes) ||
+      !EnsureDenseBo(ctx, xdna_ctx, ctx->dense_bo_b[0], ctx->dense_p_b[0],
+                     ctx->dense_cap_b[0], b_half_bytes) ||
+      !EnsureDenseBo(ctx, xdna_ctx, ctx->dense_bo_b[1], ctx->dense_p_b[1],
+                     ctx->dense_cap_b[1], b_half_bytes) ||
+      !EnsureDenseBo(ctx, xdna_ctx, ctx->dense_bo_b2[0], ctx->dense_p_b2[0],
+                     ctx->dense_cap_b2[0], b_half_bytes) ||
+      !EnsureDenseBo(ctx, xdna_ctx, ctx->dense_bo_b2[1], ctx->dense_p_b2[1],
+                     ctx->dense_cap_b2[1], b_half_bytes) ||
+      !EnsureDenseBo(ctx, xdna_ctx, ctx->dense_bo_c[0], ctx->dense_p_c[0],
+                     ctx->dense_cap_c[0], c_total_bytes) ||
+      !EnsureDenseBo(ctx, xdna_ctx, ctx->dense_bo_c[1], ctx->dense_p_c[1],
+                     ctx->dense_cap_c[1], c_total_bytes)) {
+    return -4;
+  }
+  uint64_t total_disp = 0;
+  for (uint32_t ki = 0; ki < n_kt; ++ki) {
+    const uint32_t k0 = ki * k_chunk;
+    for (uint32_t mc = 0; mc < n_mc; ++mc) {
+      Pack4kDenseAFromF32Mt(
+          ctx->pool.get(), x_f32, M, K, mc * m_chunk, m_chunk, k0, k_chunk,
+          k_blk,
+          static_cast<uint8_t*>(ctx->dense_p_a) +
+              static_cast<size_t>(mc) * a_chunk_bytes);
+    }
+    ctx->hal.flush_buffer(ctx->dense_bo_a, 0, a_total_bytes);
+    struct PendingTile {
+      bool valid = false;
+      int slot = 0;
+      uint32_t n0_row = 0;
+      uint64_t last_sig = 0;
+    } prev{};
+    auto drain_prev = [&]() -> int {
+      if (!prev.valid) return 0;
+      if (ctx->hal.wait_signal(xdna_ctx, prev.last_sig) != 0) {
+        SetErr(std::string("dense_prepacked wait_signal failed: ") +
+               ctx->hal.last_error());
+        return -60;
+      }
+      ctx->hal.invalidate_buffer(ctx->dense_bo_c[prev.slot], 0, c_total_bytes);
+      const uint16_t* c_base =
+          static_cast<const uint16_t*>(ctx->dense_p_c[prev.slot]);
+      const size_t c_chunk_u16 = c_chunk_bytes / 2ULL;
+      for (uint32_t mc = 0; mc < n_mc; ++mc) {
+        unpack_c(c_base + mc * c_chunk_u16, mc, prev.n0_row, ki);
+      }
+      prev.valid = false;
+      return 0;
+    };
+    for (uint32_t ni = 0; ni < n_nt; ++ni) {
+      const int slot = static_cast<int>(ni & 1U);
+      const uint32_t n0_row = ni * n_tile;
+      const size_t off =
+          (static_cast<size_t>(ki) * n_nt + ni) * 2ULL * b_half_bytes;
+      std::memcpy(ctx->dense_p_b[slot], grp.b_packed.data() + off,
+                  b_half_bytes);
+      std::memcpy(ctx->dense_p_b2[slot],
+                  grp.b_packed.data() + off + b_half_bytes, b_half_bytes);
+      ctx->hal.flush_buffer(ctx->dense_bo_b[slot], 0, b_half_bytes);
+      ctx->hal.flush_buffer(ctx->dense_bo_b2[slot], 0, b_half_bytes);
+      uint64_t last_sig = 0;
+      for (uint32_t mc = 0; mc < n_mc; ++mc) {
+        void* bufs[4] = {ctx->dense_bo_a, ctx->dense_bo_b[slot],
+                         ctx->dense_bo_b2[slot], ctx->dense_bo_c[slot]};
+        uint64_t offs[4] = {static_cast<uint64_t>(mc) * a_chunk_bytes, 0ULL,
+                            0ULL, static_cast<uint64_t>(mc) * c_chunk_bytes};
+        uint64_t lens[4] = {a_chunk_bytes, b_half_bytes, b_half_bytes,
+                            c_chunk_bytes};
+        uint32_t acc[4] = {1U, 1U, 1U, 2U};
+        if (ctx->hal.dispatch_async(xdna_ctx, kh_4k, bufs, offs, lens, acc, 4,
+                                    0, &last_sig) != 0) {
+          SetErr(std::string("dense_prepacked dispatch_async failed: ") +
+                 ctx->hal.last_error());
+          return -61;
+        }
+        ++total_disp;
+      }
+      int drc = drain_prev();
+      if (drc != 0) return drc;
+      prev.valid = true;
+      prev.slot = slot;
+      prev.n0_row = n0_row;
+      prev.last_sig = last_sig;
+    }
+    int drc = drain_prev();
+    if (drc != 0) return drc;
+  }
+  if (out_dispatches) *out_dispatches = total_disp;
+  return 0;
+}
+
+}  // namespace
+
+extern "C" {
+
+int nc16_v7_run_dense_linear_npu_4k_prepacked(
+    void* handle, uint32_t group_idx, const float* x_f32, uint32_t M,
+    uint32_t K, uint32_t m_chunk, uint32_t n_tile, uint32_t k_chunk,
+    uint32_t k_blk, void* kh_4k, const char* hal_so_path, void* xdna_ctx,
+    float* y_out_f32, uint64_t* out_dispatches) {
+  if (!handle || !x_f32 || !y_out_f32 || !kh_4k || !xdna_ctx) {
+    SetErr("nc16_v7_run_dense_linear_npu_4k_prepacked: invalid arg");
+    return -1;
+  }
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  if (ctx->dense_active_slot < 0) {
+    SetErr("nc16_v7_run_dense_linear_npu_4k_prepacked: no active prefetch");
+    return -2;
+  }
+  auto& slot = ctx->dense_slot[ctx->dense_active_slot];
+  if (group_idx >= slot.groups.size()) {
+    SetErr("nc16_v7_run_dense_linear_npu_4k_prepacked: bad group index");
+    return -3;
+  }
+  const auto& grp = slot.groups[group_idx];
+  if (grp.K != K || grp.n_tile != n_tile || grp.k_chunk != k_chunk ||
+      grp.k_blk != k_blk) {
+    SetErr("nc16_v7_run_dense_linear_npu_4k_prepacked: plan mismatch");
+    return -3;
+  }
+  if (!LoadXdnaHalSymbols(ctx, hal_so_path)) return -2;
+  return RunDense4kPrepackedCore(
+      ctx, grp, x_f32, M, m_chunk, kh_4k, xdna_ctx,
+      [&](const uint16_t* c_ptr, uint32_t mc, uint32_t n0_row, uint32_t ki) {
+        Unpack4kDenseCToF32Mt(ctx->pool.get(), c_ptr, M, grp.N_tot,
+                              mc * m_chunk, m_chunk, n0_row, n_tile, ki > 0U,
+                              y_out_f32);
+      },
+      out_dispatches);
+}
+
 int nc16_v7_run_dense_linear_npu_4k(
     void* handle, const char* const* weight_names, uint32_t n_weights,
     const float* x_f32, uint32_t M, uint32_t K, uint32_t m_chunk,
@@ -5232,7 +5882,7 @@ int nc16_v7_moe_prefetch_start(
       }
     });
   };
-  const int bg_dec = std::min<int>(2, static_cast<int>(pf.jobs.size()));
+  const int bg_dec = std::min<int>(6, static_cast<int>(pf.jobs.size()));
   pf.dec_threads.clear();
   pf.dec_threads.reserve(32);
   for (int ti = 0; ti < bg_dec; ++ti) spawn_bg_dec();
@@ -6147,6 +6797,29 @@ int nc16_v7_hc_read_rmsnorm_f32(void* handle, const float* streams,
     const float* s1 = streams + (t * 3U + 1U) * 3072U;
     const float* s2 = streams + (t * 3U + 2U) * 3072U;
     float* dst = out_x_norm + t * 3072U;
+#if defined(__AVX512F__)
+    const __m512 vrw0 = _mm512_set1_ps(rw[0]);
+    const __m512 vrw1 = _mm512_set1_ps(rw[1]);
+    const __m512 vrw2 = _mm512_set1_ps(rw[2]);
+    for (uint32_t d = 0; d < 3072U; d += 16U) {
+      const __m512 v = _mm512_fmadd_ps(
+          vrw2, _mm512_loadu_ps(s2 + d),
+          _mm512_fmadd_ps(vrw0, _mm512_loadu_ps(s0 + d),
+                          _mm512_mul_ps(vrw1, _mm512_loadu_ps(s1 + d))));
+      _mm512_storeu_ps(dst + d, Bf16RoundF32x16(v));
+    }
+    // Sequential scalar sum preserves the exact reference reduction order.
+    float ss = 0.0f;
+    for (uint32_t d = 0; d < 3072U; ++d) ss += dst[d] * dst[d];
+    const float inv_rms = 1.0f / std::sqrt(ss * (1.0f / 3072.0f) + rms_eps);
+    const __m512 vinv = _mm512_set1_ps(inv_rms);
+    for (uint32_t d = 0; d < 3072U; d += 16U) {
+      const __m512 v = _mm512_mul_ps(
+          _mm512_mul_ps(_mm512_loadu_ps(dst + d), vinv),
+          _mm512_loadu_ps(norm_w + d));
+      _mm512_storeu_ps(dst + d, Bf16RoundF32x16(v));
+    }
+#else
     float ss = 0.0f;
     for (uint32_t d = 0; d < 3072U; ++d) {
       const float x = Bf16RoundF32(rw[0] * s0[d] + rw[1] * s1[d] + rw[2] * s2[d]);
@@ -6157,6 +6830,7 @@ int nc16_v7_hc_read_rmsnorm_f32(void* handle, const float* streams,
     for (uint32_t d = 0; d < 3072U; ++d) {
       dst[d] = Bf16RoundF32(dst[d] * inv_rms * norm_w[d]);
     }
+#endif
   });
   return 0;
 }
@@ -6178,12 +6852,36 @@ int nc16_v7_hc_write_f32(void* handle, float* streams_io, const float* upd,
     float* s1 = streams_io + (t * 3U + 1U) * 3072U;
     float* s2 = streams_io + (t * 3U + 2U) * 3072U;
     const float* u = upd + t * 3072U;
+#if defined(__AVX512F__)
+    const __m512 vww0 = _mm512_set1_ps(ww[0]);
+    const __m512 vww1 = _mm512_set1_ps(ww[1]);
+    const __m512 vww2 = _mm512_set1_ps(ww[2]);
+    const __m512 vrt0 = _mm512_set1_ps(rt[0]);
+    const __m512 vrt1 = _mm512_set1_ps(rt[1]);
+    const __m512 vrt2 = _mm512_set1_ps(rt[2]);
+    for (uint32_t d = 0; d < 3072U; d += 16U) {
+      const __m512 vud = Bf16RoundF32x16(_mm512_loadu_ps(u + d));
+      const __m512 v0 = _mm512_add_ps(
+          _mm512_mul_ps(vrt0, _mm512_loadu_ps(s0 + d)),
+          _mm512_mul_ps(vww0, vud));
+      const __m512 v1 = _mm512_add_ps(
+          _mm512_mul_ps(vrt1, _mm512_loadu_ps(s1 + d)),
+          _mm512_mul_ps(vww1, vud));
+      const __m512 v2 = _mm512_add_ps(
+          _mm512_mul_ps(vrt2, _mm512_loadu_ps(s2 + d)),
+          _mm512_mul_ps(vww2, vud));
+      _mm512_storeu_ps(s0 + d, Bf16RoundF32x16(v0));
+      _mm512_storeu_ps(s1 + d, Bf16RoundF32x16(v1));
+      _mm512_storeu_ps(s2 + d, Bf16RoundF32x16(v2));
+    }
+#else
     for (uint32_t d = 0; d < 3072U; ++d) {
       const float ud = Bf16RoundF32(u[d]);
       s0[d] = Bf16RoundF32(rt[0] * s0[d] + ww[0] * ud);
       s1[d] = Bf16RoundF32(rt[1] * s1[d] + ww[1] * ud);
       s2[d] = Bf16RoundF32(rt[2] * s2[d] + ww[2] * ud);
     }
+#endif
   });
   return 0;
 }
@@ -6212,6 +6910,46 @@ int nc16_v7_hc_write_read_rmsnorm_f32(
     float* s2 = streams_io + (t * 3U + 2U) * 3072U;
     const float* u = upd + t * 3072U;
     float* dst = out_x_norm + t * 3072U;
+#if defined(__AVX512F__)
+    const __m512 vww0 = _mm512_set1_ps(ww[0]);
+    const __m512 vww1 = _mm512_set1_ps(ww[1]);
+    const __m512 vww2 = _mm512_set1_ps(ww[2]);
+    const __m512 vrt0 = _mm512_set1_ps(rt[0]);
+    const __m512 vrt1 = _mm512_set1_ps(rt[1]);
+    const __m512 vrt2 = _mm512_set1_ps(rt[2]);
+    const __m512 vrw0 = _mm512_set1_ps(rw[0]);
+    const __m512 vrw1 = _mm512_set1_ps(rw[1]);
+    const __m512 vrw2 = _mm512_set1_ps(rw[2]);
+    for (uint32_t d = 0; d < 3072U; d += 16U) {
+      const __m512 vud = Bf16RoundF32x16(_mm512_loadu_ps(u + d));
+      const __m512 ns0 = Bf16RoundF32x16(_mm512_add_ps(
+          _mm512_mul_ps(vrt0, _mm512_loadu_ps(s0 + d)),
+          _mm512_mul_ps(vww0, vud)));
+      const __m512 ns1 = Bf16RoundF32x16(_mm512_add_ps(
+          _mm512_mul_ps(vrt1, _mm512_loadu_ps(s1 + d)),
+          _mm512_mul_ps(vww1, vud)));
+      const __m512 ns2 = Bf16RoundF32x16(_mm512_add_ps(
+          _mm512_mul_ps(vrt2, _mm512_loadu_ps(s2 + d)),
+          _mm512_mul_ps(vww2, vud)));
+      _mm512_storeu_ps(s0 + d, ns0);
+      _mm512_storeu_ps(s1 + d, ns1);
+      _mm512_storeu_ps(s2 + d, ns2);
+      const __m512 vx = _mm512_fmadd_ps(
+          vrw2, ns2,
+          _mm512_fmadd_ps(vrw0, ns0, _mm512_mul_ps(vrw1, ns1)));
+      _mm512_storeu_ps(dst + d, Bf16RoundF32x16(vx));
+    }
+    float ss = 0.0f;
+    for (uint32_t d = 0; d < 3072U; ++d) ss += dst[d] * dst[d];
+    const float inv_rms = 1.0f / std::sqrt(ss * (1.0f / 3072.0f) + rms_eps);
+    const __m512 vinv = _mm512_set1_ps(inv_rms);
+    for (uint32_t d = 0; d < 3072U; d += 16U) {
+      const __m512 v = _mm512_mul_ps(
+          _mm512_mul_ps(_mm512_loadu_ps(dst + d), vinv),
+          _mm512_loadu_ps(norm_w + d));
+      _mm512_storeu_ps(dst + d, Bf16RoundF32x16(v));
+    }
+#else
     float ss = 0.0f;
     for (uint32_t d = 0; d < 3072U; ++d) {
       const float ud = Bf16RoundF32(u[d]);
@@ -6229,6 +6967,7 @@ int nc16_v7_hc_write_read_rmsnorm_f32(
     for (uint32_t d = 0; d < 3072U; ++d) {
       dst[d] = Bf16RoundF32(dst[d] * inv_rms * norm_w[d]);
     }
+#endif
   });
   return 0;
 }
@@ -6240,8 +6979,53 @@ int nc16_v7_router_top10_f32(void* handle, const float* logits,
   auto* ctx = static_cast<V7RepackContext*>(handle);
   ctx->pool->ParallelFor(L, [&](size_t t) {
     const float* lg = logits + t * 512U;
-    float sc[512];
-    float ky[512];
+    alignas(64) float sc[512];
+    alignas(64) float ky[512];
+#if defined(__AVX512F__)
+    const __m512 vmin = _mm512_set1_ps(-40.0f);
+    const __m512 vmax = _mm512_set1_ps(40.0f);
+    const __m512 vzero = _mm512_setzero_ps();
+    const __m512 vone = _mm512_set1_ps(1.0f);
+    for (uint32_t e = 0; e < 512U; e += 16U) {
+      const __m512 v = _mm512_min_ps(
+          _mm512_max_ps(_mm512_loadu_ps(lg + e), vmin), vmax);
+      const __m512 ve = FastExp16Avx512(_mm512_sub_ps(vzero, v));
+      const __m512 s = _mm512_div_ps(vone, _mm512_add_ps(vone, ve));
+      _mm512_store_ps(sc + e, s);
+      _mm512_storeu_ps(ky + e,
+                       _mm512_add_ps(s, _mm512_loadu_ps(biases + e)));
+    }
+    int32_t* ids = out_ids + t * 10U;
+    float* wts = out_wts + t * 10U;
+    float w_sum = 0.0f;
+    for (uint32_t k = 0; k < 10U; ++k) {
+      __m512 vmx = _mm512_load_ps(ky);
+      for (uint32_t e = 16U; e < 512U; e += 16U) {
+        vmx = _mm512_max_ps(vmx, _mm512_load_ps(ky + e));
+      }
+      const float best = _mm512_reduce_max_ps(vmx);
+      int32_t best_i = 0;
+      if (best > -1e30f) {
+        const __m512 vb = _mm512_set1_ps(best);
+        for (uint32_t e = 0; e < 512U; e += 16U) {
+          const __mmask16 m = _mm512_cmp_ps_mask(
+              _mm512_load_ps(ky + e), vb, _CMP_EQ_OQ);
+          if (m) {
+            best_i = static_cast<int32_t>(e + __builtin_ctz(
+                                                     static_cast<unsigned>(m)));
+            break;
+          }
+        }
+      }
+      ids[k] = best_i;
+      wts[k] = sc[best_i];
+      w_sum += sc[best_i];
+      ky[best_i] = -1e30f;
+    }
+    const float denom = std::max(w_sum, 6.103515625e-5f);
+    const float fac = route_scale / denom;
+    for (uint32_t k = 0; k < 10U; ++k) wts[k] *= fac;
+#else
     for (uint32_t e = 0; e < 512U; ++e) {
       const float v = std::max(-40.0f, std::min(40.0f, lg[e]));
       sc[e] = 1.0f / (1.0f + std::exp(-v));
@@ -6267,6 +7051,7 @@ int nc16_v7_router_top10_f32(void* handle, const float* logits,
     const float denom = std::max(w_sum, 6.103515625e-5f);
     const float fac = route_scale / denom;
     for (uint32_t k = 0; k < 10U; ++k) wts[k] *= fac;
+#endif
   });
   return 0;
 }
@@ -6282,7 +7067,31 @@ int nc16_v7_clamped_relu2_f32(void* handle, float* x_io, size_t n_elems,
   ctx->pool->ParallelFor(n_chunks, [&](size_t c) {
     const size_t i0 = c * chunk;
     const size_t i1 = std::min(n_elems, i0 + chunk);
-    for (size_t i = i0; i < i1; ++i) {
+    size_t i = i0;
+#if defined(__AVX512F__)
+    {
+      const __m512 vzero = _mm512_setzero_ps();
+      const __m512i v7fff = _mm512_set1_epi32(0x7FFF);
+      const __m512i vone = _mm512_set1_epi32(1);
+      const __m512i vmask = _mm512_set1_epi32(0x7FFF);
+      for (; i + 16U <= i1; i += 16U) {
+        const __m512 v = _mm512_loadu_ps(x_io + i);
+        const __m512i u = _mm512_castps_si512(v);
+        const __m512i lsb =
+            _mm512_and_si512(_mm512_srli_epi32(u, 16), vone);
+        const __m512i h = _mm512_and_si512(
+            _mm512_srli_epi32(
+                _mm512_add_epi32(u, _mm512_add_epi32(v7fff, lsb)), 16),
+            vmask);
+        const __mmask16 keep = static_cast<__mmask16>(
+            ~_mm512_cmp_ps_mask(v, vzero, _CMP_LE_OQ));
+        const __m512 out =
+            _mm512_mask_i32gather_ps(vzero, keep, h, lut, 4);
+        _mm512_storeu_ps(x_io + i, out);
+      }
+    }
+#endif
+    for (; i < i1; ++i) {
       float v = x_io[i];
       if (v <= 0.0f) {
         x_io[i] = 0.0f;
@@ -6955,7 +7764,17 @@ int nc16_v7_rmsnorm_bf16_f32(void* handle, const float* x, const float* norm_w,
     float ss = 0.0f;
     for (uint32_t d = 0; d < D; ++d) ss += src[d] * src[d];
     const float inv_rms = 1.0f / std::sqrt(ss * inv_d + rms_eps);
-    for (uint32_t d = 0; d < D; ++d) {
+    uint32_t d = 0;
+#if defined(__AVX512F__)
+    const __m512 vinv = _mm512_set1_ps(inv_rms);
+    for (; d + 16U <= D; d += 16U) {
+      const __m512 v = _mm512_mul_ps(
+          _mm512_mul_ps(_mm512_loadu_ps(src + d), vinv),
+          _mm512_loadu_ps(norm_w + d));
+      _mm512_storeu_ps(dst + d, Bf16RoundF32x16(v));
+    }
+#endif
+    for (; d < D; ++d) {
       dst[d] = Bf16RoundF32(src[d] * inv_rms * norm_w[d]);
     }
   });
@@ -6984,12 +7803,39 @@ int nc16_v7_bf16_add_hc_write_f32(void* handle, float* streams_io,
     float* s2 = streams_io + (t * 3U + 2U) * 3072U;
     const float* pa = a + t * 3072U;
     const float* pb = b + t * 3072U;
+#if defined(__AVX512F__)
+    const __m512 vww0 = _mm512_set1_ps(ww[0]);
+    const __m512 vww1 = _mm512_set1_ps(ww[1]);
+    const __m512 vww2 = _mm512_set1_ps(ww[2]);
+    const __m512 vrt0 = _mm512_set1_ps(rt[0]);
+    const __m512 vrt1 = _mm512_set1_ps(rt[1]);
+    const __m512 vrt2 = _mm512_set1_ps(rt[2]);
+    for (uint32_t d = 0; d < 3072U; d += 16U) {
+      const __m512 vsum = _mm512_add_ps(
+          Bf16RoundF32x16(_mm512_loadu_ps(pa + d)),
+          Bf16RoundF32x16(_mm512_loadu_ps(pb + d)));
+      const __m512 vud = Bf16RoundF32x16(vsum);
+      const __m512 v0 = _mm512_add_ps(
+          _mm512_mul_ps(vrt0, _mm512_loadu_ps(s0 + d)),
+          _mm512_mul_ps(vww0, vud));
+      const __m512 v1 = _mm512_add_ps(
+          _mm512_mul_ps(vrt1, _mm512_loadu_ps(s1 + d)),
+          _mm512_mul_ps(vww1, vud));
+      const __m512 v2 = _mm512_add_ps(
+          _mm512_mul_ps(vrt2, _mm512_loadu_ps(s2 + d)),
+          _mm512_mul_ps(vww2, vud));
+      _mm512_storeu_ps(s0 + d, Bf16RoundF32x16(v0));
+      _mm512_storeu_ps(s1 + d, Bf16RoundF32x16(v1));
+      _mm512_storeu_ps(s2 + d, Bf16RoundF32x16(v2));
+    }
+#else
     for (uint32_t d = 0; d < 3072U; ++d) {
       const float ud = Bf16RoundF32(Bf16RoundF32(pa[d]) + Bf16RoundF32(pb[d]));
       s0[d] = Bf16RoundF32(rt[0] * s0[d] + ww[0] * ud);
       s1[d] = Bf16RoundF32(rt[1] * s1[d] + ww[1] * ud);
       s2[d] = Bf16RoundF32(rt[2] * s2[d] + ww[2] * ud);
     }
+#endif
   });
   return 0;
 }
@@ -7213,6 +8059,46 @@ int nc16_v7_bf16_round_f32(void* handle, const float* src, float* dst,
 #endif
     for (; i < e; ++i) dst[i] = Bf16RoundF32(src[i]);
   });
+  return 0;
+}
+
+// Offline parity / microbenchmark entry points for internal MoE packing kernels.
+int nc16_v7_test_fused_w1_relu2_row(const float* c_raw, uint32_t row,
+                                    uint32_t m_strips, uint32_t n_real,
+                                    float clamp_val, uint8_t* w2_a_out) {
+  if (!c_raw || !w2_a_out) return -1;
+  FusedW1OutRelu2ToW2InRow(c_raw, row, m_strips, n_real, clamp_val,
+                           w2_a_out);
+  return 0;
+}
+
+int nc16_v7_test_pack_dense_mx768_gather(const float* h_lat_f32,
+                                         const uint32_t* tok_ids,
+                                         const float* weights,
+                                         uint32_t m_strips, uint32_t n_real,
+                                         uint8_t* out) {
+  if (!h_lat_f32 || !tok_ids || !weights || !out) return -1;
+  std::vector<MoeTokRef> refs(n_real);
+  for (uint32_t i = 0; i < n_real; ++i) {
+    refs[i].tok = tok_ids[i];
+    refs[i].weight = weights[i];
+  }
+  PackDenseMx768Gather(h_lat_f32, refs.data(), m_strips, n_real, out);
+  return 0;
+}
+
+int nc16_v7_test_scatter_add_w2_col(const float* c_raw, uint32_t m_strips,
+                                    uint32_t col, const uint32_t* tok_ids,
+                                    const float* weights, uint32_t n_real,
+                                    float* routed_sum_out) {
+  if (!c_raw || !tok_ids || !weights || !routed_sum_out) return -1;
+  std::vector<MoeTokRef> refs(n_real);
+  for (uint32_t i = 0; i < n_real; ++i) {
+    refs[i].tok = tok_ids[i];
+    refs[i].weight = weights[i];
+  }
+  ScatterAddW2DenseOutCol(c_raw, m_strips, col, refs.data(), n_real,
+                          routed_sum_out);
   return 0;
 }
 

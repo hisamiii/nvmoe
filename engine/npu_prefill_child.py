@@ -542,7 +542,10 @@ class V7NpuRepackLib:
         kdir = REPO_ROOT / "runtime" / "build" / "npu_kernels"
         # Pick (n_tile, k_chunk, k_blk) matching our prebuilt 0-ERT VShare ELFs
         if K == 3072:
-            n_tile = 512 if N_tot <= 512 else 1024
+            # N=1280 (gate + routed_expert_down_proj): 2x1024 tiles waste
+            # 60% of N rows; 3x512 tiles cut that padding to 20% with the
+            # existing prebuilt n512_k3072 ELFs.
+            n_tile = 512 if (N_tot <= 512 or N_tot == 1280) else 1024
             k_chunk, k_blk = 3072, 512
         elif K == 1536:
             n_tile, k_chunk, k_blk = 1024, 1536, 512
