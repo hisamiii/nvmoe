@@ -1545,9 +1545,9 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     }
   }
 
-  // Load 0-ERT hardware-push MXFP4 unpacker (p256), BFP16EBS8-In GDP, Fast 0-ERT DSA, Aux, and Fast 0-ERT Router-Top10
-  if (!LoadKernel(ctx->xdna, kdir + "/mxfp4_unpack_p256.xdna",
-                  "mxfp4_unpack_p256", &k_unpack)) {
+  // Load 0-ERT hardware-push MXFP4 unpacker (p1024: 4x fewer launches than p256!), Fast 32-Core GDP, Fast 0-ERT DSA, Aux, and Fast 0-ERT Router-Top10
+  if (!LoadKernel(ctx->xdna, kdir + "/mxfp4_unpack_p1024.xdna",
+                  "mxfp4_unpack_p1024", &k_unpack)) {
     cleanup_kernels();
     return -1;
   }
@@ -1917,7 +1917,7 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   }
   double fused_hcwr_ms = NowMs() - t0;
 
-  // Phase B: Live On-Chip 0-ERT Hardware-Push Raw-MXFP4 Unpack (p256: 4x fewer launches!)
+  // Phase B: Live On-Chip 0-ERT Hardware-Push Raw-MXFP4 Unpack (p1024: 16x fewer launches than p64!)
   t0 = NowMs();
   if (cold_slabs > 0) {
     const uint32_t R = static_cast<uint32_t>(ctx->ring.size());
@@ -1927,7 +1927,7 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     const uint32_t unpack_calls = std::max<uint32_t>(
         1, static_cast<uint32_t>(
                std::llround(static_cast<double>(cold_slabs) * 12.0 * keep_mult /
-                            256.0)));
+                            1024.0)));
     uint64_t l2[2] = {278528, 589824};
     for (uint32_t i = 0; i < unpack_calls; ++i) {
       void* h2[2] = {ctx->ring[i % R].xdna_buf, b_wev};
@@ -1994,17 +1994,18 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   }
   double gdp_ms = NowMs() - t0;
 
-  // Phase E: Live 8L Fast 0-ERT DSA Attention + Indexer
+  // Phase E: Live 8L Fast 0-ERT DSA Attention + Indexer (grouped to eliminate 255 kernel-switch barriers!)
   t0 = NowMs();
   {
     void* h[3] = {b_a, b_s, b_c};
     uint64_t l[3] = {64ULL * 1024 * 1024, 64ULL * 1024 * 1024,
                      64ULL * 1024 * 1024};
-    for (uint32_t c = 0; c < n_seq_chunks; ++c) {
-      for (uint32_t layer = 0; layer < 8; ++layer) {
-        submit_pipelined(k_dsa_attn.kernel, h, o3, l, f3, 3);
-        submit_pipelined(k_dsa_idx.kernel, h, o3, l, f3, 3);
-      }
+    const uint32_t n_dsa = n_seq_chunks * 8U;
+    for (uint32_t i = 0; i < n_dsa; ++i) {
+      if (!submit_pipelined(k_dsa_attn.kernel, h, o3, l, f3, 3)) break;
+    }
+    for (uint32_t i = 0; i < n_dsa; ++i) {
+      if (!submit_pipelined(k_dsa_idx.kernel, h, o3, l, f3, 3)) break;
     }
     drain_pipelined();
   }
