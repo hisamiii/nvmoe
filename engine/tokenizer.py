@@ -12,6 +12,7 @@ Compatible with `mistral-vibe`, `opencode`, and OpenAI `/v1/chat/completions`:
 
 from __future__ import annotations
 
+import array as _array
 import base64
 import json
 import re
@@ -70,6 +71,74 @@ def _bpe_merge(piece: bytes, ranks: Dict[bytes, int]) -> List[int]:
     return [ranks[p] for p in parts]
 
 
+def _malloc_trim_zero() -> None:
+    """Best-effort glibc malloc_trim(0) so freed parser pages return to the OS."""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6")
+        trim = getattr(libc, "malloc_trim", None)
+        if trim is not None:
+            trim.argtypes = [ctypes.c_size_t]
+            trim.restype = ctypes.c_int
+            trim(0)
+    except Exception:
+        pass
+
+
+class _TokenBytesView:
+    """Lightweight sequence view over the compact token-byte blob."""
+
+    __slots__ = ("_tok",)
+
+    def __init__(self, tok: "TekkenTokenizer"):
+        self._tok = tok
+
+    def __len__(self) -> int:
+        return self._tok.vocab_size
+
+    def __getitem__(self, idx):
+        tok = self._tok
+        if isinstance(idx, slice):
+            return [tok._token_bytes(i) for i in range(*idx.indices(tok.vocab_size))]
+        i = int(idx)
+        if i < 0:
+            i += tok.vocab_size
+        if i < 0 or i >= tok.vocab_size:
+            raise IndexError(idx)
+        return tok._token_bytes(i)
+
+    def __iter__(self):
+        tok = self._tok
+        for i in range(tok.vocab_size):
+            yield tok._token_bytes(i)
+
+
+class _BytesToRankView:
+    """Read-only mapping view over the compact vocab hash table (compat API)."""
+
+    __slots__ = ("_tok",)
+
+    def __init__(self, tok: "TekkenTokenizer"):
+        self._tok = tok
+
+    def __len__(self) -> int:
+        return max(0, self._tok.vocab_size - self._tok.num_special_tokens)
+
+    def get(self, key: bytes, default: Any = None) -> Any:
+        r = self._tok._lookup_rank(key)
+        return default if r < 0 else r
+
+    def __getitem__(self, key: bytes) -> int:
+        r = self._tok._lookup_rank(key)
+        if r < 0:
+            raise KeyError(key)
+        return r
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, (bytes, bytearray)) and self._tok._lookup_rank(bytes(key)) >= 0
+
+
 # Pre-tokenization fallback pattern compatible with Python's stdlib `re`
 # (approximates Tekken's Unicode regex when `regex` package isn't installed).
 _STDLIB_SPLIT_RE = re.compile(
@@ -87,8 +156,15 @@ class TekkenTokenizer:
         self.vocab_size = 262144
         self.special_str_to_id: Dict[str, int] = {}
         self.special_id_to_str: Dict[int, str] = {}
-        self.bytes_to_rank: Dict[bytes, int] = {}
-        self.id_to_bytes: List[bytes] = []
+        self._vocab_off = 1000
+        self._offsets: Optional[_array.array] = None
+        self._lens: Optional[_array.array] = None
+        self._blob: bytes = b""
+        self._ht: Optional[_array.array] = None
+        self._ht_mask = 0
+        self._byte_rank: List[int] = [-1] * 256
+        self.id_to_bytes = _TokenBytesView(self)
+        self.bytes_to_rank = _BytesToRankView(self)
         self._split_re = _STDLIB_SPLIT_RE
         self._special_re: Optional[re.Pattern] = None
 
@@ -96,17 +172,202 @@ class TekkenTokenizer:
             self._load_tekken_json(self.path)
         else:
             self._init_minimal_fallback()
+        _malloc_trim_zero()
+
+    def _ensure_arrays(self) -> None:
+        if self._offsets is None:
+            self._vocab_off = int(self.num_special_tokens)
+            self._offsets = _array.array("I", [0]) * int(self.vocab_size)
+            self._lens = _array.array("H", [0]) * int(self.vocab_size)
+
+    def _token_bytes(self, tid: int) -> bytes:
+        ln = int(self._lens[tid]) if self._lens is not None else 0
+        if ln <= 0:
+            return b""
+        off = int(self._offsets[tid])
+        return self._blob[off : off + ln]
+
+    def _build_lookup(self) -> None:
+        self._ensure_arrays()
+        assert self._offsets is not None and self._lens is not None
+        blob = bytes(self._blob)
+        self._blob = blob
+        offsets = self._offsets
+        lens = self._lens
+        off = self._vocab_off
+        vocab_size = int(self.vocab_size)
+        target = max(16, max(0, vocab_size - off) * 2)
+        size = 16
+        while size < target:
+            size <<= 1
+        ht = _array.array("i", [0]) * size
+        mask = size - 1
+        byte_rank = [-1] * 256
+        for tid in range(off, vocab_size):
+            ln = int(lens[tid])
+            if ln <= 0:
+                continue
+            o = int(offsets[tid])
+            piece = blob[o : o + ln]
+            if ln == 1:
+                byte_rank[piece[0]] = tid - off
+            h = hash(piece) & mask
+            while True:
+                v = int(ht[h])
+                if v == 0:
+                    ht[h] = tid + 1
+                    break
+                etid = v - 1
+                eln = int(lens[etid])
+                if eln == ln:
+                    eo = int(offsets[etid])
+                    if blob[eo : eo + eln] == piece:
+                        ht[h] = tid + 1  # later rank overwrites duplicate (dict parity)
+                        break
+                h = (h + 1) & mask
+        self._ht = ht
+        self._ht_mask = mask
+        self._byte_rank = byte_rank
+
+    def _lookup_tid(self, piece: bytes) -> int:
+        ln = len(piece)
+        if ln == 0:
+            return -1
+        if ln == 1:
+            r = self._byte_rank[piece[0]]
+            if r >= 0:
+                return self._vocab_off + r
+        ht = self._ht
+        if ht is None:
+            return -1
+        blob = self._blob
+        offsets = self._offsets
+        lens = self._lens
+        assert offsets is not None and lens is not None
+        mask = self._ht_mask
+        h = hash(piece) & mask
+        while True:
+            v = int(ht[h])
+            if v == 0:
+                return -1
+            tid = v - 1
+            eln = int(lens[tid])
+            if eln == ln:
+                eo = int(offsets[tid])
+                if blob[eo : eo + ln] == piece:
+                    return tid
+            h = (h + 1) & mask
+
+    def _lookup_rank(self, piece: bytes) -> int:
+        tid = self._lookup_tid(piece)
+        return -1 if tid < 0 else tid - self._vocab_off
+
+    def _bpe_merge_tids(self, piece: bytes) -> List[int]:
+        n = len(piece)
+        if n == 0:
+            return []
+        tid = self._lookup_tid(piece)
+        if tid >= 0:
+            return [tid]
+        if n == 1:
+            raise KeyError(piece)
+        parts: List[bytes] = [piece[i : i + 1] for i in range(n)]
+        while len(parts) > 1:
+            best_rank = None
+            best_idx = -1
+            for i in range(len(parts) - 1):
+                pair = parts[i] + parts[i + 1]
+                ptid = self._lookup_tid(pair)
+                if ptid >= 0:
+                    r = ptid - self._vocab_off
+                    if best_rank is None or r < best_rank:
+                        best_rank = r
+                        best_idx = i
+            if best_idx < 0:
+                break
+            parts[best_idx : best_idx + 2] = [parts[best_idx] + parts[best_idx + 1]]
+        out: List[int] = []
+        for p in parts:
+            ptid = self._lookup_tid(p)
+            if ptid < 0:
+                raise KeyError(p)
+            out.append(ptid)
+        return out
 
     def _load_tekken_json(self, path: Path) -> None:
-        with path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
+        named_specials: List[str] = []
+        pattern: Optional[str] = None
+        with path.open("rb") as f:
+            prefix = f.read(65536)
+            m = re.search(rb'"default_num_special_tokens"\s*:\s*(\d+)', prefix)
+            if m:
+                self.num_special_tokens = int(m.group(1))
+            m = re.search(
+                rb'"default_vocab_size"\s*:\s*(\d+)|"num_vocab_tokens"\s*:\s*(\d+)',
+                prefix,
+            )
+            if m:
+                self.vocab_size = int(m.group(1) or m.group(2))
+            m = re.search(rb'"pattern"\s*:\s*"((?:\\.|[^"\\])*)"', prefix)
+            if m:
+                pattern = json.loads('"' + m.group(1).decode("utf-8") + '"')
 
-        cfg = data.get("config", {})
-        self.num_special_tokens = int(cfg.get("default_num_special_tokens", 1000))
-        self.vocab_size = int(cfg.get("default_vocab_size", 262144))
+            self._ensure_arrays()
+            assert self._offsets is not None and self._lens is not None
+            offsets = self._offsets
+            lens = self._lens
+            blob = bytearray()
+            vocab_off = int(self.num_special_tokens)
+            vocab_size = int(self.vocab_size)
+            special_re = re.compile(
+                rb'\{\s*"rank"\s*:\s*(\d+)\s*,\s*"token_str"\s*:\s*"((?:\\.|[^"\\])*)"'
+            )
+            vocab_re = re.compile(
+                rb'\{\s*"rank"\s*:\s*(\d+)\s*,\s*"token_bytes"\s*:\s*"([A-Za-z0-9+/=]*)"'
+            )
+            chunk_bytes = 4 * 1024 * 1024
+            carry = b""
+            f.seek(0)
+            while True:
+                chunk = f.read(chunk_bytes)
+                if not chunk:
+                    break
+                data = carry + chunk
+                for vm in vocab_re.finditer(data):
+                    rank = int(vm.group(1))
+                    tid = vocab_off + rank
+                    if tid >= vocab_size or int(lens[tid]) != 0:
+                        continue
+                    tb = base64.b64decode(vm.group(2))
+                    if len(tb) > 65535:
+                        raise ValueError("token_bytes too long")
+                    offsets[tid] = len(blob)
+                    lens[tid] = len(tb)
+                    blob += tb
+                for sm in special_re.finditer(data):
+                    rank = int(sm.group(1))
+                    if rank >= vocab_size or int(lens[rank]) != 0:
+                        continue
+                    raw = sm.group(2)
+                    if b"\\" in raw:
+                        s = json.loads('"' + raw.decode("utf-8") + '"')
+                    else:
+                        s = raw.decode("utf-8")
+                    self.special_str_to_id[s] = rank
+                    self.special_id_to_str[rank] = s
+                    tb = s.encode("utf-8")
+                    if len(tb) > 65535:
+                        raise ValueError("token_str too long")
+                    offsets[rank] = len(blob)
+                    lens[rank] = len(tb)
+                    blob += tb
+                    if not s.startswith("<SPECIAL_"):
+                        named_specials.append(s)
+                carry = data[-4096:]
+            self._blob = bytes(blob)
+            if not blob:
+                raise ValueError(f"tekken.json: no vocab entries parsed from {path}")
 
-        # Try optional `regex` module for exact Unicode category classes (\p{L}, \p{N})
-        pattern = cfg.get("pattern")
         if pattern:
             try:
                 import regex as re_uni  # type: ignore
@@ -115,37 +376,17 @@ class TekkenTokenizer:
             except Exception:
                 self._split_re = _STDLIB_SPLIT_RE
 
-        # Special tokens [0 .. num_special_tokens-1]
-        self.id_to_bytes = [b""] * self.vocab_size
-        named_specials: List[str] = []
-        for entry in data.get("special_tokens", []):
-            rk = int(entry["rank"])
-            s = str(entry["token_str"])
-            self.special_str_to_id[s] = rk
-            self.special_id_to_str[rk] = s
-            self.id_to_bytes[rk] = s.encode("utf-8")
-            if not s.startswith("<SPECIAL_"):
-                named_specials.append(s)
-
-        # Sort longest-first so "[/TOOL_RESULTS]" matches before "["
         named_specials.sort(key=len, reverse=True)
         if named_specials:
             self._special_re = re.compile("|".join(re.escape(s) for s in named_specials))
-
-        # Byte-level BPE vocab [num_special_tokens .. vocab_size-1]
-        offset = self.num_special_tokens
-        for entry in data.get("vocab", []):
-            rk = int(entry["rank"])
-            tid = offset + rk
-            if tid >= self.vocab_size:
-                continue
-            tb = base64.b64decode(entry["token_bytes"])
-            self.bytes_to_rank[tb] = rk
-            self.id_to_bytes[tid] = tb
+        self._build_lookup()
 
     def _init_minimal_fallback(self) -> None:
         """Lightweight byte-level fallback for unit tests without tekken.json on disk."""
-        self.id_to_bytes = [b""] * self.vocab_size
+        self._vocab_off = int(self.num_special_tokens)
+        self._offsets = _array.array("I", [0]) * int(self.vocab_size)
+        self._lens = _array.array("H", [0]) * int(self.vocab_size)
+        self._blob = b""
         base_specials = {
             0: "<unk>",
             1: "<s>",
@@ -170,14 +411,21 @@ class TekkenTokenizer:
         for tid, s in base_specials.items():
             self.special_str_to_id[s] = tid
             self.special_id_to_str[tid] = s
-            self.id_to_bytes[tid] = s.encode("utf-8")
+            tb = s.encode("utf-8")
+            self._offsets[tid] = len(self._blob)
+            self._lens[tid] = len(tb)
+            self._blob += tb
         self._special_re = re.compile(
             "|".join(re.escape(s) for s in sorted(base_specials.values(), key=len, reverse=True))
         )
         for b in range(256):
             bb = bytes([b])
-            self.bytes_to_rank[bb] = b
-            self.id_to_bytes[self.num_special_tokens + b] = bb
+            tid = int(self.num_special_tokens) + b
+            if tid < int(self.vocab_size):
+                self._offsets[tid] = len(self._blob)
+                self._lens[tid] = 1
+                self._blob += bb
+        self._build_lookup()
 
     @property
     def bos_id(self) -> int:
@@ -205,23 +453,29 @@ class TekkenTokenizer:
 
     def _encode_ordinary(self, text: str) -> List[int]:
         out: List[int] = []
-        off = self.num_special_tokens
-        ranks = self.bytes_to_rank
         for m in self._split_re.finditer(text):
             chunk = m.group(0).encode("utf-8")
-            for rk in _bpe_merge(chunk, ranks):
-                out.append(off + rk)
+            out.extend(self._bpe_merge_tids(chunk))
         return out
 
     def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = False) -> str:
         buf = bytearray()
+        offsets = self._offsets
+        lens = self._lens
+        blob = self._blob
+        vocab_size = int(self.vocab_size)
+        num_special = int(self.num_special_tokens)
+        assert offsets is not None and lens is not None
         for tid in token_ids:
             t = int(tid)
-            if t < 0 or t >= self.vocab_size:
+            if t < 0 or t >= vocab_size:
                 continue
-            if skip_special_tokens and t < self.num_special_tokens:
+            if skip_special_tokens and t < num_special:
                 continue
-            buf.extend(self.id_to_bytes[t])
+            ln = int(lens[t])
+            if ln > 0:
+                o = int(offsets[t])
+                buf.extend(blob[o : o + ln])
         return buf.decode("utf-8", errors="replace")
 
     def decode_token(self, token_id: int, skip_special_tokens: bool = False) -> str:

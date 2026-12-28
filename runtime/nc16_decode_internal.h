@@ -311,11 +311,13 @@ struct PrefetchEntry {
   uint64_t tag = 0;
   uint32_t slab_bytes = 0;
   uint8_t cls = 0;
-  uint8_t priority = 1;    // 1=L+1, 2=L+2, 3=L+3/prologue/boundary
+  uint8_t priority = 1;    // 1=L+1, 2=L+2, 3=L+3/prologue/boundary, 4=draft
   float score = 0.0f;      // Descending confidence within same priority tier
   bool submitted = true;   // false while staged in userspace priority queue
   bool ready = false;
   bool abandoned = false;
+  uint64_t draft_epoch = 0;  // Crystal-Ball draft epoch (0 = normal prefetch)
+  bool draft_tier = false;   // true for kPrefetchDraft staged entries
 };
 
 // Compact online token_id -> M00..M05 expert frequency table (400 KiB RAM, 0% GPU).
@@ -429,7 +431,7 @@ struct VkWsLayout {
 };
 
 uint64_t ComputeVkWsLayout(uint32_t max_k, uint32_t vocab_size,
-                           VkWsLayout* out);
+                           VkWsLayout* out, uint32_t archive_version = 0);
 
 struct VkUniqueExpert {
   int32_t item_id = -1;
@@ -719,6 +721,12 @@ struct DecodeContext {
   };
   std::vector<std::vector<H1cRlsEntry>> h1c_rls_log;
   std::vector<int64_t> h1c_tok_cache_tok;
+  std::vector<int32_t> h1c_tok_input_id;
+  bool h1c_batched = false;
+
+  // #1018 Crystal-Ball live hot-loop staging (UringPriorityQueue draft tier).
+  std::unique_ptr<nc16::UringPriorityQueue> cb_queue;
+  std::vector<int32_t> horizon_tokens;
 
   // Cross-layer async SpecPrefetch state (zero cache pollution!)
   static constexpr uint32_t kSpecMaxDepth = 4u;
@@ -914,10 +922,18 @@ struct DecodeContext {
 
   // Records one expert access for the active H1c verify window token.
   void H1cRecordAccess(int32_t iid);
+  void H1cRecordAccessForTok(uint32_t tok, int32_t iid);
 
   // Records a physical first-load (new slot allocation) for the active window
   // token; verify_commit evicts these for rejected tail tokens.
   void H1cRecordNewSlot(int32_t iid, int32_t slot);
+  void H1cRecordNewSlotForTok(uint32_t tok, int32_t iid, int32_t slot);
+
+  // Batched verify_k: append per-token/per-layer RLS log entries for causal
+  // accepted-prefix replay at verify_commit.
+  void H1cRecordBatchRls(uint32_t moe_idx, uint32_t k_cur,
+                         const float* h_lat_all,
+                         const int32_t top10[][16], uint32_t k_topk);
 
   // H1c exhaustion relief: evicts the OLDEST still-mapped physical first-load
   // recorded for an EARLIER token of the active window (strictly before
@@ -967,6 +983,18 @@ struct DecodeContext {
   int ReadyFirstWaitDemand(const uint64_t* demand_tags, uint32_t n_demand_tags,
                            const MissReqInfo* miss_reqs, uint32_t n_miss,
                            SlotDispatchInfo* miss_slots, bool* rf_done);
+
+  // #1018 Crystal-Ball live path: stage candidates into UringPriorityQueue
+  // (draft tier, byte-budgeted, epoch-tagged), activate pending entries into
+  // the slab-aware userspace prefetch queue, cancel stale epochs zero-I/O or
+  // as H1c polluted in-flight, and promote valid epochs.
+  int StageCrystalBallPrefetch(const int32_t* layers, const int32_t* experts,
+                               const float* probs, const int32_t* modes,
+                               uint32_t n, uint32_t epoch);
+  void ActivatePendingCrystalBall();
+  uint32_t CancelCrystalBallEpoch(uint32_t min_epoch);
+  uint32_t CommitCrystalBallEpoch(uint32_t valid_epoch);
+  void IssueHorizonPrefetches(uint32_t cur_moe_idx);
 
   uint32_t InFlightPrefetchCount() const;
 

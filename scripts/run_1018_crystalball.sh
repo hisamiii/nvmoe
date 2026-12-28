@@ -96,7 +96,7 @@ fi
 # Optional fast backend: capture via the #1092 fast pure-NPU prefill path
 # (run_v7_pure_npu_prefill + #1018 trace tap) instead of the legacy
 # safetensors block loop. Strongly recommended for live captures.
-if [ "${NC16_CB_FAST_BACKEND:-0}" = "1" ]; then
+if [ "${NC16_CB_FAST_BACKEND:-1}" = "1" ]; then
   CAPTURE_ARGS+=(--fast-backend)
 fi
 log "stage 2/5: capture ($TOKENS tokens) -> $TRACE_DIR"
