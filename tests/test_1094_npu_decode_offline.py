@@ -336,6 +336,19 @@ def test_offline_device_isolation() -> None:
     print("[PASS] offline_device_isolation: kfd=0 accel=0")
 
 
+def test_generator_sel_eqz_operand_order() -> None:
+    """Regression guard: live AIE2P `sel.eqz a, b, cond` = (cond==0) ? a : b.
+    The exponent-mask must be `sel.eqz 0, ev, mnz` so nonzero mantissa blocks
+    keep e_val and all-zero blocks emit exponent 0 (stage-1 had operands
+    swapped -> byte-0 mismatch on all 393,216 blocks, caught live #1094)."""
+    s1 = gw1.generate_w1_fast_loom("t")
+    s2 = gw2.generate_w2_fast_loom("t")
+    for name, src in (("w1", s1), ("w2", s2)):
+        assert "sel.eqz %c_0, %ev_" in src, f"{name}: fixed sel.eqz form missing"
+        assert "sel.eqz %ev_" not in src, f"{name}: inverted sel.eqz operand order present"
+    print("[PASS] generator_sel_eqz_operand_order: exponent mask uses (mnz==0 ? 0 : e_val)")
+
+
 def main() -> None:
     test_huf_lut12_npu_bit_exact()
     test_w1_window_and_gemm_b_bit_exact()
@@ -343,6 +356,7 @@ def main() -> None:
     test_shk2_msb_window_bit_exact()
     test_compiled_xdna_gates()
     test_offline_device_isolation()
+    test_generator_sel_eqz_operand_order()
     print("[ALL PASS] #1094 offline NPU decode prep gates verified!")
 
 

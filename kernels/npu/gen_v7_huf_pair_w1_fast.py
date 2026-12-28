@@ -242,7 +242,7 @@ def _emit_w1_quad_kb_uk(lines: list[str], core_sym: str, fn_name: str) -> None:
         lane = 12 + k
         e(f"  %mnz_{k} = vextract.32.imm %vr_or, {lane}")
         e(f"  %sel_{k} = copy %mnz_{k} : reg<aie2p.er> -> reg<aie2p.mr27_select>")
-        e(f"  %eo_{k} = sel.eqz %ev_{k}, %c_0, %sel_{k}")
+        e(f"  %eo_{k} = sel.eqz %c_0, %ev_{k}, %sel_{k}")
         e(f"  %w0p_{k} = vextract.32.imm %vr_0_3b, {lane}")
         e(f"  %w1p_{k} = vextract.32.imm %vr_1_3b, {lane}")
         e(f"  %vo_{k}_e = vpush.hi.8 {cur_vo}, %eo_{k}")

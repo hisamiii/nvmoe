@@ -42,6 +42,18 @@ thread_local std::string g_v7_err;
 
 void SetErr(const std::string& msg) { g_v7_err = msg; }
 
+// #1094 live diagnostics for SHK2 dense decode (CPU reference + NPU parity harness)
+std::atomic<uint64_t> g_diag_shk2_tensors{0};
+std::atomic<uint64_t> g_diag_shk2_syms{0};
+std::atomic<uint64_t> g_diag_shk2_esc_hits{0};
+std::atomic<uint64_t> g_diag_shk2_shift_const{0};
+std::atomic<uint64_t> g_diag_shk2_shift_row{0};
+std::atomic<uint64_t> g_diag_shk2_shift_col{0};
+std::atomic<uint64_t> g_diag_shk2_max_bits{0};
+std::atomic<uint64_t> g_diag_shk2_max_ml_w{0};
+std::atomic<uint64_t> g_diag_shk2_col_shift_rows{0};
+std::atomic<bool> g_diag_shk2_on{false};
+
 inline double NowSec() {
   struct timespec ts {};
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -528,6 +540,7 @@ struct V7RepackContext {
   std::unordered_map<uint16_t, std::vector<uint16_t>> huf_luts;
   std::unordered_map<uint16_t, std::vector<uint32_t>> huf_fast_luts;
   std::unordered_map<uint16_t, std::vector<uint32_t>> huf_lut12;
+  std::unordered_map<uint16_t, std::vector<uint32_t>> huf_lut12_npu;
   std::unordered_map<uint16_t, std::unique_ptr<tans_v5_table_t>> e8m0_tbls;
   std::unordered_map<uint16_t, std::unique_ptr<tans_bf16_v5_table_t>> bfk2_tbls;
 
@@ -587,6 +600,24 @@ struct V7RepackContext {
   void* dense_bo_c[2] = {};
   void* dense_p_c[2] = {};
   uint64_t dense_cap_c[2] = {};
+  // #1094 NPU decode BOs (LUT + SHK2 inputs/output + HUF_PAIR inputs/output)
+  void* npu_bo_lut = nullptr;
+  void* npu_p_lut = nullptr;
+  uint64_t npu_cap_lut = 0;
+  void* shk2_bo_p[2] = {};
+  void* shk2_p[2] = {};
+  uint64_t shk2_cap_p[2] = {};
+  void* shk2_bo_out = nullptr;
+  void* shk2_p_out = nullptr;
+  uint64_t shk2_cap_out = 0;
+  void* huf_bo_p[2] = {};
+  void* huf_p[2] = {};
+  uint64_t huf_cap_p[2] = {};
+  void* huf_bo_out = nullptr;
+  void* huf_p_out = nullptr;
+  uint64_t huf_cap_out = 0;
+  // Host row-linear BFP16EBS8 staging for SHK2 NPU decode -> GEMM-B transpose
+  std::vector<uint8_t> shk2_bfp8_buf;
 
   // Cached XDNA HAL symbols (never owns xdna_ctx!)
   XdnaHalApi hal;
@@ -654,6 +685,18 @@ struct V7RepackContext {
     }
     fb(dense_bo_a, dense_p_a);
     dense_cap_a = 0;
+    fb(npu_bo_lut, npu_p_lut);
+    npu_cap_lut = 0;
+    for (int i = 0; i < 2; ++i) {
+      fb(shk2_bo_p[i], shk2_p[i]);
+      shk2_cap_p[i] = 0;
+      fb(huf_bo_p[i], huf_p[i]);
+      huf_cap_p[i] = 0;
+    }
+    fb(shk2_bo_out, shk2_p_out);
+    shk2_cap_out = 0;
+    fb(huf_bo_out, huf_p_out);
+    huf_cap_out = 0;
     moe_bos_ready = false;
     moe_fast_bos_ready = false;
     xdna_owner = nullptr;
@@ -783,6 +826,17 @@ int DecodeShk2V7DenseMt(V7RepackContext* ctx, const nc16_tensor_desc_t& td,
   }
 
   const uint32_t n_waves = (N + 31U) / 32U;
+  const bool diag_on = g_diag_shk2_on.load(std::memory_order_relaxed);
+  if (diag_on) {
+    g_diag_shk2_tensors.fetch_add(1, std::memory_order_relaxed);
+    if (shift_mode == NC16_BFK2_SHIFT_ROW) {
+      g_diag_shk2_shift_row.fetch_add(1, std::memory_order_relaxed);
+    } else if (shift_mode == NC16_BFK2_SHIFT_COL) {
+      g_diag_shk2_shift_col.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      g_diag_shk2_shift_const.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
   const size_t ist_len = static_cast<size_t>(N) * 6U;
   const size_t orow_off = AlignUp(ist_len, NC16_STREAM_ALIGN);
   const size_t woff_off =
@@ -849,10 +903,15 @@ int DecodeShk2V7DenseMt(V7RepackContext* ctx, const nc16_tensor_desc_t& td,
       const uint8_t rb = (shift_mode == NC16_BFK2_SHIFT_ROW) ? base_arr[row]
                                                              : base_arr[0];
       const size_t l4 = static_cast<size_t>(lane32) * 4U;
+      uint64_t lane_esc = 0;
 
       auto decode_q24 = [&](uint32_t q24, uint32_t col0) {
         if (ba <= 32) refill32();
         const uint32_t o0 = e0, o1 = e1, o2 = e2, o3 = e3;
+        if (diag_on) {
+          lane_esc += ((o0 >> 31) & 1U) + ((o1 >> 31) & 1U) +
+                      ((o2 >> 31) & 1U) + ((o3 >> 31) & 1U);
+        }
         {
           const uint32_t nb0 = (o0 >> 16) & 0xFU;
           const uint32_t kv0 = nb0 ? static_cast<uint32_t>(buf >> (64U - nb0)) : 0U;
@@ -965,6 +1024,25 @@ int DecodeShk2V7DenseMt(V7RepackContext* ctx, const nc16_tensor_desc_t& td,
         decode_q24(((p0 >> 24) | (p1 << 8)) & 0xFFFFFFU, base_col + 4U);
         decode_q24(((p1 >> 16) | (p2 << 16)) & 0xFFFFFFU, base_col + 8U);
         decode_q24(p2 >> 8, base_col + 12U);
+      }
+      if (diag_on) {
+        if (lane_esc) {
+          g_diag_shk2_esc_hits.fetch_add(lane_esc, std::memory_order_relaxed);
+        }
+        g_diag_shk2_syms.fetch_add(K, std::memory_order_relaxed);
+        const uint64_t bits_used =
+            static_cast<uint64_t>(wi) * 32U - static_cast<uint64_t>(ba);
+        uint64_t prev_bits = g_diag_shk2_max_bits.load(std::memory_order_relaxed);
+        while (bits_used > prev_bits &&
+               !g_diag_shk2_max_bits.compare_exchange_weak(
+                   prev_bits, bits_used, std::memory_order_relaxed)) {
+        }
+        uint64_t prev_w = g_diag_shk2_max_ml_w.load(std::memory_order_relaxed);
+        while (static_cast<uint64_t>(wi) > prev_w &&
+               !g_diag_shk2_max_ml_w.compare_exchange_weak(
+                   prev_w, static_cast<uint64_t>(wi),
+                   std::memory_order_relaxed)) {
+        }
       }
     }
   });
@@ -2920,6 +2998,339 @@ inline bool SplitQex12Buffer(const uint8_t* __restrict qex12,
   return has_overflow;
 }
 
+// ===========================================================================
+// #1094 real-slab NPU decode packers + live parity test helpers
+// ===========================================================================
+inline void GatherV7W1LaneBytes(const uint32_t* s_u32, size_t w_u32_base,
+                                uint32_t n_full, uint32_t rem_u32,
+                                uint32_t has_odd, uint32_t lane,
+                                uint8_t* dst, size_t max_bytes) {
+  size_t o = 0;
+  for (uint32_t r = 0; r < n_full && o + 16 <= max_bytes; ++r) {
+    std::memcpy(dst + o, s_u32 + w_u32_base + static_cast<size_t>(r) * 128U +
+                               static_cast<size_t>(lane) * 4U, 16);
+    o += 16;
+  }
+  for (uint32_t t = 0; t < rem_u32 && o + 4 <= max_bytes; ++t) {
+    const uint32_t w =
+        s_u32[w_u32_base + static_cast<size_t>(n_full) * 128U +
+              static_cast<size_t>(t) * 32U + lane];
+    std::memcpy(dst + o, &w, 4);
+    o += 4;
+  }
+  if (has_odd && o + 2 <= max_bytes) {
+    const uint32_t wd =
+        s_u32[w_u32_base + static_cast<size_t>(n_full) * 128U +
+              static_cast<size_t>(rem_u32) * 32U + (lane >> 1)];
+    const uint16_t w16 =
+        static_cast<uint16_t>((wd >> ((lane & 1U) * 16U)) & 0xFFFFU);
+    std::memcpy(dst + o, &w16, 2);
+  }
+}
+
+struct V7ExpertMeta {
+  nc16_expert_slab_hdr_t hdr{};
+  nc16_v6_w2_hdr_t w2h{};
+  uint32_t n_alive = 0;
+  uint64_t slab_align = 512;
+  uint64_t w1_ext = 0;
+  const uint8_t* w2_base = nullptr;
+  alignas(64) uint8_t w1_sc_coal[64U * 24U * 64U];
+  alignas(64) uint8_t w2_scales[768U * 128U];
+};
+
+int DecodeV7ExpertScales(V7RepackContext* ctx, const uint8_t* slab_ptr,
+                         size_t slab_bytes, V7ExpertMeta* m) {
+  if (slab_bytes < sizeof(nc16_expert_slab_hdr_t)) return -40;
+  std::memcpy(&m->hdr, slab_ptr, sizeof(m->hdr));
+  if (m->hdr.magic != NC16_SLAB_MAGIC) return -41;
+  if ((m->hdr.flags & NC16_SLAB_FLAG_V6_HUF_PAIR_W1) == 0 ||
+      (m->hdr.flags & NC16_SLAB_FLAG_V6_HUF_PAIR_W2Z) == 0 ||
+      (m->hdr.flags & NC16_SLAB_FLAG_V6_SPLIT_W1W2) == 0) {
+    return -42;
+  }
+  m->n_alive = m->hdr.n_alive;
+  if (m->n_alive == 0 || m->n_alive > 4096U) return -43;
+  m->slab_align = (m->hdr.flags & NC16_SLAB_FLAG_V7_ALIGN512) ? 512ULL : 4096ULL;
+  m->w1_ext = AlignUp(m->hdr.payload_bytes, m->slab_align);
+  if (m->w1_ext + sizeof(nc16_v6_w2_hdr_t) > slab_bytes) return -44;
+  std::memcpy(&m->w2h, slab_ptr + m->w1_ext, sizeof(m->w2h));
+  if (m->w2h.magic != NC16_V6_W2_MAGIC) return -45;
+  m->w2_base = slab_ptr + m->w1_ext;
+
+  auto it_w1_sc0 = ctx->e8m0_tbls.find(m->hdr.tbl_w1_scale);
+  auto it_w1_sc1 = ctx->e8m0_tbls.find(m->hdr.tbl_w1_scale_ctx1);
+  auto it_w2_sc = ctx->e8m0_tbls.find(m->hdr.tbl_w2_scale);
+  const uint32_t n_grp = (m->n_alive + 63U) / 64U;
+  if (m->hdr.flags & NC16_SLAB_FLAG_V6_SCALES_TANS) {
+    if (it_w1_sc0 == ctx->e8m0_tbls.end() ||
+        it_w1_sc1 == ctx->e8m0_tbls.end()) {
+      return -47;
+    }
+    const uint8_t* w1sc = slab_ptr + m->hdr.w1_scales_off;
+    int rc = tans_v5_decode_scales_w64(
+        it_w1_sc0->second.get(), it_w1_sc1->second.get(), n_grp * 24U, 24U,
+        static_cast<uint8_t>(m->hdr.w1_base_e8m0), w1sc,
+        reinterpret_cast<const uint16_t*>(w1sc + 64U),
+        (m->hdr.w1_scales_len - 64U) / 2U, m->w1_sc_coal);
+    if (rc != 0) return -48;
+  } else {
+    const uint8_t* sorted = slab_ptr + m->hdr.w1_scales_off;
+    const uint8_t pad_val = static_cast<uint8_t>(m->hdr.w1_base_e8m0);
+    for (uint32_t g = 0; g < n_grp; ++g) {
+      for (uint32_t b = 0; b < 24U; ++b) {
+        for (uint32_t l = 0; l < 64U; ++l) {
+          const uint32_t r = g * 64U + l;
+          m->w1_sc_coal[(g * 24U + b) * 64U + l] =
+              (r < m->n_alive) ? sorted[r * 24U + b] : pad_val;
+        }
+      }
+    }
+  }
+  if (m->w2h.scales_codec == 1U) {
+    if (it_w2_sc == ctx->e8m0_tbls.end()) return -49;
+    const uint8_t* w2sc = m->w2_base + m->w2h.scales_off;
+    int rc = tans_v5_decode_scales_w64(
+        it_w2_sc->second.get(), it_w2_sc->second.get(), 1536U, 0U, 255U, w2sc,
+        reinterpret_cast<const uint16_t*>(w2sc + 64U),
+        (m->w2h.scales_len - 64U) / 2U, m->w2_scales);
+    if (rc != 0) return -50;
+  } else {
+    std::memcpy(m->w2_scales, m->w2_base + m->w2h.scales_off,
+                sizeof(m->w2_scales));
+  }
+  return 0;
+}
+
+int PackW1NpuInputs(const V7ExpertMeta& m, const uint8_t* slab_ptr,
+                    uint8_t* p0, uint8_t* p1) {
+  constexpr uint64_t kPairInBytes = 2ULL * 8ULL * 10752ULL;  // 172,032
+  constexpr uint64_t kInBytes = 8ULL * kPairInBytes;         // 1,376,256
+  std::memset(p0, 0, kInBytes);
+  std::memset(p1, 0, kInBytes);
+  const uint8_t w1_base = static_cast<uint8_t>(m.hdr.w1_base_e8m0);
+  const uint32_t n_waves = (m.n_alive + 31U) / 32U;
+  const uint32_t* wave_off_u16 =
+      reinterpret_cast<const uint32_t*>(slab_ptr + m.hdr.w1_grp_base_off);
+  const uint32_t* w1_s_u32 =
+      reinterpret_cast<const uint32_t*>(slab_ptr + m.hdr.w1_stream_off);
+  const uint16_t* orig_col =
+      reinterpret_cast<const uint16_t*>(slab_ptr + m.hdr.w1_orig_col_off);
+  alignas(64) uint8_t row_stream[640];
+  for (uint32_t w = 0; w < n_waves; ++w) {
+    const size_t w_u32_base = static_cast<size_t>(wave_off_u16[w]) >> 1;
+    const uint32_t ml_u16 = (wave_off_u16[w + 1] - wave_off_u16[w]) >> 5;
+    const uint32_t n_full = ml_u16 >> 3;
+    const uint32_t rem_u16 = ml_u16 & 7U;
+    const uint32_t rem_u32 = rem_u16 >> 1;
+    const uint32_t has_odd = rem_u16 & 1U;
+    for (uint32_t lane = 0; lane < 32U; ++lane) {
+      const uint32_t s = w * 32U + lane;
+      if (s >= m.n_alive) break;
+      const uint32_t oc = orig_col[s];
+      if (oc >= 4096U) continue;
+      const uint32_t col = (oc >> 7) & 7U;
+      const uint32_t nb = oc >> 10;
+      const uint32_t st = (oc >> 4) & 7U;
+      const uint32_t r16 = oc & 15U;
+      uint8_t* p = (nb < 2U) ? p0 : p1;
+      uint8_t* strip_p =
+          p + col * kPairInBytes + (2ULL * st + (nb & 1U)) * 10752ULL;
+      std::memset(row_stream, 0, sizeof(row_stream));
+      GatherV7W1LaneBytes(w1_s_u32, w_u32_base, n_full, rem_u32, has_odd, lane,
+                          row_stream, sizeof(row_stream));
+      std::memcpy(strip_p + 512U + r16 * 640U, row_stream, 640U);
+      const uint32_t quad = r16 >> 2;
+      const uint32_t k = r16 & 3U;
+      uint8_t* hq = strip_p + quad * 128U;
+      uint32_t ctx_word = 0;
+      const uint64_t g64 = s >> 6;
+      const uint64_t l64 = s & 63U;
+      for (uint32_t b = 0; b < 24U; ++b) {
+        const uint8_t sc = m.w1_sc_coal[(g64 * 24U + b) * 64U + l64];
+        uint32_t sp2 = static_cast<uint32_t>(sc) + 2U;
+        if (sp2 > 255U) sp2 = 255U;
+        hq[(b >> 3) * 32U + (b & 7U) * 4U + k] = static_cast<uint8_t>(sp2);
+        if (sc > w1_base) ctx_word |= (1U << b);
+      }
+      std::memcpy(hq + 96U + k * 4U, &ctx_word, 4);
+    }
+  }
+  return 0;
+}
+
+int PackW2NpuInputs(const V7ExpertMeta& m, const uint8_t* slab_ptr,
+                    uint8_t* p0, uint8_t* p1, uint32_t* out_dead_cols) {
+  (void)slab_ptr;
+  constexpr uint64_t kPairInBytes = 32ULL * 6144ULL;  // 196,608
+  constexpr uint64_t kInBytes = 8ULL * kPairInBytes;  // 1,572,864
+  std::memset(p0, 0, kInBytes);
+  std::memset(p1, 0, kInBytes);
+  const uint8_t* w2_base_ptr = m.w2_base;
+  const uint32_t* grp64_off =
+      reinterpret_cast<const uint32_t*>(w2_base_ptr + m.w2h.col_dir_off);
+  const uint8_t* col_u16len = w2_base_ptr + m.w2h.col_dir_off + 256U;
+  const uint8_t* w2_stream = w2_base_ptr + m.w2h.stream_off;
+  const uint8_t w2_base = static_cast<uint8_t>(m.w2h.base_e8m0);
+  std::vector<uint32_t> col_off_u16(4096U);
+  uint32_t dead = 0;
+  for (uint32_t g = 0; g < 64U; ++g) {
+    uint32_t acc = grp64_off[g];
+    for (uint32_t l = 0; l < 64U; ++l) {
+      const uint32_t c = g * 64U + l;
+      col_off_u16[c] = acc;
+      if (col_u16len[c] == 0U) ++dead;
+      acc += col_u16len[c];
+    }
+  }
+  if (out_dead_cols) *out_dead_cols = dead;
+  for (uint32_t t = 0; t < 512U; ++t) {
+    const uint32_t col = t / 64U;
+    const uint32_t rem = t % 64U;
+    const uint32_t pair = rem / 32U;
+    const uint32_t s8 = (rem % 32U) / 2U;
+    const uint32_t eo = rem & 1U;
+    uint8_t* p = (pair == 0U) ? p0 : p1;
+    uint8_t* pkt = p + col * kPairInBytes + (2ULL * s8 + eo) * 6144ULL;
+    const uint32_t sb = t >> 2;
+    for (uint32_t r = 0; r < 768U; ++r) {
+      const uint8_t sc = m.w2_scales[r * 128U + sb];
+      uint32_t sp2 = static_cast<uint32_t>(sc) + 2U;
+      if (sp2 > 255U) sp2 = 255U;
+      pkt[r] = static_cast<uint8_t>(sp2);
+    }
+    uint32_t cwords[12] = {};
+    for (uint32_t rp = 0; rp < 384U; ++rp) {
+      const uint8_t sc0 = m.w2_scales[(2U * rp) * 128U + sb];
+      if (sc0 > w2_base) cwords[rp >> 5] |= (1U << (rp & 31U));
+    }
+    std::memcpy(pkt + 768U, cwords, 48U);
+    for (uint32_t j = 0; j < 8U; ++j) {
+      const uint32_t c = t * 8U + j;
+      const uint32_t clen_w = col_u16len[c];
+      if (clen_w == 0U) continue;
+      size_t nbytes = static_cast<size_t>(clen_w) * 2U;
+      if (nbytes > 640U) nbytes = 640U;
+      std::memcpy(pkt + 1024U + j * 640U,
+                  w2_stream + static_cast<size_t>(col_off_u16[c]) * 2U,
+                  nbytes);
+    }
+  }
+  return 0;
+}
+
+int PackShk2NpuChunk(V7RepackContext* ctx, const nc16_tensor_desc_t& td,
+                     const uint8_t* raw, uint32_t row_start, uint32_t n_rows,
+                     uint8_t* p0, uint8_t* p1) {
+  (void)ctx;
+  (void)n_rows;
+  const uint32_t N = td.shape[0];
+  const uint32_t K = (td.ndim >= 2) ? td.shape[1] : 1U;
+  if ((td.flags & (NC16_TD_FLAG_V7_SHK2_B128 | NC16_TD_FLAG_V7_SM6_B128)) !=
+      (NC16_TD_FLAG_V7_SHK2_B128 | NC16_TD_FLAG_V7_SM6_B128)) {
+    return -60;
+  }
+  if (K > 3072U) return -61;  // sm6 2368 B row area caps K at 3072
+  const uint32_t k16 = K >> 4;
+  const uint32_t n_k64 = K >> 6;
+  const uint32_t shift_mode = td.flags & NC16_BFK2_SHIFT_MASK;
+  const uint32_t n_waves = (N + 31U) / 32U;
+  const size_t ist_len = static_cast<size_t>(N) * 6U;
+  const size_t orow_off = AlignUp(ist_len, NC16_STREAM_ALIGN);
+  const size_t woff_off =
+      orow_off + AlignUp(static_cast<size_t>(N) * 4U, NC16_STREAM_ALIGN);
+  const size_t base_off =
+      woff_off + AlignUp(static_cast<size_t>(n_waves + 1U) * 4U,
+                         NC16_STREAM_ALIGN);
+  const size_t s2_off = static_cast<size_t>(nc16_tensor_stream2_off(&td));
+  const uint16_t* init_st = reinterpret_cast<const uint16_t*>(raw);
+  const uint32_t* orig_row =
+      reinterpret_cast<const uint32_t*>(raw + orow_off);
+  const uint32_t* wave_off =
+      reinterpret_cast<const uint32_t*>(raw + woff_off);
+  const uint8_t* base_arr = raw + base_off;
+  const uint32_t* s1 =
+      reinterpret_cast<const uint32_t*>(raw + td.stream1_off);
+  const uint32_t* sm6 = reinterpret_cast<const uint32_t*>(raw + s2_off);
+  std::vector<uint32_t> inv(N, 0xFFFFFFFFU);
+  for (uint32_t s = 0; s < N; ++s) {
+    const uint32_t o = orig_row[s];
+    if (o < N) inv[o] = s;
+  }
+  constexpr uint64_t kPairInBytes = 32ULL * 7040ULL;  // 225,280
+  constexpr uint64_t kInBytes = 8ULL * kPairInBytes;  // 1,802,240
+  std::memset(p0, 0, kInBytes);
+  std::memset(p1, 0, kInBytes);
+  for (uint32_t j = 0; j < 512U; ++j) {
+    const uint32_t col = j / 64U;
+    const uint32_t rem = j % 64U;
+    const uint32_t pair = rem / 32U;
+    const uint32_t wave = (rem % 32U) / 2U;
+    const uint32_t eo = rem & 1U;
+    uint8_t* p = (pair == 0U) ? p0 : p1;
+    uint8_t* pkt = p + col * kPairInBytes + (2ULL * wave + eo) * 7040ULL;
+    uint32_t* hdr = reinterpret_cast<uint32_t*>(pkt);
+    const uint32_t r = row_start + j;
+    if (r >= N) {
+      hdr[5] = 1U;  // non-zero loop count; output slot ignored
+      continue;
+    }
+    const uint32_t s = inv[r];
+    if (s == 0xFFFFFFFFU) {
+      hdr[5] = 1U;
+      continue;
+    }
+    const uint32_t w = s >> 5;
+    const uint32_t lane = s & 31U;
+    const uint32_t uw0 = init_st[s * 3U + 0U];
+    const uint32_t uw1 = init_st[s * 3U + 1U];
+    const uint32_t uw2 = init_st[s * 3U + 2U];
+    hdr[0] = uw0 & 0x7FFU;
+    hdr[1] = ((uw0 >> 11) | ((uw1 & 0x3FU) << 5)) & 0x7FFU;
+    hdr[2] = ((uw1 >> 6) | ((uw2 & 0x1U) << 10)) & 0x7FFU;
+    hdr[3] = (uw2 >> 1) & 0x7FFU;
+    const uint8_t rb =
+        (shift_mode == NC16_BFK2_SHIFT_ROW) ? base_arr[s] : base_arr[0];
+    hdr[4] = static_cast<uint8_t>(rb - 12U);
+    hdr[5] = n_k64;
+    const size_t w_base = static_cast<size_t>(w) * k16 * 96U;
+    const size_t l4 = static_cast<size_t>(lane) * 4U;
+    for (uint32_t b = 0; b < n_k64; ++b) {
+      const uint32_t* s0 = sm6 + w_base + static_cast<size_t>(b) * 384U + l4;
+      uint32_t* d = reinterpret_cast<uint32_t*>(pkt + 64U + b * 48U);
+      std::memcpy(d, s0, 16);
+      std::memcpy(d + 4, s0 + 128, 16);
+      std::memcpy(d + 8, s0 + 256, 16);
+    }
+    const size_t w_base_s1 = wave_off[w];
+    const uint32_t ml_w = (wave_off[w + 1] - wave_off[w]) >> 5;
+    const uint32_t n_full = ml_w >> 2;
+    const uint32_t rem_w = ml_w & 3U;
+    uint32_t* d1 = reinterpret_cast<uint32_t*>(pkt + 2432U);
+    uint32_t o = 0;
+    for (uint32_t rec = 0; rec < n_full && o + 4 <= 1152U; ++rec) {
+      const uint32_t* src =
+          s1 + w_base_s1 + static_cast<size_t>(rec) * 128U +
+          static_cast<size_t>(lane) * 4U;
+      std::memcpy(d1 + o, src, 16);
+      o += 4;
+    }
+    for (uint32_t t = 0; t < rem_w && o < 1152U; ++t) {
+      d1[o++] = s1[w_base_s1 + static_cast<size_t>(n_full) * 128U +
+                   static_cast<size_t>(t) * 32U + lane];
+    }
+  }
+  return 0;
+}
+
+inline uint64_t CountMismatch(const uint8_t* a, const uint8_t* b, size_t n) {
+  uint64_t m = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (a[i] != b[i]) ++m;
+  }
+  return m;
+}
+
 // Fast C++ UnpackMoeY (matches gen_moe_prefill.py:unpack_moe_y)
 // Input: [4_mg, 8_col, 6_rs, 4_dm, 8, 8] -> Output: [64, 768] (or accumulate)
 inline void UnpackMoeY(const float* __restrict y_raw, float* __restrict Y_out,
@@ -2964,6 +3375,402 @@ inline void UnpackMoeY(const float* __restrict y_raw, float* __restrict Y_out,
 extern "C" {
 
 const char* nc16_v7_repack_last_error(void) { return g_v7_err.c_str(); }
+
+void nc16_v7_diag_reset(void) {
+  g_diag_shk2_on.store(true, std::memory_order_relaxed);
+  g_diag_shk2_tensors.store(0, std::memory_order_relaxed);
+  g_diag_shk2_syms.store(0, std::memory_order_relaxed);
+  g_diag_shk2_esc_hits.store(0, std::memory_order_relaxed);
+  g_diag_shk2_shift_const.store(0, std::memory_order_relaxed);
+  g_diag_shk2_shift_row.store(0, std::memory_order_relaxed);
+  g_diag_shk2_shift_col.store(0, std::memory_order_relaxed);
+  g_diag_shk2_max_bits.store(0, std::memory_order_relaxed);
+  g_diag_shk2_max_ml_w.store(0, std::memory_order_relaxed);
+  g_diag_shk2_col_shift_rows.store(0, std::memory_order_relaxed);
+}
+
+void nc16_v7_diag_get(uint64_t* out) {
+  if (!out) return;
+  out[0] = g_diag_shk2_tensors.load(std::memory_order_relaxed);
+  out[1] = g_diag_shk2_syms.load(std::memory_order_relaxed);
+  out[2] = g_diag_shk2_esc_hits.load(std::memory_order_relaxed);
+  out[3] = g_diag_shk2_shift_const.load(std::memory_order_relaxed);
+  out[4] = g_diag_shk2_shift_row.load(std::memory_order_relaxed);
+  out[5] = g_diag_shk2_shift_col.load(std::memory_order_relaxed);
+  out[6] = g_diag_shk2_max_bits.load(std::memory_order_relaxed);
+  out[7] = g_diag_shk2_max_ml_w.load(std::memory_order_relaxed);
+  out[8] = g_diag_shk2_col_shift_rows.load(std::memory_order_relaxed);
+}
+
+int nc16_v7_test_huf_parity(void* handle, uint32_t moe_idx,
+                            uint32_t expert_idx, void* xdna_ctx, void* kh_w1,
+                            void* kh_w2, const char* hal_so_path,
+                            uint64_t* out_stats) {
+  if (!handle || !xdna_ctx || !kh_w1 || !kh_w2 || !out_stats) return -1;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  if (!LoadXdnaHalSymbols(ctx, hal_so_path)) return -2;
+  auto it = ctx->expert_map.find((moe_idx << 16) | expert_idx);
+  if (it == ctx->expert_map.end()) return -3;
+  const auto& ed = ctx->expert_toc[it->second];
+  std::vector<uint8_t> slab(ed.slab_bytes + 64U, 0);
+  if (PreadAll(ctx->fd, ed.file_offset, slab.data(), ed.slab_bytes) != 0) {
+    return -4;
+  }
+  V7ExpertMeta meta;
+  int rc = DecodeV7ExpertScales(ctx, slab.data(), ed.slab_bytes, &meta);
+  if (rc != 0) return rc;
+
+  // CPU reference (DecodeV7ExpertSlabDenseFast -> exact GEMM-B layouts)
+  const size_t kW1 = NC16_V7_NPU_W1_EBS8_BYTES;
+  const size_t kW2 = kMoeW2DenseEbs8Bytes;
+  const size_t kW2Active = 6ULL * 16ULL * 8ULL * 32ULL * 144ULL;
+  std::vector<uint8_t> w1_ref(kW1, 0);
+  std::vector<uint8_t> w2_ref(kW2, 0);
+  const double tc0 = NowSec();
+  rc = DecodeV7ExpertSlabDenseFast(ctx, slab.data(), ed.slab_bytes,
+                                   w1_ref.data(), w2_ref.data());
+  const uint64_t cpu_ref_ns =
+      static_cast<uint64_t>((NowSec() - tc0) * 1e9);
+  if (rc != 0) return rc;
+
+  constexpr uint64_t kLutBytes = 32768ULL;
+  constexpr uint64_t kPBytes = 1572864ULL;
+  constexpr uint64_t kOutBytes = 3538944ULL;
+  if (!EnsureDenseBo(ctx, xdna_ctx, ctx->npu_bo_lut, ctx->npu_p_lut,
+                     ctx->npu_cap_lut, kLutBytes) ||
+      !EnsureDenseBo(ctx, xdna_ctx, ctx->huf_bo_p[0], ctx->huf_p[0],
+                     ctx->huf_cap_p[0], kPBytes) ||
+      !EnsureDenseBo(ctx, xdna_ctx, ctx->huf_bo_p[1], ctx->huf_p[1],
+                     ctx->huf_cap_p[1], kPBytes) ||
+      !EnsureDenseBo(ctx, xdna_ctx, ctx->huf_bo_out, ctx->huf_p_out,
+                     ctx->huf_cap_out, kOutBytes)) {
+    return -5;
+  }
+  auto find_lut = [&](uint16_t tid) -> const std::vector<uint32_t>* {
+    auto lit = ctx->huf_lut12_npu.find(tid);
+    return (lit == ctx->huf_lut12_npu.end()) ? nullptr : &lit->second;
+  };
+  const auto* lut_w1 = find_lut(meta.hdr.tbl_w1_nib);
+  const auto* lut_w2 = find_lut(meta.hdr.tbl_w2_nib);
+  if (!lut_w1 || !lut_w2) return -6;
+
+  uint64_t st[48] = {};
+  st[0] = meta.n_alive;
+  st[1] = ed.slab_bytes;
+  st[4] = kW1;
+  st[7] = kW2Active;
+  st[14] = cpu_ref_ns;
+  st[16] = meta.hdr.tbl_w1_nib;
+  st[17] = meta.hdr.tbl_w2_nib;
+
+  // --- W1 ---
+  const double tp10 = NowSec();
+  rc = PackW1NpuInputs(meta, slab.data(),
+                       static_cast<uint8_t*>(ctx->huf_p[0]),
+                       static_cast<uint8_t*>(ctx->huf_p[1]));
+  st[10] = static_cast<uint64_t>((NowSec() - tp10) * 1e9);
+  if (rc != 0) return rc;
+  std::memcpy(ctx->npu_p_lut, lut_w1->data(), kLutBytes);
+  ctx->hal.flush_buffer(ctx->npu_bo_lut, 0, kLutBytes);
+  ctx->hal.flush_buffer(ctx->huf_bo_p[0], 0, kPBytes);
+  ctx->hal.flush_buffer(ctx->huf_bo_p[1], 0, kPBytes);
+  {
+    void* bufs[4] = {ctx->npu_bo_lut, ctx->huf_bo_p[0], ctx->huf_bo_p[1],
+                     ctx->huf_bo_out};
+    uint64_t offs[4] = {0, 0, 0, 0};
+    uint64_t lens[4] = {kLutBytes, 1376256ULL, 1376256ULL, kW1};
+    uint32_t acc[4] = {1, 1, 1, 2};
+    uint64_t exec_ns = 0;
+    const double tw0 = NowSec();
+    rc = ctx->hal.dispatch_sync(xdna_ctx, kh_w1, bufs, offs, lens, acc, 4, 1,
+                                &exec_ns);
+    st[9] = static_cast<uint64_t>((NowSec() - tw0) * 1e9);
+    st[8] = exec_ns;
+  }
+  if (rc != 0) return -7;
+  ctx->hal.invalidate_buffer(ctx->huf_bo_out, 0, kW1);
+  std::vector<uint8_t> npu_w1(kW1);
+  std::memcpy(npu_w1.data(), ctx->huf_p_out, kW1);
+  std::vector<uint8_t> npu_w1_remap(kW1, 0);
+  for (uint32_t col = 0; col < 8U; ++col) {
+    for (uint32_t p = 0; p < 2U; ++p) {
+      const uint8_t* region = npu_w1.data() + (col * 2U + p) * 48U * 4608U;
+      for (uint32_t i = 0; i < 48U; ++i) {
+        const uint32_t q = i >> 1;
+        const uint32_t which = i & 1U;
+        const uint32_t kb = q % 3U;
+        const uint32_t stp = q / 3U;
+        const uint32_t nb = p * 2U + which;
+        uint8_t* dst = npu_w1_remap.data() +
+                       (((col * 4U + nb) * 3U + kb) * 8U + stp) * 4608U;
+        std::memcpy(dst, region + i * 4608U, 4608U);
+      }
+    }
+  }
+  {
+    const uint16_t* orig_col = reinterpret_cast<const uint16_t*>(
+        slab.data() + meta.hdr.w1_orig_col_off);
+    uint64_t written[64] = {};
+    for (uint32_t r = 0; r < meta.n_alive; ++r) {
+      const uint32_t oc = orig_col[r];
+      if (oc < 4096U) written[oc >> 6] |= (1ULL << (oc & 63U));
+    }
+    for (uint32_t oc = 0; oc < 4096U; ++oc) {
+      if ((written[oc >> 6] >> (oc & 63U)) & 1ULL) continue;
+      const uint32_t nb = oc >> 10;
+      const uint32_t col = (oc >> 7) & 7U;
+      const uint32_t stp = (oc >> 4) & 7U;
+      const uint32_t r16 = oc & 15U;
+      for (uint32_t kb = 0; kb < 3U; ++kb) {
+        uint8_t* base = npu_w1_remap.data() +
+                        (((col * 4U + nb) * 3U + kb) * 8U + stp) * 32U * 144U +
+                        r16 * 9U;
+        for (uint32_t s = 0; s < 32U; ++s) std::memset(base + s * 144U, 0, 9);
+      }
+    }
+  }
+  st[2] = CountMismatch(npu_w1.data(), w1_ref.data(), kW1);
+  st[3] = CountMismatch(npu_w1_remap.data(), w1_ref.data(), kW1);
+  for (size_t i = 0; i < kW1; ++i) {
+    if (npu_w1_remap[i] != w1_ref[i]) ++st[20 + (i % 9U)];
+  }
+  for (size_t i = 0; i < kW1; i += 9) {
+    if (npu_w1_remap[i] != w1_ref[i]) {
+      st[40] = npu_w1_remap[i];
+      st[41] = w1_ref[i];
+      st[42] = i;
+      break;
+    }
+  }
+
+  // --- W2 ---
+  const double tp20 = NowSec();
+  uint32_t dead_cols = 0;
+  rc = PackW2NpuInputs(meta, slab.data(),
+                       static_cast<uint8_t*>(ctx->huf_p[0]),
+                       static_cast<uint8_t*>(ctx->huf_p[1]), &dead_cols);
+  st[13] = static_cast<uint64_t>((NowSec() - tp20) * 1e9);
+  st[15] = dead_cols;
+  if (rc != 0) return rc;
+  std::memcpy(ctx->npu_p_lut, lut_w2->data(), kLutBytes);
+  ctx->hal.flush_buffer(ctx->npu_bo_lut, 0, kLutBytes);
+  ctx->hal.flush_buffer(ctx->huf_bo_p[0], 0, kPBytes);
+  ctx->hal.flush_buffer(ctx->huf_bo_p[1], 0, kPBytes);
+  {
+    void* bufs[4] = {ctx->npu_bo_lut, ctx->huf_bo_p[0], ctx->huf_bo_p[1],
+                     ctx->huf_bo_out};
+    uint64_t offs[4] = {0, 0, 0, 0};
+    uint64_t lens[4] = {kLutBytes, 1572864ULL, 1572864ULL, kW2Active};
+    uint32_t acc[4] = {1, 1, 1, 2};
+    uint64_t exec_ns = 0;
+    const double tw0 = NowSec();
+    rc = ctx->hal.dispatch_sync(xdna_ctx, kh_w2, bufs, offs, lens, acc, 4, 1,
+                                &exec_ns);
+    st[12] = static_cast<uint64_t>((NowSec() - tw0) * 1e9);
+    st[11] = exec_ns;
+  }
+  if (rc != 0) return -8;
+  ctx->hal.invalidate_buffer(ctx->huf_bo_out, 0, kW2Active);
+  std::vector<uint8_t> npu_w2(kW2Active);
+  std::memcpy(npu_w2.data(), ctx->huf_p_out, kW2Active);
+  st[5] = CountMismatch(npu_w2.data(), w2_ref.data(), kW2Active);
+  {
+    const uint8_t* col_u16len = meta.w2_base + meta.w2h.col_dir_off + 256U;
+    uint64_t fixed = 0;
+    for (uint32_t t = 0; t < 512U; ++t) {
+      uint32_t act = 0;
+      for (uint32_t j = 0; j < 8U; ++j) {
+        if (col_u16len[t * 8U + j] != 0U) act |= (1U << j);
+      }
+      if (act == 0U) {
+        std::memset(npu_w2.data() + t * 6912U, 0, 6912U);
+        ++fixed;
+        continue;
+      }
+      if (act == 0xFFU) continue;
+      ++fixed;
+      for (uint32_t r = 0; r < 768U; ++r) {
+        uint8_t* pkt = npu_w2.data() + t * 6912U + r * 9U;
+        uint32_t orv = 0;
+        for (uint32_t j = 0; j < 8U; ++j) {
+          if ((act & (1U << j)) == 0U) pkt[1U + j] = 0;
+          else orv |= pkt[1U + j];
+        }
+        if (orv == 0U) pkt[0] = 0;
+      }
+    }
+    st[18] = fixed;
+    std::vector<uint8_t> npu_w2_remap(kW2Active, 0);
+    for (uint32_t t = 0; t < 512U; ++t) {
+      const uint32_t kb = t >> 5;
+      const uint32_t s = t & 31U;
+      for (uint32_t r = 0; r < 768U; ++r) {
+        const uint32_t col = r >> 7;
+        const uint32_t stp = (r >> 4) & 7U;
+        const uint32_t r16 = r & 15U;
+        uint8_t* dst = npu_w2_remap.data() +
+                       (((col * 16U + kb) * 8U + stp) * 32U + s) * 144U +
+                       r16 * 9U;
+        std::memcpy(dst, npu_w2.data() + t * 6912U + r * 9U, 9U);
+      }
+    }
+    st[6] = CountMismatch(npu_w2_remap.data(), w2_ref.data(), kW2Active);
+    for (size_t i = 0; i < kW2Active; ++i) {
+      if (npu_w2_remap[i] != w2_ref[i]) ++st[29 + (i % 9U)];
+    }
+    for (size_t i = 0; i < kW2Active; i += 9) {
+      if (npu_w2_remap[i] != w2_ref[i]) {
+        st[43] = npu_w2_remap[i];
+        st[44] = w2_ref[i];
+        st[45] = i;
+        break;
+      }
+    }
+  }
+  for (int i = 0; i < 48; ++i) out_stats[i] = st[i];
+  return 0;
+}
+
+int nc16_v7_test_shk2_parity(void* handle, const char* tensor_name,
+                             void* xdna_ctx, void* kh_shk2,
+                             const char* hal_so_path, uint64_t* out_stats,
+                             uint32_t mask_escapes) {
+  if (!handle || !tensor_name || !xdna_ctx || !kh_shk2 || !out_stats) return -1;
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  if (!LoadXdnaHalSymbols(ctx, hal_so_path)) return -2;
+  auto it = ctx->dense_map.find(tensor_name);
+  if (it == ctx->dense_map.end()) return -3;
+  const auto& td = ctx->dense_toc[it->second];
+  if (td.codec != NC16_CODEC_BF16_SHK2_4W) return -4;
+  const uint32_t N = td.shape[0];
+  const uint32_t K = (td.ndim >= 2) ? td.shape[1] : 1U;
+  const uint64_t total_packed =
+      static_cast<uint64_t>(nc16_tensor_stream2_off(&td)) + td.stream2_bytes;
+  std::vector<uint8_t> raw(total_packed, 0);
+  if (PreadAll(ctx->fd, td.file_offset, raw.data(), total_packed) != 0) {
+    return -5;
+  }
+  uint64_t st[16] = {};
+  st[0] = N;
+  st[1] = K;
+  st[6] = td.flags & NC16_BFK2_SHIFT_MASK;
+  if ((td.flags & (NC16_TD_FLAG_V7_SHK2_B128 | NC16_TD_FLAG_V7_SM6_B128)) !=
+      (NC16_TD_FLAG_V7_SHK2_B128 | NC16_TD_FLAG_V7_SM6_B128)) {
+    st[11] = static_cast<uint64_t>(-60);
+    for (int i = 0; i < 16; ++i) out_stats[i] = st[i];
+    return -60;
+  }
+  if (K > 3072U) {
+    st[11] = static_cast<uint64_t>(-61);
+    for (int i = 0; i < 16; ++i) out_stats[i] = st[i];
+    return -61;
+  }
+  std::vector<uint32_t> saved_lut;
+  if (mask_escapes) {
+    auto lit0 = ctx->shk2_luts.find(td.table_id);
+    if (lit0 == ctx->shk2_luts.end() || lit0->second.size() != 2048U) return -8;
+    saved_lut = lit0->second;
+    for (uint32_t& e : lit0->second) e &= 0x7FFFFFFFU;
+  }
+  nc16_v7_diag_reset();
+  const double tc0 = NowSec();
+  if (ctx->dense_bf16_buf.size() < static_cast<size_t>(N) * K) {
+    ctx->dense_bf16_buf.resize(static_cast<size_t>(N) * K);
+  }
+  int rc = DecodeShk2V7DenseMt(ctx, td, raw.data(), ctx->dense_bf16_buf.data());
+  const uint64_t cpu_ref_ns =
+      static_cast<uint64_t>((NowSec() - tc0) * 1e9);
+  if (mask_escapes) {
+    auto lit0 = ctx->shk2_luts.find(td.table_id);
+    if (lit0 != ctx->shk2_luts.end() && saved_lut.size() == 2048U) {
+      lit0->second = std::move(saved_lut);
+    }
+  }
+  if (rc != 0) return -6;
+  uint64_t diag[9] = {};
+  nc16_v7_diag_get(diag);
+  st[5] = diag[2];
+  st[10] = cpu_ref_ns;
+  const uint32_t n_blk = K / 8U;
+  const size_t row_bytes = static_cast<size_t>(n_blk) * 9U;
+  std::vector<uint8_t> ref_bfp8(static_cast<size_t>(N) * row_bytes);
+  ctx->pool->ParallelFor(N, [&](size_t r_sz) {
+    const uint32_t r = static_cast<uint32_t>(r_sz);
+    const uint16_t* src = ctx->dense_bf16_buf.data() + static_cast<size_t>(r) * K;
+    uint8_t* dst = ref_bfp8.data() + static_cast<size_t>(r) * row_bytes;
+    for (uint32_t b = 0; b < n_blk; ++b) {
+      alignas(32) float vals[8];
+      for (uint32_t i = 0; i < 8U; ++i) vals[i] = Bf16ToF32(src[b * 8U + i]);
+      QuantBfp16Ebs8(vals, dst + b * 9U);
+    }
+  });
+  constexpr uint64_t kLutBytes = 8192ULL;
+  constexpr uint64_t kPBytes = 1802240ULL;
+  constexpr uint64_t kOutBytes = 1769472ULL;
+  if (!EnsureDenseBo(ctx, xdna_ctx, ctx->npu_bo_lut, ctx->npu_p_lut,
+                     ctx->npu_cap_lut, kLutBytes) ||
+      !EnsureDenseBo(ctx, xdna_ctx, ctx->shk2_bo_p[0], ctx->shk2_p[0],
+                     ctx->shk2_cap_p[0], kPBytes) ||
+      !EnsureDenseBo(ctx, xdna_ctx, ctx->shk2_bo_p[1], ctx->shk2_p[1],
+                     ctx->shk2_cap_p[1], kPBytes) ||
+      !EnsureDenseBo(ctx, xdna_ctx, ctx->shk2_bo_out, ctx->shk2_p_out,
+                     ctx->shk2_cap_out, kOutBytes)) {
+    return -7;
+  }
+  auto lit = ctx->shk2_luts.find(td.table_id);
+  if (lit == ctx->shk2_luts.end() || lit->second.size() != 2048U) return -8;
+  std::memcpy(ctx->npu_p_lut, lit->second.data(), kLutBytes);
+  ctx->hal.flush_buffer(ctx->npu_bo_lut, 0, kLutBytes);
+  uint64_t pack_ns = 0, dev_ns = 0, wall_ns = 0;
+  uint64_t mism_bytes = 0, mism_blocks = 0, checked = 0;
+  for (uint32_t r0 = 0; r0 < N; r0 += 512U) {
+    const double tp0 = NowSec();
+    rc = PackShk2NpuChunk(ctx, td, raw.data(), r0, 512U,
+                          static_cast<uint8_t*>(ctx->shk2_p[0]),
+                          static_cast<uint8_t*>(ctx->shk2_p[1]));
+    pack_ns += static_cast<uint64_t>((NowSec() - tp0) * 1e9);
+    if (rc != 0) return rc;
+    ctx->hal.flush_buffer(ctx->shk2_bo_p[0], 0, kPBytes);
+    ctx->hal.flush_buffer(ctx->shk2_bo_p[1], 0, kPBytes);
+    void* bufs[4] = {ctx->npu_bo_lut, ctx->shk2_bo_p[0], ctx->shk2_bo_p[1],
+                     ctx->shk2_bo_out};
+    uint64_t offs[4] = {0, 0, 0, 0};
+    uint64_t lens[4] = {kLutBytes, kPBytes, kPBytes, kOutBytes};
+    uint32_t acc[4] = {1, 1, 1, 2};
+    uint64_t exec_ns = 0;
+    const double tw0 = NowSec();
+    rc = ctx->hal.dispatch_sync(xdna_ctx, kh_shk2, bufs, offs, lens, acc, 4, 1,
+                                &exec_ns);
+    wall_ns += static_cast<uint64_t>((NowSec() - tw0) * 1e9);
+    dev_ns += exec_ns;
+    if (rc != 0) return -9;
+    ctx->hal.invalidate_buffer(ctx->shk2_bo_out, 0, kOutBytes);
+    const uint8_t* out = static_cast<const uint8_t*>(ctx->shk2_p_out);
+    const uint32_t n_valid = std::min<uint32_t>(512U, N - r0);
+    for (uint32_t j = 0; j < n_valid; ++j) {
+      const uint8_t* got = out + static_cast<size_t>(j) * 3456U;
+      const uint8_t* want =
+          ref_bfp8.data() + static_cast<size_t>(r0 + j) * row_bytes;
+      for (size_t bi = 0; bi < row_bytes; ++bi) {
+        if (got[bi] != want[bi]) {
+          ++mism_bytes;
+          if ((bi % 9U) == 0U) ++mism_blocks;
+        }
+      }
+      checked += row_bytes;
+    }
+  }
+  st[2] = checked;
+  st[3] = mism_bytes;
+  st[4] = mism_blocks;
+  st[7] = pack_ns;
+  st[8] = dev_ns;
+  st[9] = wall_ns;
+  st[11] = 0;
+  for (int i = 0; i < 16; ++i) out_stats[i] = st[i];
+  g_diag_shk2_on.store(false, std::memory_order_relaxed);
+  return 0;
+}
 
 void* nc16_v7_repack_open(const char* nc16_path, int n_threads) {
   if (!nc16_path) {
@@ -3063,6 +3870,14 @@ void* nc16_v7_repack_open(const char* nc16_path, int n_threads) {
       ctx->huf_luts[th.table_id] = std::move(lut);
       ctx->huf_fast_luts[th.table_id] = std::move(fast_lut);
       ctx->huf_lut12[th.table_id] = std::move(lut12);
+      std::vector<uint32_t> lut12_npu(2 * 4096U);
+      for (size_t q = 0; q < lut12_npu.size(); ++q) {
+        const uint32_t e = ctx->huf_lut12[th.table_id][q];
+        const uint32_t tot = (e >> 16) & 0xFFU;
+        const uint32_t ntot = static_cast<uint8_t>(-static_cast<int>(tot));
+        lut12_npu[q] = e | (ntot << 24);
+      }
+      ctx->huf_lut12_npu[th.table_id] = std::move(lut12_npu);
     } else if (th.codec == NC16_V6_TBL_CODEC_E8M0_SC8 &&
                th.meta_bytes == 768U && th.lut_bytes == 1024U) {
       auto t = std::make_unique<tans_v5_table_t>();

@@ -1,0 +1,63 @@
+[pre-flight] device check: kfd=0 accel=0
+[1/5] Building all 3 #1094 32-core .xdna decoders (offline compile)...
+[OK] nc16_v7_huf_pair_w1_fast: haz=0 spill=0 (0 B) code=383712 B inst=79448 coissue=15856
+[OK] nc16_v7_huf_pair_w2_fast: haz=0 spill=0 (512 B) ev_code=2624 B od_code=2376 B ev_inst=614 od_inst=541 od_coissue=140/541
+[OK] nc16_v7_shk2_dense_fast: haz=0 spill=0 (0 B) ev_code=7232 B od_code=6964 B ev_inst=1460 od_inst=1383 od_coissue=634/1383
+[2/5] Rebuilding runtime libnc16_v7_npu_repack.so (offline)...
+ninja: no work to do.
+[3/5] Running offline bit-exact & VLIW compile gates...
+[PASS] huf_lut12_npu_bit_exact: 8,192 entries x (m0, m1, tot, ashl(-24)==-tot) 0 mismatches
+[PASS] w1_window_and_gemm_b_bit_exact: 16 rows x 384 pairs (13,824 B GEMM-B) -> 0 byte mismatches
+[PASS] w2_2pass_bit_exact: 1 step8 (768 rows x 8 cols = 6,912 B GEMM-B) -> 0 byte mismatches
+[PASS] shk2_msb_window_bit_exact: all 32 bit-offsets x 12 nb values (0..11) -> 0 mismatches
+[PASS] xdna_gate nc16_v7_huf_pair_w1_fast  : .xdna= 192572B haz=0 spill=0 max_code=12874B(<=16KiB) L1=62.50/37.02KiB
+[PASS] xdna_gate nc16_v7_huf_pair_w2_fast  : .xdna= 106548B haz=0 spill=0 max_code= 2624B(<=16KiB) L1=60.50/41.77KiB
+[PASS] xdna_gate nc16_v7_shk2_dense_fast   : .xdna= 147592B haz=0 spill=0 max_code= 7232B(<=16KiB) L1=28.50/11.39KiB
+[PASS] offline_device_isolation: kfd=0 accel=0
+[PASS] generator_sel_eqz_operand_order: exponent mask uses (mnz==0 ? 0 : e_val)
+[ALL PASS] #1094 offline NPU decode prep gates verified!
+[PASS] mega_a_gdp_mega: ps=6718464B (-43.7% S), out=9093120B (-35.6% out) | S_cos=0.999980 mg_cos=0.999981 pss_rel_err=8.71e-05
+[PASS] mega_a_dsa_mega: ps=3400704B (-43.7% S), out=4546560B (-35.6% out) | S_cos=0.999981 mg_cos=0.999980 pss_rel_err=9.27e-05
+[PASS] mega_b_w2_hcwr  (4L MLP):  S_cos=0.999943 mg_cos=0.999943
+[PASS] mega_b_w2_hcw2r (28L MoE): S_cos=0.999943 mg_a_cos=0.999943 mg_b_cos=0.999943
+[PASS] mega_c_w1_relu2: out=1310720B vs bf16=2097152B (-37.5%), cos=0.999981
+[PASS] report nc16_4k_dense_hcwr_mega_m5760_n1024_k1536.report.json: haz=0 max_code=13428B max_spill= 820B
+[PASS] report nc16_4k_dense_hcwr_mega_m11520_n512_k3072.report.json: haz=0 max_code=13444B max_spill= 820B
+[PASS] report nc16_4k_w2_hcwr_mega_m7680_n768_k3584_p256.report.json: haz=0 max_code=13514B max_spill=4340B
+[PASS] report nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256.report.json: haz=0 max_code=14238B max_spill=  36B
+[PASS] report nc16_4k_w1_relu2_mega_m49152_n1024_k3072.report.json: haz=0 max_code=15138B max_spill=   0B
+[PASS] libnc16_zero_cpu_npu.so CPU-only ABI + zero-flag audit verified (122176 B)
+
+ALL STRIKE 6 MEGAKERNEL OFFLINE PARITY & STATIC AUDIT TESTS PASSED!
+[4/5] Live /dev/accel/accel0 microbench: W1/W2 HUF_PAIR + SHK2 512/1024/4096x3072...
+[LIVE] nc16_v7_huf_pair_w1_fast: dev med=0.694 min=0.689 ms/expert wall med=0.806 min=0.797 ms/expert (vs 2.147 ms #1092 CPU single-thread ref)
+[LIVE] nc16_v7_huf_pair_w2_fast: dev med=0.756 min=0.744 ms/expert wall med=0.868 min=0.857 ms/expert
+[LIVE] nc16_v7_shk2_dense_fast 512x3072 (16 waves, 1 disp): dev med=1.229 min=1.217 ms wall med=1.319 min=1.307 ms
+[LIVE] nc16_v7_shk2_dense_fast 1024x3072 (2 dispatches): dev med=2.445 ms wall med=2.650 ms
+[LIVE] nc16_v7_shk2_dense_fast 4096x3072 (8 dispatches): dev med=9.810 ms wall med=10.656 ms
+[5/5] Live real-slab bit-exact parity: W1/W2 (0/N ref layout) + SHK2 (escapes/COL/K4096)...
+=== HUF_PAIR W1/W2 live parity (real v7.nc16 slabs) ===
+  moe= 0 exp=  0 n_alive=3518 | W1 raw_layout_mism=3034968/3538944 ref_layout_mism=0 | W2 raw_layout_mism=3058006/3538944 ref_layout_mism=0 deadcols=578 | W1 0.869ms dev/1.034ms wall (pack 0.466ms) W2 0.909ms dev/1.031ms wall (pack 0.513ms) cpu_ref_1thr=4.28ms
+  moe= 5 exp=  7 n_alive=2117 | W1 raw_layout_mism=3123053/3538944 ref_layout_mism=0 | W2 raw_layout_mism=3074814/3538944 ref_layout_mism=0 deadcols=1979 | W1 0.843ms dev/0.955ms wall (pack 0.145ms) W2 0.890ms dev/1.015ms wall (pack 0.539ms) cpu_ref_1thr=3.82ms
+  moe=13 exp=123 n_alive=4082 | W1 raw_layout_mism=2883451/3538944 ref_layout_mism=0 | W2 raw_layout_mism=3041091/3538944 ref_layout_mism=0 deadcols=14 | W1 0.851ms dev/0.965ms wall (pack 0.210ms) W2 0.870ms dev/1.000ms wall (pack 0.448ms) cpu_ref_1thr=3.46ms
+  moe=27 exp=511 n_alive=4096 | W1 raw_layout_mism=2925332/3538944 ref_layout_mism=0 | W2 raw_layout_mism=3054038/3538944 ref_layout_mism=0 deadcols=0 | W1 0.857ms dev/0.970ms wall (pack 0.209ms) W2 0.884ms dev/1.007ms wall (pack 0.461ms) cpu_ref_1thr=3.52ms
+  moe=12 exp=255 n_alive=4096 | W1 raw_layout_mism=2888281/3538944 ref_layout_mism=0 | W2 raw_layout_mism=3025335/3538944 ref_layout_mism=0 deadcols=0 | W1 0.854ms dev/0.967ms wall (pack 0.213ms) W2 0.872ms dev/0.997ms wall (pack 0.448ms) cpu_ref_1thr=3.45ms
+
+=== SHK2 dense_fast live parity (real v7.nc16 dense tensors) ===
+  layers.0.attention.w_decay.weight            N=   24 K=3072 shift=0 real: rc=  0 mism=16106/82944 esc=16 | masked_esc: rc=  0 mism=0/82944 | npu=1.07ms dev/1.16ms wall pack=0.19ms cpu_ref=0.20ms
+    -> NOT BIT-EXACT: escapes=16 (missing bit-31 cold path), masked_esc mism=0 (shift=0)
+  layers.0.attention.w_beta.weight             N=   72 K=3072 shift=0 real: rc=  0 mism=39438/248832 esc=35 | masked_esc: rc=  0 mism=0/248832 | npu=1.25ms dev/1.34ms wall pack=0.11ms cpu_ref=0.81ms
+    -> NOT BIT-EXACT: escapes=35 (missing bit-31 cold path), masked_esc mism=0 (shift=0)
+  layers.0.attention.wq.weight                 N= 3072 K=3072 shift=0 real: rc=  0 mism=1810694/10616832 esc=1375 | masked_esc: rc=  0 mism=0/10616832 | npu=7.50ms dev/8.22ms wall pack=1.61ms cpu_ref=4.51ms
+    -> NOT BIT-EXACT: escapes=1375 (missing bit-31 cold path), masked_esc mism=0 (shift=0)
+  layers.12.shared_experts.w1.weight           N= 4096 K=3072 shift=1 real: rc=  0 mism=2482632/14155776 esc=1915 | masked_esc: rc=  0 mism=0/14155776 | npu=10.16ms dev/10.94ms wall pack=2.30ms cpu_ref=7.80ms
+    -> NOT BIT-EXACT: escapes=1915 (missing bit-31 cold path), masked_esc mism=0 (shift=1)
+  layers.12.routed_expert_down_proj.weight     N=  768 K=3072 shift=2 real: rc=  0 mism=705876/2654208 esc=330 | masked_esc: rc=  0 mism=322154/2654208 | npu=2.50ms dev/2.80ms wall pack=0.54ms cpu_ref=1.58ms
+    -> NOT BIT-EXACT: escapes=330 (missing bit-31 cold path), masked_esc mism=322154 (shift=2)
+  layers.12.attention.wo.weight                N= 3072 K=4096 shift=0 real: rc=-61 mism=0/0 esc=0 | masked_esc: rc=-61 mism=0/0 | npu=0.00ms dev/0.00ms wall pack=0.00ms cpu_ref=0.00ms
+  layers.12.attention.indexer.weights_proj.weight N=    4 K=3072 shift=0 real: rc=  0 mism=9138/13824 esc=4 | masked_esc: rc=  0 mism=0/13824 | npu=0.32ms dev/0.41ms wall pack=0.10ms cpu_ref=0.04ms
+    -> NOT BIT-EXACT: escapes=4 (missing bit-31 cold path), masked_esc mism=0 (shift=0)
+open device fds after close: {}
+[PARITY GATE] HUF W1/W2 ref-layout bit-exact=PASS; SHK2 real-data bit-exact=FAIL (escapes/COL/K4096) -- escalate .xdna to neon-high
+[post-flight] device check: kfd=0 accel=0
+[DONE] #1094 live verification gate complete!

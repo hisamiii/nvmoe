@@ -265,6 +265,23 @@ int nc16_v7_unpack_fast_dsa_o(void* ctx, const uint8_t* raw_u8, uint32_t L_pad,
 // Multi-threaded AVX2 round-to-nearest-even BF16 in FP32 container (src == dst allowed).
 int nc16_v7_bf16_round_f32(void* ctx, const float* src, float* dst, size_t n_elems);
 
+// #1094 live diagnostics (SHK2 escape/shift/bit-width counters; zero overhead
+// unless nc16_v7_diag_reset() enables counting).
+void nc16_v7_diag_reset(void);
+void nc16_v7_diag_get(uint64_t* out9);
+
+// #1094 live real-slab bit-exact parity harnesses (caller supplies live XDNA
+// HAL context + loaded kernel handles; returns 0 when the check itself ran).
+// out_stats[48] for HUF, out_stats[16] for SHK2; see runtime source comments.
+int nc16_v7_test_huf_parity(void* handle, uint32_t moe_idx,
+                            uint32_t expert_idx, void* xdna_ctx, void* kh_w1,
+                            void* kh_w2, const char* hal_so_path,
+                            uint64_t* out_stats);
+int nc16_v7_test_shk2_parity(void* handle, const char* tensor_name,
+                             void* xdna_ctx, void* kh_shk2,
+                             const char* hal_so_path, uint64_t* out_stats,
+                             uint32_t mask_escapes);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

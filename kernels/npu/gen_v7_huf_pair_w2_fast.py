@@ -345,7 +345,7 @@ def _emit_w2_pass2_hi_emit_uk(lines: list[str], core_sym: str, fn_name: str) -> 
         e(f"  %ht_{wi} = vextract.32.imm {cur_vp}, {12 + wi}")
         e(f"  %mnz_{wi} = or %lt_{wi}, %ht_{wi}")
         e(f"  %sel_{wi} = copy %mnz_{wi} : reg<aie2p.er> -> reg<aie2p.mr27_select>")
-        e(f"  %eo_{wi} = sel.eqz %ev_{wi}, %c_0, %sel_{wi}")
+        e(f"  %eo_{wi} = sel.eqz %c_0, %ev_{wi}, %sel_{wi}")
         e(f"  %vo_{wi}_e = vpush.hi.8 {cur_vo}, %eo_{wi}")
         e(f"  %vo_{wi}_l = vpush.hi.32 %vo_{wi}_e, %lt_{wi}")
         e(f"  %vo_{wi}_h = vpush.hi.32 %vo_{wi}_l, %ht_{wi}")

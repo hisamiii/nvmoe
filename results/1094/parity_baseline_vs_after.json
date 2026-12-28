@@ -1,0 +1,67 @@
+[
+  {
+    "L": 512,
+    "wall_baseline_s": 8.661207405002642,
+    "wall_after_s": 8.686476634000428,
+    "wall_delta_pct": 0.2917518056800087,
+    "cos_h_block": 0.9987307156301445,
+    "cos_final_streams": 0.9994156083995056,
+    "cos_gdp": 0.9999516270200776,
+    "cos_kv": 0.9997440003765596,
+    "kv_exact_pct": 90.11082649230957,
+    "route_exact_pct": 95.08858816964286,
+    "finite": true
+  },
+  {
+    "L": 1024,
+    "wall_baseline_s": 8.260665191999578,
+    "wall_after_s": 8.284451564999472,
+    "wall_delta_pct": 0.28794742853070127,
+    "cos_h_block": 0.9969012607232879,
+    "cos_final_streams": 0.9989115275864989,
+    "cos_gdp": 0.9998444808592039,
+    "cos_kv": 0.998541591292247,
+    "kv_exact_pct": 59.72459316253662,
+    "route_exact_pct": 77.78250558035714,
+    "finite": true
+  },
+  {
+    "L": 2048,
+    "wall_baseline_s": 9.072179655999207,
+    "wall_after_s": 9.141365790997952,
+    "wall_delta_pct": 0.7626186608087479,
+    "cos_h_block": 0.9973224593394768,
+    "cos_final_streams": 0.9978536371926441,
+    "cos_gdp": 0.9998502384328083,
+    "cos_kv": 0.9989727131904272,
+    "kv_exact_pct": 66.90806150436401,
+    "route_exact_pct": 83.30322265625,
+    "finite": true
+  },
+  {
+    "L": 4096,
+    "wall_baseline_s": 11.761863039002492,
+    "wall_after_s": 11.841160034000495,
+    "wall_delta_pct": 0.6741873692547982,
+    "cos_h_block": 0.9953584651700694,
+    "cos_final_streams": 0.9981880902310352,
+    "cos_gdp": 0.9996871072630515,
+    "cos_kv": 0.9976606124867798,
+    "kv_exact_pct": 47.68528342247009,
+    "route_exact_pct": 68.91653878348214,
+    "finite": true
+  },
+  {
+    "L": 8192,
+    "wall_baseline_s": 17.910845258000336,
+    "wall_after_s": 17.81230284299818,
+    "wall_delta_pct": -0.5501829399041942,
+    "cos_h_block": 0.9914158803409309,
+    "cos_final_streams": 0.9906102459453521,
+    "cos_gdp": 0.9986363944016211,
+    "cos_kv": 0.9967825082657379,
+    "kv_exact_pct": 44.24112141132355,
+    "route_exact_pct": 63.51745605468751,
+    "finite": true
+  }
+]
