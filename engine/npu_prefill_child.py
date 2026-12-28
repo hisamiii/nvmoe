@@ -106,6 +106,111 @@ def resolve_strike6_mega_kernels(
         raise RuntimeError(f"missing required Strike 6 megakernel .xdna binary(s): {missing}")
     return out
 
+def _select_gdp_npu_chunk(
+    rem: int,
+    pos: int,
+    is_warm: bool,
+    want_ckpt: bool,
+    ckpt_rel: int,
+    kdir: Optional[Path] = None,
+) -> Tuple[int, Optional[Path]]:
+    """Selects NPU GDP chunk size and .xdna ELF path for remaining length `rem`.
+
+    - Cold candidates: (2048, 512); warm candidates: (4096, 2048, 512).
+    - Returns `(0, None)` ONLY when `rem < 512` or a checkpoint boundary falls
+      strictly inside every fitting chunk (`0 < ckpt_rel - pos < 512`).
+    - If `rem >= 512` (and not blocked by a <512 checkpoint split) and no
+      matching `.xdna` ELF exists, HARD-FAILS with `RuntimeError` so we NEVER
+      silently fall back to CPU `gdp_recurrence_proj_f32`.
+    """
+    base = kdir if kdir is not None else (REPO_ROOT / "runtime" / "build" / "npu_kernels")
+    cands = (4096, 2048, 512) if is_warm else (2048, 512)
+    suf = "_warm" if is_warm else ""
+    eligible = [
+        cand_L
+        for cand_L in cands
+        if rem >= cand_L
+        and (not want_ckpt or ckpt_rel <= pos or ckpt_rel >= pos + cand_L)
+    ]
+    if not eligible:
+        return 0, None
+    missing: List[Path] = []
+    for cand_L in eligible:
+        elf = base / f"nc16_4k_gdp_{cand_L}{suf}.xdna"
+        if elf.is_file():
+            return cand_L, elf
+        missing.append(elf)
+    raise RuntimeError(
+        f"missing required 4k GDP NPU kernel(s) for rem={rem} (warm={is_warm}): "
+        + ", ".join(str(p) for p in missing)
+    )
+
+
+def _dense4k_tile_params(N_tot: int, K: int) -> Tuple[int, int, int]:
+    """Returns `(n_tile, k_chunk, k_blk)` matching prebuilt #1078 0-ERT VShare dense ELFs."""
+    if K == 3072:
+        # N=1280 (gate + routed_expert_down_proj): 2x1024 tiles waste 60% of N
+        # rows; 3x512 tiles cut padding to 20% with existing n512_k3072 ELFs.
+        n_tile = 512 if (N_tot <= 512 or N_tot == 1280) else 1024
+        return n_tile, 3072, 512
+    if K == 1536:
+        return 1024, 1536, 512
+    if K % 4096 == 0:
+        return 768, 4096, 512
+    if K == 768:
+        return 1024, 768, 256
+    raise RuntimeError(f"no 4k dense kernel shape rule for N_tot={N_tot}, K={K}")
+
+
+def _block_dense_groups(sp) -> List[Tuple[str, ...]]:
+    """Returns ordered 4k dense weight groups executed by block `sp` for M >= 1024."""
+    bp = f"layers.{sp.sub_idx}."
+    if sp.ltype == "mlp":
+        return [
+            (bp + "ffn.ffn.w1.weight",),
+            (bp + "ffn.ffn.w2.weight",),
+        ]
+    if sp.ltype == "linear_attention":
+        ap = bp + "attention."
+        return [
+            (
+                ap + "wo_gate.weight",
+                ap + "wv.weight",
+                ap + "wk.weight",
+                ap + "wq.weight",
+                ap + "w_beta.weight",
+                ap + "w_decay.weight",
+            ),
+            (ap + "wo.weight",),
+        ]
+    ap = bp + "attention."
+    groups: List[Tuple[str, ...]] = [
+        (bp + "gate.weight", bp + "routed_expert_down_proj.weight"),
+    ]
+    if sp.ltype == "shortcut_moe_gdp":
+        groups.append(
+            (
+                ap + "wo_gate.weight",
+                ap + "wv.weight",
+                ap + "wk.weight",
+                ap + "wq.weight",
+                ap + "w_beta.weight",
+                ap + "w_decay.weight",
+            )
+        )
+    else:
+        groups.append((ap + "wq.weight", ap + "wk.weight", ap + "wv.weight"))
+    groups.extend(
+        [
+            (ap + "wo.weight",),
+            (bp + "shared_experts.w1.weight",),
+            (bp + "shared_experts.w2.weight",),
+            (bp + "routed_expert_up_proj.weight",),
+        ]
+    )
+    return groups
+
+
 # Canonical on-disk .nc16 magic: the full 8 bytes at offset 0, shared by every
 # archive version (v5/v6/v7 differ only in the u32 version field at offset 8).
 # Verified against models/nemochonk-nano-95b-mxfp4-{v6,v7}.nc16 headers:
@@ -315,6 +420,32 @@ class V7NpuRepackLib:
             vp, ctypes.POINTER(ctypes.c_char_p), ctypes.c_uint32
         ]
         lib.nc16_v7_prefetch_dense.restype = None
+        lib.nc16_v7_dense_prefetch_start.argtypes = [
+            vp, ctypes.POINTER(ctypes.c_char_p), ctypes.c_uint32,
+            u32_p, u32_p, u32_p, u32_p, u32_p, ctypes.c_uint32,
+        ]
+        lib.nc16_v7_dense_prefetch_start.restype = ctypes.c_int
+        lib.nc16_v7_dense_prefetch_activate.argtypes = [vp]
+        lib.nc16_v7_dense_prefetch_activate.restype = ctypes.c_int
+        lib.nc16_v7_dense_prefetch_reset.argtypes = [vp]
+        lib.nc16_v7_dense_prefetch_reset.restype = ctypes.c_int
+        lib.nc16_v7_dense_prefetch_group_count.argtypes = [vp]
+        lib.nc16_v7_dense_prefetch_group_count.restype = ctypes.c_uint32
+        lib.nc16_v7_dense_prefetch_group_info.argtypes = [
+            vp, ctypes.c_uint32, u32_p, u32_p, u32_p, u32_p, u32_p, u32_p, u32_p,
+        ]
+        lib.nc16_v7_dense_prefetch_group_info.restype = ctypes.c_int
+        lib.nc16_v7_dense_prefetch_copy_b.argtypes = [
+            vp, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.nc16_v7_dense_prefetch_copy_b.restype = ctypes.c_int
+        lib.nc16_v7_run_dense_linear_npu_4k_prepacked.argtypes = [
+            vp, ctypes.c_uint32, f32_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            vp, ctypes.c_char_p, vp, f32_p, ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.nc16_v7_run_dense_linear_npu_4k_prepacked.restype = ctypes.c_int
         lib.nc16_v7_run_dense_linear_npu_4k.argtypes = [
             vp, ctypes.POINTER(ctypes.c_char_p), ctypes.c_uint32,
             f32_p, ctypes.c_uint32, ctypes.c_uint32,
@@ -456,6 +587,8 @@ class V7NpuRepackLib:
         self._dense_plan_cache: Dict[Tuple[int, int, int], tuple] = {}
         self._dense4k_plan_cache: Dict[Tuple[int, int, int], Optional[tuple]] = {}
         self._dense_out_pool: Dict[int, np.ndarray] = {}
+        self._dense_pf_pending_map: Optional[Dict[Tuple[str, ...], int]] = None
+        self._dense_pf_active_map: Dict[Tuple[str, ...], int] = {}
         self.ctx = lib.nc16_v7_repack_open(str(nc16_path).encode(), int(n_threads))
         if not self.ctx:
             raise RuntimeError(
@@ -533,6 +666,139 @@ class V7NpuRepackLib:
         w_arr = (ctypes.c_char_p * n_w)(*[w.encode() for w in weight_names])
         self.lib.nc16_v7_prefetch_dense(self.ctx, w_arr, n_w)
 
+    def dense_prefetch_start(self, groups: Sequence[Sequence[str]]) -> None:
+        """Starts async double-buffered decode + AIE2P 4k B-pack for a block's dense groups."""
+        if not groups:
+            raise ValueError("dense_prefetch_start: groups must be non-empty")
+        flat_names: List[bytes] = []
+        g_begin: List[int] = []
+        g_end: List[int] = []
+        g_ntile: List[int] = []
+        g_kchunk: List[int] = []
+        g_kblk: List[int] = []
+        pending_map: Dict[Tuple[str, ...], int] = {}
+        for g_idx, grp in enumerate(groups):
+            key = tuple(grp)
+            if not key:
+                raise ValueError(f"dense_prefetch_start: empty group at index {g_idx}")
+            b0 = len(flat_names)
+            N_tot = 0
+            K_ref = -1
+            for wn in key:
+                sn, sk = self.dense_shape(wn)
+                if K_ref < 0:
+                    K_ref = sk
+                elif sk != K_ref:
+                    raise RuntimeError(
+                        f"dense_prefetch_start: K mismatch for {wn}: {sk} != {K_ref}"
+                    )
+                N_tot += sn
+                flat_names.append(wn.encode())
+            n_tile, k_chunk, k_blk = _dense4k_tile_params(N_tot, K_ref)
+            g_begin.append(b0)
+            g_end.append(len(flat_names))
+            g_ntile.append(n_tile)
+            g_kchunk.append(k_chunk)
+            g_kblk.append(k_blk)
+            pending_map[key] = g_idx
+        n_w = len(flat_names)
+        n_g = len(groups)
+        w_arr = (ctypes.c_char_p * n_w)(*flat_names)
+        u32_g = ctypes.c_uint32 * n_g
+        rc = self.lib.nc16_v7_dense_prefetch_start(
+            self.ctx,
+            w_arr,
+            n_w,
+            u32_g(*g_begin),
+            u32_g(*g_end),
+            u32_g(*g_ntile),
+            u32_g(*g_kchunk),
+            u32_g(*g_kblk),
+            n_g,
+        )
+        if rc != 0:
+            err = self.lib.nc16_v7_repack_last_error().decode()
+            raise RuntimeError(f"dense_prefetch_start rc={rc}: {err}")
+        self._dense_pf_pending_map = pending_map
+
+    def dense_prefetch_activate(self) -> None:
+        """Waits for the pending async dense prefetch and promotes it to the active slot."""
+        rc = self.lib.nc16_v7_dense_prefetch_activate(self.ctx)
+        if rc != 0:
+            self._dense_pf_pending_map = None
+            err = self.lib.nc16_v7_repack_last_error().decode()
+            raise RuntimeError(f"dense_prefetch_activate rc={rc}: {err}")
+        self._dense_pf_active_map = self._dense_pf_pending_map or {}
+        self._dense_pf_pending_map = None
+
+    def dense_prefetch_reset(self) -> None:
+        """Joins any in-flight dense prefetch worker and frees both host B slots."""
+        self._dense_pf_pending_map = None
+        self._dense_pf_active_map = {}
+        if getattr(self, "ctx", None):
+            rc = self.lib.nc16_v7_dense_prefetch_reset(self.ctx)
+            if rc != 0:
+                err = self.lib.nc16_v7_repack_last_error().decode()
+                raise RuntimeError(f"dense_prefetch_reset rc={rc}: {err}")
+
+    def dense_prefetch_group_count(self) -> int:
+        if not getattr(self, "ctx", None):
+            return 0
+        return int(self.lib.nc16_v7_dense_prefetch_group_count(self.ctx))
+
+    def dense_prefetch_group_info(self, group_idx: int) -> Dict[str, int]:
+        n_tot = ctypes.c_uint32(0)
+        k_val = ctypes.c_uint32(0)
+        n_tile = ctypes.c_uint32(0)
+        k_chunk = ctypes.c_uint32(0)
+        k_blk = ctypes.c_uint32(0)
+        n_nt = ctypes.c_uint32(0)
+        n_kt = ctypes.c_uint32(0)
+        rc = self.lib.nc16_v7_dense_prefetch_group_info(
+            self.ctx,
+            int(group_idx),
+            ctypes.byref(n_tot),
+            ctypes.byref(k_val),
+            ctypes.byref(n_tile),
+            ctypes.byref(k_chunk),
+            ctypes.byref(k_blk),
+            ctypes.byref(n_nt),
+            ctypes.byref(n_kt),
+        )
+        if rc != 0:
+            raise RuntimeError(f"dense_prefetch_group_info({group_idx}) rc={rc}")
+        return {
+            "N_tot": int(n_tot.value),
+            "K": int(k_val.value),
+            "n_tile": int(n_tile.value),
+            "k_chunk": int(k_chunk.value),
+            "k_blk": int(k_blk.value),
+            "n_nt": int(n_nt.value),
+            "n_kt": int(n_kt.value),
+        }
+
+    def dense_prefetch_copy_b(
+        self, group_idx: int, ki: int, ni: int
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        info = self.dense_prefetch_group_info(group_idx)
+        b_half = (info["n_tile"] // 2) * (info["k_chunk"] // 8) * 9
+        b_ev = np.empty(b_half, dtype=np.uint8)
+        b_od = np.empty(b_half, dtype=np.uint8)
+        u8p = ctypes.POINTER(ctypes.c_uint8)
+        rc = self.lib.nc16_v7_dense_prefetch_copy_b(
+            self.ctx,
+            int(group_idx),
+            int(ki),
+            int(ni),
+            b_ev.ctypes.data_as(u8p),
+            b_od.ctypes.data_as(u8p),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"dense_prefetch_copy_b(group={group_idx}, ki={ki}, ni={ni}) rc={rc}"
+            )
+        return b_ev, b_od
+
     def _get_dense4k_plan(
         self, drv: XdnaNpuPrefillDriver, M: int, N_tot: int, K: int
     ) -> Optional[tuple]:
@@ -544,23 +810,7 @@ class V7NpuRepackLib:
         if key in self._dense4k_plan_cache:
             return self._dense4k_plan_cache[key]
         kdir = REPO_ROOT / "runtime" / "build" / "npu_kernels"
-        # Pick (n_tile, k_chunk, k_blk) matching our prebuilt 0-ERT VShare ELFs
-        if K == 3072:
-            # N=1280 (gate + routed_expert_down_proj): 2x1024 tiles waste
-            # 60% of N rows; 3x512 tiles cut that padding to 20% with the
-            # existing prebuilt n512_k3072 ELFs.
-            n_tile = 512 if (N_tot <= 512 or N_tot == 1280) else 1024
-            k_chunk, k_blk = 3072, 512
-        elif K == 1536:
-            n_tile, k_chunk, k_blk = 1024, 1536, 512
-        elif K % 4096 == 0:
-            n_tile, k_chunk, k_blk = 768, 4096, 512
-        elif K == 768:
-            n_tile, k_chunk, k_blk = 1024, 768, 256
-        else:
-            raise RuntimeError(
-                f"no 4k dense kernel shape rule for M={M}, N_tot={N_tot}, K={K}"
-            )
+        n_tile, k_chunk, k_blk = _dense4k_tile_params(N_tot, K)
 
         # Choose tightest prebuilt m_chunk >= M (or largest <= M for multi-chunk)
         cand_ms = [2048, 4096, 16384, 32768, 49152]
@@ -635,10 +885,39 @@ class V7NpuRepackLib:
         plan4k = self._get_dense4k_plan(drv, M, N_tot, K)
         if plan4k is not None:
             m_chunk, n_tile, k_chunk, k_blk, kh_4k = plan4k
-            n_w = len(weight_names)
-            w_arr = (ctypes.c_char_p * n_w)(*[w.encode() for w in weight_names])
             y_out = self._get_dense_out(M, N_tot, out_slot)
             disp = ctypes.c_uint64(0)
+            if self._dense_pf_active_map:
+                w_key = tuple(weight_names)
+                if w_key not in self._dense_pf_active_map:
+                    raise RuntimeError(
+                        f"dense_prefetch active but missing group {w_key}; refusing silent fallback"
+                    )
+                g_idx = self._dense_pf_active_map[w_key]
+                rc = self.lib.nc16_v7_run_dense_linear_npu_4k_prepacked(
+                    self.ctx,
+                    int(g_idx),
+                    x_a.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    M,
+                    K,
+                    m_chunk,
+                    n_tile,
+                    k_chunk,
+                    k_blk,
+                    ctypes.c_void_p(kh_4k),
+                    str(XDNA_HAL_SO).encode(),
+                    ctypes.c_void_p(xdna_ctx),
+                    y_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ctypes.byref(disp),
+                )
+                if rc != 0:
+                    err = self.lib.nc16_v7_repack_last_error().decode()
+                    raise RuntimeError(
+                        f"run_dense_linear_npu_4k_prepacked({weight_names}, group={g_idx}) rc={rc}: {err}"
+                    )
+                return y_out
+            n_w = len(weight_names)
+            w_arr = (ctypes.c_char_p * n_w)(*[w.encode() for w in weight_names])
             rc = self.lib.nc16_v7_run_dense_linear_npu_4k(
                 self.ctx,
                 w_arr,
@@ -1578,32 +1857,33 @@ def run_v7_pure_npu_prefill(
             while pos < L:
                 rem = L - pos
                 is_warm = (start_pos > 0) or (pos > 0)
-                suf = "_warm" if is_warm else ""
-                L_chunk = 0
-                for _cand_L in (4096, 2048, 512):
-                    if rem >= _cand_L and (
-                        not want_ckpt or ckpt_rel <= pos or ckpt_rel >= pos + _cand_L
-                    ):
-                        _cand_elf = REPO_ROOT / "runtime" / "build" / "npu_kernels" / f"nc16_4k_gdp_{_cand_L}{suf}.xdna"
-                        if _cand_elf.is_file():
-                            L_chunk = _cand_L
-                            break
+                L_chunk, elf_4k_gdp = _select_gdp_npu_chunk(
+                    rem=rem,
+                    pos=pos,
+                    is_warm=is_warm,
+                    want_ckpt=want_ckpt,
+                    ckpt_rel=ckpt_rel,
+                )
                 if L_chunk == 0:
-                    tail_ckpt = (ckpt_rel - pos) if (want_ckpt and ckpt_rel > pos) else 0
+                    # Only <512 remainder or a <512 checkpoint-split prefix uses CPU tail.
+                    if want_ckpt and pos < ckpt_rel < L and (L - ckpt_rel) >= 512:
+                        seg_end = ckpt_rel
+                        tail_ckpt = seg_end - pos
+                    else:
+                        seg_end = L
+                        tail_ckpt = (ckpt_rel - pos) if (want_ckpt and ckpt_rel > pos) else 0
                     y_tail, c_res = repack.gdp_recurrence_proj_f32(
-                        all_heads_i32, proj[pos:],
+                        all_heads_i32, proj[pos:seg_end],
                         cw_v, cw_k, cw_q, a_log, dt_bias, o_norm,
                         S_cur, cv_cur, ck_cur, cq_cur, ckpt_after_step=tail_ckpt,
                     )
                     if c_res is not None:
                         ckpt_S[gdp_idx], ckpt_cv[gdp_idx], ckpt_ck[gdp_idx], ckpt_cq[gdp_idx] = c_res
                     y_parts.append(y_tail)
-                    pos = L
-                    break
+                    pos = seg_end
+                    continue
 
-                elf_4k_gdp = REPO_ROOT / "runtime" / "build" / "npu_kernels" / f"nc16_4k_gdp_{L_chunk}{suf}.xdna"
-                if not elf_4k_gdp.is_file():
-                    raise RuntimeError(f"missing required 4k GDP kernel: {elf_4k_gdp}")
+                assert elf_4k_gdp is not None
                 kh = hal.load_kernel(elf_4k_gdp, "nc16_gdp_fused_24core")
 
                 hdr_pkts = 4 if is_warm else 1
@@ -1866,6 +2146,12 @@ def run_v7_pure_npu_prefill(
         for _pf_i in range(min(3, len(schedule))):
             repack.prefetch_dense(_block_dense_names(schedule[_pf_i]))
 
+        # #1117 Step 1: always-on async double-buffered dense B-pack overlap for
+        # M >= 1024 (4k VShare path). Zero opt-in flags, hard-fail on any error.
+        use_dense_prefetch = computed >= 1024 and len(schedule) > 0
+        if use_dense_prefetch:
+            repack.dense_prefetch_start(_block_dense_groups(schedule[0]))
+
         # Capture last <=64 prompt tokens' 5-layer TLWU taps (sublayers 5, 21, 39, 57 + final 72)
         _tap_slot_map = {5: 0, 21: 1, 39: 2, 57: 3}
         n_tap_tail = min(computed, 64)
@@ -1875,6 +2161,10 @@ def run_v7_pure_npu_prefill(
         for _sched_i, spec in enumerate(schedule):
             if _sched_i + 3 < len(schedule):
                 repack.prefetch_dense(_block_dense_names(schedule[_sched_i + 3]))
+            if use_dense_prefetch:
+                repack.dense_prefetch_activate()
+                if _sched_i + 1 < len(schedule):
+                    repack.dense_prefetch_start(_block_dense_groups(schedule[_sched_i + 1]))
             p = f"layers.{spec.sub_idx}."
             _tslot = _tap_slot_map.get(spec.sub_idx, -1)
             if spec.ltype == "mlp":
@@ -2009,6 +2299,9 @@ def run_v7_pure_npu_prefill(
             # Keep RSS tightly bounded: evict per-block weight cache every block!
             drv._packed_w_cache.clear()
 
+        if use_dense_prefetch:
+            repack.dense_prefetch_reset()
+
         # Capture final readout slot 4 for TLWU prompt tail seeding
         if n_tap_tail > 0:
             fin_read = repack.dense_f32("wide_residual_readout.read_logit")
@@ -2043,6 +2336,7 @@ def run_v7_pure_npu_prefill(
             "tlwu_taps_bf16": tlwu_taps_bf16 if n_tap_tail > 0 else None,
         }
     finally:
+        repack.dense_prefetch_reset()
         repack.moe_prefetch_cancel()
         repack.release_xdna()
         drv.close()
