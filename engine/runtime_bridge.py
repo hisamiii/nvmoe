@@ -1787,6 +1787,13 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
         ctypes.c_uint32,
     ]
     lib.nc16_decode_verify_k_ws_bytes.restype = ctypes.c_uint64
+    if hasattr(lib, "nc16_decode_verify_k_ws_bytes_for_version"):
+        lib.nc16_decode_verify_k_ws_bytes_for_version.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        lib.nc16_decode_verify_k_ws_bytes_for_version.restype = ctypes.c_uint64
     lib.nc16_decode_ctx_create.argtypes = [ctypes.POINTER(Nc16DecodeInit)]
     lib.nc16_decode_ctx_create.restype = ctypes.c_void_p
     lib.nc16_decode_ctx_destroy.argtypes = [ctypes.c_void_p]
@@ -1964,6 +1971,36 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
     lib.nc16_decode_attach_gdp_spec_ring.restype = ctypes.c_int
     lib.nc16_decode_attach_omni_suffix.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.nc16_decode_attach_omni_suffix.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_stage_crystalball_prefetch"):
+        lib.nc16_decode_stage_crystalball_prefetch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        lib.nc16_decode_stage_crystalball_prefetch.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_cancel_crystalball_epoch"):
+        lib.nc16_decode_cancel_crystalball_epoch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        lib.nc16_decode_cancel_crystalball_epoch.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_commit_crystalball_epoch"):
+        lib.nc16_decode_commit_crystalball_epoch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        lib.nc16_decode_commit_crystalball_epoch.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_set_horizon_tokens"):
+        lib.nc16_decode_set_horizon_tokens.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint32,
+        ]
+        lib.nc16_decode_set_horizon_tokens.restype = ctypes.c_int
     lib.nc16_decode_enable_dflash_taps.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.nc16_decode_enable_dflash_taps.restype = ctypes.c_int
     lib.nc16_decode_read_dflash_taps.argtypes = [
@@ -2079,8 +2116,16 @@ def penumbra_ensure_file_from_nc16(
     return int(out_bytes.value)
 
 
-def decode_verify_k_ws_bytes(max_k: int, vocab_size: int = 262144) -> int:
+def decode_verify_k_ws_bytes(
+    max_k: int, vocab_size: int = 262144, archive_version: int = 0
+) -> int:
     lib = load_decode_lib()
+    if archive_version and hasattr(lib, "nc16_decode_verify_k_ws_bytes_for_version"):
+        return int(
+            lib.nc16_decode_verify_k_ws_bytes_for_version(
+                int(archive_version), int(max_k), int(vocab_size)
+            )
+        )
     return int(lib.nc16_decode_verify_k_ws_bytes(int(max_k), int(vocab_size)))
 
 
@@ -2366,6 +2411,69 @@ class DecodeStepBridge:
         )
         if rc != 0:
             raise RuntimeError(f"nc16_decode_attach_omni_suffix failed: {self.last_error()}")
+
+    def stage_crystalball_prefetch(self, items, epoch: int = 1) -> int:
+        """Stages #1018 Crystal-Ball cold-union candidates in the C++
+        decode-step userspace priority queue (kPrefetchDraft, epoch-tagged)."""
+        n = len(items)
+        if n == 0:
+            return 0
+        layers = np.empty(n, dtype=np.int32)
+        experts = np.empty(n, dtype=np.int32)
+        probs = np.empty(n, dtype=np.float32)
+        modes = np.empty(n, dtype=np.int32)
+        for i, it in enumerate(items):
+            layers[i] = int(it[0])
+            experts[i] = int(it[1])
+            probs[i] = float(it[2])
+            modes[i] = int(it[3]) if len(it) > 3 else 0
+        rc = int(
+            self._lib.nc16_decode_stage_crystalball_prefetch(
+                self._handle,
+                layers.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                experts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                probs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                modes.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                int(n),
+                int(epoch),
+            )
+        )
+        if rc < 0:
+            raise RuntimeError(
+                f"nc16_decode_stage_crystalball_prefetch failed: {self.last_error()}"
+            )
+        return int(rc)
+
+    def cancel_crystalball_epoch(self, min_epoch: int) -> int:
+        rc = int(self._lib.nc16_decode_cancel_crystalball_epoch(self._handle, int(min_epoch)))
+        if rc < 0:
+            raise RuntimeError(
+                f"nc16_decode_cancel_crystalball_epoch failed: {self.last_error()}"
+            )
+        return int(rc)
+
+    def commit_crystalball_epoch(self, valid_epoch: int) -> int:
+        rc = int(self._lib.nc16_decode_commit_crystalball_epoch(self._handle, int(valid_epoch)))
+        if rc < 0:
+            raise RuntimeError(
+                f"nc16_decode_commit_crystalball_epoch failed: {self.last_error()}"
+            )
+        return int(rc)
+
+    def set_horizon_tokens(self, tokens) -> None:
+        toks = np.ascontiguousarray(tokens, dtype=np.int32)
+        ptr = (
+            toks.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            if toks.size > 0
+            else None
+        )
+        rc = int(
+            self._lib.nc16_decode_set_horizon_tokens(
+                self._handle, ptr, int(toks.size)
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_set_horizon_tokens failed: {self.last_error()}")
 
     def enable_dflash_taps(self, enabled: bool) -> None:
         rc = int(self._lib.nc16_decode_enable_dflash_taps(self._handle, 1 if enabled else 0))

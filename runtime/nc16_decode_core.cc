@@ -304,6 +304,198 @@ int DecodeContext::ReadyFirstWaitDemand(const uint64_t* demand_tags, uint32_t n_
                                /*force_all=*/true);
 }
 
+int DecodeContext::StageCrystalBallPrefetch(const int32_t* layers,
+                                            const int32_t* experts,
+                                            const float* probs,
+                                            const int32_t* modes, uint32_t n,
+                                            uint32_t epoch) {
+  if (!cb_queue) return -1;
+  if (n == 0 || !layers || !experts || !probs) return 0;
+  uint32_t staged = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    const int32_t l = layers[i];
+    const int32_t e = experts[i];
+    if (l < 0 || static_cast<uint32_t>(l) >= n_moe_layers || e < 0 ||
+        static_cast<uint32_t>(e) >= n_experts) {
+      continue;
+    }
+    const int32_t iid =
+        expert_map[static_cast<size_t>(l) * n_experts +
+                   static_cast<uint32_t>(e)];
+    if (iid < 0 || static_cast<size_t>(iid) >= item_to_slot.size()) continue;
+    if (cache->IsResident(iid) || item_to_slot[static_cast<size_t>(iid)] >= 0)
+      continue;
+    if (static_cast<size_t>(iid) < prefetch_item_mask.size() &&
+        prefetch_item_mask[static_cast<size_t>(iid)] != 0u)
+      continue;
+    const auto& ed = expert_toc[static_cast<size_t>(iid)];
+    nc16::StagedIoRequest item;
+    item.req.file_offset = ed.file_offset;
+    item.req.length = ed.slab_bytes;
+    item.req.dst = nullptr;
+    item.req.user_tag = 0;
+    item.req.is_prefetch = true;
+    item.priority = nc16::IoPriority::kPrefetchDraft;
+    item.moe_layer = l;
+    item.expert_id = e;
+    item.slab_mode = modes ? modes[i] : 0;
+    item.score = probs[i];
+    item.draft_epoch = epoch;
+    const uint64_t before = cb_queue->DraftStagedBytes();
+    cb_queue->StagePrefetch(item);
+    if (cb_queue->DraftStagedBytes() > before) staged++;
+  }
+  return static_cast<int>(staged);
+}
+
+void DecodeContext::ActivatePendingCrystalBall() {
+  if (!cb_queue) return;
+  auto items = cb_queue->TakeStaged();
+  if (items.empty()) return;
+  std::sort(items.begin(), items.end(),
+            [](const nc16::StagedIoRequest& a,
+               const nc16::StagedIoRequest& b) {
+              if (a.priority != b.priority)
+                return static_cast<uint8_t>(a.priority) <
+                       static_cast<uint8_t>(b.priority);
+              if (a.moe_layer != b.moe_layer) return a.moe_layer < b.moe_layer;
+              return a.score > b.score;
+            });
+  for (const auto& item : items) {
+    if (item.priority != nc16::IoPriority::kPrefetchDraft) continue;
+    const int32_t l = item.moe_layer;
+    const int32_t e = item.expert_id;
+    if (l < 0 || static_cast<uint32_t>(l) >= n_moe_layers || e < 0 ||
+        static_cast<uint32_t>(e) >= n_experts)
+      continue;
+    const int32_t iid =
+        expert_map[static_cast<size_t>(l) * n_experts +
+                   static_cast<uint32_t>(e)];
+    if (iid < 0 || static_cast<size_t>(iid) >= item_to_slot.size()) continue;
+    if (cache->IsResident(iid) || item_to_slot[static_cast<size_t>(iid)] >= 0)
+      continue;
+    if (static_cast<size_t>(iid) < prefetch_item_mask.size() &&
+        prefetch_item_mask[static_cast<size_t>(iid)] != 0u)
+      continue;
+    PrefetchEntry pe;
+    pe.item_id = iid;
+    pe.slab_slot = -1;
+    pe.moe_layer = l;
+    pe.tag = 0;
+    pe.slab_bytes = expert_toc[static_cast<size_t>(iid)].slab_bytes;
+    pe.cls = ItemClass(iid);
+    pe.priority = 4u;
+    pe.score = item.score;
+    pe.submitted = false;
+    pe.ready = false;
+    pe.abandoned = false;
+    pe.draft_epoch = item.draft_epoch;
+    pe.draft_tier = true;
+    active_prefetches.push_back(pe);
+    prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+  }
+}
+
+uint32_t DecodeContext::CancelCrystalBallEpoch(uint32_t min_epoch) {
+  uint32_t cancelled = 0;
+  if (cb_queue) cancelled += cb_queue->CancelStaleEpoch(min_epoch, nullptr);
+  size_t i = 0;
+  while (i < active_prefetches.size()) {
+    auto& pf = active_prefetches[i];
+    if (pf.draft_tier && pf.draft_epoch < min_epoch) {
+      if (pf.item_id >= 0 &&
+          static_cast<size_t>(pf.item_id) < prefetch_item_mask.size()) {
+        prefetch_item_mask[static_cast<size_t>(pf.item_id)] = 0u;
+      }
+      if (!pf.submitted) {
+        cancelled++;
+        active_prefetches[i] = active_prefetches.back();
+        active_prefetches.pop_back();
+        continue;
+      }
+      if (pf.ready || pf.abandoned) {
+        if (pf.slab_slot >= 0) ReturnFreeSlot(pf.slab_slot);
+        cancelled++;
+        active_prefetches[i] = active_prefetches.back();
+        active_prefetches.pop_back();
+        continue;
+      }
+      // In-flight stale draft read: mark H1c-polluted/abandoned; completion
+      // reclaims the slot and never admits the slab into the expert cache.
+      pf.abandoned = true;
+      cancelled++;
+    }
+    ++i;
+  }
+  return cancelled;
+}
+
+uint32_t DecodeContext::CommitCrystalBallEpoch(uint32_t valid_epoch) {
+  uint32_t promoted = 0;
+  for (auto& pf : active_prefetches) {
+    if (pf.draft_tier && pf.draft_epoch == valid_epoch && pf.priority == 4u) {
+      pf.priority = static_cast<uint8_t>(
+          (pf.moe_layer >= 0 && pf.moe_layer < 4)
+              ? 1u
+              : ((pf.moe_layer < 12) ? 2u : 3u));
+      promoted++;
+    }
+  }
+  return promoted;
+}
+
+void DecodeContext::IssueHorizonPrefetches(uint32_t cur_moe_idx) {
+  if (!enable_spec_prefetch || !slab_direct_io_safe || !omni_suffix ||
+      horizon_tokens.empty() || n_experts > 512u || n_moe_layers == 0u) {
+    return;
+  }
+  for (uint32_t d = 1u; d <= 2u; ++d) {
+    const uint32_t L = cur_moe_idx + d;
+    if (L >= n_moe_layers) break;
+    uint8_t resident_mask[512] = {};
+    for (uint32_t e = 0; e < n_experts; ++e) {
+      const int32_t iid =
+          expert_map[static_cast<size_t>(L) * n_experts + e];
+      if (iid < 0 || cache->IsResident(iid) ||
+          item_to_slot[static_cast<size_t>(iid)] >= 0 ||
+          prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+        resident_mask[e] = 1u;
+      }
+    }
+    int32_t pred[4] = {};
+    const uint32_t npred = omni_suffix->PredictHorizonColdExperts(
+        horizon_tokens.data(), static_cast<uint32_t>(horizon_tokens.size()), L,
+        resident_mask, pred, std::min<uint32_t>(4u, n_experts));
+    for (uint32_t j = 0; j < npred; ++j) {
+      const int32_t eid = pred[j];
+      if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts) continue;
+      const int32_t iid =
+          expert_map[static_cast<size_t>(L) * n_experts +
+                     static_cast<uint32_t>(eid)];
+      if (iid < 0 || cache->IsResident(iid) ||
+          item_to_slot[static_cast<size_t>(iid)] >= 0 ||
+          prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+        continue;
+      }
+      PrefetchEntry pe;
+      pe.item_id = iid;
+      pe.slab_slot = -1;
+      pe.moe_layer = static_cast<int32_t>(L);
+      pe.tag = 0;
+      pe.slab_bytes = expert_toc[static_cast<size_t>(iid)].slab_bytes;
+      pe.cls = ItemClass(iid);
+      pe.priority = static_cast<uint8_t>(d == 1u ? 1u : 2u);
+      pe.score = 0.8f - 0.1f * static_cast<float>(d);
+      pe.submitted = false;
+      pe.ready = false;
+      pe.abandoned = false;
+      active_prefetches.push_back(pe);
+      prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+      perf.verify_k_hopt_prefetches++;
+    }
+  }
+}
+
 uint32_t DecodeContext::InFlightPrefetchCount() const {
   uint32_t n = 0;
   for (const auto& pf : active_prefetches) {
@@ -1070,7 +1262,7 @@ bool DecodeContext::UseK1MoeBatched(const SlotDispatchInfo* subset,
 }
 
 uint64_t ComputeVkWsLayout(uint32_t max_k, uint32_t vocab_size,
-                           VkWsLayout* out) {
+                           VkWsLayout* out, uint32_t archive_version) {
   VkWsLayout l = {};
   if (max_k == 0) {
     if (out) *out = l;
@@ -1139,8 +1331,13 @@ uint64_t ComputeVkWsLayout(uint32_t max_k, uint32_t vocab_size,
   l.u_desc = alloc_sl(max_u * 64ULL);
   l.u_w2_desc = alloc_sl(max_u * 64ULL);
   l.u_cnt = alloc_sl(max_u * 32ULL * 4ULL);
-  l.u_col = alloc_sl(max_u * 32ULL * 128ULL * 4ULL);
-  l.v5_alive_idx = alloc_sl(max_u * 4096ULL * 2ULL);
+  // v7 verify-K kernels use the persistent/wide b128 path and never touch the
+  // legacy v3 u_col (2.50 MiB) or v5_alive_idx (1.25 MiB) scratch. Omit both
+  // on v7 archives (3.75 MiB reclaimed per context / verify-K workspace).
+  if (archive_version != 7u) {
+    l.u_col = alloc_sl(max_u * 32ULL * 128ULL * 4ULL);
+    l.v5_alive_idx = alloc_sl(max_u * 4096ULL * 2ULL);
+  }
   l.v6_vk_e8_desc = alloc_sl(2ULL * K * 1024ULL);
   l.v6_vk_w1_desc = alloc_sl(2ULL * K * 512ULL);
   l.v6_vk_w2_desc = alloc_sl(2ULL * K * 512ULL);
@@ -1231,7 +1428,14 @@ const char* nc16_decode_last_error(void) { return g_decode_error.c_str(); }
 
 uint64_t nc16_decode_verify_k_ws_bytes(uint32_t max_k, uint32_t vocab_size) {
   if (max_k == 0 || max_k > NC16_VERIFY_MAX_K) return 0;
-  return ComputeVkWsLayout(max_k, vocab_size, nullptr);
+  return ComputeVkWsLayout(max_k, vocab_size, nullptr, 0);
+}
+
+uint64_t nc16_decode_verify_k_ws_bytes_for_version(uint32_t archive_version,
+                                                   uint32_t max_k,
+                                                   uint32_t vocab_size) {
+  if (max_k == 0 || max_k > NC16_VERIFY_MAX_K) return 0;
+  return ComputeVkWsLayout(max_k, vocab_size, nullptr, archive_version);
 }
 
 void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
@@ -1271,7 +1475,8 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
   ctx->archive_version = init->archive_version ? init->archive_version : 3u;
   if (ctx->vk_max_k > 0 && ctx->vk_ws_buf && ctx->vk_ws_host) {
     const uint64_t need =
-        ComputeVkWsLayout(ctx->vk_max_k, init->vocab_size, &ctx->vk);
+        ComputeVkWsLayout(ctx->vk_max_k, init->vocab_size, &ctx->vk,
+                          ctx->archive_version);
     if (ctx->vk_ws_bytes < need) {
       SetDecodeError("vk_ws_buf too small: need " + std::to_string(need));
       return nullptr;
@@ -1558,6 +1763,11 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
     int w = std::atoi(pw);
     if (w >= 0) ctx->profile_warmup_tokens = static_cast<uint32_t>(w);
   }
+  if (ctx->uring) {
+    ctx->cb_queue = std::make_unique<nc16::UringPriorityQueue>(
+        ctx->uring, ctx->spec_hw_qd);
+    ctx->cb_queue->SetDraftByteBudget(160ULL * 1024 * 1024);
+  }
   if (ctx->InitV5Ksplit() != 0) {
     return nullptr;
   }
@@ -1578,6 +1788,9 @@ void nc16_decode_reset_state(void* ctx) {
   auto* c = static_cast<DecodeContext*>(ctx);
   c->WaitAsyncRlsReplay();
   c->DrainAllPrefetches();
+  c->H1cWindowAbort();
+  c->horizon_tokens.clear();
+  if (c->cb_queue) (void)c->cb_queue->TakeStaged();
   c->consec_zero_miss_layers = 0;
   c->pending_dsa_kv.clear();
   // Drop any uncommitted sequential-verify window state so the KV deferral

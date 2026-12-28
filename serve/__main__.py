@@ -192,7 +192,9 @@ def build_real_state(args: argparse.Namespace, config: ServerConfig, rss_guard: 
         device_uri=args.device,
         max_rss_gib=float(args.max_rss_gib),
         enable_suffix_spec=(draft_mode != "off"),
-        enable_gdp_ring=True,
+        # v7 batch verify_k rolls back GDP via the 0.15 ms GPU snapshot; the
+        # host GdpSpecRing is dead on v7 and wastes ~28.8 MiB.
+        enable_gdp_ring=False,
         crystalball_bin_path=args.crystalball_bin,
         ncab_v2_path=args.ncab_v2_bin,
     )
