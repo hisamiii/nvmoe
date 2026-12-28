@@ -106,7 +106,11 @@ def resolve_strike6_mega_kernels(
         raise RuntimeError(f"missing required Strike 6 megakernel .xdna binary(s): {missing}")
     return out
 
-NC16_FILE_MAGIC = b"NC16"
+# Canonical on-disk .nc16 magic: the full 8 bytes at offset 0, shared by every
+# archive version (v5/v6/v7 differ only in the u32 version field at offset 8).
+# Verified against models/nemochonk-nano-95b-mxfp4-{v6,v7}.nc16 headers:
+#   4e43 3136 0000 0001  -> b"NC16\x00\x00\x00\x01"
+NC16_FILE_MAGIC = b"NC16\x00\x00\x00\x01"
 NC16_VERSION_V7 = 7
 
 
@@ -123,8 +127,8 @@ def assert_v7_nc16_archive(nc16_path: str | Path) -> int:
     if len(hdr) < 16:
         raise ValueError(f"{p}: truncated nc16 header ({len(hdr)} B)")
     magic, version = struct.unpack_from("<8sI", hdr, 0)
-    if magic != b"NC16\x00\x00\x00\x01":
-        raise ValueError(f"{p}: bad nc16 magic {magic!r} (expected b'NC16\\x00\\x00\\x00\\x01')")
+    if magic != NC16_FILE_MAGIC:
+        raise ValueError(f"{p}: bad nc16 magic {magic!r} (expected {NC16_FILE_MAGIC!r})")
     if int(version) != NC16_VERSION_V7:
         raise ValueError(
             f"{p}: unsupported nc16 version v{version} (NCAB v2 #1086 requires v7.nc16 ONLY; "

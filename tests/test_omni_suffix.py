@@ -27,6 +27,7 @@ import json
 import os
 import sys
 import time
+import unittest
 from pathlib import Path
 from typing import Dict, List, Sequence
 
@@ -58,7 +59,14 @@ from engine.omni_suffix import (
 )
 from engine.suffix_spec import SuffixSpecConfig, SuffixSpecEngine
 from engine.tokenizer import TekkenTokenizer
-from bench_spec_beyond_suffix import Nc16V5Physics, build_workloads
+try:
+    from bench_spec_beyond_suffix import Nc16V5Physics, build_workloads
+except ImportError:  # removed by purge 80f5088 (phase-1 dead-file purge)
+    Nc16V5Physics = None
+    build_workloads = None
+    _MISSING_HELPER = ("bench_spec_beyond_suffix", "80f5088")
+else:
+    _MISSING_HELPER = None
 
 
 def _causal_logits_row(hist: Sequence[int], vocab: int, copy_bias: float = 10.0) -> np.ndarray:
@@ -181,6 +189,11 @@ def test_python_stochastic_leviathan() -> None:
 
 
 def test_cpp20_head_to_head_4_workloads() -> dict:
+    if _MISSING_HELPER is not None:
+        raise unittest.SkipTest(
+            f"{_MISSING_HELPER[0]} was removed by purge {_MISSING_HELPER[1]}; "
+            "this benchmark cannot build its workloads"
+        )
     phys = Nc16V5Physics(None)
     tok = TekkenTokenizer(DEFAULT_TEKKEN_PATH)
     workloads, _ = build_workloads(tok)

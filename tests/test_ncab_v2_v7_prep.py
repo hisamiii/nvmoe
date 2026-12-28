@@ -66,8 +66,8 @@ class TestV7OnlyGuardsAndBatching(unittest.TestCase):
             p_v7 = Path(td) / "ok_v7.nc16"
             p_v6 = Path(td) / "bad_v6.nc16"
             p_bad = Path(td) / "bad_magic.nc16"
-            p_v7.write_bytes(struct.pack("<4sIII", NC16_FILE_MAGIC, NC16_VERSION_V7, 0, 0))
-            p_v6.write_bytes(struct.pack("<4sIII", NC16_FILE_MAGIC, 6, 0, 0))
+            p_v7.write_bytes(struct.pack("<8sII", NC16_FILE_MAGIC, NC16_VERSION_V7, 0))
+            p_v6.write_bytes(struct.pack("<8sII", NC16_FILE_MAGIC, 6, 0))
             p_bad.write_bytes(b"NOPE" + b"\x00" * 12)
 
             self.assertEqual(assert_v7_nc16_archive(p_v7), 7)
