@@ -1,0 +1,98 @@
+device: AMD Radeon 8060S Graphics | torch=2.14.0+rocm10.1.0rc2 | hip=7.16.26382
+seq_len=512 | ROCFFT_RTC_PROCESS=0 AOTRITON=1
+  L00/43 sub=00 (linear_attention )   3.0s rss=3.68G vram=2.46G
+  L07/43 sub=09 (shortcut_moe_gdp )  25.3s rss=5.05G vram=5.73G
+  L14/43 sub=21 (shortcut_moe_attn)  53.3s rss=5.32G vram=5.73G
+  L21/43 sub=34 (shortcut_moe_gdp )  85.0s rss=5.32G vram=5.76G
+  L28/43 sub=47 (linear_attention ) 111.9s rss=5.32G vram=5.76G
+  L35/43 sub=59 (shortcut_moe_gdp ) 137.0s rss=5.32G vram=5.76G
+  L42/43 sub=70 (linear_attention ) 153.0s rss=5.32G vram=5.76G
+  L43/43 sub=71 (mlp              ) 153.7s rss=5.32G vram=5.76G
+  all 7 modes forward done in 153.7s | mxfp4_max_err=0.000e+00
+  logit comparison done in 1.9s
+
+=== SUMMARY (vs bf16_ref, 512 tok) ===
+all_bfp16_1pass                            | KL=0.004325 | max_abs=0.6936 | h_rel_l2=0.05133 | top1=96.68% | rt=97.31% (exact=74.92%)
+fp8_act_ref                                | KL=0.010273 | max_abs=1.0032 | h_rel_l2=0.07960 | top1=93.75% | rt=95.42% (exact=59.38%)
+moe_only_1pass                             | KL=0.002957 | max_abs=0.5297 | h_rel_l2=0.03948 | top1=96.09% | rt=97.95% (exact=80.60%)
+dense_ozaki3_moe_1pass                     | KL=0.002826 | max_abs=0.5104 | h_rel_l2=0.03832 | top1=95.51% | rt=97.89% (exact=80.36%)
+dense_ozaki3_moe_2pass_w1_sparse_w2_drop   | KL=0.002919 | max_abs=0.5216 | h_rel_l2=0.03819 | top1=95.90% | rt=97.98% (exact=80.78%)
+dense_ozaki3_moe_2pass_w1_sparse_w2_ovf    | KL=0.002767 | max_abs=0.5120 | h_rel_l2=0.03767 | top1=96.68% | rt=98.01% (exact=81.17%)
+
+=== SUMMARY (vs fp8_act_ref, 512 tok) ===
+all_bfp16_1pass                            | KL=0.011100 | max_abs=1.0953 | h_rel_l2=0.08574 | top1=93.95% | rt=95.19% (exact=57.71%)
+moe_only_1pass                             | KL=0.010589 | max_abs=1.0384 | h_rel_l2=0.08255 | top1=94.53% | rt=95.30% (exact=58.53%)
+dense_ozaki3_moe_1pass                     | KL=0.010676 | max_abs=1.0238 | h_rel_l2=0.08174 | top1=92.97% | rt=95.27% (exact=58.19%)
+dense_ozaki3_moe_2pass_w1_sparse_w2_drop   | KL=0.010812 | max_abs=1.0465 | h_rel_l2=0.08254 | top1=93.55% | rt=95.28% (exact=58.45%)
+dense_ozaki3_moe_2pass_w1_sparse_w2_ovf    | KL=0.010555 | max_abs=1.0202 | h_rel_l2=0.08060 | top1=94.34% | rt=95.33% (exact=58.84%)
+
+=== W2 2:4 OVERFLOW ===
+{
+  "raw_relu2": {
+    "zero_frac": 0.8230870144707816,
+    "group_gt2_overflow_frac": 0.02831479481288365,
+    "group_nnz_hist": [
+      70686109,
+      52856211,
+      19101690,
+      3802353,
+      354277
+    ],
+    "group_nnz_frac": [
+      0.4815109048570905,
+      0.3600543635232108,
+      0.13011993680681502,
+      0.025901474271501815,
+      0.002413320541381836
+    ]
+  },
+  "post_bfp16ebs8": {
+    "zero_frac": 0.8392199363027301,
+    "group_gt2_overflow_frac": 0.018324995040893556,
+    "group_nnz_hist": [
+      73947133,
+      54161129,
+      16002257,
+      2515662,
+      174459
+    ],
+    "group_nnz_frac": [
+      0.5037248679569789,
+      0.3689434119633266,
+      0.10900672503880092,
+      0.017136587415422712,
+      0.0011884076254708427
+    ],
+    "nz_elem_overflow_frac": 0.030341763489884304,
+    "dropped_l1_frac": 0.00666711608713995,
+    "dropped_l2_energy_frac": 0.0010375753919995645,
+    "dropped_l2_rel_norm": 0.032211417106354764,
+    "per_layer_group_gt2_min": 0.0027952194213867188,
+    "per_layer_group_gt2_max": 0.06894683837890625,
+    "per_layer_group_gt2_mean": 0.018324995040893553
+  }
+}
+
+=== DENSE OZAKI SPARSITY ===
+{
+  "W_lo_zero_frac": 0.2362997673994658,
+  "W_lo_group_le2_frac": 0.23828105511480382,
+  "W_lo_group_gt2_frac": 0.7617189448851962,
+  "A_lo_zero_frac": 0.3432454953248473,
+  "A_lo_group_le2_frac": 0.3860396086093044,
+  "A_lo_group_gt2_frac": 0.6139603913906956,
+  "tflops": {
+    "aie2p_dense_tflops_ref": 54.5,
+    "aie2p_sparse_tflops_ref": 118.0,
+    "ozaki3_all_dense_eff_tflops": 18.166666666666668,
+    "ozaki3_1d_2s_ideal_eff_tflops": 28.33039647577093,
+    "ozaki3_1d_2s_ovf_scaled_eff_tflops": 21.296498520794177,
+    "ozaki3_strict_no_ovf_eff_tflops": 18.166666666666664,
+    "w_lo_zero_frac": 0.2362997673994658,
+    "w_lo_group_le2_frac": 0.23828105511480382,
+    "a_lo_zero_frac": 0.3432454953248473,
+    "a_lo_group_le2_frac": 0.3860396086093044
+  }
+}
+
+wrote /home/q/Development/Projects/nemochonk-16g/results/bfp16ebs8_ablation.json | peak_rss=5.32G | peak_vram=5.76G | total=156.5s
