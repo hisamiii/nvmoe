@@ -1570,6 +1570,126 @@ int DecodeContext::VkRecordNonMoeBlock(uint32_t k_cur, const nc16_block_desc_t& 
 }
 
 int DecodeContext::VkRecordMoeStepA(uint32_t k_cur, const nc16_block_desc_t& b) {
+  spec_cand_count = 0;
+  // L+1 real-gate lookahead (depth=1): maximizes precision (~70%+) and halves
+  // Step-A overhead vs depth=2 while covering the full L+1 cold union.
+  const uint32_t target_depth =
+      std::min<uint32_t>(spec_lookahead_depth, 1u);
+  if (enable_spec_prefetch && slab_direct_io_safe &&
+      consec_zero_miss_layers < 28u && !BisectActive() && UseVkV6FastPath() &&
+      target_depth > 0u && b.block_idx >= 0 &&
+      static_cast<size_t>(b.block_idx) < k1_blocks.size() &&
+      k1_blocks[static_cast<size_t>(b.block_idx)].moe_gate_ks.valid &&
+      k1_blocks[static_cast<size_t>(b.block_idx)].moe_down_ks.valid &&
+      vk.spec_routed_in.len > 0 && vk.spec_router_logits.len > 0 &&
+      vk.spec_ks_partial.len > 0) {
+    for (uint32_t nb_i = static_cast<uint32_t>(b.block_idx) + 1u;
+         nb_i < blocks.size() && spec_cand_count < target_depth; ++nb_i) {
+      if (blocks[nb_i].moe_idx >= 0 && nb_i < k1_blocks.size() &&
+          k1_blocks[nb_i].moe_gate_ks.valid &&
+          k1_blocks[nb_i].moe_gate_ks.ks <= 16u) {
+        spec_cand_b_idx[spec_cand_count++] = static_cast<int32_t>(nb_i);
+      }
+    }
+  }
+
+  if (spec_cand_count > 0u) {
+    const auto& k1b = k1_blocks[static_cast<size_t>(b.block_idx)];
+    const uint64_t sr_stride = static_cast<uint64_t>(vk_max_k) * 3072ULL * 4ULL;
+    const uint64_t sr_xt_stride =
+        std::max<uint64_t>(vk_max_k, 16ULL) * 3072ULL * 4ULL;
+    const uint64_t p3_stride =
+        static_cast<uint64_t>(vk_max_k) * 16ULL * 512ULL * 4ULL;
+    const uint64_t slg_stride = static_cast<uint64_t>(vk_max_k) * 512ULL * 4ULL;
+
+    if (VkDispatchReadStreamsRmsNorm(k_cur, b.moe_read_logit, b.moe_pre_norm_w,
+                                     vk.routed_in, 0) != 0)
+      return -1;
+    for (uint32_t d = 0; d < spec_cand_count; ++d) {
+      const auto& nb = blocks[static_cast<size_t>(spec_cand_b_idx[d])];
+      const nc16_buf_slice_t sr_in = {
+          vk.spec_routed_in.off + static_cast<uint64_t>(d) * sr_stride,
+          sr_stride};
+      if (VkDispatchReadStreamsRmsNorm(k_cur, nb.moe_read_logit,
+                                       nb.moe_pre_norm_w, sr_in,
+                                       (d + 1u == spec_cand_count) ? 1 : 0) !=
+          0)
+        return -1;
+    }
+
+    const bool use_xt = (k_cur >= 5u && kernels.vk_v6_transpose_x);
+    if (use_xt) {
+      if (VkDispatchV6TransposeX(k_cur, b.moe_gate.k_in, vk.routed_in,
+                                 vk.mlp_z, 0) != 0)
+        return -1;
+      for (uint32_t d = 0; d < spec_cand_count; ++d) {
+        const auto& nb = blocks[static_cast<size_t>(spec_cand_b_idx[d])];
+        const nc16_buf_slice_t sr_in = {
+            vk.spec_routed_in.off + static_cast<uint64_t>(d) * sr_stride,
+            sr_stride};
+        const nc16_buf_slice_t sr_xt = {
+            vk.spec_routed_in_xt.off + static_cast<uint64_t>(d) * sr_xt_stride,
+            sr_xt_stride};
+        if (VkDispatchV6TransposeX(k_cur, nb.moe_gate.k_in, sr_in, sr_xt,
+                                   (d + 1u == spec_cand_count) ? 1 : 0) != 0)
+          return -1;
+      }
+    }
+
+    if (VkDispatchV6Shk2KsplitOnly(k_cur, b.moe_gate, k1b.moe_gate_ks,
+                                   use_xt ? vk.mlp_z : vk.routed_in,
+                                   vk.zskip_partial, 0, use_xt) != 0)
+      return -1;
+    if (VkDispatchV6Shk2KsplitOnly(k_cur, b.moe_down_proj, k1b.moe_down_ks,
+                                   use_xt ? vk.mlp_z : vk.routed_in,
+                                   vk.ks_partial2, 0, use_xt) != 0)
+      return -1;
+    for (uint32_t d = 0; d < spec_cand_count; ++d) {
+      const uint32_t nbi = static_cast<uint32_t>(spec_cand_b_idx[d]);
+      const auto& nb = blocks[nbi];
+      const auto& k1n = k1_blocks[nbi];
+      const nc16_buf_slice_t sr_x =
+          use_xt
+              ? nc16_buf_slice_t{vk.spec_routed_in_xt.off +
+                                     static_cast<uint64_t>(d) * sr_xt_stride,
+                                 sr_xt_stride}
+              : nc16_buf_slice_t{vk.spec_routed_in.off +
+                                     static_cast<uint64_t>(d) * sr_stride,
+                                 sr_stride};
+      const nc16_buf_slice_t p3 = {
+          vk.spec_ks_partial.off + static_cast<uint64_t>(d) * p3_stride,
+          p3_stride};
+      if (VkDispatchV6Shk2KsplitOnly(k_cur, nb.moe_gate, k1n.moe_gate_ks, sr_x,
+                                     p3, (d + 1u == spec_cand_count) ? 1 : 0,
+                                     use_xt) != 0)
+        return -1;
+    }
+
+    if (VkDispatchV6Combine(k_cur, b.moe_gate.n_out, k1b.moe_gate_ks.ks, 0,
+                            vk.zskip_partial, vk.upd, {}, {},
+                            vk.router_logits, 0) != 0)
+      return -1;
+    if (VkDispatchV6Combine(k_cur, b.moe_down_proj.n_out, k1b.moe_down_ks.ks, 0,
+                            vk.ks_partial2, vk.upd, {}, {}, vk.h_lat, 0) != 0)
+      return -1;
+    for (uint32_t d = 0; d < spec_cand_count; ++d) {
+      const uint32_t nbi = static_cast<uint32_t>(spec_cand_b_idx[d]);
+      const auto& nb = blocks[nbi];
+      const auto& k1n = k1_blocks[nbi];
+      const nc16_buf_slice_t p3 = {
+          vk.spec_ks_partial.off + static_cast<uint64_t>(d) * p3_stride,
+          p3_stride};
+      const nc16_buf_slice_t slg = {
+          vk.spec_router_logits.off + static_cast<uint64_t>(d) * slg_stride,
+          slg_stride};
+      if (VkDispatchV6Combine(k_cur, nb.moe_gate.n_out, k1n.moe_gate_ks.ks, 0,
+                              p3, vk.upd, {}, {}, slg,
+                              (d + 1u == spec_cand_count) ? 1 : 0) != 0)
+        return -1;
+    }
+    return 0;
+  }
+
   if (VkDispatchReadStreamsRmsNorm(k_cur, b.moe_read_logit, b.moe_pre_norm_w,
                                    vk.routed_in, 1) != 0)
     return -1;
@@ -3563,6 +3683,13 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
     }
   }
 
+  // 3b. Reap any already-completed SpecPrefetch CQEs (0 syscalls!)
+  if (enable_spec_prefetch && uring->InFlight() > 0) {
+    uring_comps_scratch.clear();
+    (void)uring->ReapReadyCompletions(&uring_comps_scratch);
+    ProcessCqeCompletions(uring_comps_scratch);
+  }
+
   // 4. RLS prediction + UnifiedExpertCache access + pin all unique slots
   rls->PredictLayer(
       moe_idx, h_lat_loc,
@@ -3590,6 +3717,19 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
   for (uint32_t u = 0; u < n_unique; ++u) {
     auto& ue = unique_exps[u];
     const int32_t iid = ue.item_id;
+    int32_t pf_idx = -1;
+    if (enable_spec_prefetch && iid >= 0 &&
+        static_cast<size_t>(iid) < prefetch_item_mask.size() &&
+        prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+      for (size_t pi = 0; pi < active_prefetches.size(); ++pi) {
+        if (!active_prefetches[pi].abandoned &&
+            active_prefetches[pi].item_id == iid) {
+          pf_idx = static_cast<int32_t>(pi);
+          break;
+        }
+      }
+    }
+
     evicted_scratch.clear();
     const auto cres = cache->Access(iid, &evicted_scratch);
     for (int32_t ev_id : evicted_scratch) {
@@ -3607,15 +3747,80 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
       }
     }
     if (cres.hit && item_to_slot[iid] >= 0) {
+      if (pf_idx >= 0) {
+        auto& pf = active_prefetches[static_cast<size_t>(pf_idx)];
+        prefetch_item_mask[static_cast<size_t>(iid)] = 0u;
+        if (!pf.submitted) {
+          spec_staged_cancelled_zero_io++;
+          active_prefetches[static_cast<size_t>(pf_idx)] =
+              active_prefetches.back();
+          active_prefetches.pop_back();
+        } else if (pf.ready) {
+          ReturnFreeSlot(pf.slab_slot);
+          active_prefetches[static_cast<size_t>(pf_idx)] =
+              active_prefetches.back();
+          active_prefetches.pop_back();
+        } else {
+          pf.abandoned = true;
+        }
+      }
       ue.slab_slot = item_to_slot[iid];
       ue.hdr = slot_hdrs[static_cast<size_t>(ue.slab_slot)];
       pinned_slots[n_pinned++] = ue.slab_slot;
       hit_exps[n_hit++] = ue;
+    } else if (pf_idx >= 0 &&
+               active_prefetches[static_cast<size_t>(pf_idx)].submitted) {
+      // SpecPrefetch HIT! Adopt its already-allocated slab_slot (0 copy!)
+      const PrefetchEntry pf = active_prefetches[static_cast<size_t>(pf_idx)];
+      active_prefetches[static_cast<size_t>(pf_idx)] = active_prefetches.back();
+      active_prefetches.pop_back();
+      prefetch_item_mask[static_cast<size_t>(iid)] = 0u;
+
+      if (item_to_slot[iid] >= 0 && item_to_slot[iid] != pf.slab_slot) {
+        ReturnFreeSlot(item_to_slot[iid]);
+      }
+      item_to_slot[iid] = pf.slab_slot;
+      pinned_slots[n_pinned++] = pf.slab_slot;
+      ue.slab_slot = pf.slab_slot;
+
+      if (pf.ready) {
+        perf.spec_prefetch_hits_ready++;
+        const uint8_t* dst_slot = slab_pool_host + SlotBaseOff(pf.slab_slot);
+        nc16_expert_slab_hdr_t sh;
+        std::memcpy(&sh, dst_slot, sizeof(sh));
+        if (sh.magic != NC16_SLAB_MAGIC) {
+          SetDecodeError("verify_k corrupt prefetched expert slab magic");
+          return -1;
+        }
+        slot_hdrs[static_cast<size_t>(pf.slab_slot)] = sh;
+        SyncGpuSlotEntry(iid, pf.slab_slot, &sh);
+        ue.hdr = sh;
+        hit_exps[n_hit++] = ue;
+      } else {
+        SyncGpuSlotEntry(iid, -1, nullptr);
+        perf.spec_prefetch_hits_inflight++;
+        ue.io_tag = pf.tag;
+        ue.already_submitted = true;
+        miss_exps[n_miss++] = ue;
+      }
     } else {
+      if (pf_idx >= 0 &&
+          !active_prefetches[static_cast<size_t>(pf_idx)].submitted) {
+        prefetch_item_mask[static_cast<size_t>(iid)] = 0u;
+        active_prefetches[static_cast<size_t>(pf_idx)] =
+            active_prefetches.back();
+        active_prefetches.pop_back();
+        spec_staged_cancelled_zero_io++;
+      }
       int32_t ss = item_to_slot[iid];
       if (ss < 0) {
-        ss = AllocFreeSlot(ItemClass(iid),
-                           expert_toc[static_cast<size_t>(iid)].slab_bytes);
+        const uint8_t cls = ItemClass(iid);
+        const uint64_t sb = expert_toc[static_cast<size_t>(iid)].slab_bytes;
+        ss = AllocFreeSlot(cls, sb);
+        if (ss < 0 && enable_spec_prefetch) {
+          (void)ReclaimReadyPrefetches(cls, 4u);
+          ss = AllocFreeSlot(cls, sb);
+        }
         if (ss < 0) {
           SetDecodeError("verify_k slab slot pool exhausted without eviction");
           return -1;
@@ -3623,10 +3828,21 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
         item_to_slot[iid] = ss;
       }
       ue.slab_slot = ss;
+      ue.io_tag = next_io_tag++;
+      ue.already_submitted = false;
       pinned_slots[n_pinned++] = ss;
       miss_exps[n_miss++] = ue;
     }
   }
+
+  // Update online TokenExpertTable + L-1 -> L CoActTable using guaranteed-accepted t=0,
+  // and release any stale prefetches for layers <= moe_idx (0-I/O cancel if staged!).
+  if (enable_spec_prefetch) {
+    cur_step_token_id = vk_input_tokens[0];
+    ObserveTokenEarlyAndCoAct(moe_idx, top10_k[0], topk);
+    ReleaseStalePrefetches(static_cast<int32_t>(moe_idx));
+  }
+
   // Track exact MoE SSD expert-union amortization (unique vs unbatched misses).
   perf.verify_k_expert_requests += static_cast<uint64_t>(k_cur) * topk;
   perf.verify_k_unique_experts += n_unique;
@@ -3641,9 +3857,21 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
   }
   perf.cpu_route_us += (NowUs() - t_route0);
 
-  // 5. Submit batched O_DIRECT io_uring reads for ALL unique cold misses!
+  // 5. Submit batched O_DIRECT io_uring reads for ALL unique cold misses
+  //    (LBA-sorted) PLUS L+1 cross-layer SpecPrefetch backfill!
+  //    - While demand misses are pending (n_miss > 0), cap backfill at spec_hw_qd (4)
+  //      so prefetches never congest current-layer demand reads.
+  //    - Once demand misses finish (or on n_miss == 0), pump up to vk_refill_qd
+  //      L+1 prefetches to saturate SN5000S during the ~1.5-2.5ms GPU Batch 2 +
+  //      Merge + trailing non-MoE + L+1 Step A window!
+  const uint32_t vk_backfill_qd = spec_hw_qd;
+  const uint32_t vk_refill_qd = spec_hw_qd;
+  const uint32_t vk_max_ready = std::max<uint32_t>(spec_max_ready, 24u);
+  const uint32_t vk_min_res = std::max<uint32_t>(16u, k_cur * 2u);
+  uint64_t demand_tags[NC16_VERIFY_MAX_K * 10];
+  uint32_t n_demand_tags = 0;
+  uring_reqs_scratch.clear();
   if (n_miss > 0) {
-    uring_reqs_scratch.clear();
     if (!slab_direct_io_safe) {
       if (fallback_bounce.NumSlots() < n_miss ||
           fallback_bounce.SlotBytes() < slab_slot_bytes) {
@@ -3654,7 +3882,10 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
         }
       }
     }
+    uint32_t new_reads = 0;
     for (uint32_t i = 0; i < n_miss; ++i) {
+      demand_tags[n_demand_tags++] = miss_exps[i].io_tag;
+      if (miss_exps[i].already_submitted) continue;
       const auto& ed = expert_toc[miss_exps[i].item_id];
       nc16::SlabReadRequest req;
       req.file_offset = ed.file_offset;
@@ -3663,23 +3894,49 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
                     ? static_cast<void*>(
                           slab_pool_host + SlotBaseOff(miss_exps[i].slab_slot))
                     : fallback_bounce.SlotPtr(i);
-      req.user_tag = i + 1;
+      req.user_tag = miss_exps[i].io_tag;
       req.is_prefetch = false;
       uring_reqs_scratch.push_back(req);
+      new_reads++;
     }
+    if (slab_direct_io_safe && uring_reqs_scratch.size() > 1u) {
+      std::sort(uring_reqs_scratch.begin(), uring_reqs_scratch.end(),
+                [](const nc16::SlabReadRequest& a,
+                   const nc16::SlabReadRequest& b) {
+                  return a.file_offset < b.file_offset;
+                });
+    }
+    if (slab_direct_io_safe) {
+      perf.zero_copy_slab_reads += new_reads;
+    } else {
+      perf.bounce_slab_reads += new_reads;
+    }
+  }
+  const uint32_t pending_dem_new =
+      static_cast<uint32_t>(uring_reqs_scratch.size());
+  const bool defer_spec = (n_miss > 0 && spec_defer_on_miss && !spec_backfill_qd);
+  const uint32_t step5_qd = (n_miss > 0u) ? vk_backfill_qd : vk_refill_qd;
+  if (enable_spec_prefetch && slab_direct_io_safe && !BisectActive()) {
+    if (spec_cand_count > 0u) {
+      VkIssueRouterLookaheadPrefetches(
+          k_cur, uring_reqs_scratch, pending_dem_new, /*stage_only=*/defer_spec,
+          step5_qd, vk_max_ready, vk_min_res);
+    } else if (!defer_spec) {
+      PumpStagedPrefetches(uring_reqs_scratch, pending_dem_new, step5_qd,
+                           vk_max_ready, vk_min_res);
+    }
+  }
+  if (!uring_reqs_scratch.empty()) {
     const uint64_t t_sub0 = NowUs();
-    int rc = uring->SubmitAsync(uring_reqs_scratch);
+    uring_comps_scratch.clear();
+    int rc = uring->SubmitAsync(uring_reqs_scratch, &uring_comps_scratch);
     perf.uring_wait_us += (NowUs() - t_sub0);
     if (rc != 0) {
       SetDecodeError("verify_k uring->SubmitAsync failed rc=" +
                      std::to_string(rc));
       return -1;
     }
-    if (slab_direct_io_safe) {
-      perf.zero_copy_slab_reads += n_miss;
-    } else {
-      perf.bounce_slab_reads += n_miss;
-    }
+    ProcessCqeCompletions(uring_comps_scratch);
   }
 
   // Zero vk.slot_out ONLY on v3 (v5/v6/v7 zskip explicitly writes all 768 outputs
@@ -3737,12 +3994,36 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
 
     const uint64_t t_io0 = NowUs();
     uring_comps_scratch.clear();
-    int rc = uring->WaitCompletions(n_miss, &uring_comps_scratch);
+    int rc = enable_spec_prefetch
+                 ? uring->WaitForTags(demand_tags, n_demand_tags,
+                                      &uring_comps_scratch)
+                 : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+    if (rc == 0) ProcessCqeCompletions(uring_comps_scratch);
     perf.uring_wait_us += (NowUs() - t_io0);
     if (rc != 0) {
-      SetDecodeError("verify_k uring->WaitCompletions failed rc=" +
+      SetDecodeError("verify_k uring wait failed rc=" +
                      std::to_string(rc));
       return -1;
+    }
+
+    // Immediately promote staged L+1 prefetches to saturate NVMe during
+    // GPU Batch 2 + Merge + trailing non-MoE + L+1 Step A!
+    if (enable_spec_prefetch && slab_direct_io_safe && !BisectActive()) {
+      uring_reqs_scratch.clear();
+      PumpStagedPrefetches(uring_reqs_scratch, /*pending_demand_reads=*/0u,
+                           vk_refill_qd, vk_max_ready, vk_min_res);
+      if (!uring_reqs_scratch.empty()) {
+        const uint64_t t_sub1 = NowUs();
+        uring_comps_scratch.clear();
+        int prc = uring->SubmitAsync(uring_reqs_scratch, &uring_comps_scratch);
+        perf.uring_wait_us += (NowUs() - t_sub1);
+        if (prc != 0) {
+          SetDecodeError("verify_k uring->SubmitAsync (refill spec) failed rc=" +
+                         std::to_string(prc));
+          return -1;
+        }
+        ProcessCqeCompletions(uring_comps_scratch);
+      }
     }
 
     for (uint32_t i = 0; i < n_miss; ++i) {
@@ -6060,6 +6341,24 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
     }
     if (c->SubmitAsync(&pending_sig) != 0) return -1;
 
+    // Overlap M00..M02 prologue prefetches with the ~4ms leading non-MoE blocks!
+    if (c->enable_spec_prefetch && c->slab_direct_io_safe &&
+        c->consec_zero_miss_layers < 28u && cur_idx < c->blocks.size()) {
+      c->uring_reqs_scratch.clear();
+      c->IssuePrologueTokenPrefetches(token_ids[0], c->uring_reqs_scratch);
+      if (c->uring_reqs_scratch.size() < 6u) {
+        c->IssueSpecPrefetches(0u, 3u, c->uring_reqs_scratch, 3u, 0.25);
+      }
+      if (!c->uring_reqs_scratch.empty()) {
+        const uint64_t t_sub0 = NowUs();
+        c->uring_comps_scratch.clear();
+        (void)c->uring->SubmitAsync(c->uring_reqs_scratch,
+                                    &c->uring_comps_scratch);
+        c->perf.uring_wait_us += (NowUs() - t_sub0);
+        c->ProcessCqeCompletions(c->uring_comps_scratch);
+      }
+    }
+
     // 3. Pipelined loop over all 28 Shortcut-MoE blocks
     while (cur_idx < c->blocks.size()) {
       if (c->WaitSignal(pending_sig) != 0) return -1;
@@ -6078,6 +6377,7 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
   const uint64_t t_lmh0 = NowUs();
   if (c->WaitSignal(pending_sig) != 0) return -1;
   c->FlushDeferredFreeSlots();
+  c->DrainAllPrefetches();
 
   c->vk_last_k_init = k_init;
   c->vk_last_k_executed = k_cur;

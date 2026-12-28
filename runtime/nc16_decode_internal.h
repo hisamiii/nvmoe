@@ -404,6 +404,11 @@ struct VkWsLayout {
   nc16_buf_slice_t vk_route_log;
   nc16_buf_slice_t vk_h_lat_log;
   nc16_buf_slice_t vk_u_cnt;
+  // Cross-layer speculative router lookahead scratch (verify_k)
+  nc16_buf_slice_t spec_routed_in;
+  nc16_buf_slice_t spec_routed_in_xt;
+  nc16_buf_slice_t spec_ks_partial;
+  nc16_buf_slice_t spec_router_logits;
   // Batched K-token lm_head scratch (Penumbra or legacy CS)
   nc16_buf_slice_t lmh_ub;
   nc16_buf_slice_t lmh_shard_ids;
@@ -435,6 +440,8 @@ struct VkUniqueExpert {
   int32_t slot_ids[NC16_VERIFY_MAX_K] = {};
   float weights[NC16_VERIFY_MAX_K] = {};
   nc16_expert_slab_hdr_t hdr = {};
+  uint64_t io_tag = 0;
+  bool already_submitted = false;
 };
 
 uint32_t ExtractAliveColsFromBitmap(const uint64_t bitmap[64],
@@ -969,7 +976,14 @@ struct DecodeContext {
   // up to `spec_hw_qd` (keeping SN5000S at peak QD=4 without letting L+2/L+3
   // starve L's demand misses or L+1's high-confidence prefetches!).
   void PumpStagedPrefetches(std::vector<nc16::SlabReadRequest>& out_reqs,
-                            uint32_t pending_demand_reads);
+                            uint32_t pending_demand_reads,
+                            uint32_t hw_qd_override = 0u,
+                            uint32_t max_ready_override = 0u,
+                            uint32_t min_res_override = 0u);
+
+  // Reclaim up to `need` completed-but-unadopted prefetch slots for `cls`
+  // so demand misses can never starve on slab pool pressure.
+  uint32_t ReclaimReadyPrefetches(uint8_t cls, uint32_t need = 1u);
 
   void ObserveTokenEarlyAndCoAct(uint32_t moe_idx, const int32_t* top10,
                                  uint32_t k_cnt);
@@ -992,6 +1006,16 @@ struct DecodeContext {
   void IssueRouterLookaheadPrefetches(
       std::vector<nc16::SlabReadRequest>& out_reqs,
       uint32_t pending_demand_reads = 0u, bool stage_only = false);
+
+  // Multi-token verify_k cross-layer speculative router(L+1..L+D) lookahead:
+  // deduplicates top-10 cold experts across t=0..k_cur-1, weights by draft
+  // path probability (or prefix decay), stages in userspace priority order,
+  // and promotes into NVMe up to hw_qd_override.
+  void VkIssueRouterLookaheadPrefetches(
+      uint32_t k_cur, std::vector<nc16::SlabReadRequest>& out_reqs,
+      uint32_t pending_demand_reads = 0u, bool stage_only = false,
+      uint32_t hw_qd_override = 0u, uint32_t max_ready_override = 0u,
+      uint32_t min_res_override = 0u);
 
   void IssueSpecPrefetches(uint32_t start_moe_layer, uint32_t lookahead,
                            std::vector<nc16::SlabReadRequest>& out_reqs,

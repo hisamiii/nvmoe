@@ -320,18 +320,24 @@ uint32_t DecodeContext::ReadyPrefetchCount() const {
   return n;
 }
 
-void DecodeContext::PumpStagedPrefetches(std::vector<nc16::SlabReadRequest>& out_reqs,
-                          uint32_t pending_demand_reads) {
+void DecodeContext::PumpStagedPrefetches(
+    std::vector<nc16::SlabReadRequest>& out_reqs,
+    uint32_t pending_demand_reads, uint32_t hw_qd_override,
+    uint32_t max_ready_override, uint32_t min_res_override) {
   if (!enable_spec_prefetch || !slab_direct_io_safe) return;
+  const uint32_t eff_hw_qd = (hw_qd_override > 0u) ? hw_qd_override : spec_hw_qd;
+  const uint32_t eff_max_ready =
+      (max_ready_override > 0u) ? max_ready_override : spec_max_ready;
   const uint32_t cur_inflight =
       uring->InFlight() + pending_demand_reads;
-  if (cur_inflight >= spec_hw_qd) return;
-  uint32_t budget = spec_hw_qd - cur_inflight;
+  if (cur_inflight >= eff_hw_qd) return;
+  uint32_t budget = eff_hw_qd - cur_inflight;
   uint32_t ready_and_inf = InFlightPrefetchCount() + ReadyPrefetchCount();
-  if (ready_and_inf >= spec_max_ready + spec_hw_qd) return;
-  uint32_t ram_budget = (spec_max_ready + spec_hw_qd) - ready_and_inf;
+  if (ready_and_inf >= eff_max_ready + eff_hw_qd) return;
+  uint32_t ram_budget = (eff_max_ready + eff_hw_qd) - ready_and_inf;
   if (budget > ram_budget) budget = ram_budget;
 
+  const size_t pref_begin = out_reqs.size();
   while (budget > 0) {
     int32_t best_i = -1;
     for (size_t i = 0; i < active_prefetches.size(); ++i) {
@@ -352,7 +358,10 @@ void DecodeContext::PumpStagedPrefetches(std::vector<nc16::SlabReadRequest>& out
     if (best_i < 0) break;
     auto& pf = active_prefetches[static_cast<size_t>(best_i)];
     const uint8_t cls = pf.cls;
-    const uint32_t min_res = (use_multiclass_slabs && cls == 2u) ? 2u : 10u;
+    const uint32_t min_res =
+        (min_res_override > 0u)
+            ? min_res_override
+            : ((use_multiclass_slabs && cls == 2u) ? 2u : 10u);
     if (FreeSlotCount(cls) <= min_res) {
       // Cannot promote this class right now; cancel cleanly with 0 SSD bytes.
       if (pf.item_id >= 0 &&
@@ -384,6 +393,36 @@ void DecodeContext::PumpStagedPrefetches(std::vector<nc16::SlabReadRequest>& out
     perf.spec_prefetch_issued++;
     budget--;
   }
+  // LBA-sort newly appended prefetch requests (keeps all demand misses ahead).
+  if (out_reqs.size() - pref_begin > 1u) {
+    std::sort(out_reqs.begin() + static_cast<std::ptrdiff_t>(pref_begin),
+              out_reqs.end(),
+              [](const nc16::SlabReadRequest& a,
+                 const nc16::SlabReadRequest& b) {
+                return a.file_offset < b.file_offset;
+              });
+  }
+}
+
+uint32_t DecodeContext::ReclaimReadyPrefetches(uint8_t cls, uint32_t need) {
+  uint32_t reclaimed = 0;
+  size_t i = 0;
+  while (i < active_prefetches.size() && reclaimed < need) {
+    const auto& pf = active_prefetches[i];
+    if (pf.submitted && pf.ready && pf.cls == cls && pf.slab_slot >= 0) {
+      if (!pf.abandoned && pf.item_id >= 0 &&
+          static_cast<size_t>(pf.item_id) < prefetch_item_mask.size()) {
+        prefetch_item_mask[static_cast<size_t>(pf.item_id)] = 0u;
+      }
+      ReturnFreeSlot(pf.slab_slot);
+      active_prefetches[i] = active_prefetches.back();
+      active_prefetches.pop_back();
+      reclaimed++;
+      continue;
+    }
+    ++i;
+  }
+  return reclaimed;
 }
 
 void DecodeContext::ObserveTokenEarlyAndCoAct(uint32_t moe_idx, const int32_t* top10,
@@ -683,6 +722,192 @@ void DecodeContext::IssueRouterLookaheadPrefetches(
   }
 }
 
+void DecodeContext::VkIssueRouterLookaheadPrefetches(
+    uint32_t k_cur, std::vector<nc16::SlabReadRequest>& out_reqs,
+    uint32_t pending_demand_reads, bool stage_only, uint32_t hw_qd_override,
+    uint32_t max_ready_override, uint32_t min_res_override) {
+  if (!enable_spec_prefetch || !slab_direct_io_safe ||
+      consec_zero_miss_layers >= 28u ||
+      spec_prefetch_max_per_layer == 0 || spec_cand_count == 0 ||
+      k_cur == 0u || vk.spec_router_logits.len == 0) {
+    return;
+  }
+  const uint32_t eff_hw_qd = (hw_qd_override > 0u) ? hw_qd_override : spec_hw_qd;
+  const uint32_t eff_max_ready =
+      (max_ready_override > 0u) ? max_ready_override : spec_max_ready;
+  const uint32_t max_ram_total = eff_max_ready + eff_hw_qd;
+  if (InFlightPrefetchCount() + ReadyPrefetchCount() >= max_ram_total) return;
+
+  const uint32_t k_use = std::min<uint32_t>(k_cur, vk_max_k);
+  float r_logits_loc[NC16_VERIFY_MAX_K * 512];
+  for (uint32_t d = 0; d < spec_cand_count; ++d) {
+    const int32_t next_b_idx = spec_cand_b_idx[d];
+    if (next_b_idx < 0 || static_cast<size_t>(next_b_idx) >= blocks.size()) {
+      continue;
+    }
+    const auto& nb = blocks[static_cast<size_t>(next_b_idx)];
+    if (nb.moe_idx < 0 || static_cast<uint32_t>(nb.moe_idx) >= n_moe_layers) {
+      continue;
+    }
+    const uint32_t next_moe = static_cast<uint32_t>(nb.moe_idx);
+    // Scale per-layer prefetch cap with k_cur so multi-token cold unions at L+1
+    // are covered, while keeping L+2 conservative to avoid wasted I/O.
+    const uint32_t base_cap =
+        (k_use <= 1u)
+            ? spec_prefetch_max_per_layer
+            : std::min<uint32_t>(16u, spec_prefetch_max_per_layer + k_use * 2u);
+    const uint32_t depth_cap =
+        (d == 0u) ? base_cap
+                  : std::max<uint32_t>(2u, base_cap / (1u + d));
+    uint32_t already_L = 0;
+    for (const auto& pf : active_prefetches) {
+      if (!pf.abandoned && pf.moe_layer == static_cast<int32_t>(next_moe)) {
+        already_L++;
+      }
+    }
+    if (already_L >= depth_cap) continue;
+
+    // Fixed per-depth stride = vk_max_k * n_experts floats (safe across mid-layer truncation).
+    const size_t depth_off_f =
+        static_cast<size_t>(d) * static_cast<size_t>(vk_max_k) * n_experts;
+    std::memcpy(r_logits_loc, VkF32(vk.spec_router_logits) + depth_off_f,
+                static_cast<size_t>(k_use) * n_experts * sizeof(float));
+    const float* r_bias =
+        (cached_router_biases.size() >=
+         static_cast<size_t>(next_moe + 1u) * n_experts)
+            ? (cached_router_biases.data() +
+               static_cast<size_t>(next_moe) * n_experts)
+            : reinterpret_cast<const float*>(param_f32_host +
+                                             nb.moe_router_biases.off);
+
+    // Optional CoAct + TokenEarly boost for t=0 on immediate next layer (d==0).
+    float aux_boost[512] = {};
+    if (d == 0u && next_moe > 0u &&
+        prev_moe_layer_idx == static_cast<int32_t>(next_moe - 1u) &&
+        !coact_table.empty()) {
+      const size_t base = static_cast<size_t>(next_moe - 1u) * n_experts;
+      for (uint32_t a = 0; a < prev_moe_topk; ++a) {
+        const int32_t src_e = prev_moe_top10[a];
+        if (src_e < 0 || static_cast<uint32_t>(src_e) >= n_experts) continue;
+        const auto& row = coact_table[base + static_cast<size_t>(src_e)];
+        if (row.seen < 4u) continue;
+        const float inv_s = 0.04f / static_cast<float>(row.seen);
+        for (int j = 0; j < 4; ++j) {
+          if (row.cnt[j] >= 2u && row.dst[j] < n_experts) {
+            aux_boost[row.dst[j]] += static_cast<float>(row.cnt[j]) * inv_s;
+          }
+        }
+      }
+    }
+    if (d == 0u && next_moe < kTokenEarlyLayers && cur_step_token_id >= 0 &&
+        !token_early_table.empty()) {
+      const auto& ent =
+          token_early_table[static_cast<uint32_t>(cur_step_token_id) &
+                            (kTokenTableSlots - 1u)];
+      if (ent.token_id == cur_step_token_id && ent.seen[next_moe] >= 2u) {
+        const float inv_s = 0.06f / static_cast<float>(ent.seen[next_moe]);
+        for (int j = 0; j < 8; ++j) {
+          if (ent.exp_cnt[next_moe][j] > 0u &&
+              ent.exp_id[next_moe][j] < n_experts) {
+            aux_boost[ent.exp_id[next_moe][j]] +=
+                static_cast<float>(ent.exp_cnt[next_moe][j]) * inv_s;
+          }
+        }
+      }
+    }
+
+    // Aggregate deduplicated cold candidates across t=0..k_use-1.
+    float cand_score[512] = {};
+    uint8_t cand_seen[512] = {};
+    int32_t cand_eids[NC16_VERIFY_MAX_K * 10];
+    uint32_t n_cands = 0;
+    const float eff_margin =
+        std::max(spec_prefetch_min_score,
+                 static_cast<float>(d) * spec_depth_margin);
+    const uint32_t k_chk = std::min<uint32_t>(topk + 2u, n_experts);
+
+    float keys[512];
+    int32_t order[512];
+    for (uint32_t t = 0; t < k_use; ++t) {
+      const float* rl = r_logits_loc + static_cast<size_t>(t) * n_experts;
+      for (uint32_t e = 0; e < n_experts; ++e) {
+        float x = rl[e];
+        if (x > 60.0f) x = 60.0f;
+        if (x < -60.0f) x = -60.0f;
+        keys[e] = (1.0f / (1.0f + expf(-x))) + r_bias[e];
+        order[e] = static_cast<int32_t>(e);
+      }
+      std::partial_sort(order, order + k_chk, order + n_experts,
+                        [&keys](int32_t a, int32_t b_id) {
+                          if (keys[a] != keys[b_id]) return keys[a] > keys[b_id];
+                          return a < b_id;
+                        });
+      const float kth_key = (topk < n_experts) ? keys[order[topk]] : -1e9f;
+      const float cutoff = kth_key + eff_margin;
+      const float tok_w =
+          vk_has_path_probs
+              ? std::max(0.15f, vk_path_probs[t])
+              : (1.0f / (1.0f + 0.12f * static_cast<float>(t)));
+      for (uint32_t sk = 0; sk < topk; ++sk) {
+        const int32_t eid = order[sk];
+        const float boost = (t == 0u) ? aux_boost[eid] : 0.0f;
+        const float fused_key = keys[eid] + boost;
+        if (fused_key < cutoff) continue;
+        const int32_t iid =
+            expert_map[static_cast<size_t>(next_moe) * n_experts +
+                       static_cast<size_t>(eid)];
+        if (iid < 0 || cache->IsResident(iid) ||
+            prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+          continue;
+        }
+        const float margin_s = std::max(0.01f, fused_key - kth_key);
+        if (!cand_seen[eid]) {
+          cand_seen[eid] = 1u;
+          cand_eids[n_cands++] = eid;
+        }
+        cand_score[eid] += tok_w * (1.0f + margin_s);
+      }
+    }
+
+    if (n_cands > 1u) {
+      std::sort(cand_eids, cand_eids + n_cands,
+                [&cand_score](int32_t a, int32_t b) {
+                  return cand_score[a] > cand_score[b];
+                });
+    }
+    uint32_t queued = already_L;
+    for (uint32_t ci = 0; ci < n_cands && queued < depth_cap; ++ci) {
+      const int32_t eid = cand_eids[ci];
+      const int32_t iid =
+          expert_map[static_cast<size_t>(next_moe) * n_experts +
+                     static_cast<size_t>(eid)];
+      if (iid < 0 || cache->IsResident(iid) ||
+          prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+        continue;
+      }
+      PrefetchEntry pe;
+      pe.item_id = iid;
+      pe.slab_slot = -1;
+      pe.moe_layer = static_cast<int32_t>(next_moe);
+      pe.tag = 0;
+      pe.slab_bytes = expert_toc[static_cast<size_t>(iid)].slab_bytes;
+      pe.cls = ItemClass(iid);
+      pe.priority = static_cast<uint8_t>(std::min<uint32_t>(3u, 1u + d));
+      pe.score = cand_score[eid];
+      pe.submitted = false;
+      pe.ready = false;
+      pe.abandoned = false;
+      active_prefetches.push_back(pe);
+      prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+      queued++;
+    }
+  }
+  if (!stage_only) {
+    PumpStagedPrefetches(out_reqs, pending_demand_reads, hw_qd_override,
+                         max_ready_override, min_res_override);
+  }
+}
+
 void DecodeContext::IssueSpecPrefetches(uint32_t start_moe_layer, uint32_t lookahead,
                          std::vector<nc16::SlabReadRequest>& out_reqs,
                          uint32_t per_layer_cap,
@@ -926,6 +1151,10 @@ uint64_t ComputeVkWsLayout(uint32_t max_k, uint32_t vocab_size,
   l.vk_route_log = alloc_sl(28ULL * K * 16ULL * 4ULL);
   l.vk_h_lat_log = alloc_sl(28ULL * K * 768ULL * 4ULL);
   l.vk_u_cnt = alloc_sl(28ULL * 4ULL);
+  l.spec_routed_in = alloc_sl(static_cast<uint64_t>(DecodeContext::kSpecMaxDepth) * K * 3072ULL * 4ULL);
+  l.spec_routed_in_xt = alloc_sl(static_cast<uint64_t>(DecodeContext::kSpecMaxDepth) * std::max<uint64_t>(K, 16ULL) * 3072ULL * 4ULL);
+  l.spec_ks_partial = alloc_sl(static_cast<uint64_t>(DecodeContext::kSpecMaxDepth) * K * 16ULL * 512ULL * 4ULL);
+  l.spec_router_logits = alloc_sl(static_cast<uint64_t>(DecodeContext::kSpecMaxDepth) * K * 512ULL * 4ULL);
   l.lmh_ub = alloc_sl(K * static_cast<uint64_t>(vocab_size) * 4ULL);
   l.lmh_shard_ids = alloc_sl(K * 256ULL * 4ULL);
   l.lmh_shard_q = alloc_sl(K * 256ULL * 4ULL);
