@@ -56,6 +56,56 @@ from .npu_prefill_bridge import (
 
 V7_REPACK_SO = REPO_ROOT / "runtime" / "build" / "libnc16_v7_npu_repack.so"
 
+# #1094 always-on 32-core AIE2P v7.nc16 decode & Strike 6 megakernel inventory (ZERO opt-in flags, ZERO fallbacks)
+V7_NPU_DECODE_KERNELS: Tuple[str, ...] = (
+    "nc16_v7_huf_pair_w1_fast",
+    "nc16_v7_huf_pair_w2_fast",
+    "nc16_v7_shk2_dense_fast",
+)
+STRIKE6_MEGA_KERNELS: Tuple[str, ...] = (
+    "nc16_4k_dense_hcwr_mega_m5760_n1024_k1536",
+    "nc16_4k_dense_hcwr_mega_m11520_n512_k3072",
+    "nc16_4k_w2_hcwr_mega_m7680_n768_k3584_p256",
+    "nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256",
+    "nc16_4k_w1_relu2_mega_m49152_n1024_k3072",
+)
+
+
+def resolve_v7_npu_decode_kernels(
+    kdir: Path | None = None,
+) -> Dict[str, Path]:
+    """Resolves all required #1094 v7.nc16 NPU decode .xdna binaries (hard-fails if any missing)."""
+    base = kdir if kdir is not None else (REPO_ROOT / "runtime" / "build" / "npu_kernels")
+    out: Dict[str, Path] = {}
+    missing: List[str] = []
+    for name in V7_NPU_DECODE_KERNELS:
+        p = base / f"{name}.xdna"
+        if not p.is_file():
+            missing.append(str(p))
+        else:
+            out[name] = p
+    if missing:
+        raise RuntimeError(f"missing required #1094 v7 NPU decode .xdna kernel(s): {missing}")
+    return out
+
+
+def resolve_strike6_mega_kernels(
+    kdir: Path | None = None,
+) -> Dict[str, Path]:
+    """Resolves all always-on Strike 6 megakernel .xdna binaries (hard-fails if any missing)."""
+    base = kdir if kdir is not None else (REPO_ROOT / "runtime" / "build" / "npu_kernels")
+    out: Dict[str, Path] = {}
+    missing: List[str] = []
+    for name in STRIKE6_MEGA_KERNELS:
+        p = base / f"{name}.xdna"
+        if not p.is_file():
+            missing.append(str(p))
+        else:
+            out[name] = p
+    if missing:
+        raise RuntimeError(f"missing required Strike 6 megakernel .xdna binary(s): {missing}")
+    return out
+
 NC16_FILE_MAGIC = b"NC16"
 NC16_VERSION_V7 = 7
 
