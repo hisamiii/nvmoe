@@ -83,6 +83,22 @@ if [ "$DRY_RUN" = "1" ]; then
 else
   CAPTURE_ARGS+=(--model-dir "$MODEL_DIR")
 fi
+# Optional live-capture RSS cap override (capture floors it at 12 GiB internally;
+# raise only if VmHWM legitimately needs more headroom on this 30 GiB box).
+if [ -n "${NC16_CB_CAPTURE_MAX_RSS_GIB:-}" ]; then
+  CAPTURE_ARGS+=(--max-rss-gib "$NC16_CB_CAPTURE_MAX_RSS_GIB")
+fi
+# Optional shard size override: per-superbatch CPU expert-weight packing is roughly
+# constant, so few large shards amortize it far better than many small ones.
+if [ -n "${NC16_CB_SHARD_TOKENS:-}" ]; then
+  CAPTURE_ARGS+=(--shard-tokens "$NC16_CB_SHARD_TOKENS")
+fi
+# Optional fast backend: capture via the #1092 fast pure-NPU prefill path
+# (run_v7_pure_npu_prefill + #1018 trace tap) instead of the legacy
+# safetensors block loop. Strongly recommended for live captures.
+if [ "${NC16_CB_FAST_BACKEND:-0}" = "1" ]; then
+  CAPTURE_ARGS+=(--fast-backend)
+fi
 log "stage 2/5: capture ($TOKENS tokens) -> $TRACE_DIR"
 env HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" CUDA_VISIBLE_DEVICES="" \
   "$PY" "$REPO_ROOT/scripts/capture_1m_npu_trace.py" "${CAPTURE_ARGS[@]}"

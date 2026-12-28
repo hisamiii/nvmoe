@@ -1379,8 +1379,15 @@ def run_v7_pure_npu_prefill(
     init_gdp_f32: Optional[np.ndarray] = None,
     init_dsa_kv_fp8: Optional[np.ndarray] = None,
     n_threads: int = 28,
+    trace_tap: Optional[Dict[str, object]] = None,
 ) -> dict:
-    """Runs real 72-sublayer pure-NPU prefill on v7.nc16 (/dev/accel/accel0 only)."""
+    """Runs real 72-sublayer pure-NPU prefill on v7.nc16 (/dev/accel/accel0 only).
+
+    With `trace_tap` (dict) the #1018 Crystal-Ball tap records, per call:
+    `trace_tap["expert_ids"][:, moe_idx, :] = router top-10 ids` (pre-allocated
+    by the caller, shape [L, 28, 10] uint16) and sets `trace_tap["h_block"]` to
+    the final per-token hidden states [L, 3072] float32 via the model's exact
+    wide_residual_readout."""
     assert len(scan_device_fds()["kfd"]) == 0, "FORBIDDEN /dev/kfd open in NPU child!"
 
     import gen_dsa_prefill as gd
@@ -1863,6 +1870,12 @@ def run_v7_pure_npu_prefill(
                 # IMMEDIATELY, then run Mixer (GDP/DSA) + Shared Experts on NPU while
                 # io_uring streams up to 96 experts (~280 MB) in the background!
                 repack.moe_prefetch_start(spec.moe_idx, top_ids, top_w, xdna_ctx_ptr)
+                if trace_tap is not None:
+                    # #1018 Crystal-Ball trace tap: this MoE layer's router
+                    # top-10 expert ids for every token in the call.
+                    tap_exp = trace_tap.get("expert_ids")
+                    if tap_exp is not None:
+                        tap_exp[:, spec.moe_idx, :] = top_ids
                 del top_ids, top_w
 
                 # Mixer (GDP or DSA) on pre-MoE streams (overlapped with MoE NVMe!)
@@ -1918,6 +1931,14 @@ def run_v7_pure_npu_prefill(
 
             # Keep RSS tightly bounded: evict per-block weight cache every block!
             drv._packed_w_cache.clear()
+
+        if trace_tap is not None:
+            # #1018 Crystal-Ball trace tap: final per-token hidden states via the
+            # model's exact wide_residual_readout (same readout the legacy
+            # safetensors capture used: h = einsum(read_w, final 3-streams)).
+            read_logit = repack.dense_f32("wide_residual_readout.read_logit")
+            read_w = (1.0 / (1.0 + np.exp(-read_logit))).astype(np.float32)
+            trace_tap["h_block"] = np.einsum("s,nsd->nd", read_w, streams)
 
         st_after = hal.stats()
         npu_dispatches = int(st_after["npu_dispatches"] - st_before["npu_dispatches"])

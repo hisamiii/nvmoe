@@ -1287,15 +1287,28 @@ class LiveXdnaNpuTraceBackend:
             out[..., 1::2] = packed >> 4
             return out
 
+        _packed_expert_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+
         def _get_expert(eid: int, _slab_ptr, _slab_bytes, _is_res):
+            # Per-block memoization: the driver re-invokes this on every
+            # block-chunk call, and re-packing each expert's mxfp4 -> ebs8/ebs16
+            # weights per call dominated live-capture wall time. The args other
+            # than eid are unused, so keying on eid is exactly equivalent. The
+            # closure dies with `lw` (del lw per block in run_superbatch), so
+            # the cache is scoped to one block.
+            hit = _packed_expert_cache.get(eid)
+            if hit is not None:
+                return hit
             w1_n = _unpack_nibs_u8(st.get_u8(f"{p}experts.{eid}.w1.weight"))
             w1_s = np.array(st.get_u8(f"{p}experts.{eid}.w1.weight_scale"), copy=False)
             w2_n = _unpack_nibs_u8(st.get_u8(f"{p}experts.{eid}.w2.weight"))
             w2_s = np.array(st.get_u8(f"{p}experts.{eid}.w2.weight_scale"), copy=False)
-            return (
+            packed = (
                 gb.pack_mxfp4_w1_to_ebs8_fast(w1_n, w1_s),
                 gb.pack_mxfp4_w2_to_ebs16_fast(w2_n, w2_s),
             )
+            _packed_expert_cache[eid] = packed
+            return packed
 
         lw.expert_weight_fn = _get_expert
         return lw
@@ -1346,6 +1359,7 @@ class LiveXdnaNpuTraceBackend:
                 if hasattr(self.driver, "_weight_cache"):
                     self.driver._weight_cache.clear()
                 del lw
+                self._zap_mmap_pages()
 
         # Read final block boundary readout using model's exact wide_residual_readout
         read_logit = np.array(self._st.get_f32("wide_residual_readout.read_logit"), dtype=np.float32, copy=True)
@@ -1364,8 +1378,72 @@ class LiveXdnaNpuTraceBackend:
         )
         return h_out, expert_ids
 
+    def _zap_mmap_pages(self) -> None:
+        """Zap clean mmap'd safetensors PTEs after each streamed block.
+
+        Live capture streams the full ~59 GB model through read-only mmaps;
+        without this the clean file pages accumulate in RSS and the monotonic
+        VmHWM trips the RSS cap assert even though they are trivially
+        reclaimable. Pages stay in the global page cache, so re-faults are
+        cheap and correctness is unaffected."""
+        import mmap as _mmap
+
+        for mm in getattr(self._st, "_mmaps", {}).values():
+            try:
+                mm.madvise(_mmap.MADV_DONTNEED)
+            except (OSError, ValueError):
+                pass
+
     def close(self) -> None:
         self.driver.close()
+
+
+class FastV7NpuTraceBackend:
+    """Crystal-Ball trace backend on the #1092 fast pure-NPU prefill path.
+
+    Runs `run_v7_pure_npu_prefill` (weights streamed pre-packed from the
+    v7.nc16 archive, `/dev/accel/accel0` only, `kfd_fds == 0` asserted inside)
+    with the #1018 trace tap: per-token final hidden states (`h_block`) and
+    per-MoE-layer router top-10 expert ids. This is the same prefill path
+    `start_flight.sh` serves with, so traced activations match production.
+    """
+
+    def __init__(self, nc16_path: Path, max_rss_gib: float = 12.0) -> None:
+        self.nc16_path = Path(nc16_path)
+        self.max_rss_gib = max_rss_gib
+        self.gpu_dispatches = 0
+        self.npu_dispatches = 0
+        self.npu_exec_sec = 0.0
+        self.gpu_busy_percent_max = 0
+        from engine.crystalball_head import measure_slab_bytes_from_nc16_file
+
+        stats = measure_slab_bytes_from_nc16_file(self.nc16_path)
+        if int(stats["version"]) != 7:
+            raise RuntimeError(f"fast backend requires v7.nc16, got v{stats['version']}")
+        if int(stats["n_moe_layers"]) != N_MOE_LAYERS or int(stats["n_experts"]) != N_EXPERTS:
+            raise RuntimeError(
+                f"nc16 geometry mismatch: {stats['n_moe_layers']}x{stats['n_experts']} "
+                f"vs expected {N_MOE_LAYERS}x{N_EXPERTS}"
+            )
+        self.nc16_slab_stats = stats
+
+    def run_superbatch(
+        self, token_ids: np.ndarray, chunk_tokens: int = 2048
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        from engine.npu_prefill_child import run_v7_pure_npu_prefill
+
+        n = int(token_ids.shape[0])
+        tap: Dict[str, object] = {
+            "expert_ids": np.empty((n, N_MOE_LAYERS, TOPK), dtype=np.uint16),
+        }
+        out = run_v7_pure_npu_prefill(self.nc16_path, token_ids, trace_tap=tap)
+        self.npu_dispatches += int(out.get("npu_dispatches", 0))
+        h = np.ascontiguousarray(tap["h_block"], dtype=np.float32)
+        exp = np.ascontiguousarray(tap["expert_ids"], dtype=np.uint16)
+        return h, exp
+
+    def close(self) -> None:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1388,6 +1466,7 @@ def run_capture(
     nc16_path: Optional[Path] = None,
     seed: int = 1018,
     max_rss_gib: float = 4.0,
+    fast_backend: bool = False,
 ) -> Dict[str, object]:
     """Builds the diverse corpus and streams checksummed `NCTRACE2` shards to `out_dir`."""
     t0 = time.perf_counter()
@@ -1408,11 +1487,19 @@ def run_capture(
         backend: object = SyntheticNpuTraceBackend(seed=seed)
     else:
         _enforce_zero_gpu_visibility()
-        backend = LiveXdnaNpuTraceBackend(
-            model_dir=model_dir,
-            nc16_path=nc16_path,
-            max_rss_gib=max(max_rss_gib, 12.0),
-        )
+        # Live capture streams full f32 block weights copied out of mmap'd
+        # safetensors, so VmHWM legitimately exceeds the 4.0 GiB dry-run
+        # default; rebind so the per-shard assert uses the same effective cap
+        # as the NPU driver instead of the raw CLI default.
+        max_rss_gib = max(max_rss_gib, 12.0)
+        if fast_backend:
+            backend = FastV7NpuTraceBackend(nc16_path=nc16_path, max_rss_gib=max_rss_gib)
+        else:
+            backend = LiveXdnaNpuTraceBackend(
+                model_dir=model_dir,
+                nc16_path=nc16_path,
+                max_rss_gib=max_rss_gib,
+            )
 
     shards_meta: List[Dict[str, object]] = []
     total_written_bytes = 0
@@ -1574,6 +1661,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--nc16-path", type=Path, default=DEFAULT_NC16_PATH)
     ap.add_argument("--seed", type=int, default=1018)
     ap.add_argument("--max-rss-gib", type=float, default=4.0)
+    ap.add_argument(
+        "--fast-backend",
+        action="store_true",
+        help="Capture via the #1092 fast pure-NPU prefill path (run_v7_pure_npu_prefill "
+        "with the #1018 trace tap) instead of the legacy safetensors block loop",
+    )
     args = ap.parse_args(argv)
 
     if not args.dry_run_synthetic:
@@ -1594,6 +1687,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         nc16_path=args.nc16_path,
         seed=args.seed,
         max_rss_gib=args.max_rss_gib,
+        fast_backend=args.fast_backend,
     )
     p1m = summary["projected_1m_bytes"]
     print(
