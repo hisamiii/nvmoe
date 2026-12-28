@@ -2420,20 +2420,20 @@ int DecodeContext::VkDispatchUniqueExpertsW1W2(uint32_t k_cur,
                   static_cast<uint64_t>(k_cur) * topk * 4096ULL * 4ULL);
     }
     const uint64_t max_u = vk.u_tok_ids.len / 64ULL;
-    const bool use_vk_scales_128 =
-        (vk.v6_w1_scales.len >= 128ULL * kV6MoeW1ScalesBytes &&
-         vk.v6_w2_scales.len >= 128ULL * kV6MoeW2ScalesBytes &&
+    const bool use_vk_scales_160 =
+        (vk.v6_w1_scales.len >= 160ULL * kV6MoeW1ScalesBytes &&
+         vk.v6_w2_scales.len >= 160ULL * kV6MoeW2ScalesBytes &&
          vk.v6_w2_scales.off > vk.v6_w1_scales.off);
-    void* const sc_buf = use_vk_scales_128 ? vk_ws_buf : ws_buf;
+    void* const sc_buf = use_vk_scales_160 ? vk_ws_buf : ws_buf;
     const uint64_t w1_sc_base =
-        use_vk_scales_128 ? vk.v6_w1_scales.off : ws.v5_w1_scales.off;
+        use_vk_scales_160 ? vk.v6_w1_scales.off : ws.v5_w1_scales.off;
     const uint64_t w2_sc_base =
-        use_vk_scales_128 ? vk.v6_w2_scales.off : ws.v5_w2_scales.off;
+        use_vk_scales_160 ? vk.v6_w2_scales.off : ws.v5_w2_scales.off;
     const uint64_t w2_sc_len =
-        use_vk_scales_128 ? vk.v6_w2_scales.len : ws.v5_w2_scales.len;
+        use_vk_scales_160 ? vk.v6_w2_scales.len : ws.v5_w2_scales.len;
     const uint64_t w2_rel_base = w2_sc_base - w1_sc_base;
     const uint64_t out_total = w2_rel_base + w2_sc_len;
-    const uint32_t max_chunk = use_vk_scales_128 ? 128u : 10u;
+    const uint32_t max_chunk = use_vk_scales_160 ? 160u : 10u;
 
     // Fast 1x-weight-read token-bucketed v6 verify-K HUF_PAIR path
     // (nc16_verify_k_v6.loom): decodes each unique expert ONCE across all
@@ -3821,21 +3821,18 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
       any_valid_v5_slot < 0 || n_moe_layers > 28u || n_experts > 512u ||
       topk > 10u || n_total_end > dsa_topk ||
       n_total_end > max_hot_kv_tokens ||
-      vk.v6_w1_scales.len < 128ULL * kV6MoeW1ScalesBytes ||
-      vk.v6_w2_scales.len < 128ULL * kV6MoeW2ScalesBytes) {
+      vk.v6_w1_scales.len < 160ULL * kV6MoeW1ScalesBytes ||
+      vk.v6_w2_scales.len < 160ULL * kV6MoeW2ScalesBytes) {
     return 0;
   }
   if (blocks.size() != k1_blocks.size()) return 0;
 
-  uint32_t max_items = std::min<uint32_t>(k_init * topk, 128u);
-  if (k_init >= 8u && k_init < 16u) {
-    max_items = std::min<uint32_t>(max_items, 76u);
-  }
+  uint32_t max_items = std::min<uint32_t>(k_init * topk, 160u);
   if (const char* ev = std::getenv("NC16_VK_1CB_MAX_ITEMS")) {
     const int v = std::atoi(ev);
-    if (v >= 10 && v <= 128) {
+    if (v >= 10 && v <= 160) {
       max_items = std::min<uint32_t>(static_cast<uint32_t>(v),
-                                     std::min<uint32_t>(k_init * topk, 128u));
+                                     std::min<uint32_t>(k_init * topk, 160u));
     }
   }
   const uint64_t max_u = vk.u_tok_ids.len / 64ULL;
@@ -4007,7 +4004,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
 
         // Wave 5: huf_pair_w1_vk_b128 || fused gdp_wo (mode=2 -> streams)
         {
-          const uint64_t sc_w1[4] = {k_init, topk, max_u, 128ULL * 64ULL};
+          const uint64_t sc_w1[4] = {k_init, topk, max_u, 160ULL * 64ULL};
           void* const bufs_w1[8] = {vk_ws_buf, vk_ws_buf, vk_ws_buf,
                                     vk_ws_buf, dense_buf, slab_pool_buf,
                                     vk_ws_buf, vk_ws_buf};
@@ -4022,7 +4019,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
               static_cast<uint64_t>(max_items) * 64ULL,
               dense_buf_bytes,
               slab_pool_bytes,
-              128ULL * kV6MoeW1ScalesBytes,
+              160ULL * kV6MoeW1ScalesBytes,
               h_act_len};
           if (Dispatch(w1_vk_k, 16, max_items, 1, sc_w1, 4, bufs_w1, offs_w1,
                        lens_w1, 8, 0) != 0)
@@ -4073,7 +4070,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
 
         // Wave 5: huf_pair_w1_vk_b128 || fused dsa_wo (mode=2 -> streams)
         {
-          const uint64_t sc_w1[4] = {k_init, topk, max_u, 128ULL * 64ULL};
+          const uint64_t sc_w1[4] = {k_init, topk, max_u, 160ULL * 64ULL};
           void* const bufs_w1[8] = {vk_ws_buf, vk_ws_buf, vk_ws_buf,
                                     vk_ws_buf, dense_buf, slab_pool_buf,
                                     vk_ws_buf, vk_ws_buf};
@@ -4088,7 +4085,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
               static_cast<uint64_t>(max_items) * 64ULL,
               dense_buf_bytes,
               slab_pool_bytes,
-              128ULL * kV6MoeW1ScalesBytes,
+              160ULL * kV6MoeW1ScalesBytes,
               h_act_len};
           if (Dispatch(w1_vk_k, 16, max_items, 1, sc_w1, 4, bufs_w1, offs_w1,
                        lens_w1, 8, 0) != 0)
@@ -4126,7 +4123,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
       cur_moe_is_v6 = true;
       cur_moe_combine_slots = topk * 8u;
       {
-        const uint64_t sc_w2[4] = {k_init, topk, max_u, 128ULL};
+        const uint64_t sc_w2[4] = {k_init, topk, max_u, 160ULL};
         void* const bufs_w2[9] = {vk_ws_buf, vk_ws_buf, vk_ws_buf,
                                   vk_ws_buf, vk_ws_buf, dense_buf,
                                   vk_ws_buf, slab_pool_buf, vk_ws_buf};
@@ -4142,7 +4139,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
             vk.u_weights.len,
             static_cast<uint64_t>(max_items) * 64ULL,
             dense_buf_bytes,
-            128ULL * kV6MoeW2ScalesBytes,
+            160ULL * kV6MoeW2ScalesBytes,
             slab_pool_bytes,
             slot_out_v6_len};
         if (Dispatch(kernels.vk_v6_huf_pair_w2_zskip_batch, 8, max_items, 1,
@@ -4286,7 +4283,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
       }
       // Wave 6: huf_pair_w1_batch || gdp_wo_ks
       {
-        const uint64_t sc_w1[4] = {k_init, topk, max_u, 128ULL * 64ULL};
+        const uint64_t sc_w1[4] = {k_init, topk, max_u, 160ULL * 64ULL};
         void* const bufs_w1[8] = {vk_ws_buf, vk_ws_buf, vk_ws_buf,
                                   vk_ws_buf, dense_buf, slab_pool_buf,
                                   vk_ws_buf, vk_ws_buf};
@@ -4300,7 +4297,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
                                      static_cast<uint64_t>(max_items) * 64ULL,
                                      dense_buf_bytes,
                                      slab_pool_bytes,
-                                     128ULL * kV6MoeW1ScalesBytes,
+                                     160ULL * kV6MoeW1ScalesBytes,
                                      h_act_len};
         if (Dispatch(w1_vk_k, 16, max_items, 1, sc_w1,
                      4, bufs_w1, offs_w1, lens_w1, 8, 0) != 0)
@@ -4376,7 +4373,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
       }
       // Wave 7 (DSA): huf_pair_w1_batch || dsa_wo_ks
       {
-        const uint64_t sc_w1[4] = {k_init, topk, max_u, 128ULL * 64ULL};
+        const uint64_t sc_w1[4] = {k_init, topk, max_u, 160ULL * 64ULL};
         void* const bufs_w1[8] = {vk_ws_buf, vk_ws_buf, vk_ws_buf,
                                   vk_ws_buf, dense_buf, slab_pool_buf,
                                   vk_ws_buf, vk_ws_buf};
@@ -4390,7 +4387,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
                                      static_cast<uint64_t>(max_items) * 64ULL,
                                      dense_buf_bytes,
                                      slab_pool_bytes,
-                                     128ULL * kV6MoeW1ScalesBytes,
+                                     160ULL * kV6MoeW1ScalesBytes,
                                      h_act_len};
         if (Dispatch(w1_vk_k, 16, max_items, 1, sc_w1,
                      4, bufs_w1, offs_w1, lens_w1, 8, 0) != 0)
@@ -4420,7 +4417,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
     cur_moe_is_v6 = true;
     cur_moe_combine_slots = topk * 8u;
     {
-      const uint64_t sc_w2[4] = {k_init, topk, max_u, 128ULL};
+      const uint64_t sc_w2[4] = {k_init, topk, max_u, 160ULL};
       void* const bufs_w2[9] = {vk_ws_buf, vk_ws_buf, vk_ws_buf,
                                 vk_ws_buf, vk_ws_buf, dense_buf,
                                 vk_ws_buf, slab_pool_buf, vk_ws_buf};
@@ -4435,7 +4432,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
                                    vk.u_weights.len,
                                    static_cast<uint64_t>(max_items) * 64ULL,
                                    dense_buf_bytes,
-                                   128ULL * kV6MoeW2ScalesBytes,
+                                   160ULL * kV6MoeW2ScalesBytes,
                                    slab_pool_bytes,
                                    slot_out_v6_len};
       if (Dispatch(kernels.vk_v6_huf_pair_w2_zskip_batch, 8, max_items, 1,

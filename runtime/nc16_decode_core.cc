@@ -269,6 +269,7 @@ int DecodeContext::MaterializeReadyMisses(const MissReqInfo* miss_reqs, uint32_t
       return -1;
     }
     slot_hdrs[static_cast<size_t>(mr.slab_slot)] = sh;
+    SyncGpuSlotEntry(mr.item_id, mr.slab_slot, &sh);
     miss_slots[i] = {mr.slot_k, mr.slab_slot, mr.item_id, sh};
     rf_done[i] = true;
   }
@@ -918,9 +919,9 @@ uint64_t ComputeVkWsLayout(uint32_t max_k, uint32_t vocab_size,
   l.v6_vk_e8_desc = alloc_sl(2ULL * K * 1024ULL);
   l.v6_vk_w1_desc = alloc_sl(2ULL * K * 512ULL);
   l.v6_vk_w2_desc = alloc_sl(2ULL * K * 512ULL);
-  // Contiguous 128-slot v6 MoE scales (must stay adjacent so w2_rel_base is exact)
-  l.v6_w1_scales = alloc_sl(128ULL * kV6MoeW1ScalesBytes);
-  l.v6_w2_scales = alloc_sl(128ULL * kV6MoeW2ScalesBytes);
+  // Contiguous 160-slot v6 MoE scales (must stay adjacent so w2_rel_base is exact)
+  l.v6_w1_scales = alloc_sl(160ULL * kV6MoeW1ScalesBytes);
+  l.v6_w2_scales = alloc_sl(160ULL * kV6MoeW2ScalesBytes);
   l.vk_abort = alloc_sl(64ULL);
   l.vk_route_log = alloc_sl(28ULL * K * 16ULL * 4ULL);
   l.vk_h_lat_log = alloc_sl(28ULL * K * 768ULL * 4ULL);
