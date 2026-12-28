@@ -1,0 +1,45 @@
+{
+  "branch": "feat/v7-flight-unified",
+  "baseline_commit": "6e68658",
+  "audited_ref_commit": "0b68492",
+  "model": "models/nemochonk-nano-95b-mxfp4-v7.nc16",
+  "device": "gfx1151 (RDNA 3.5, 40 CU, 250 GB/s LPDDR5X)",
+  "root_cause_0b68492_hang": {
+    "summary": "0b68492 set v7_gdp_multi_ks=1 (runtime/nc16_k1_fast.cc:1207), causing ComputeK1AuxLayout to set gdp_multi.chk_len=0 and push_multi to skip building checkpoints. During e2e_k1 warm_prefill (K=4 verify_k), VkDispatchV7Shk2Fused took the eff_ks==1 branch with safe_chk_off=tdesc_off and safe_chk_len=64, dispatching nc16_v7_shk2_ksplit_fused_vk4_b128 which unconditionally read chk_v[0, cr] for cr in [0, 18584) = 148,672 B past the 64 B slice (VM fault -> amdgpu_ih_process IRQ storm + RCU stall).",
+    "fix_applied": "ComputeK1AuxLayout now allocates chk_len = m_ks * tot_rows * 8 for all v7 gdp_multi entries (even when m_ks==1) and push_multi builds checkpoints whenever chk_len > 0; VkV7EffectiveShk2Ks=1 was dropped (also regressed K=4/8/16 by 2.6-2.9x live).",
+    "co_verified_by": "nemochonk-gpu-hang-audit-dsh (static audit) + live 1-change-at-a-time bisect"
+  },
+  "bisect_verdicts": {
+    "nc16_k1_moe_mix_e8m0_2048B_lds_slc1": {"status": "kept", "asan": "1-WG + 12-step K=1 + VK K=4/8/16 clean", "impact": "win across K=2/4/8/16"},
+    "nc16_dense_w2_zskip_slc1": {"status": "kept", "asan": "1-WG + 12-step K=1 clean", "impact": "win across K=1..16 (MALL protection)"},
+    "nc16_k1_fast_w2_g16_default_and_gdp_chk_fix": {"status": "kept", "asan": "1-WG + 8-step K=1 clean", "impact": "enables w2_g16 by default + prevents gdp_multi chk_len=0 OOB"},
+    "nc16_verify_k_v6_max_sc_slots_512_and_pen_k16_86vgpr": {"status": "kept_kernel_only", "asan": "5/5 1-WG + VK K=4/8/16 clean", "impact": "fixes pre-existing UBSAN max_sc_slots<=128 false-positive at K>=4; 2x pen_screen_w_k8 kept as active dispatch because 1x pen_screen_w_k16 regressed K=16 by +12.8ms"},
+    "VkV7EffectiveShk2Ks_ks1": {"status": "dropped", "impact": "2.6-2.9x live regression (K=4 63->167ms, K=8 83->238ms, K=16 124->352ms) + triggered 0b68492 OOB hang"},
+    "VkV7Dwz48NumParts_40": {"status": "dropped", "impact": "live regression (K=8 82.8->90.5ms, K=16 123.9->138.2ms)"},
+    "nc16_v7_wide_bitstream_slc1": {"status": "dropped", "impact": "live regression (+4 to +8ms across K=1..16)"},
+    "nc16_verify_k_v6_w2_zskip_b128_and_dwz48_92vgpr": {"status": "dropped", "impact": "live regression at K=8/16 (K=16 118.9->131.5ms)"},
+    "nc16_vk_megakernel_gdp_step_xt_100vgpr": {"status": "dropped", "impact": "neutral/slight regression at K=8/16 (77.9->79.1ms, 118.9->119.7ms)"}
+  },
+  "baseline_6e68658_warm": {
+    "K1": {"p50_ms": 36.255, "min_ms": 34.533, "mean_ms": 47.322, "tok_s_p50": 27.58},
+    "K2": {"p50_ms": 56.075, "min_ms": 50.159, "tok_s_full": 35.67},
+    "K4": {"p50_ms": 63.272, "min_ms": 62.386, "tok_s_full": 63.22},
+    "K8": {"p50_ms": 82.798, "min_ms": 82.333, "tok_s_full": 96.62},
+    "K16": {"p50_ms": 123.897, "min_ms": 122.924, "tok_s_full": 129.14}
+  },
+  "after_verified_warm": {
+    "K1": {"p50_ms": 36.879, "min_ms": 35.313, "mean_ms": 52.551, "tok_s_p50": 27.12},
+    "K2": {"p50_ms": 49.815, "min_ms": 49.647, "tok_s_full": 40.15},
+    "K4": {"p50_ms": 57.789, "min_ms": 57.713, "tok_s_full": 69.22},
+    "K8": {"p50_ms": 80.245, "min_ms": 80.039, "tok_s_full": 99.69},
+    "K16": {"p50_ms": 123.712, "min_ms": 123.419, "tok_s_full": 129.33}
+  },
+  "gates": {
+    "prod_san_syms": 0,
+    "golden_12_of_12": true,
+    "verify_k_parity_10_of_10": true,
+    "rss_peak_kB": 10407808,
+    "swap_kB": 0,
+    "dmesg_gpu_errors": 0
+  }
+}

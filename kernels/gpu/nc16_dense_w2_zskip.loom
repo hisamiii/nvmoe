@@ -69,31 +69,31 @@ low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_k1_w64) @k1_bfe_sym6
   return %r
 }
 
-// MALL-cached stream1 loads (default cache policy wins on gfx1151!)
+// Streaming slc=1 DWZ48 weight loads (read-once 744.8 MB across 32 layers -> protects 32 MiB MALL!)
 low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_k1_w64) @k1_ld_u32_raw(
     %voff: reg<amdgpu.vgpr>, %ptr: reg<amdgpu.sgpr x2>) -> (reg<amdgpu.vgpr>) asm {
-  %r = global_load_b32_saddr %voff, %ptr
+  %r = global_load_b32_saddr %voff, %ptr {offset = 0, slc = 1}
   return %r
 }
 
 low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_k1_w64) @k1_ld_u32_pair_raw(
     %voff: reg<amdgpu.vgpr>, %ptr: reg<amdgpu.sgpr x2>)
     -> (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) asm {
-  %r0 = global_load_b32_saddr %voff, %ptr {offset = 0}
-  %r1 = global_load_b32_saddr %voff, %ptr {offset = 256}
+  %r0 = global_load_b32_saddr %voff, %ptr {offset = 0, slc = 1}
+  %r1 = global_load_b32_saddr %voff, %ptr {offset = 256, slc = 1}
   return %r0, %r1
 }
 
 low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_k1_w64) @k1_ld_u32_3_raw(
     %voff: reg<amdgpu.vgpr>, %ptr: reg<amdgpu.sgpr x2>)
     -> (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) asm {
-  %r0 = global_load_b32_saddr %voff, %ptr {offset = 0}
-  %r1 = global_load_b32_saddr %voff, %ptr {offset = 256}
-  %r2 = global_load_b32_saddr %voff, %ptr {offset = 512}
+  %r0 = global_load_b32_saddr %voff, %ptr {offset = 0, slc = 1}
+  %r1 = global_load_b32_saddr %voff, %ptr {offset = 256, slc = 1}
+  %r2 = global_load_b32_saddr %voff, %ptr {offset = 512, slc = 1}
   return %r0, %r1, %r2
 }
 
-// MALL-cached coalesced K16 sm6 load (768 B = 3x 256 B)
+// Streaming slc=1 coalesced K16 sm6 load (768 B = 3x 256 B)
 low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_k1_w64) @k1_ld_sm6_1_raw(
     %ptr: reg<amdgpu.sgpr x2>, %of_lo: reg<amdgpu.vgpr>, %of_hi: reg<amdgpu.vgpr>, %voff: reg<amdgpu.vgpr>)
     -> (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) asm {
@@ -104,9 +104,9 @@ low.func.def inline target<amdgpu.gfx11.generic.core>(@nc16_k1_w64) @k1_ld_sm6_1
   %b0, %cc = s_add_co_u32 %p0, %slo
   %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
   %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
-  %a0 = global_load_b32_saddr %voff, %base {offset = 0}
-  %a1 = global_load_b32_saddr %voff, %base {offset = 256}
-  %a2 = global_load_b32_saddr %voff, %base {offset = 512}
+  %a0 = global_load_b32_saddr %voff, %base {offset = 0, slc = 1}
+  %a1 = global_load_b32_saddr %voff, %base {offset = 256, slc = 1}
+  %a2 = global_load_b32_saddr %voff, %base {offset = 512, slc = 1}
   return %a0, %a1, %a2
 }
 

@@ -501,12 +501,12 @@ int DecodeContext::DispatchK1MoeW2Batch(const SlotDispatchInfo* subset, uint32_t
       const char* e = std::getenv("NC16_V7_W2_V6");
       return (e && e[0] == '1' && e[1] == '\0');
     }();
-    static const bool w2_g16_on = []() {
+    static const bool w2_g16_off = []() {
       const char* e = std::getenv("NC16_V7_W2_G16");
-      return (e && e[0] == '1' && e[1] == '\0');
+      return (e && e[0] == '0' && e[1] == '\0');
     }();
     const bool use_g16 =
-        v7_wide_active() && !w2_v6_force && w2_g16_on &&
+        v7_wide_active() && !w2_v6_force && !w2_g16_off &&
         kernels.v7_huf_pair_w2_zskip_g16_b128 != nullptr &&
         ws.slot_out.len >= static_cast<uint64_t>(topk) * 16ULL * 768ULL * 4ULL;
     const uint32_t gx_w2 = use_g16 ? 16u : 8u;
@@ -809,12 +809,12 @@ int DecodeContext::DispatchK1MoeW2BatchPrebuilt(uint32_t count, int barrier_afte
       const char* e = std::getenv("NC16_V7_W2_V6");
       return (e && e[0] == '1' && e[1] == '\0');
     }();
-    static const bool w2_g16_on = []() {
+    static const bool w2_g16_off = []() {
       const char* e = std::getenv("NC16_V7_W2_G16");
-      return (e && e[0] == '1' && e[1] == '\0');
+      return (e && e[0] == '0' && e[1] == '\0');
     }();
     const bool use_g16 =
-        v7_wide_active() && !w2_v6_force && w2_g16_on &&
+        v7_wide_active() && !w2_v6_force && !w2_g16_off &&
         kernels.v7_huf_pair_w2_zskip_g16_b128 != nullptr &&
         ws.slot_out.len >= static_cast<uint64_t>(topk) * 16ULL * 768ULL * 4ULL;
     const uint32_t gx_w2 = use_g16 ? 16u : 8u;
@@ -1255,7 +1255,7 @@ uint64_t ComputeK1AuxLayout(const std::vector<nc16_block_desc_t>& blocks,
                                   b.gdp_w_beta.n_out + b.gdp_w_decay.n_out;
         const uint32_t m_ks = is_v7_g ? v7_gdp_multi_ks : 1u;
         const uint64_t c_len =
-            (m_ks > 1u)
+            (is_v7_g || m_ks > 1u)
                 ? (static_cast<uint64_t>(m_ks) *
                    static_cast<uint64_t>(tot_rows) * 8ULL)
                 : 0ULL;
@@ -1878,7 +1878,7 @@ int nc16_decode_init_k1_fast_path(void* ctx, void* k1_aux_buf,
   };
   auto push_multi = [&](const nc16_dense_lin_desc_t* const* ds, uint32_t n_t,
                         const K1MultiDesc& md) {
-    if (!md.valid || md.ks <= 1u || md.chk_len == 0) return;
+    if (!md.valid || md.chk_len == 0) return;
     uint32_t r_cur = 0;
     for (uint32_t t = 0; t < n_t; ++t) {
       ks_jobs.push_back({*ds[t], md.ks, md.chk_off, r_cur, md.tot_rows});

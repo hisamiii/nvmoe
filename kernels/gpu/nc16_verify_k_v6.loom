@@ -7524,7 +7524,7 @@ kernel.def target(@vk6_w32) export("nc16_v6_huf_pair_w2_zskip_verify_k_batch") @
   %tid = index.assume %tid_r [range(%tid_r, 0, 255)] : index
   %n_tokens = index.assume %n_tokens_arg [range(%n_tokens_arg, 1, 16)] : index
   %n_slots = index.assume %n_slots_arg [range(%n_slots_arg, 1, 16)] : index
-  %max_sc_slots = index.assume %max_sc_slots_arg [range(%max_sc_slots_arg, 1, 128)] : index
+  %max_sc_slots = index.assume %max_sc_slots_arg [range(%max_sc_slots_arg, 1, 512)] : index
 
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -10372,6 +10372,20 @@ low.func.def inline target<amdgpu.rdna3_5.core>(@vk6_w32) @vk6_pen_ld_q4_4x_slc_
   return %a0, %a1, %a2, %a3
 }
 
+low.func.def inline target<amdgpu.rdna3_5.core>(@vk6_w32) @vk6_pen_ld_q4_1x_slc_raw(
+    %ptr: reg<amdgpu.sgpr x2>, %of_lo: reg<amdgpu.vgpr>, %of_hi: reg<amdgpu.vgpr>, %voff: reg<amdgpu.vgpr>)
+    -> (reg<amdgpu.vgpr x4>) asm {
+  %slo = v_readfirstlane_b32 %of_lo
+  %shi = v_readfirstlane_b32 %of_hi
+  %p0 = slice %ptr[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %p1 = slice %ptr[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %b0, %cc = s_add_co_u32 %p0, %slo
+  %b1, %_c2 = s_addc_u32 %p1, %shi, %cc
+  %base = concat(%b0, %b1) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %a0 = global_load_b128_saddr %voff, %base {offset = 0, slc = 1, dlc = 1}
+  return %a0
+}
+
 func.def inline @vk6_sh64(%off64: i32) -> (i32, i32) {
   %c6 = scalar.constant 6 : i64
   %c32 = scalar.constant 32 : i64
@@ -10890,6 +10904,23 @@ func.def inline @vk6_pen_ld_q4_4x_slc(
       : (buffer, vector<1xi32>, vector<1xi32>, vector<1xi32>)
       -> (vector<4xi32>, vector<4xi32>, vector<4xi32>, vector<4xi32>)
   func.return %a0, %a1, %a2, %a3 : vector<4xi32>, vector<4xi32>, vector<4xi32>, vector<4xi32>
+}
+
+func.def inline @vk6_pen_ld_q4_1x_slc(
+    %qn_b: buffer, %blk_base_off64: i64, %tid: index) -> (vector<4xi32>) {
+  %c32_64 = scalar.constant 32 : i64
+  %lo = scalar.trunci %blk_base_off64 : i64 to i32
+  %hi64 = scalar.shrui %blk_base_off64, %c32_64 : i64
+  %hi = scalar.trunci %hi64 : i64 to i32
+  %c16 = index.constant 16 : index
+  %vo_idx = index.mul %tid, %c16 : index
+  %vo_i = index.cast %vo_idx : index to i32
+  %vlo = vector.from_elements %lo : vector<1xi32>
+  %vhi = vector.from_elements %hi : vector<1xi32>
+  %vvo = vector.from_elements %vo_i : vector<1xi32>
+  %a0 = low.invoke @vk6_pen_ld_q4_1x_slc_raw(%qn_b, %vlo, %vhi, %vvo)
+      : (buffer, vector<1xi32>, vector<1xi32>, vector<1xi32>) -> (vector<4xi32>)
+  func.return %a0 : vector<4xi32>
 }
 
 
@@ -20554,34 +20585,16 @@ kernel.def target(@vk6_w32) export("nc16_v6_pen_screen_w_k16") @nc16_v6_pen_scre
         %gb_idx = index.add %g_blk0, %b_ok : index
         %gb64 = index.cast %gb_idx : index to i64
         %blk_off64 = scalar.muli %gb64, %c4096_64 : i64
-        %v4_0, %v4_1, %v4_2, %v4_3 = func.call @vk6_pen_ld_q4_4x_slc(%qn_b, %blk_off64, %tid)
-            : (buffer, i64, index) -> (vector<4xi32>, vector<4xi32>, vector<4xi32>, vector<4xi32>)
         %sc = scalar.extf %sc_h : f16 to f32
-        %bs_0 = view.load %lds_bs[%ct_0, %b32] : view<16x32xf32> -> f32
-        %bs_1 = view.load %lds_bs[%ct_1, %b32] : view<16x32xf32> -> f32
-        %bs_2 = view.load %lds_bs[%ct_2, %b32] : view<16x32xf32> -> f32
-        %bs_3 = view.load %lds_bs[%ct_3, %b32] : view<16x32xf32> -> f32
-        %bs_4 = view.load %lds_bs[%ct_4, %b32] : view<16x32xf32> -> f32
-        %bs_5 = view.load %lds_bs[%ct_5, %b32] : view<16x32xf32> -> f32
-        %bs_6 = view.load %lds_bs[%ct_6, %b32] : view<16x32xf32> -> f32
-        %bs_7 = view.load %lds_bs[%ct_7, %b32] : view<16x32xf32> -> f32
-        %bs_8 = view.load %lds_bs[%ct_8, %b32] : view<16x32xf32> -> f32
-        %bs_9 = view.load %lds_bs[%ct_9, %b32] : view<16x32xf32> -> f32
-        %bs_10 = view.load %lds_bs[%ct_10, %b32] : view<16x32xf32> -> f32
-        %bs_11 = view.load %lds_bs[%ct_11, %b32] : view<16x32xf32> -> f32
-        %bs_12 = view.load %lds_bs[%ct_12, %b32] : view<16x32xf32> -> f32
-        %bs_13 = view.load %lds_bs[%ct_13, %b32] : view<16x32xf32> -> f32
-        %bs_14 = view.load %lds_bs[%ct_14, %b32] : view<16x32xf32> -> f32
-        %bs_15 = view.load %lds_bs[%ct_15, %b32] : view<16x32xf32> -> f32
 
-        %dbf_0, %dbf_1, %dbf_2, %dbf_3, %dbf_4, %dbf_5, %dbf_6, %dbf_7, %dbf_8, %dbf_9, %dbf_10, %dbf_11, %dbf_12, %dbf_13, %dbf_14, %dbf_15 = scf.for %c = [%c0 to %c4 step %c1](%db_0 = %bs_0 : f32, %db_1 = %bs_1 : f32, %db_2 = %bs_2 : f32, %db_3 = %bs_3 : f32, %db_4 = %bs_4 : f32, %db_5 = %bs_5 : f32, %db_6 = %bs_6 : f32, %db_7 = %bs_7 : f32, %db_8 = %bs_8 : f32, %db_9 = %bs_9 : f32, %db_10 = %bs_10 : f32, %db_11 = %bs_11 : f32, %db_12 = %bs_12 : f32, %db_13 = %bs_13 : f32, %db_14 = %bs_14 : f32, %db_15 = %bs_15 : f32) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+        %dbf_0, %dbf_1, %dbf_2, %dbf_3, %dbf_4, %dbf_5, %dbf_6, %dbf_7, %dbf_8, %dbf_9, %dbf_10, %dbf_11, %dbf_12, %dbf_13, %dbf_14, %dbf_15 = scf.for %c = [%c0 to %c4 step %c1](%db_0 = %z0_f : f32, %db_1 = %z0_f : f32, %db_2 = %z0_f : f32, %db_3 = %z0_f : f32, %db_4 = %z0_f : f32, %db_5 = %z0_f : f32, %db_6 = %z0_f : f32, %db_7 = %z0_f : f32, %db_8 = %z0_f : f32, %db_9 = %z0_f : f32, %db_10 = %z0_f : f32, %db_11 = %z0_f : f32, %db_12 = %z0_f : f32, %db_13 = %z0_f : f32, %db_14 = %z0_f : f32, %db_15 = %z0_f : f32) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
           %c_ok = index.assume %c [range(%c, 0, 3)] : index
-          %is_c0 = index.cmp eq, %c_ok, %c0 : index
-          %is_c1 = index.cmp eq, %c_ok, %c1 : index
-          %is_c2 = index.cmp eq, %c_ok, %c2 : index
-          %v23 = scf.select %is_c2, %v4_2, %v4_3 : vector<4xi32>
-          %v123 = scf.select %is_c1, %v4_1, %v23 : vector<4xi32>
-          %vc = scf.select %is_c0, %v4_0, %v123 : vector<4xi32>
+          %c1024_64 = scalar.constant 1024 : i64
+          %c_64 = index.cast %c_ok : index to i64
+          %c_off64 = scalar.muli %c_64, %c1024_64 : i64
+          %q4_off64 = scalar.addi %blk_off64, %c_off64 : i64
+          %vc = func.call @vk6_pen_ld_q4_1x_slc(%qn_b, %q4_off64, %tid)
+              : (buffer, i64, index) -> (vector<4xi32>)
           %ww_0 = vector.extract %vc[%c0] : vector<4xi32> -> i32
           %vw_0 = vector.from_elements %ww_0 : vector<1xi32>
           %by_0 = vector.bitcast %vw_0 : vector<1xi32> to vector<4xi8>
@@ -20868,22 +20881,54 @@ kernel.def target(@vk6_w32) export("nc16_v6_pen_screen_w_k16") @nc16_v6_pen_scre
           %da2_3_15 = vector.dotf<reassoc|contract> %fh_3, %xh_3_15, %da1_3_15 : vector<4xf32>, vector<4xf32>, f32
           scf.yield %da2_3_0, %da2_3_1, %da2_3_2, %da2_3_3, %da2_3_4, %da2_3_5, %da2_3_6, %da2_3_7, %da2_3_8, %da2_3_9, %da2_3_10, %da2_3_11, %da2_3_12, %da2_3_13, %da2_3_14, %da2_3_15 : f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32
         }
-        %nqd_0 = scalar.fmaf %sc, %dbf_0, %qd_0 : f32
-        %nqd_1 = scalar.fmaf %sc, %dbf_1, %qd_1 : f32
-        %nqd_2 = scalar.fmaf %sc, %dbf_2, %qd_2 : f32
-        %nqd_3 = scalar.fmaf %sc, %dbf_3, %qd_3 : f32
-        %nqd_4 = scalar.fmaf %sc, %dbf_4, %qd_4 : f32
-        %nqd_5 = scalar.fmaf %sc, %dbf_5, %qd_5 : f32
-        %nqd_6 = scalar.fmaf %sc, %dbf_6, %qd_6 : f32
-        %nqd_7 = scalar.fmaf %sc, %dbf_7, %qd_7 : f32
-        %nqd_8 = scalar.fmaf %sc, %dbf_8, %qd_8 : f32
-        %nqd_9 = scalar.fmaf %sc, %dbf_9, %qd_9 : f32
-        %nqd_10 = scalar.fmaf %sc, %dbf_10, %qd_10 : f32
-        %nqd_11 = scalar.fmaf %sc, %dbf_11, %qd_11 : f32
-        %nqd_12 = scalar.fmaf %sc, %dbf_12, %qd_12 : f32
-        %nqd_13 = scalar.fmaf %sc, %dbf_13, %qd_13 : f32
-        %nqd_14 = scalar.fmaf %sc, %dbf_14, %qd_14 : f32
-        %nqd_15 = scalar.fmaf %sc, %dbf_15, %qd_15 : f32
+        %bs_0 = view.load %lds_bs[%ct_0, %b32] : view<16x32xf32> -> f32
+        %tb_0 = scalar.addf %dbf_0, %bs_0 : f32
+        %nqd_0 = scalar.fmaf %sc, %tb_0, %qd_0 : f32
+        %bs_1 = view.load %lds_bs[%ct_1, %b32] : view<16x32xf32> -> f32
+        %tb_1 = scalar.addf %dbf_1, %bs_1 : f32
+        %nqd_1 = scalar.fmaf %sc, %tb_1, %qd_1 : f32
+        %bs_2 = view.load %lds_bs[%ct_2, %b32] : view<16x32xf32> -> f32
+        %tb_2 = scalar.addf %dbf_2, %bs_2 : f32
+        %nqd_2 = scalar.fmaf %sc, %tb_2, %qd_2 : f32
+        %bs_3 = view.load %lds_bs[%ct_3, %b32] : view<16x32xf32> -> f32
+        %tb_3 = scalar.addf %dbf_3, %bs_3 : f32
+        %nqd_3 = scalar.fmaf %sc, %tb_3, %qd_3 : f32
+        %bs_4 = view.load %lds_bs[%ct_4, %b32] : view<16x32xf32> -> f32
+        %tb_4 = scalar.addf %dbf_4, %bs_4 : f32
+        %nqd_4 = scalar.fmaf %sc, %tb_4, %qd_4 : f32
+        %bs_5 = view.load %lds_bs[%ct_5, %b32] : view<16x32xf32> -> f32
+        %tb_5 = scalar.addf %dbf_5, %bs_5 : f32
+        %nqd_5 = scalar.fmaf %sc, %tb_5, %qd_5 : f32
+        %bs_6 = view.load %lds_bs[%ct_6, %b32] : view<16x32xf32> -> f32
+        %tb_6 = scalar.addf %dbf_6, %bs_6 : f32
+        %nqd_6 = scalar.fmaf %sc, %tb_6, %qd_6 : f32
+        %bs_7 = view.load %lds_bs[%ct_7, %b32] : view<16x32xf32> -> f32
+        %tb_7 = scalar.addf %dbf_7, %bs_7 : f32
+        %nqd_7 = scalar.fmaf %sc, %tb_7, %qd_7 : f32
+        %bs_8 = view.load %lds_bs[%ct_8, %b32] : view<16x32xf32> -> f32
+        %tb_8 = scalar.addf %dbf_8, %bs_8 : f32
+        %nqd_8 = scalar.fmaf %sc, %tb_8, %qd_8 : f32
+        %bs_9 = view.load %lds_bs[%ct_9, %b32] : view<16x32xf32> -> f32
+        %tb_9 = scalar.addf %dbf_9, %bs_9 : f32
+        %nqd_9 = scalar.fmaf %sc, %tb_9, %qd_9 : f32
+        %bs_10 = view.load %lds_bs[%ct_10, %b32] : view<16x32xf32> -> f32
+        %tb_10 = scalar.addf %dbf_10, %bs_10 : f32
+        %nqd_10 = scalar.fmaf %sc, %tb_10, %qd_10 : f32
+        %bs_11 = view.load %lds_bs[%ct_11, %b32] : view<16x32xf32> -> f32
+        %tb_11 = scalar.addf %dbf_11, %bs_11 : f32
+        %nqd_11 = scalar.fmaf %sc, %tb_11, %qd_11 : f32
+        %bs_12 = view.load %lds_bs[%ct_12, %b32] : view<16x32xf32> -> f32
+        %tb_12 = scalar.addf %dbf_12, %bs_12 : f32
+        %nqd_12 = scalar.fmaf %sc, %tb_12, %qd_12 : f32
+        %bs_13 = view.load %lds_bs[%ct_13, %b32] : view<16x32xf32> -> f32
+        %tb_13 = scalar.addf %dbf_13, %bs_13 : f32
+        %nqd_13 = scalar.fmaf %sc, %tb_13, %qd_13 : f32
+        %bs_14 = view.load %lds_bs[%ct_14, %b32] : view<16x32xf32> -> f32
+        %tb_14 = scalar.addf %dbf_14, %bs_14 : f32
+        %nqd_14 = scalar.fmaf %sc, %tb_14, %qd_14 : f32
+        %bs_15 = view.load %lds_bs[%ct_15, %b32] : view<16x32xf32> -> f32
+        %tb_15 = scalar.addf %dbf_15, %bs_15 : f32
+        %nqd_15 = scalar.fmaf %sc, %tb_15, %qd_15 : f32
         scf.yield %nqd_0, %nqd_1, %nqd_2, %nqd_3, %nqd_4, %nqd_5, %nqd_6, %nqd_7, %nqd_8, %nqd_9, %nqd_10, %nqd_11, %nqd_12, %nqd_13, %nqd_14, %nqd_15 : f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32
       }
 
