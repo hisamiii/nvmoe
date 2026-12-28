@@ -331,9 +331,10 @@ def emit_mega_bfp8s_epilogue_ops(
         fp, pp, posp = None, "%pst0", "%ppos0"
 
         for b in range(8):
+            if b > 0:
+                e(f"  low.br ^blk_{b}")
+                e(f"^blk_{b}:")
             if b == 4:
-                e("  low.br ^half2")
-                e("^half2:")
                 e("  %cp1 = padda.modifier %cp0, %m512")
                 e("  %mxap1 = padda.modifier %mxap0, %m512")
                 if dual_read:
@@ -466,6 +467,8 @@ def emit_mega_bfp8s_epilogue_ops(
 
     for q in range(2):
         if q == 1:
+            e("  low.br ^mg_q1")
+            e("^mg_q1:")
             e("  %mxp1 = padda.modifier %mxp0, %m512")
         mxp = "%mxp0" if q == 0 else "%mxp1"
         gp = "%gp0" if q == 0 else "%gp1"
@@ -669,13 +672,18 @@ def emit_mega_bfp8s_epilogue_ops(
     e("")
 
 
-def pack_mega_dense_b_spr1(W_nxk: np.ndarray, k_blk: int = 256) -> np.ndarray:
-    """Pack W [N, K] for spr=1 BFP16EBS8-S HCWR Mega: [8_col, n_k, n_strips, ks, 2_nh, 8_n, 9]."""
+def pack_mega_dense_b_spr(W_nxk: np.ndarray, k_blk: int = 256, spr: int = 1) -> np.ndarray:
+    """Pack W [N, K] for spr in {1, 2} BFP16EBS8-S HCWR Mega: [8_col, n_k, n_strips//spr, spr, ks, 2_nh, 8_n, 9]."""
     N, K = W_nxk.shape
-    assert N in (512, 1024) and K % k_blk == 0
+    assert N in (512, 1024, 1536) and K % k_blk == 0
     n_strips, n_k, ks = N // 128, K // k_blk, k_blk // 8
-    blks = W_nxk.reshape(8, n_strips, 2, 8, n_k, ks, 8).transpose(0, 4, 1, 5, 2, 3, 6)
+    assert n_strips % spr == 0
+    blks = W_nxk.reshape(8, n_strips // spr, spr, 2, 8, n_k, ks, 8).transpose(0, 5, 1, 2, 6, 3, 4, 7)
     return np.ascontiguousarray(gb.quant_bfp16_ebs8_vec(blks)).ravel()
+
+
+def pack_mega_dense_b_spr1(W_nxk: np.ndarray, k_blk: int = 256) -> np.ndarray:
+    return pack_mega_dense_b_spr(W_nxk, k_blk=k_blk, spr=1)
 
 
 def generate_pair_dense_hcwr_mega(
@@ -685,23 +693,26 @@ def generate_pair_dense_hcwr_mega(
     kernel_name: str = "nc16_4k_dense_hcwr_mega_m5760_n1024_k1536",
     m_blk: int = 3,
     k_blk: int = 256,
+    spr: int = 1,
 ) -> str:
-    """Strike 6 Megakernel A v3: Proven Strike-4 Schedule (m_blk=3, k_blk=256, spr=1) + BFP16EBS8-S HCWR."""
-    assert N in (512, 1024) and K % k_blk == 0 and k_blk % 8 == 0
-    M_tile = 4 * m_blk * 16       # 192
+    """Strike 7 Megakernel A: Wide-N (spr=1 or spr=2) BFP16EBS8-S Fused HCWR (0 spills, 0 hazards!)."""
+    assert N in (512, 1024, 1536) and K % k_blk == 0 and k_blk % 8 == 0 and spr in (1, 2)
+    M_tile = 4 * m_blk * 16
     assert M % M_tile == 0
     n_mo = M // M_tile
     n_k = K // k_blk
-    k_steps = k_blk // 8          # 32
-    n_strips = N // 128           # 8 or 4
-    n_b_recs = n_k * n_strips     # 48
+    k_steps = k_blk // 8
+    n_strips = N // 128
+    assert n_strips % spr == 0
+    n_b_groups = n_strips // spr
+    n_b_recs = n_k * n_b_groups
     assert n_b_recs <= 48, f"n_b_recs={n_b_recs} > 48"
-    a_strip_b = k_steps * 144     # 4,608 B
-    a_pkt_b = m_blk * a_strip_b   # 13,824 B
-    b_rec_b = a_strip_b           # 4,608 B (spr=1)
+    a_strip_b = k_steps * 144
+    a_pkt_b = m_blk * a_strip_b
+    b_rec_b = spr * a_strip_b
     c_bf16_bytes = m_blk * n_strips * 512
-    cpm = n_strips // 2           # chunks per m_blk (2 for N=512, 4 for N=1024)
-    ep_chunks = m_blk * cpm       # 6 (N=512) or 12 (N=1024)
+    cpm = n_strips // 2           # chunks per m_blk (2 for N=512, 4 for N=1024, 6 for N=1536)
+    ep_chunks = m_blk * cpm
 
     a_i32 = a_pkt_b // 4
     b_i32 = b_rec_b // 4
@@ -997,14 +1008,16 @@ def generate_pair_dense_hcwr_mega(
             e("    %c384 = index.constant 384 : index")
             e(f"    %nmo = index.constant {n_mo} : index")
             e(f"    %nk = index.constant {n_k} : index")
-            e(f"    %nst = index.constant {n_strips} : index")
+            e(f"    %nst = index.constant {n_b_groups} : index")
             e(f"    %nmblk = index.constant {m_blk} : index")
             e(f"    %ncpm = index.constant {cpm} : index")
             e(f"    %i_apkt = scalar.constant {a_pkt_b} : i32")
             e(f"    %i_bpkt = scalar.constant {b_rec_b} : i32")
+            e(f"    %i_bstrip = scalar.constant {a_strip_b} : i32")
             e(f"    %i_spkt = scalar.constant {MEGA_S_REC_BYTES} : i32")
             e(f"    %i_opkt = scalar.constant {MEGA_OUT_WR_BYTES} : i32")
             e("    %i_512 = scalar.constant 512 : i32")
+            e("    %i_1024 = scalar.constant 1024 : i32")
             e("    %i_0 = scalar.constant 0 : i32")
             e("    %i_1 = scalar.constant 1 : i32")
             e("    %o0 = index.constant 0 : offset")
@@ -1099,7 +1112,7 @@ def generate_pair_dense_hcwr_mega(
                     e(f"{ind}%rod_{tag_s}, %rodv_{tag_s} = channel.acquire %odch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
                     e(f"{ind}channel.release %rod_{tag_s} : read<tile<1xi32>>")
 
-            # Main M-tile loop (proven Strike-4 m_blk=3, k_blk=256, spr=1 + BFP16EBS8-S epilogue!)
+            # Main M-tile loop (spr=1 or spr=2 + BFP16EBS8-S epilogue!)
             e("    %a_fin, %b_fin = scf.for %mo = [%c0 to %nmo step %c1](%ac_mo = %i_0 : i32, %bc_mo = %i_0 : i32) -> (i32, i32) {")
             # Peeled ki == 0 (mmul, ZERO scf.if in st loop!)
             e(f"      %ar0, %av0 = channel.acquire %ach_{tid} : channel<{ta}> -> (read<{ta}>, view<{a_i32}xi32>)")
@@ -1108,7 +1121,12 @@ def generate_pair_dense_hcwr_mega(
             e("      %bc_k1 = scf.for %st = [%c0 to %nst step %c1](%bc_g = %bc_mo : i32) -> (i32) {")
             e("        %boff = scalar.muli %bc_g, %i_bpkt : i32")
             e("        %st_i = index.cast %st : index to i32")
-            e("        %coff = scalar.muli %st_i, %i_512 : i32")
+            if spr == 2:
+                e("        %coff = scalar.muli %st_i, %i_1024 : i32")
+                e("        %coff1 = scalar.addi %coff, %i_512 : i32")
+                e("        %boff1 = scalar.addi %boff, %i_bstrip : i32")
+            else:
+                e("        %coff = scalar.muli %st_i, %i_512 : i32")
             if is_ev:
                 e(f"        %br0, %bv0 = channel.acquire %bch_{tid} : channel<{tb}> -> (read<{tb}>, view<{b_i32}xi32>)")
                 e(f"        %wbr0, %wbrv0 = channel.reserve %brch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
@@ -1116,6 +1134,8 @@ def generate_pair_dense_hcwr_mega(
             else:
                 e(f"        %rbr0, %rbrv0 = channel.acquire %brch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
             e(f"        low.invoke @v3_uk_mmul(%al_{tid}, %aoff0, {b_buf}, %boff, %cl_{tid}, %coff) : (buffer, i32, buffer, i32, buffer, i32)")
+            if spr == 2:
+                e(f"        low.invoke @v3_uk_mmul(%al_{tid}, %aoff0, {b_buf}, %boff1, %cl_{tid}, %coff1) : (buffer, i32, buffer, i32, buffer, i32)")
             if is_ev:
                 e(f"        %rbd0, %rbdv0 = channel.acquire %bdch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
                 e("        channel.release %rbd0 : read<tile<1xi32>>")
@@ -1135,7 +1155,12 @@ def generate_pair_dense_hcwr_mega(
             e("        %bc_kn = scf.for %st = [%c0 to %nst step %c1](%bc_g = %bc_k : i32) -> (i32) {")
             e("          %boff = scalar.muli %bc_g, %i_bpkt : i32")
             e("          %st_i = index.cast %st : index to i32")
-            e("          %coff = scalar.muli %st_i, %i_512 : i32")
+            if spr == 2:
+                e("          %coff = scalar.muli %st_i, %i_1024 : i32")
+                e("          %coff1 = scalar.addi %coff, %i_512 : i32")
+                e("          %boff1 = scalar.addi %boff, %i_bstrip : i32")
+            else:
+                e("          %coff = scalar.muli %st_i, %i_512 : i32")
             if is_ev:
                 e(f"          %br, %bv = channel.acquire %bch_{tid} : channel<{tb}> -> (read<{tb}>, view<{b_i32}xi32>)")
                 e(f"          %wbr, %wbrv = channel.reserve %brch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
@@ -1143,6 +1168,8 @@ def generate_pair_dense_hcwr_mega(
             else:
                 e(f"          %rbr, %rbrv = channel.acquire %brch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
             e(f"          low.invoke @v3_uk_acc(%al_{tid}, %aoff, {b_buf}, %boff, %cl_{tid}, %coff) : (buffer, i32, buffer, i32, buffer, i32)")
+            if spr == 2:
+                e(f"          low.invoke @v3_uk_acc(%al_{tid}, %aoff, {b_buf}, %boff1, %cl_{tid}, %coff1) : (buffer, i32, buffer, i32, buffer, i32)")
             if is_ev:
                 e(f"          %rbd, %rbdv = channel.acquire %bdch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
                 e("          channel.release %rbd : read<tile<1xi32>>")

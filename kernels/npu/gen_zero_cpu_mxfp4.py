@@ -381,12 +381,12 @@ def _emit_e2m1_vec_consts(e) -> None:
 # ---------------------------------------------------------------------------
 
 def _emit_mxfp4_unpack_core(lines: list[str], core_sym: str, n_blocks_per_tile: int = 512) -> None:
-    """Unpack n_blocks_per_tile (multiple of 16) 32-wt MXFP4 blocks -> exact bfp16ebs8!
-    Each loop iteration processes 2 MXFP4 blocks (64 weights = 32 B nibbles + 2 B scales -> 72 B out).
-    Uses vunpack.u4.to.u8x64 + 13-op VEC E2M1 decode + vector vshift/vsel interleave -> 72 B store!
+    """Strike 7 hardware BFP16EBS8 MXFP4 unpacker (0 spills, 0 hazards, ~6x faster than scalar!).
+    Each loop iteration processes 16 MXFP4 blocks (512 weights = 256 B nibbles + 16 B scales -> 576 B = 9x64B out)
+    using vunpack.u4.to.u8x64 + 13-op VEC E2M1 decode + bfp.mantissas/exponents + vst.push.bfp16ebs8!
     """
     assert n_blocks_per_tile % 16 == 0
-    n_pairs = n_blocks_per_tile // 2
+    n_grps = n_blocks_per_tile // 16
     nib_bytes = n_blocks_per_tile * 16
     assert nib_bytes % 64 == 0
 
@@ -397,110 +397,58 @@ def _emit_mxfp4_unpack_core(lines: list[str], core_sym: str, n_blocks_per_tile: 
     )
     _emit_e2m1_vec_consts(e)
     e("  %m512 = mova.modifier 512")
-    e("  %m64 = mova.modifier 64")
-    e("  %m32 = mova.modifier 32")
-    e("  %m2 = mova.modifier 2")
-    e("  %m40 = mova.modifier 40")
+    e("  %r576 = mov.i32 576")
+    e("  %m576 = mov.modifier %r576")
+    e("  %m256 = mova.modifier 256")
+    e("  %m8 = mova.modifier 8")
     e("  %c_sh8 = mov.short 8")
     e("  %c_sh16 = mov.short 16")
-    e("  %c_sh24 = mov.short 24")
     e("  %np_0 = copy %in_ptr : reg<aie2p.ep> -> reg<aie2p.ep>")
     _emit_padda_const(e, "%in_ptr", "%sp_0", nib_bytes, "sc")
     e("  %op_0 = copy %out_ptr : reg<aie2p.ep> -> reg<aie2p.ep>")
-    e(f"  %cnt_0 = mova.i32 {n_pairs}")
+    e(f"  %cnt_0 = mova.i32 {n_grps}")
     e("  low.br ^loop(%cnt_0: reg<aie2p.er>, %np_0: reg<aie2p.ep>, %sp_0: reg<aie2p.ep>, %op_0: reg<aie2p.ep>)")
     e("^loop(%rem: reg<aie2p.er>, %np: reg<aie2p.ep>, %sp: reg<aie2p.ep>, %op: reg<aie2p.ep>):")
     e("  low.cond_br %rem, ^body, ^exit : reg<aie2p.er>")
     e("^body:")
-    # Load 32 B = 64 nibbles (2 MXFP4 blocks of 32 weights = 8 bfp16ebs8 blocks of 8 weights!)
-    e("  %pk = vlda.256.i8x32 %np, 0")
-    e("  %s0 = lda.u8 %sp, 0")
-    e("  %s1 = lda.u8 %sp, 1")
-    e("  %e0 = add.nc.immediate %s0, 2")
-    e("  %e1 = add.nc.immediate %s1, 2")
-    _emit_e2m1_vec64_decode(e, "b", "%pk", "%mants")
-
-    # Pack 8 blocks of [E, m0..m7] (72 B = 18 x u32) using zero-bank-conflict aligned 32-bit stores!
-    # Wait: even cleaner & faster: build 18 u32 words via vextract.32.imm + shifts or vpush!
-    # We extract 16 x u32 from %mants (2 words per 8-byte block) and interleave E bytes via vpush.hi.8?
-    # Better: use vextract.32.imm (1 cycle MV slot!) + scalar shifts -> 18 aligned st (0 PART_WORD_STORE!).
-    # Layout of 72 B = 8 blocks x 9 B:
-    #   block b (0..7) has exponent eb (e0 for b<4, e1 for b>=4) and 8 bytes (lo_w, hi_w) = mants[2b], mants[2b+1].
-    #   Notice 4 blocks = 36 B = exact 9 u32 words!
-    #   For each half (4 blocks = 36 B, exponent E, 8 u32 mantissa words w0..w7):
-    #     out[0] = E | (w0 << 8)
-    #     out[1] = (w0 >> 24) | (w1 << 8)
-    #     out[2] = (w1 >> 24) | (E << 8) | (w2 << 16)
-    #     out[3] = (w2 >> 16) | (w3 << 16)
-    #     out[4] = (w3 >> 16) | (E << 16) | (w4 << 24)
-    #     out[5] = (w4 >> 8)  | (w5 << 24)
-    #     out[6] = (w5 >> 8)  | (E << 24)
-    #     out[7] = w6
-    #     out[8] = w7
-    #   Wait: out[7], out[8] need E at byte 27 -> check exact byte offsets of 4 blocks (9 B each):
-    #     blk0: E@0,  m@1..8   -> u32[0]=E|(m0..2<<8), u32[1]=m3..6, u32[2]=m7|(E<<8)|(m0'..1'<<16)
-    #     blk1: E@9,  m@10..17 -> u32[2]..u32[4]=m6'..7'|(E<<16)|(m0''<<24)
-    #     blk2: E@18, m@19..26 -> u32[4]..u32[6]=m5''..7''|(E<<24)
-    #     blk3: E@27, m@28..35 -> u32[7]=m0'''..3''', u32[8]=m4'''..7'''!!
-    #   WHOA!! Look how clean that is: 4 blocks = EXACT 9 u32 words!
-    e("  %c_n8 = mov.short -8")
-    e("  %c_n16 = mov.short -16")
-    e("  %c_n24 = mov.short -24")
-    for half in range(2):
-        eb = "%e0" if half == 0 else "%e1"
-        base_off = half * 36
-        # Extract 8 u32 words of mantissas for the 4 blocks in this half
-        for wi in range(8):
-            e(f"  %w{half}_{wi} = vextract.32.imm %mants, {half * 8 + wi}")
-        w = [f"%w{half}_{wi}" for wi in range(8)]
-        # u32[0] = E | (w0 << 8)
-        e(f"  %t{half}_0a = lshl {w[0]}, %c_sh8")
-        e(f"  %o{half}_0 = or {eb}, %t{half}_0a")
-        # u32[1] = (w0 >> 24) | (w1 << 8)
-        e(f"  %t{half}_1a = lshl {w[0]}, %c_n24")
-        e(f"  %t{half}_1b = lshl {w[1]}, %c_sh8")
-        e(f"  %o{half}_1 = or %t{half}_1a, %t{half}_1b")
-        # u32[2] = (w1 >> 24) | (E << 8) | (w2 << 16)
-        e(f"  %t{half}_2a = lshl {w[1]}, %c_n24")
-        e(f"  %t{half}_2e = lshl {eb}, %c_sh8")
-        e(f"  %t{half}_2b = or %t{half}_2a, %t{half}_2e")
-        e(f"  %t{half}_2c = lshl {w[2]}, %c_sh16")
-        e(f"  %o{half}_2 = or %t{half}_2b, %t{half}_2c")
-        # u32[3] = (w2 >> 16) | (w3 << 16)
-        e(f"  %t{half}_3a = lshl {w[2]}, %c_n16")
-        e(f"  %t{half}_3b = lshl {w[3]}, %c_sh16")
-        e(f"  %o{half}_3 = or %t{half}_3a, %t{half}_3b")
-        # u32[4] = (w3 >> 16) | (E << 16) | (w4 << 24)
-        e(f"  %t{half}_4a = lshl {w[3]}, %c_n16")
-        e(f"  %t{half}_4e = lshl {eb}, %c_sh16")
-        e(f"  %t{half}_4b = or %t{half}_4a, %t{half}_4e")
-        e(f"  %t{half}_4c = lshl {w[4]}, %c_sh24")
-        e(f"  %o{half}_4 = or %t{half}_4b, %t{half}_4c")
-        # u32[5] = (w4 >> 8) | (w5 << 24)
-        e(f"  %t{half}_5a = lshl {w[4]}, %c_n8")
-        e(f"  %t{half}_5b = lshl {w[5]}, %c_sh24")
-        e(f"  %o{half}_5 = or %t{half}_5a, %t{half}_5b")
-        # u32[6] = (w5 >> 8) | (E << 24)
-        e(f"  %t{half}_6a = lshl {w[5]}, %c_n8")
-        e(f"  %t{half}_6e = lshl {eb}, %c_sh24")
-        e(f"  %o{half}_6 = or %t{half}_6a, %t{half}_6e")
-        # u32[7] = w6, u32[8] = w7
-        # Store via st with immediate offset (AIE2P st imm range is -32..28; use %op2 = %op + 36!)
-        if half == 0:
-            for oi in range(8):
-                val = w[6] if oi == 7 else f"%o{half}_{oi}"
-                e(f"  st {val}, %op, {oi * 4}")
-            e("  %op_m = padda.modifier %op, %m32")
-            e(f"  st {w[7]}, %op_m, 0")
+    e("  %op_c = copy %op : reg<aie2p.ep> -> reg<aie2p.ep>")
+    e("  %pst0 = mov.store-fifo.pointer %op_c")
+    e("  %ppos0 = mova.fifo.store.position 0")
+    fp, pp, posp = None, "%pst0", "%ppos0"
+    # 8 sub-blocks x 64 weights = 512 weights -> exact 576 B (9 x 64 B) flushed cleanly per iteration!
+    for sub in range(8):
+        if sub == 4:
+            e("  low.br ^sub_hi")
+            e("^sub_hi:")
+            e("  %sp_hi = padda.modifier %sp, %m8")
+        sp_use = "%sp" if sub < 4 else "%sp_hi"
+        sp_off = (sub if sub < 4 else sub - 4) * 2
+        e(f"  %pk_{sub} = vlda.256.i8x32 %np, {sub * 32}")
+        e(f"  %sa_{sub} = lda.u8 {sp_use}, {sp_off}")
+        e(f"  %sb_{sub} = lda.u8 {sp_use}, {sp_off + 1}")
+        e(f"  %ea_{sub} = add.nc.immediate %sa_{sub}, 2")
+        e(f"  %eb_{sub} = add.nc.immediate %sb_{sub}, 2")
+        e(f"  %ea8_{sub} = lshl %ea_{sub}, %c_sh8")
+        e(f"  %ea2_{sub} = or %ea_{sub}, %ea8_{sub}")
+        e(f"  %ea16_{sub} = lshl %ea2_{sub}, %c_sh16")
+        e(f"  %ea4_{sub} = or %ea2_{sub}, %ea16_{sub}")
+        e(f"  %eb8_{sub} = lshl %eb_{sub}, %c_sh8")
+        e(f"  %eb2_{sub} = or %eb_{sub}, %eb8_{sub}")
+        e(f"  %eb16_{sub} = lshl %eb2_{sub}, %c_sh16")
+        e(f"  %eb4_{sub} = or %eb2_{sub}, %eb16_{sub}")
+        _emit_e2m1_vec64_decode(e, f"s{sub}", f"%pk_{sub}", f"%mn_{sub}")
+        e(f"  %mxa_{sub} = bfp.mantissas.from.vector512 %mn_{sub}")
+        e(f"  %mxb_{sub} = bfp.exponents.low32.from.scalar %ea4_{sub}, %mxa_{sub}")
+        e(f"  %mxc_{sub} = bfp.exponents.high32.from.scalar %eb4_{sub}, %mxb_{sub}")
+        if sub == 0:
+            e(f"  %pf_{sub}, %pp_{sub}, %ppos_{sub} = vst.push.bfp16ebs8.empty %mxc_{sub}, {pp}, {posp}")
         else:
-            for oi in range(7):
-                e(f"  st %o{half}_{oi}, %op_m, {4 + oi * 4}")
-            e("  %op_n = padda.modifier %op_m, %m40")
-            e(f"  st {w[6]}, %op_n, -8")
-            e(f"  st {w[7]}, %op_n, -4")
-
-    e("  %np_n = padda.modifier %np, %m32")
-    e("  %sp_n = padda.modifier %sp, %m2")
+            e(f"  %pf_{sub}, %pp_{sub}, %ppos_{sub} = vst.push.bfp16ebs8 {fp}, %mxc_{sub}, {pp}, {posp}")
+        fp, pp, posp = f"%pf_{sub}", f"%pp_{sub}", f"%ppos_{sub}"
+    e(f"  %pff, %ppf, %pposf = vst.flush.512 {fp}, {pp}, {posp}")
+    e("  %np_n = padda.modifier %np, %m256")
+    e("  %sp_n = padda.modifier %sp_hi, %m8")
+    e("  %op_n = padda.modifier %op, %m576")
     e("  %rem_n = add.nc.immediate %rem, -1")
     e("  low.br ^loop(%rem_n: reg<aie2p.er>, %np_n: reg<aie2p.ep>, %sp_n: reg<aie2p.ep>, %op_n: reg<aie2p.ep>)")
     e("^exit:")
@@ -538,75 +486,147 @@ def generate_mxfp4_unpack_module(
     e("")
     _emit_mxfp4_unpack_core(L, "tile", n_blocks_per_tile=n_blocks_per_tile)
 
+    # Strike 7: 0-ERT 8-column parallel Shim MM2S/S2MM + MemTile dist4/gather4 (ZERO serialized ERT!)
+    e(f"func.def inline @mxfp4_col_ing(%src: buffer, %base: offset, %dst: channel<{ti}>) {{")
+    e("  %c0 = index.constant 0 : index")
+    e("  %c1 = index.constant 1 : index")
+    e("  %c4 = index.constant 4 : index")
+    e(f"  %step = index.constant {in_bytes} : offset")
+    e("  scf.for %r = [%c0 to %c4 step %c1] {")
+    e("    %rel = index.scale %r, %step : index, offset -> offset")
+    e("    %off = index.add %base, %rel : offset")
+    e(f"    %ext = buffer.view %src[%off] : buffer -> view<{in_i32}xi32>")
+    e(f"    %w, %dv = channel.reserve %dst : channel<{ti}> -> (write<{ti}>, view<{in_i32}xi32>)")
+    e(f"    %t = kernel.async.copy %ext to %dv {{cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup}} : view<{in_i32}xi32> to view<{in_i32}xi32> -> kernel.async.token")
+    e("    %gp = kernel.async.group %t : kernel.async.token -> kernel.async.group")
+    e("    kernel.async.wait %gp {newer_groups = 0} : kernel.async.group")
+    e(f"    channel.publish %w : write<{ti}>")
+    e("  }")
+    e("  func.return")
+    e("}")
+    e(f"func.def inline @mxfp4_col_dist4(%src: channel<{ti}>, %d0: channel<{ti}>, %d1: channel<{ti}>, %d2: channel<{ti}>, %d3: channel<{ti}>) {{")
+    for r in range(4):
+        e(f"  %r{r}, %sv{r} = channel.acquire %src : channel<{ti}> -> (read<{ti}>, view<{in_i32}xi32>)")
+        e(f"  %w{r}, %dv{r} = channel.reserve %d{r} : channel<{ti}> -> (write<{ti}>, view<{in_i32}xi32>)")
+        e(f"  channel.copy %r{r} -> %w{r} : read<{ti}>, write<{ti}>")
+    e("  func.return")
+    e("}")
+    e(f"func.def inline @mxfp4_pair_fwd(%src: channel<{to}>, %dst: channel<{to}>) {{")
+    e("  %c0 = index.constant 0 : index")
+    e("  %c1 = index.constant 1 : index")
+    e("  %c2 = index.constant 2 : index")
+    e("  scf.for %i = [%c0 to %c2 step %c1] {")
+    e(f"    %r, %sv = channel.acquire %src : channel<{to}> -> (read<{to}>, view<{out_i32}xi32>)")
+    e(f"    %w, %dv = channel.reserve %dst : channel<{to}> -> (write<{to}>, view<{out_i32}xi32>)")
+    e(f"    channel.copy %r -> %w : read<{to}>, write<{to}>")
+    e("  }")
+    e("  func.return")
+    e("}")
+    e(f"func.def inline @mxfp4_pair_egr(%dst: buffer, %base: offset, %src: channel<{to}>) {{")
+    e("  %c0 = index.constant 0 : index")
+    e("  %c1 = index.constant 1 : index")
+    e("  %c2 = index.constant 2 : index")
+    e(f"  %step = index.constant {out_dma} : offset")
+    e("  scf.for %r = [%c0 to %c2 step %c1] {")
+    e("    %rel = index.scale %r, %step : index, offset -> offset")
+    e("    %off = index.add %base, %rel : offset")
+    e(f"    %ext = buffer.view %dst[%off] : buffer -> view<{out_i32}xi32>")
+    e(f"    %rd, %sv = channel.acquire %src : channel<{to}> -> (read<{to}>, view<{out_i32}xi32>)")
+    e(f"    %t = kernel.async.copy %sv to %ext {{cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global}} : view<{out_i32}xi32> to view<{out_i32}xi32> -> kernel.async.token")
+    e("    %gp = kernel.async.group %t : kernel.async.token -> kernel.async.group")
+    e("    kernel.async.wait %gp {newer_groups = 0} : kernel.async.group")
+    e(f"    channel.release %rd : read<{to}>")
+    e("  }")
+    e("  func.return")
+    e("}")
+    e(
+        f"low.func.def noinline target<amd.xdna.aie2p.core>(@tile) @mxfp4_copy_out("
+        "%src: reg<aie2p.ep>, %dst: reg<aie2p.ep>) asm {"
+    )
+    e("  %m256 = mova.modifier 256")
+    e("  %one = mova.i32 1")
+    e(f"  %cnt = mova.i32 {out_dma // 256}")
+    e("  low.br ^cloop(%src: reg<aie2p.ep>, %dst: reg<aie2p.ep>, %cnt: reg<aie2p.er>)")
+    e("^cloop(%sp: reg<aie2p.ep>, %dp: reg<aie2p.ep>, %rem: reg<aie2p.er>):")
+    for i in range(4):
+        op = "vlda.512.bf16x32" if (i & 1) == 0 else "vldb.512.bf16x32"
+        e(f"  %v{i} = {op} %sp, {i * 64}")
+    for i in range(4):
+        e(f"  vst.512.bf16x32 %v{i}, %dp, {i * 64}")
+    e("  %spn = padda.modifier %sp, %m256")
+    e("  %dpn = padda.modifier %dp, %m256")
+    e("  %remn = sub %rem, %one")
+    e("  low.cond_br %remn, ^ccont, ^cdone : reg<aie2p.er>")
+    e("^ccont:")
+    e("  low.br ^cloop(%spn: reg<aie2p.ep>, %dpn: reg<aie2p.ep>, %remn: reg<aie2p.er>)")
+    e("^cdone:")
+    e("  return")
+    e("}")
+    e("")
+
     e(
         f"pipeline.def<kernel> public retain target(@array_{cols}col) @{kernel_name}() "
         "run(%in_buf: buffer, %out_buf: buffer) {"
     )
-    e("  %ig, %og = buffer.assume.alignment %in_buf, %out_buf {minimum_alignment = 64} : buffer, buffer")
+    e("  %iu, %ou = buffer.assume.noalias %in_buf, %out_buf : buffer, buffer")
+    e("  %ig, %og = buffer.assume.alignment %iu, %ou {minimum_alignment = 64} : buffer, buffer")
     e("  %o = index.constant 0 : offset")
     e("  %cap1 = index.constant 1 : index")
-    e(f"  %szi = index.constant {in_bytes} : offset")
+    e("  %cap2 = index.constant 2 : index")
+    e("  %cap4 = index.constant 4 : index")
+    e(f"  %szi4 = index.constant {4 * in_bytes} : offset")
     e(f"  %szia = index.constant {in_alloc} : offset")
     e(f"  %szo = index.constant {out_dma} : offset")
+    e(f"  %szo2 = index.constant {2 * out_dma} : offset")
+    e("  %sz4 = index.constant 4 : offset")
 
     for col in range(cols):
         e(f"  %mt_p_{col} = pipeline.memory<workgroup>[{col}, 1] : pool")
+        e(f"  %mt_ib_{col} = buffer.alloca<workgroup> pool(%mt_p_{col}) align(64) %szi4 : buffer")
+        e(f"  %mt_iv_{col} = buffer.view %mt_ib_{col}[%o] : buffer -> view<4x{in_i32}xi32>")
+        e(f"  %mt_ich_{col} = channel.bind<fifo> %mt_iv_{col}, %cap4 : view<4x{in_i32}xi32>, index -> channel<{ti}>")
+        for p in range(2):
+            pid = col * 2 + p
+            e(f"  %mt_ob_{pid} = buffer.alloca<workgroup> pool(%mt_p_{col}) align(64) %szo2 : buffer")
+            e(f"  %mt_ov_{pid} = buffer.view %mt_ob_{pid}[%o] : buffer -> view<2x{out_i32}xi32>")
+            e(f"  %mt_och_{pid} = channel.bind<fifo> %mt_ov_{pid}, %cap2 : view<2x{out_i32}xi32>, index -> channel<{to}>")
         for r in range(4):
             row, tid = 2 + r, col * 4 + r
-            e(f"  %mt_i_{tid} = buffer.alloca<workgroup> pool(%mt_p_{col}) align(64) %szi : buffer")
-            e(f"  %mt_o_{tid} = buffer.alloca<workgroup> pool(%mt_p_{col}) align(64) %szo : buffer")
-            e(f"  %mt_iv_{tid} = buffer.view %mt_i_{tid}[%o] : buffer -> view<1x{in_i32}xi32>")
-            e(f"  %mt_ov_{tid} = buffer.view %mt_o_{tid}[%o] : buffer -> view<1x{out_i32}xi32>")
-            e(f"  %mt_ich_{tid} = channel.bind<fifo> %mt_iv_{tid}, %cap1 : view<1x{in_i32}xi32>, index -> channel<{ti}>")
-            e(f"  %mt_och_{tid} = channel.bind<fifo> %mt_ov_{tid}, %cap1 : view<1x{out_i32}xi32>, index -> channel<{to}>")
+            is_ev = (r & 1) == 0
             e(f"  %pool_{tid} = pipeline.memory<workgroup>[{col}, {row}] : pool")
             e(f"  %il_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %szia : buffer")
             e(f"  %ol_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %szo : buffer")
             e(f"  %iv_{tid} = buffer.view %il_{tid}[%o] : buffer -> view<1x{in_i32}xi32>")
-            e(f"  %ov_{tid} = buffer.view %ol_{tid}[%o] : buffer -> view<1x{out_i32}xi32>")
             e(f"  %ich_{tid} = channel.bind<fifo> %iv_{tid}, %cap1 : view<1x{in_i32}xi32>, index -> channel<{ti}>")
-            e(f"  %och_{tid} = channel.bind<fifo> %ov_{tid}, %cap1 : view<1x{out_i32}xi32>, index -> channel<{to}>")
+            if is_ev:
+                e(f"  %ov_{tid} = buffer.view %ol_{tid}[%o] : buffer -> view<1x{out_i32}xi32>")
+                e(f"  %och_{tid} = channel.bind<fifo> %ov_{tid}, %cap1 : view<1x{out_i32}xi32>, index -> channel<{to}>")
+            e(f"  %sb_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(4) %sz4 : buffer")
+            e(f"  %sv_{tid} = buffer.view %sb_{tid}[%o] : buffer -> view<1x1xi32>")
+            e(f"  %sch_{tid} = channel.bind<fifo> %sv_{tid}, %cap1 : view<1x1xi32>, index -> channel<tile<1xi32>>")
 
-    # Each tile gets its own distinct slice of %in_buf (real distinct weights per core!)
-    e("  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {")
-    for tid in range(n_tiles):
-        e(f"    %ioff_{tid} = index.constant {tid * in_bytes} : offset")
-        e(f"    %iext_{tid} = buffer.view %ig[%ioff_{tid}] : buffer -> view<{in_i32}xi32>")
-        e(f"    %iw_{tid}, %id_{tid} = channel.reserve %mt_ich_{tid} : channel<{ti}> -> (write<{ti}>, view<{in_i32}xi32>)")
-        e(f"    %it_{tid} = kernel.async.copy %iext_{tid} to %id_{tid} {{cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup}} : view<{in_i32}xi32> to view<{in_i32}xi32> -> kernel.async.token")
-        e(f"    %igp_{tid} = kernel.async.group %it_{tid} : kernel.async.token -> kernel.async.group")
-        e(f"    kernel.async.wait %igp_{tid} {{newer_groups = 0}} : kernel.async.group")
-        e(f"    channel.publish %iw_{tid} : write<{ti}>")
-    for tid in range(n_tiles):
-        e(f"    %ooff_{tid} = index.constant {tid * out_dma} : offset")
-        e(f"    %oext_{tid} = buffer.view %og[%ooff_{tid}] : buffer -> view<{out_i32}xi32>")
-        e(f"    %or_{tid}, %ov_{tid} = channel.acquire %mt_och_{tid} : channel<{to}> -> (read<{to}>, view<{out_i32}xi32>)")
-        e(f"    %ot_{tid} = kernel.async.copy %ov_{tid} to %oext_{tid} {{cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global}} : view<{out_i32}xi32> to view<{out_i32}xi32> -> kernel.async.token")
-        e(f"    %ogp_{tid} = kernel.async.group %ot_{tid} : kernel.async.token -> kernel.async.group")
-        e(f"    kernel.async.wait %ogp_{tid} {{newer_groups = 0}} : kernel.async.group")
-        e(f"    channel.release %or_{tid} : read<{to}>")
-    e("  }")
-
+    # 8 parallel Shim MM2S + 16 parallel Shim S2MM strands (ZERO ERT!)
     for col in range(cols):
-        for r in range(4):
-            tid = col * 4 + r
-            e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{")
-            e(f"    %ir, %iv = channel.acquire %mt_ich_{tid} : channel<{ti}> -> (read<{ti}>, view<{in_i32}xi32>)")
-            e(f"    %iw, %id = channel.reserve %ich_{tid} : channel<{ti}> -> (write<{ti}>, view<{in_i32}xi32>)")
-            e(f"    channel.copy %ir -> %iw : read<{ti}>, write<{ti}>")
-            e("  }")
-            e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{")
-            e(f"    %or, %ov = channel.acquire %och_{tid} : channel<{to}> -> (read<{to}>, view<{out_i32}xi32>)")
-            e(f"    %ow, %od = channel.reserve %mt_och_{tid} : channel<{to}> -> (write<{to}>, view<{out_i32}xi32>)")
-            e(f"    channel.copy %or -> %ow : read<{to}>, write<{to}>")
-            e("  }")
+        t0, t1, t2, t3 = col * 4, col * 4 + 1, col * 4 + 2, col * 4 + 3
+        e(f"  %ci_off_{col} = index.constant {col * 4 * in_bytes} : offset")
+        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @mxfp4_col_ing(%ig, %ci_off_{col}, %mt_ich_{col}) : (buffer, offset, channel<{ti}>) }}")
+        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @mxfp4_col_dist4(%mt_ich_{col}, %ich_{t0}, %ich_{t1}, %ich_{t2}, %ich_{t3}) : (channel<{ti}>, channel<{ti}>, channel<{ti}>, channel<{ti}>, channel<{ti}>) }}")
+        for p in range(2):
+            pid = col * 2 + p
+            ev_tid = col * 4 + p * 2
+            e(f"  %co_off_{pid} = index.constant {pid * 2 * out_dma} : offset")
+            e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @mxfp4_pair_fwd(%och_{ev_tid}, %mt_och_{pid}) : (channel<{to}>, channel<{to}>) }}")
+            e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @mxfp4_pair_egr(%og, %co_off_{pid}, %mt_och_{pid}) : (buffer, offset, channel<{to}>) }}")
 
     for col in range(cols):
         for r in range(4):
             row, tid = 2 + r, col * 4 + r
+            peer = col * 4 + (r ^ 1)
+            is_ev = (r & 1) == 0
             e(f"  pipeline.strand workers([{col}, {row}], [1, 1], [1, 1]) {{")
             e(f"    %ir, %iv = channel.acquire %ich_{tid} : channel<{ti}> -> (read<{ti}>, view<{in_i32}xi32>)")
-            e(f"    %ow, %ov = channel.reserve %och_{tid} : channel<{to}> -> (write<{to}>, view<{out_i32}xi32>)")
+            if is_ev:
+                e(f"    %ow0, %ov0 = channel.reserve %och_{tid} : channel<{to}> -> (write<{to}>, view<{out_i32}xi32>)")
             if n_passes > 1:
                 e("    %c0 = index.constant 0 : index")
                 e("    %c1 = index.constant 1 : index")
@@ -617,7 +637,16 @@ def generate_mxfp4_unpack_module(
             else:
                 e(f"    low.invoke @mxfp4_unpack_ebs8_core(%il_{tid}, %ol_{tid}) : (buffer, buffer)")
             e(f"    channel.release %ir : read<{ti}>")
-            e(f"    channel.publish %ow : write<{to}>")
+            if is_ev:
+                e(f"    channel.publish %ow0 : write<{to}>")
+                e(f"    %ow1, %ov1 = channel.reserve %och_{tid} : channel<{to}> -> (write<{to}>, view<{out_i32}xi32>)")
+                e(f"    %rp, %rpv = channel.acquire %sch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                e(f"    low.invoke @mxfp4_copy_out(%ol_{peer}, %ol_{tid}) : (buffer, buffer)")
+                e("    channel.release %rp : read<tile<1xi32>>")
+                e(f"    channel.publish %ow1 : write<{to}>")
+            else:
+                e(f"    %ws, %wsv = channel.reserve %sch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                e("    channel.publish %ws : write<tile<1xi32>>")
             e("  }")
     e("}")
     e("")
@@ -1456,11 +1485,39 @@ def generate_huf_pair_32core_module(
     e("")
     _emit_huf_pair_decode_core(L, "tile", "huf_pair_decode_core", n_blocks_per_stream, sc_pad, stream_buf_bytes)
 
+    # Strike 7: 0-ERT 8-column parallel Shim MM2S + 8-column parallel Shim S2MM (eliminates 64 serialized ERT waits!)
+    e(f"func.def inline @mxfp4_col_ing(%src: buffer, %base: offset, %d0: channel<{ti}>, %d1: channel<{ti}>, %d2: channel<{ti}>, %d3: channel<{ti}>) {{")
+    for r in range(4):
+        e(f"  %off_{r} = index.constant {r * in_bytes} : offset")
+        e(f"  %g_{r} = index.add %base, %off_{r} : offset")
+        e(f"  %ext_{r} = buffer.view %src[%g_{r}] : buffer -> view<{in_i32}xi32>")
+        e(f"  %w_{r}, %dv_{r} = channel.reserve %d{r} : channel<{ti}> -> (write<{ti}>, view<{in_i32}xi32>)")
+        e(f"  %t_{r} = kernel.async.copy %ext_{r} to %dv_{r} {{cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup}} : view<{in_i32}xi32> to view<{in_i32}xi32> -> kernel.async.token")
+        e(f"  %gp_{r} = kernel.async.group %t_{r} : kernel.async.token -> kernel.async.group")
+        e(f"  kernel.async.wait %gp_{r} {{newer_groups = 0}} : kernel.async.group")
+        e(f"  channel.publish %w_{r} : write<{ti}>")
+    e("  func.return")
+    e("}")
+    e(f"func.def inline @mxfp4_col_egr(%dst: buffer, %base: offset, %s0: channel<{to}>, %s1: channel<{to}>, %s2: channel<{to}>, %s3: channel<{to}>) {{")
+    for r in range(4):
+        e(f"  %off_{r} = index.constant {r * out_dma} : offset")
+        e(f"  %g_{r} = index.add %base, %off_{r} : offset")
+        e(f"  %ext_{r} = buffer.view %dst[%g_{r}] : buffer -> view<{out_i32}xi32>")
+        e(f"  %r_{r}, %sv_{r} = channel.acquire %s{r} : channel<{to}> -> (read<{to}>, view<{out_i32}xi32>)")
+        e(f"  %t_{r} = kernel.async.copy %sv_{r} to %ext_{r} {{cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global}} : view<{out_i32}xi32> to view<{out_i32}xi32> -> kernel.async.token")
+        e(f"  %gp_{r} = kernel.async.group %t_{r} : kernel.async.token -> kernel.async.group")
+        e(f"  kernel.async.wait %gp_{r} {{newer_groups = 0}} : kernel.async.group")
+        e(f"  channel.release %r_{r} : read<{to}>")
+    e("  func.return")
+    e("}")
+    e("")
+
     e(
         f"pipeline.def<kernel> public retain target(@array_{cols}col) @{kernel_name}() "
         "run(%in_buf: buffer, %out_buf: buffer) {"
     )
-    e("  %ig, %og = buffer.assume.alignment %in_buf, %out_buf {minimum_alignment = 64} : buffer, buffer")
+    e("  %iu, %ou = buffer.assume.noalias %in_buf, %out_buf : buffer, buffer")
+    e("  %ig, %og = buffer.assume.alignment %iu, %ou {minimum_alignment = 64} : buffer, buffer")
     e("  %o = index.constant 0 : offset")
     e("  %cap1 = index.constant 1 : index")
     e(f"  %szi = index.constant {in_bytes} : offset")

@@ -34,33 +34,44 @@ KDIR = ROOT / "runtime" / "build" / "npu_kernels"
 RES_JSON = ROOT / "results" / "npu_strike6_mega_live.json"
 
 STRIKE6_MEGA_KERNELS = [
-    "nc16_4k_dense_hcwr_mega_m5760_n1024_k1536",
-    "nc16_4k_dense_hcwr_mega_m11520_n512_k3072",
+    "nc16_4k_cascade_dense_m24576_n640_k3072",
+    "nc16_4k_w1_relu2_mega_m49152_n1024_k3072",
+    "nc16_4k_dense_hcwr_mega_m3840_n1536_k1536",
+    "nc16_4k_dense_hcwr_mega_m4096_n1024_k3072",
+    "nc16_4k_w2_2pass_sub6_m61440_n768_k3584_p256",
     "nc16_4k_w2_hcwr_mega_m7680_n768_k3584_p256",
     "nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256",
-    "nc16_4k_w1_relu2_mega_m49152_n1024_k3072",
+    "nc16_4k_gdp_2048",
+    "mxfp4_unpack_p256",
 ]
 
 # ONE clean always-on fast path (ZERO opt-in flags!)
 AB_PROFILES = [
-    ("strike6_always_on", {}),
+    ("strike7_always_on", {}),
 ]
 
 
 def build_strike6_kernels(out_dir: pathlib.Path, jobs: int = 4) -> None:
-    """Offline-safe build of all 5 Strike 6 Megakernel .xdna binaries (ZERO device opens!)."""
+    """Offline-safe build of all Strike 7 .xdna binaries (ZERO device opens!)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(ROOT / "kernels" / "npu"))
+    import gen_4k_cascade_dense as gcas
     import gen_4k_hcwr_mega as ga
+    import gen_4k_w2_2pass_fast as gw2
     import gen_4k_w2_hcwr_mega as gb
     import gen_4k_w1_qex_mega as gc
+    import gen_gdp_fast32 as ggdp
+    import gen_zero_cpu_mxfp4 as gmxfp4
 
     specs = [
-        ("nc16_4k_dense_hcwr_mega_m5760_n1024_k1536", ga.generate_pair_dense_hcwr_mega(5760, 1024, 1536, "nc16_4k_dense_hcwr_mega_m5760_n1024_k1536")),
-        ("nc16_4k_dense_hcwr_mega_m11520_n512_k3072", ga.generate_pair_dense_hcwr_mega(11520, 512, 3072, "nc16_4k_dense_hcwr_mega_m11520_n512_k3072")),
+        ("nc16_4k_dense_hcwr_mega_m3840_n1536_k1536", ga.generate_pair_dense_hcwr_mega(3840, 1536, 1536, "nc16_4k_dense_hcwr_mega_m3840_n1536_k1536", m_blk=2, k_blk=256, spr=2)),
+        ("nc16_4k_dense_hcwr_mega_m4096_n1024_k3072", ga.generate_pair_dense_hcwr_mega(4096, 1024, 3072, "nc16_4k_dense_hcwr_mega_m4096_n1024_k3072", m_blk=2, k_blk=256, spr=2)),
+        ("nc16_4k_w2_2pass_sub6_m61440_n768_k3584_p256", gw2.generate_4k_w2_2pass_sub6(61440, 768, 4096, 3584, 256, 6, "nc16_4k_w2_2pass_sub6_m61440_n768_k3584_p256")),
         ("nc16_4k_w2_hcwr_mega_m7680_n768_k3584_p256", gb.generate_pair_w2_hcwr_mega(7680, 4096, 3584, 256, False, "nc16_4k_w2_hcwr_mega_m7680_n768_k3584_p256")),
         ("nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256", gb.generate_pair_w2_hcwr_mega(7680, 4096, 3584, 256, True, "nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256")),
         ("nc16_4k_w1_relu2_mega_m49152_n1024_k3072", gc.generate_4k_w1_relu2_bfp8_mega(49152, 1024, 3072, 2, 512, "nc16_4k_w1_relu2_mega_m49152_n1024_k3072")),
+        ("nc16_4k_gdp_2048", ggdp.generate_gdp_fast32_module(2048, warm=False, bfp8_in=True)),
+        ("mxfp4_unpack_p256", gmxfp4.generate_mxfp4_unpack_module(512, 8, "mxfp4_unpack_p256", n_passes=256)),
     ]
     loom_jobs = []
     for nm, src in specs:
@@ -69,12 +80,18 @@ def build_strike6_kernels(out_dir: pathlib.Path, jobs: int = 4) -> None:
         lp.write_text(src)
         loom_jobs.append((lp, xp))
 
-    print(f"[build] compiling {len(loom_jobs)} Strike 6 megakernels (-j{jobs})...")
+    print(f"[build] compiling {len(loom_jobs)} Strike 7 loom-main kernels (-j{jobs})...")
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
         futs = [ex.submit(s5._compile_loom_one, lp, xp) for lp, xp in loom_jobs]
         for fut in concurrent.futures.as_completed(futs):
             nm, sz = fut.result()
             print(f"  [OK] {nm:48s} ({sz:7d} B)")
+
+    cas_nm = "nc16_4k_cascade_dense_m24576_n640_k3072"
+    cas_lp, cas_xp = out_dir / f"{cas_nm}.loom", out_dir / f"{cas_nm}.xdna"
+    cas_lp.write_text(gcas.generate_cascade_dense(8, 256, 6, 5, (34, 34, 34, 26), 3, cas_nm, mu=2, flipped=False))
+    gcas.compile_cascade_dense(cas_lp, cas_xp, cas_nm, 3)
+    print(f"  [OK] {cas_xp.name:48s} ({cas_xp.stat().st_size:7d} B)")
 
 
 def run_dry_run(kdir: pathlib.Path) -> None:
