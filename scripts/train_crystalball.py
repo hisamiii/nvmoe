@@ -776,12 +776,60 @@ def try_load_router_alignment_from_nc16(
         return None, {"applied": False, "reason": f"nc16 archive missing: {p}"}
     if not so_path.is_file():
         return None, {"applied": False, "reason": f"v7 dense decode library not built: {so_path}"}
-    try:
-        from engine.npu_prefill_child import V7NpuRepackLib
+    import ctypes
 
-        lib = V7NpuRepackLib(p, n_threads=8, require_v7=True)
+    try:
+        cdll = ctypes.CDLL(str(so_path))
+        vp = ctypes.c_void_p
+        u32_p = ctypes.POINTER(ctypes.c_uint32)
+        f32_p = ctypes.POINTER(ctypes.c_float)
+        cdll.nc16_v7_repack_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        cdll.nc16_v7_repack_open.restype = vp
+        cdll.nc16_v7_repack_close.argtypes = [vp]
+        cdll.nc16_v7_repack_close.restype = None
+        cdll.nc16_v7_repack_last_error.argtypes = []
+        cdll.nc16_v7_repack_last_error.restype = ctypes.c_char_p
+        cdll.nc16_v7_dense_shape.argtypes = [vp, ctypes.c_char_p, u32_p, u32_p]
+        cdll.nc16_v7_dense_shape.restype = ctypes.c_int
+        cdll.nc16_v7_decode_dense_f32.argtypes = [
+            vp,
+            ctypes.c_char_p,
+            f32_p,
+            ctypes.c_size_t,
+            u32_p,
+            u32_p,
+        ]
+        cdll.nc16_v7_decode_dense_f32.restype = ctypes.c_int
+        ctx = cdll.nc16_v7_repack_open(str(p).encode("utf-8"), 8)
+        if not ctx:
+            err = cdll.nc16_v7_repack_last_error()
+            raise RuntimeError(err.decode("utf-8", "replace") if err else "nc16_v7_repack_open failed")
     except Exception as exc:  # pragma: no cover - depends on live build artifacts
         return None, {"applied": False, "reason": f"failed to open v7 dense decoder: {exc}"}
+
+    def _decode_dense_f32(name: str) -> np.ndarray:
+        n_c = ctypes.c_uint32(0)
+        k_c = ctypes.c_uint32(0)
+        rc = cdll.nc16_v7_dense_shape(ctx, name.encode("utf-8"), ctypes.byref(n_c), ctypes.byref(k_c))
+        if rc != 0:
+            err = cdll.nc16_v7_repack_last_error()
+            raise RuntimeError(f"dense_shape({name}) rc={rc}: {err.decode('utf-8', 'replace') if err else ''}")
+        n_v, k_v = int(n_c.value), int(k_c.value)
+        elems = n_v * max(1, k_v)
+        buf = np.empty(elems, dtype=np.float32)
+        rc = cdll.nc16_v7_decode_dense_f32(
+            ctx,
+            name.encode("utf-8"),
+            buf.ctypes.data_as(f32_p),
+            elems,
+            ctypes.byref(n_c),
+            ctypes.byref(k_c),
+        )
+        if rc != 0:
+            err = cdll.nc16_v7_repack_last_error()
+            raise RuntimeError(f"decode_dense_f32({name}) rc={rc}: {err.decode('utf-8', 'replace') if err else ''}")
+        return buf.reshape(n_v, k_v) if k_v > 1 else buf.reshape(n_v)
+
     try:
         schedule = [s for s in parse_layer_schedule() if s.moe_idx >= 0]
         schedule.sort(key=lambda s: s.moe_idx)
@@ -789,7 +837,7 @@ def try_load_router_alignment_from_nc16(
         gates: List[np.ndarray] = []
         bias_shifts: List[np.ndarray] = []
         for spec in schedule:
-            g = np.asarray(lib.dense_f32(f"layers.{spec.sub_idx}.gate.weight"), dtype=np.float32)
+            g = np.asarray(_decode_dense_f32(f"layers.{spec.sub_idx}.gate.weight"), dtype=np.float32)
             if g.shape != (N_EXPERTS, H_DIM):
                 raise RuntimeError(f"unexpected gate shape {g.shape} at sublayer {spec.sub_idx}")
             if channel_scale is not None:
@@ -797,7 +845,7 @@ def try_load_router_alignment_from_nc16(
             cov += g.T @ g
             gates.append(g)
             try:
-                rb = np.asarray(lib.dense_f32(f"layers.{spec.sub_idx}.router_biases"), dtype=np.float32)
+                rb = np.asarray(_decode_dense_f32(f"layers.{spec.sub_idx}.router_biases"), dtype=np.float32)
                 if rb.size == N_EXPERTS:
                     rb = rb - float(np.mean(rb))
                     bias_shifts.append(rb)
@@ -837,7 +885,7 @@ def try_load_router_alignment_from_nc16(
             },
             {
                 "applied": True,
-                "reason": "v7.nc16 gate.weight/router_biases decoded via V7NpuRepackLib",
+                "reason": "v7.nc16 gate.weight/router_biases decoded via pure-CPU ctypes (no NPU/accel0)",
                 "n_layers": len(gates),
                 "rank": int(rank),
                 "power_iters": int(n_iters),
@@ -847,7 +895,7 @@ def try_load_router_alignment_from_nc16(
         return None, {"applied": False, "reason": f"router alignment failed: {exc}"}
     finally:
         try:
-            lib.close()
+            cdll.nc16_v7_repack_close(ctx)
         except Exception:
             pass
 
@@ -2159,9 +2207,7 @@ def train_and_export(
     router_state: Optional[Dict[str, object]] = None
     ri = router_init.lower().strip()
     if ri in ("auto", "nc16"):
-        if backend_mode == "rocm_bf16":
-            router_diag["reason"] = "skipped on rocm_bf16 to avoid importing NPU repack module alongside /dev/kfd"
-        elif manifest_mode == "dry_run_synthetic" and ri == "auto":
+        if manifest_mode == "dry_run_synthetic" and ri == "auto":
             router_diag["reason"] = "synthetic dry-run trace; router alignment skipped in auto mode"
         else:
             router_state, router_diag = try_load_router_alignment_from_nc16(
