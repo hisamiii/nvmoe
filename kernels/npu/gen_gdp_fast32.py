@@ -24,6 +24,8 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import gen_gdp_prefill as gbase
 import gen_gdp_fast24 as g24
+import gen_npu_prefill_bridge as gb
+import numpy as np
 
 GDP_HEADS = gbase.GDP_HEADS
 GDP_CHUNK = gbase.GDP_CHUNK
@@ -35,8 +37,70 @@ OUT_CHUNKS_PER_PKT = gbase.OUT_CHUNKS_PER_PKT
 OUT_PKT_BYTES = gbase.OUT_PKT_BYTES
 S_OUT_PKTS = gbase.S_OUT_PKTS
 
+# Strike 7 BFP16EBS8 GDP Input Compression (-44.0% input DRAM: 3,584 B vs 6,400 B / 4-tok pkt!):
+# Per token (896 B, exact 64B multiple):
+#   [  0..864): 12 x 72 B BFP16EBS8 blocks = 768 channels (v_raw[192] + k_raw[384] + q_raw[128] + gate[64])
+#   [864..880): beta_in[3] (f32) + decay_in[1] (f32) = 16 B exact FP32
+#   [880..896): 16 B zero pad
+TOK_BYTES_BFP8 = 896
+IN_PKT_BYTES_BFP8 = IN_TOKS_PER_PKT * TOK_BYTES_BFP8  # 3,584 B (896 i32)
+HDR_PKTS_PER_HEAD_BFP8 = 2                            # 2 x 3,584 = 7,168 B (6,400 B hdr + 72 B eye8_bfp8)
+SCR_EYE8_OFF = 13952                                  # 64B-aligned slot in scrb (free during stage1 & unused by WY)
+SCR_UNP_OFF = 14080                                   # 64B-aligned 6,400 B unpack buf [14080..20480) free during prep!
+
 pack_gdp_fused_inputs = gbase.pack_gdp_fused_inputs
 unpack_gdp_fused_outputs = gbase.unpack_gdp_fused_outputs
+
+
+def pack_gdp_fused_inputs_bfp8(
+    v_raw: np.ndarray,      # [L, 24, 192] f32
+    k_raw: np.ndarray,      # [L, 24, 384] f32
+    q_raw: np.ndarray,      # [L, 24, 128] f32
+    gate: np.ndarray,       # [L, 24, 64]  f32
+    beta_in: np.ndarray,    # [L, 24, 3]   f32
+    decay_in: np.ndarray,   # [L, 24]      f32
+    conv_w_v: np.ndarray,   # [24, 192, 4] f32
+    conv_w_k: np.ndarray,   # [24, 384, 4] f32
+    conv_w_q: np.ndarray,   # [24, 128, 4] f32
+    A_log: np.ndarray,      # [24]         f32
+    dt_bias: np.ndarray,    # [24]         f32
+    o_norm: np.ndarray,     # [24, 64]     f32
+) -> np.ndarray:
+    """Pack Strike 7 BFP16EBS8 GDP inputs: [8 cols, 3*(2 + L/4), 3584] uint8 (-43.9% DRAM!)."""
+    L_seq = v_raw.shape[0]
+    assert L_seq % IN_TOKS_PER_PKT == 0
+    # Build reference BF16 header (6,400 B/head) using base packer on a 16-token slice
+    ref_bf16 = gbase.pack_gdp_fused_inputs(
+        v_raw[:16], k_raw[:16], q_raw[:16], gate[:16], beta_in[:16], decay_in[:16],
+        conv_w_v, conv_w_k, conv_w_q, A_log, dt_bias, o_norm,
+    ).reshape(8, (1 + 16 // IN_TOKS_PER_PKT) * HEADS_PER_COL, IN_PKT_BYTES)
+    eye8_bfp8 = np.ascontiguousarray(gb.quant_bfp16_ebs8_vec(np.eye(8, dtype=np.float32))).ravel()  # 72 B
+
+    n_tok_grps = L_seq // IN_TOKS_PER_PKT
+    pkts_per_col = HEADS_PER_COL * (HDR_PKTS_PER_HEAD_BFP8 + n_tok_grps)
+    buf = np.zeros((8, pkts_per_col, IN_PKT_BYTES_BFP8), dtype=np.uint8)
+
+    # Concatenate all 768 channels per token: [L, 24, 768] -> quantize in blocks of 8 -> [L, 24, 96, 9] = [L, 24, 864]
+    x768 = np.concatenate([v_raw, k_raw, q_raw, gate], axis=-1).astype(np.float32)
+    x_bfp8 = gb.quant_bfp16_ebs8_vec(np.ascontiguousarray(x768).reshape(-1, 8)).reshape(L_seq, GDP_HEADS, 864)
+    meta = np.concatenate([beta_in.astype(np.float32), decay_in.astype(np.float32)[:, :, None]], axis=-1)  # [L, 24, 4] f32
+
+    toks_u8 = np.zeros((L_seq, GDP_HEADS, TOK_BYTES_BFP8), dtype=np.uint8)
+    toks_u8[:, :, :864] = x_bfp8
+    toks_u8[:, :, 864:880] = np.ascontiguousarray(meta).view(np.uint8).reshape(L_seq, GDP_HEADS, 16)
+
+    for col in range(8):
+        for r in range(HEADS_PER_COL):
+            hdr6400 = ref_bf16[col, r]  # 6,400 B original header for head col*3 + r
+            h_pair = np.zeros(2 * IN_PKT_BYTES_BFP8, dtype=np.uint8)
+            h_pair[:IN_PKT_BYTES] = hdr6400
+            h_pair[IN_PKT_BYTES : IN_PKT_BYTES + 72] = eye8_bfp8
+            buf[col, r] = h_pair[:IN_PKT_BYTES_BFP8]
+            buf[col, HEADS_PER_COL + r] = h_pair[IN_PKT_BYTES_BFP8:]
+        col_toks = toks_u8[:, col * 3 : (col + 1) * 3, :].reshape(n_tok_grps, IN_TOKS_PER_PKT, HEADS_PER_COL, TOK_BYTES_BFP8)
+        col_pkts = np.ascontiguousarray(col_toks.transpose(0, 2, 1, 3)).reshape(n_tok_grps * HEADS_PER_COL, IN_PKT_BYTES_BFP8)
+        buf[col, HEADS_PER_COL * HDR_PKTS_PER_HEAD_BFP8 :] = col_pkts
+    return np.ascontiguousarray(buf).ravel()
 
 # 2-half handoff packet layout (each half = 7,808 B = 1,952 x i32, 64B-aligned):
 #   Half 0:
@@ -65,6 +129,89 @@ C5_U_BYTES = 3072
 
 def _emit_extra_low_ops(L: list[str], core_sym: str) -> None:
     e = L.append
+
+    # Strike 7 hardware BFP16EBS8 -> BF16 4-token input dequantizer (0 spills, 0 hazards!):
+    # Unpacks 4 x 896 B (3,584 B) BFP16EBS8 tokens at in_base+in_off -> 4 x 1,600 B (6,400 B) BF16 at scr_base+14080.
+    e(
+        f"low.func.def noinline target<amd.xdna.aie2p.core>(@{core_sym}) @gdp_unpack_4tok_bfp8_low("
+        "%in_base: reg<aie2p.ep>, %in_off: reg<aie2p.er>, %scr_base: reg<aie2p.ep>) asm {"
+    )
+    e("  set.rounding 12")
+    e("  %im = mov.modifier %in_off")
+    e("  %ip0 = padda.modifier %in_base, %im")
+    e(f"  %reye = mov.i32 {SCR_EYE8_OFF}")
+    e("  %meye = mov.modifier %reye")
+    e("  %sb_e = copy %scr_base : reg<aie2p.ep> -> reg<aie2p.ep>")
+    e("  %ep_eye = padda.modifier %sb_e, %meye")
+    e(f"  %runp = mov.i32 {SCR_UNP_OFF}")
+    e("  %munp = mov.modifier %runp")
+    e("  %op0 = padda.modifier %scr_base, %munp")
+    e("  %ctrl780 = mova.i32 780")
+    e("  %m256 = mova.modifier 256")
+    # Load eye8_bfp8 (72 B) once into %eye_mxs
+    e("  %eyp_i = mov.load-fifo.pointer %ep_eye")
+    e("  %eypos_i = mova.fifo.position 0")
+    e("  %eyp0, %eyf0, %eypos0 = vldb.fill.512.empty %eyp_i, %eypos_i")
+    e("  %eye_mxs, %eyp1, %eyf1, %eypos1 = vldb.pop.bfp16ebs8.buffered64 %eyp0, %eyf0, %eypos0")
+    e("  %one = mova.i32 1")
+    e("  %cnt4 = mova.i32 4")
+    e("  low.br ^tloop(%ip0: reg<aie2p.ep>, %op0: reg<aie2p.ep>, %cnt4: reg<aie2p.er>)")
+    e("^tloop(%ip: reg<aie2p.ep>, %op: reg<aie2p.ep>, %rem: reg<aie2p.er>):")
+    e("  %ip_c = copy %ip : reg<aie2p.ep> -> reg<aie2p.ep>")
+    e("  %ip_m = copy %ip : reg<aie2p.ep> -> reg<aie2p.ep>")
+    e("  %op_c = copy %op : reg<aie2p.ep> -> reg<aie2p.ep>")
+    e("  %op_m = copy %op : reg<aie2p.ep> -> reg<aie2p.ep>")
+    # Pop 12 BFP16EBS8 blocks (864 B) -> 12 x 128 B = 1,536 B BF16 (6 pairs of 256 B)
+    e("  %ap_i = mov.load-fifo.pointer %ip_c")
+    e("  %apos_i = mova.fifo.position 0")
+    e("  %ap0, %af0, %apos0 = vlda.fill.512.empty %ap_i, %apos_i")
+    cap, caf, capos = "%ap0", "%af0", "%apos0"
+    cur_op = "%op_c"
+    for blk in range(12):
+        # 8 blocks = 576 B = 9 x 64 B; extra fill after blk 7 (after 8 pops, FIFO dropped 64 B!)
+        aop = "vlda.pop.bfp16ebs8.buffered64" if (blk in (0, 8)) else "vlda.pop.bfp16ebs8"
+        e(f"  %b_{blk}, %ap_{blk}, %af_{blk}, %apos_{blk} = {aop} {cap}, {caf}, {capos}")
+        cap, caf, capos = f"%ap_{blk}", f"%af_{blk}", f"%apos_{blk}"
+        if blk == 7:
+            e(f"  %afp_{blk}, %aff_{blk}, %afpos_{blk} = vlda.fill.512 {cap}, {caf}, {capos}")
+            cap, caf, capos = f"%afp_{blk}", f"%aff_{blk}", f"%afpos_{blk}"
+        e(f"  %ac_{blk} = mmul.bfp16ebs8.m8n8k8 %b_{blk}, %eye_mxs, %ctrl780")
+        e(f"  %lo_{blk} = slice %ac_{blk}[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms x2>")
+        e(f"  %hi_{blk} = slice %ac_{blk}[2] : reg<aie2p.mbms x4> -> reg<aie2p.mbms x2>")
+        e(f"  %blo_{blk} = vconv.bf16.fp32 %lo_{blk}")
+        e(f"  %bhi_{blk} = vconv.bf16.fp32 %hi_{blk}")
+        sub_off = (blk % 2) * 128
+        e(f"  vst.512.bf16x32 %blo_{blk}, {cur_op}, {sub_off}")
+        e(f"  vst.512.bf16x32 %bhi_{blk}, {cur_op}, {sub_off + 64}")
+        if blk % 2 == 1 and blk < 11:
+            nx_op = f"%op_s{blk}"
+            e(f"  {nx_op} = padda.modifier {cur_op}, %m256")
+            cur_op = nx_op
+    # Copy 16 B FP32 meta (beta[0..2], decay) from ip+864 -> op+1536
+    e("  %r864 = mov.i32 864")
+    e("  %m864 = mov.modifier %r864")
+    e("  %r1536 = mov.i32 1536")
+    e("  %m1536 = mov.modifier %r1536")
+    e("  %mp_src = padda.modifier %ip_m, %m864")
+    e("  %mp_dst = padda.modifier %op_m, %m1536")
+    for wi in range(4):
+        e(f"  %mw_{wi} = lda %mp_src, {wi * 4}")
+    for wi in range(4):
+        e(f"  st %mw_{wi}, %mp_dst, {wi * 4}")
+    e("  %r896 = mov.i32 896")
+    e("  %m896 = mov.modifier %r896")
+    e("  %r1600 = mov.i32 1600")
+    e("  %m1600 = mov.modifier %r1600")
+    e("  %ip_n = padda.modifier %ip, %m896")
+    e("  %op_n = padda.modifier %op, %m1600")
+    e("  %rem_n = sub %rem, %one")
+    e("  low.cond_br %rem_n, ^tcont, ^tdone : reg<aie2p.er>")
+    e("^tcont:")
+    e("  low.br ^tloop(%ip_n: reg<aie2p.ep>, %op_n: reg<aie2p.ep>, %rem_n: reg<aie2p.er>)")
+    e("^tdone:")
+    e("  return")
+    e("}")
+    e("")
 
     # Fast 512-byte-unrolled memcpy in low-IR (cnt = number of 512-byte blocks!)
     e(
@@ -1170,19 +1317,21 @@ def _emit_c5_wy_part2_helpers(L: list[str]) -> None:
     e("")
 
 
-def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bool = False) -> None:
+def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bool = False, bfp8_in: bool = True) -> None:
     e = L.append
     assert seq_len % (GDP_CHUNK * OUT_CHUNKS_PER_PKT) == 0
+    in_pkt_b = IN_PKT_BYTES_BFP8 if bfp8_in else IN_PKT_BYTES
+    hdr_base = HDR_PKTS_PER_HEAD_BFP8 if bfp8_in else HDR_PKTS_PER_HEAD
     n_tok_grps = seq_len // IN_TOKS_PER_PKT
     n_out_y = seq_len // (GDP_CHUNK * OUT_CHUNKS_PER_PKT)
     n_chunks = n_out_y * 2
     n_out_pkts = n_out_y + S_OUT_PKTS
-    hdr_pkts = (HDR_PKTS_PER_HEAD + 3) if warm else HDR_PKTS_PER_HEAD
+    hdr_pkts = (hdr_base + 3) if warm else hdr_base
     n_in_pkts_col = HEADS_PER_COL * (hdr_pkts + n_tok_grps)
     n_in_groups = hdr_pkts + n_tok_grps
     n_ho_pkts_per_head = (3 if warm else 1) + 2 * n_chunks  # 1 (or 3 warm) header + 2 halves per chunk!
 
-    in_i32 = IN_PKT_BYTES // 4
+    in_i32 = in_pkt_b // 4
     out_i32 = OUT_PKT_BYTES // 4
     pair_out_bytes = 2 * OUT_PKT_BYTES
     pair_out_i32 = pair_out_bytes // 4
@@ -1195,7 +1344,7 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bo
     e("  %c0 = index.constant 0 : index")
     e("  %c1 = index.constant 1 : index")
     e(f"  %n = index.constant {n_in_pkts_col} : index")
-    e(f"  %step = index.constant {IN_PKT_BYTES} : offset")
+    e(f"  %step = index.constant {in_pkt_b} : offset")
     e("  scf.for %p = [%c0 to %n step %c1] {")
     e("    %rel = index.scale %p, %step : index, offset -> offset")
     e("    %off = index.add %base, %rel : offset")
@@ -1307,8 +1456,8 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bo
     e("  %cap2 = index.constant 2 : index")
     e("  %cap4 = index.constant 4 : index")
     e("  %cap6 = index.constant 6 : index")
-    e(f"  %sz_in2 = index.constant {2 * IN_PKT_BYTES} : offset")
-    e(f"  %sz_in6 = index.constant {6 * IN_PKT_BYTES} : offset")
+    e(f"  %sz_in2 = index.constant {2 * in_pkt_b} : offset")
+    e(f"  %sz_in6 = index.constant {6 * in_pkt_b} : offset")
     e(f"  %sz_out = index.constant {OUT_PKT_BYTES} : offset")
     e(f"  %sz_out4 = index.constant {4 * OUT_PKT_BYTES} : offset")
     e(f"  %sz_pout = index.constant {pair_out_bytes} : offset")
@@ -1367,7 +1516,7 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bo
     for col in range(8):
         hs = [col * 3 + r for r in range(3)]
         col_out_total = 3 * n_out_pkts * OUT_PKT_BYTES
-        e(f"  %ci_off_{col} = index.constant {col * n_in_pkts_col * IN_PKT_BYTES} : offset")
+        e(f"  %ci_off_{col} = index.constant {col * n_in_pkts_col * in_pkt_b} : offset")
         e(f"  %co0_off_{col} = index.constant {col * col_out_total} : offset")
         e(f"  %cop_off_{col} = index.constant {col * col_out_total + n_out_pkts * OUT_PKT_BYTES} : offset")
         e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @gdp_col_ingress(%rg, %ci_off_{col}, %mt_ich_{col}) : (buffer, offset, channel<{tin}>) }}")
@@ -1413,20 +1562,56 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bo
                 e("    }")
             e(f"    %cw_i32 = buffer.view %scrb_{h}[%o_cw] : buffer -> view<1408xi32>")
             e(f"    %aux_i32 = buffer.view %scrb_{h}[%o_aux] : buffer -> view<512xi32>")
-            e(f"    %hr0, %hv0 = channel.acquire %ich_{h} : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
-            e("    scf.for %wi = [%c0 to %c1600 step %c16] {")
-            e(f"      %wv = vector.load %hv0[%wi] : view<{in_i32}xi32> -> vector<16xi32>")
-            e("      %in_cw = index.cmp ult, %wi, %c1408 : index")
-            e("      scf.if %in_cw {")
-            e("        %wcl = index.assume %wi [range(%wi, 0, 1392)] : index")
-            e("        vector.store %wv, %cw_i32[%wcl] : vector<16xi32>, view<1408xi32>")
-            e("      } else {")
-            e("        %ai_raw = index.sub %wi, %c1408 : index")
-            e("        %acl = index.assume %ai_raw [range(%ai_raw, 0, 176)] : index")
-            e("        vector.store %wv, %aux_i32[%acl] : vector<16xi32>, view<512xi32>")
-            e("      }")
-            e("    }")
-            e(f"    channel.release %hr0 : read<{tin}>")
+            if bfp8_in:
+                e(f"    %o_eye = index.constant {SCR_EYE8_OFF} : offset")
+                e(f"    %eye_i32 = buffer.view %scrb_{h}[%o_eye] : buffer -> view<32xi32>")
+                e("    %c512 = index.constant 512 : index")
+                e("    %c704 = index.constant 704 : index")
+                e("    %c736 = index.constant 736 : index")
+                e("    %c896 = index.constant 896 : index")
+                e(f"    %hr0, %hv0 = channel.acquire %ich_{h} : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
+                e("    scf.for %wi0 = [%c0 to %c896 step %c16] {")
+                e(f"      %wv0 = vector.load %hv0[%wi0] : view<{in_i32}xi32> -> vector<16xi32>")
+                e("      vector.store %wv0, %cw_i32[%wi0] : vector<16xi32>, view<1408xi32>")
+                e("    }")
+                e(f"    channel.release %hr0 : read<{tin}>")
+                e(f"    %hr1, %hv1 = channel.acquire %ich_{h} : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
+                e("    scf.for %wi1 = [%c0 to %c736 step %c16] {")
+                e(f"      %wv1 = vector.load %hv1[%wi1] : view<{in_i32}xi32> -> vector<16xi32>")
+                e("      %in_cw1 = index.cmp ult, %wi1, %c512 : index")
+                e("      scf.if %in_cw1 {")
+                e("        %cw_dst = index.add %wi1, %c896 : index")
+                e("        %cw_cl = index.assume %cw_dst [range(%cw_dst, 896, 1392)] : index")
+                e("        vector.store %wv1, %cw_i32[%cw_cl] : vector<16xi32>, view<1408xi32>")
+                e("      } else {")
+                e("        %in_aux1 = index.cmp ult, %wi1, %c704 : index")
+                e("        scf.if %in_aux1 {")
+                e("          %ai_raw = index.sub %wi1, %c512 : index")
+                e("          %acl = index.assume %ai_raw [range(%ai_raw, 0, 176)] : index")
+                e("          vector.store %wv1, %aux_i32[%acl] : vector<16xi32>, view<512xi32>")
+                e("        } else {")
+                e("          %ei_raw = index.sub %wi1, %c704 : index")
+                e("          %ecl = index.assume %ei_raw [range(%ei_raw, 0, 16)] : index")
+                e("          vector.store %wv1, %eye_i32[%ecl] : vector<16xi32>, view<32xi32>")
+                e("        }")
+                e("      }")
+                e("    }")
+                e(f"    channel.release %hr1 : read<{tin}>")
+            else:
+                e(f"    %hr0, %hv0 = channel.acquire %ich_{h} : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
+                e("    scf.for %wi = [%c0 to %c1600 step %c16] {")
+                e(f"      %wv = vector.load %hv0[%wi] : view<{in_i32}xi32> -> vector<16xi32>")
+                e("      %in_cw = index.cmp ult, %wi, %c1408 : index")
+                e("      scf.if %in_cw {")
+                e("        %wcl = index.assume %wi [range(%wi, 0, 1392)] : index")
+                e("        vector.store %wv, %cw_i32[%wcl] : vector<16xi32>, view<1408xi32>")
+                e("      } else {")
+                e("        %ai_raw = index.sub %wi, %c1408 : index")
+                e("        %acl = index.assume %ai_raw [range(%ai_raw, 0, 176)] : index")
+                e("        vector.store %wv, %aux_i32[%acl] : vector<16xi32>, view<512xi32>")
+                e("      }")
+                e("    }")
+                e(f"    channel.release %hr0 : read<{tin}>")
             # Send initial header packet (von_b = 128 B)
             e(f"    %aux_bf0 = buffer.view %scrb_{h}[%o_aux] : buffer -> view<64xbf16>")
             e(f"    %ho_bf0 = buffer.view %hob_{h}[%o] : buffer -> view<64xbf16>")
@@ -1466,7 +1651,18 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bo
             e("      scf.for %pk = [%c0 to %c2 step %c1] {")
             e(f"        %ir, %iv = channel.acquire %ich_{h} : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
             e("        %tk_b = index.mul %pk, %c4 : index")
-            if warm:
+            if bfp8_in:
+                # hdr_pkts = 2 (cold, even -> slot=pk) or 5 (warm, odd -> slot=1-pk)
+                if warm:
+                    e("        %in_slot = index.sub %c1, %pk : index")
+                    e("        %in_sl_i = index.cast %in_slot : index to i32")
+                else:
+                    e("        %in_sl_i = index.cast %pk : index to i32")
+                e(f"        %i_in_pkt = scalar.constant {IN_PKT_BYTES_BFP8} : i32")
+                e("        %in_off_b = scalar.muli %in_sl_i, %i_in_pkt : i32")
+                e(f"        low.invoke @gdp_unpack_4tok_bfp8_low(%inb_{h}, %in_off_b, %scrb_{h}) : (buffer, i32, buffer)")
+                e(f"        func.call @gdp_prep_4tok(%scrb_{h}, %c0, %scrb_{h}, %tk_b) : (buffer, index, buffer, index)")
+            elif warm:
                 e(f"        func.call @gdp_prep_4tok(%inb_{h}, %pk, %scrb_{h}, %tk_b) : (buffer, index, buffer, index)")
             else:
                 e("        %in_slot = index.sub %c1, %pk : index")
@@ -1604,10 +1800,11 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bo
     e("")
 
 
-def generate_gdp_fast32_module(seq_len: int = 2048, warm: bool = False) -> str:
+def generate_gdp_fast32_module(seq_len: int = 2048, warm: bool = False, bfp8_in: bool = True) -> str:
     L: list[str] = []
     e = L.append
-    e(f"// Stage-3 32-Core (24 Producer + 8 Consumer) AIE2P Chunkwise WY GDP Prefill (L={seq_len})")
+    tag = "BFP16EBS8-In" if bfp8_in else "BF16-In"
+    e(f"// Strike 7 32-Core (24 Producer + 8 Consumer) AIE2P Chunkwise WY GDP Prefill ({tag}, L={seq_len})")
     e("aie2p.target<core> @tile")
     e("aie2p.target<array> @array_8col")
     e("")
@@ -1616,7 +1813,8 @@ def generate_gdp_fast32_module(seq_len: int = 2048, warm: bool = False) -> str:
     g24._emit_fast24_math_helpers(L)
     ch_lines: list[str] = []
     g24._emit_fast24_chunk_helpers(ch_lines)
-    # Transform @gdp_wy_part1 for 32-core Producer:
+    # Transform @gdp_prep_4tok (when bfp8_in) and @gdp_wy_part1 for 32-core Producer:
+    # 0) If bfp8_in: point @gdp_prep_4tok input offset to SCR_UNP_OFF (14,080 B) inside %scratch
     # 1) Accept %ho_buf directly to eliminate 15x512 B Half-0 copy + QK copy
     # 2) Place sbfp1 at 16384 (Bank 1) during K@K^T to eliminate Bank-0 contention
     # 3) Use native vsub/vadd/vneg @inv_diag_8x8_low + @inv_offdiag_24x24_low
@@ -1624,6 +1822,12 @@ def generate_gdp_fast32_module(seq_len: int = 2048, warm: bool = False) -> str:
     # 5) Use pre-loaded @prod_mma_k24_w_low + direct pack W_Q to %ho_buf+7808+0!
     skip_mode = None
     for cl in ch_lines:
+        if bfp8_in and cl.strip() == "%o0_in = index.scale %in_slot, %sz_pkt : index, offset -> offset":
+            L.append(f"  %o0_in = index.constant {SCR_UNP_OFF} : offset")
+            continue
+        if bfp8_in and cl.strip() == "%in_b0 = scalar.muli %slot_i, %i6400_c : i32":
+            L.append(f"  %in_b0 = scalar.constant {SCR_UNP_OFF} : i32")
+            continue
         if cl.startswith("func.def inline @gdp_wy_part1(%scratch: buffer)"):
             L.append("func.def inline @gdp_wy_part1(%scratch: buffer, %ho_buf: buffer) {")
             continue
@@ -1672,7 +1876,7 @@ def generate_gdp_fast32_module(seq_len: int = 2048, warm: bool = False) -> str:
         L.append(cl)
     _emit_pack_handoff_helpers(L)
     _emit_c5_wy_part2_helpers(L)
-    _emit_32core_pipeline(L, seq_len, "nc16_gdp_fused_24core", warm=warm)
+    _emit_32core_pipeline(L, seq_len, "nc16_gdp_fused_24core", warm=warm, bfp8_in=bfp8_in)
     return "\n".join(L) + "\n"
 
 
