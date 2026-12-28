@@ -76,6 +76,96 @@ int nc16_hal_reusable_submit_async(void* ctx, void* cb_handle,
                                    uint64_t* out_signal_val);
 void nc16_hal_reusable_release(void* ctx, void* cb_handle);
 
+// ---------------------------------------------------------------------------
+// Native AQL / KFD profiling (zero overhead when off, zero rocprofv3 PMC)
+// ---------------------------------------------------------------------------
+
+// Profiling flags for nc16_hal_profile_begin().
+#define NC16_HAL_PROFILE_FLAG_NONE 0u
+#define NC16_HAL_PROFILE_FLAG_ALL_SUBS (1u << 0)     // Aggregate all subs (like NC16_HAL_PROFILE=2)
+#define NC16_HAL_PROFILE_FLAG_QUEUE_EVENTS (1u << 1) // Also capture host queue submit/ready events
+
+// Clock modes for in-kernel .loom source-region probes (slot layout matches
+// tools/loom_probe.py and tools/loom_prof.py).
+#define NC16_HAL_PROBE_MAGIC UINT64_C(0x4C4F4F4D50524F46)  // "LOOMPROF"
+#define NC16_HAL_PROBE_VERSION 1u
+#define NC16_HAL_PROBE_HEADER_U64S 8u
+#define NC16_HAL_PROBE_SLOT_U64S 4u
+#define NC16_HAL_PROBE_CLOCK_REALTIME 0u  // s_sendmsg_rtn_b32 (100 MHz)
+#define NC16_HAL_PROBE_CLOCK_CYCLES 1u    // s_getreg_b32 HW_REG_SHADER_CYCLES
+#define NC16_HAL_PROBE_CLOCK_BOTH 2u      // realtime in total_ticks + cycles in aux_ticks
+
+typedef struct nc16_hal_dispatch_record_t {
+  uint64_t submission_id;
+  uint64_t executable_id;
+  uint32_t function_ordinal;
+  uint32_t command_index;
+  uint32_t workgroup_count[3];
+  uint32_t pad;
+  uint64_t start_tick;
+  uint64_t end_tick;
+} nc16_hal_dispatch_record_t;
+
+typedef struct nc16_hal_profile_summary_t {
+  uint64_t ts_freq_hz;
+  uint64_t total_submissions;
+  uint64_t total_dispatches;
+  uint64_t dropped_events;
+  double gpu_span_ms;         // global max_end - min_start across submissions
+  double gpu_busy_ms;         // union of dispatch intervals inside submissions
+  double sum_dispatches_ms;   // raw sum of (end - start) across dispatches
+  double intra_cb_bubble_ms;  // sum of (sub_span - sub_union_busy) inside CBs
+  double inter_cb_bubble_ms;  // sum of max(0, next_sub_start - prev_sub_end)
+  double overlap_ms;          // sum_dispatches_ms - gpu_busy_ms (async overlap)
+  double host_submit_ms;
+  double host_wait_ms;
+  uint64_t host_submits;
+  uint64_t host_waits;
+} nc16_hal_profile_summary_t;
+
+typedef struct nc16_hal_probe_header_t {
+  uint64_t magic;
+  uint64_t version;
+  uint64_t clock_mode;
+  uint64_t clock_freq_hz;
+  uint64_t num_regions;
+  uint64_t flags;
+  uint64_t reserved[2];
+} nc16_hal_probe_header_t;
+
+typedef struct nc16_hal_probe_slot_t {
+  uint64_t total_ticks;
+  uint64_t sample_count;
+  uint64_t aux_ticks;
+  uint64_t reserved;
+} nc16_hal_probe_slot_t;
+
+// Opt-in runtime profiling lifecycle (zero overhead when never started).
+int nc16_hal_profile_begin(void* ctx, uint32_t flags);
+int nc16_hal_profile_end(void* ctx);
+int nc16_hal_profile_is_enabled(void* ctx);
+int nc16_hal_profile_get_summary(void* ctx,
+                                 nc16_hal_profile_summary_t* out_summary);
+int nc16_hal_profile_dump_json(void* ctx, const char* json_path);
+
+// In-kernel clock-probe scratch buffer helpers (zero GPU touch in parse).
+void* nc16_hal_probe_alloc(void* ctx, uint32_t num_regions, uint32_t clock_mode,
+                           uint64_t clock_freq_hz);
+int nc16_hal_probe_reset(void* buf_handle, uint32_t num_regions,
+                         uint32_t clock_mode, uint64_t clock_freq_hz);
+int nc16_hal_probe_read(void* buf_handle, uint32_t max_regions,
+                        nc16_hal_probe_header_t* out_header,
+                        nc16_hal_probe_slot_t* out_slots);
+
+// Pure CPU/offline timeline & probe-buffer analyzers (NEVER open /dev/kfd).
+int nc16_hal_analyze_dispatches(const nc16_hal_dispatch_record_t* records,
+                                uint32_t count, uint64_t ts_freq_hz,
+                                nc16_hal_profile_summary_t* out_summary);
+int nc16_hal_probe_parse_buffer(const void* data, uint64_t byte_length,
+                                nc16_hal_probe_header_t* out_header,
+                                nc16_hal_probe_slot_t* out_slots,
+                                uint32_t max_slots);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
