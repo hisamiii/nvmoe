@@ -99,6 +99,21 @@ from engine.tokenizer import (
     TekkenTokenizer,
 )
 
+
+def _enforce_zero_gpu_visibility() -> None:
+    """Hard redline: hide every GPU from this process before any NPU/HAL work.
+
+    Called from `main()` and from the live path of `run_capture()`, NOT at module import
+    time, because `scripts/train_crystalball_1018.py` imports this module for the NCTRACE2
+    reader and must keep the GPU visible for its own ROCm BF16 training stage.
+    `engine.config` / `engine.tokenizer` are import-safe (stdlib only), so setting these
+    here still precedes every device-touching import (`engine.npu_prefill` is lazy).
+    """
+    os.environ["HIP_VISIBLE_DEVICES"] = ""
+    os.environ["ROCR_VISIBLE_DEVICES"] = ""
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
+
 # ---------------------------------------------------------------------------
 # Constants & Shard Wire Format
 # ---------------------------------------------------------------------------
@@ -1122,14 +1137,12 @@ class LiveXdnaNpuTraceBackend:
         wait_npu_timeout_s: float = 300.0,
     ):
         # Enforce zero GPU visibility before touching NPU HAL
-        os.environ["HIP_VISIBLE_DEVICES"] = ""
-        os.environ["ROCR_VISIBLE_DEVICES"] = ""
-        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        _enforce_zero_gpu_visibility()
 
         from engine.config import wait_for_npu_available
         from engine.npu_prefill import NpuLayerWeights, XdnaNpuPrefillDriver
 
-        ok, msg = wait_for_npu_available(timeout_s=wait_npu_timeout_s, require_gpu_idle=True)
+        ok, msg = wait_for_npu_available(timeout_sec=wait_npu_timeout_s, require_gpu_idle=True)
         if not ok:
             raise RuntimeError(f"NPU unavailable for live capture: {msg}")
 
@@ -1137,8 +1150,14 @@ class LiveXdnaNpuTraceBackend:
         self.schedule = parse_layer_schedule()
         self.model_dir = Path(model_dir)
         self.nc16_path = Path(nc16_path) if nc16_path else None
+        # Real dispatch accounting (sampled from the XDNA HAL around every super-batch;
+        # gpu_busy_percent is asserted == 0 by the driver on every super-batch).
+        self.gpu_dispatches = 0
+        self.npu_dispatches = 0
+        self.npu_exec_sec = 0.0
+        self.gpu_busy_percent_max = 0
+        self.nc16_slab_stats: Optional[Dict[str, object]] = None
         self.driver = XdnaNpuPrefillDriver(
-            cfg=self.cfg,
             device_uri="xdna://0?columns=8",
             max_rss_gib=max_rss_gib,
             require_gpu_idle=True,
@@ -1147,6 +1166,30 @@ class LiveXdnaNpuTraceBackend:
         self._init_weight_source()
 
     def _init_weight_source(self) -> None:
+        # Validate the target .nc16 archive geometry (CPU-only header+TOC pread) and
+        # measure its real expert slab bytes for the manifest. Live capture streams
+        # weights from the safetensors model dir (the lossless source the v7.nc16 repack
+        # was built from); direct .nc16 slab weight streaming is not implemented here.
+        if self.nc16_path is not None and self.nc16_path.is_file():
+            from engine.crystalball_head import measure_slab_bytes_from_nc16_file
+
+            stats = measure_slab_bytes_from_nc16_file(self.nc16_path)
+            self.nc16_slab_stats = stats
+            if int(stats["n_moe_layers"]) != N_MOE_LAYERS or int(stats["n_experts"]) != N_EXPERTS:
+                raise RuntimeError(
+                    f"nc16 geometry mismatch: archive has {stats['n_moe_layers']} MoE layers x "
+                    f"{stats['n_experts']} experts, trace format expects {N_MOE_LAYERS} x {N_EXPERTS}"
+                )
+            if int(stats["version"]) != 7:
+                print(f"[capture] warning: {self.nc16_path} is nc16 v{stats['version']}, "
+                      f"expected v7 (weights are identical post-repack; continuing)",
+                      file=sys.stderr)
+            print(f"[capture] nc16 v{stats['version']} geometry ok "
+                  f"({stats['n_layers']} layers, {stats['n_moe_layers']} MoE x {stats['n_experts']} experts); "
+                  f"measured mean slab {stats['mean_full_slab_mib']:.4f} MiB full / "
+                  f"{stats['mean_w1_slab_mib']:.4f} MiB w1-only",
+                  file=sys.stderr)
+
         ref_dir = Path("/home/q/Development/Scratch/mxfp4-entropy-probe")
         if ref_dir.is_dir() and str(ref_dir) not in sys.path:
             sys.path.insert(0, str(ref_dir))
@@ -1157,7 +1200,9 @@ class LiveXdnaNpuTraceBackend:
         else:
             raise FileNotFoundError(
                 f"NemoChonk safetensors directory not found at {self.model_dir}; "
-                f"pass --model-dir or run with --dry-run-synthetic"
+                f"pass --model-dir (live capture streams weights from safetensors; "
+                f"--nc16-path is used for geometry validation + slab calibration only) "
+                f"or run with --dry-run-synthetic"
             )
 
     def _load_block(self, spec) -> object:
@@ -1266,6 +1311,8 @@ class LiveXdnaNpuTraceBackend:
         3-stream activations compact in BF16 (`<= 288 MiB` for 16,384 tokens).
         """
         n_total = int(token_ids.shape[0])
+        hal = self.driver._ensure_hal()
+        st_before = hal.stats()
         emb_table = self._st.get_f32("tok_embeddings.weight")
         # Build chunked BF16 stream buffers [n_chunks] each [L, 3, 3072] uint16 BF16
         chunks_slices: List[Tuple[int, int]] = [
@@ -1307,6 +1354,14 @@ class LiveXdnaNpuTraceBackend:
         for ci, (s, e) in enumerate(chunks_slices):
             st_f32 = decode_bf16_u16(stream_bufs_bf16[ci])
             h_out[s:e] = np.einsum("s,nsd->nd", read_w, st_f32)
+
+        # Real dispatch accounting from the XDNA HAL + hard GPU-idle enforcement.
+        st_after = hal.stats()
+        self.npu_dispatches += int(st_after["npu_dispatches"]) - int(st_before["npu_dispatches"])
+        self.npu_exec_sec += float(st_after["npu_exec_sec"]) - float(st_before["npu_exec_sec"])
+        self.gpu_busy_percent_max = max(
+            self.gpu_busy_percent_max, self.driver._assert_gpu_clean("capture_superbatch")
+        )
         return h_out, expert_ids
 
     def close(self) -> None:
@@ -1352,6 +1407,7 @@ def run_capture(
     if dry_run_synthetic:
         backend: object = SyntheticNpuTraceBackend(seed=seed)
     else:
+        _enforce_zero_gpu_visibility()
         backend = LiveXdnaNpuTraceBackend(
             model_dir=model_dir,
             nc16_path=nc16_path,
@@ -1454,7 +1510,11 @@ def run_capture(
         "format": "NCTRACE2",
         "version": SHARD_VERSION,
         "mode": "dry_run_synthetic" if dry_run_synthetic else "xdna_npu_live",
-        "gpu_dispatches": 0,
+        "gpu_dispatches": int(getattr(backend, "gpu_dispatches", 0)),
+        "npu_dispatches": int(getattr(backend, "npu_dispatches", 0)),
+        "npu_exec_sec": float(getattr(backend, "npu_exec_sec", 0.0)),
+        "gpu_busy_percent_max": int(getattr(backend, "gpu_busy_percent_max", 0)),
+        "nc16_slab_stats": getattr(backend, "nc16_slab_stats", None),
         "total_tokens": total_written_tokens,
         "split_tokens": split_written_tokens,
         "domain_tokens": corpus_manifest["domain_tokens"],
@@ -1516,6 +1576,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-rss-gib", type=float, default=4.0)
     args = ap.parse_args(argv)
 
+    if not args.dry_run_synthetic:
+        _enforce_zero_gpu_visibility()
+
     h_dtype_code = H_DTYPE_FP8_SCALED if args.h_dtype == "fp8" else H_DTYPE_BF16
     summary = run_capture(
         out_dir=args.out_dir,
@@ -1538,7 +1601,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"shards={len(summary['shards'])} size={summary['total_bytes']/(1024**2):.2f} MiB "
         f"({summary['tok_per_sec']:,.0f} tok/s, {summary['mb_per_sec']:.1f} MB/s) "
         f"1M_proj(h={p1m['h_block_bytes']/(1024**3):.2f} GiB, exp={p1m['expert_ids_bytes']/1e6:.0f} MB) "
-        f"peak_rss={summary['peak_rss_gib']:.3f} GiB gpu_dispatches=0"
+        f"peak_rss={summary['peak_rss_gib']:.3f} GiB "
+        f"gpu_dispatches={summary['gpu_dispatches']} npu_dispatches={summary['npu_dispatches']} "
+        f"gpu_busy_max={summary['gpu_busy_percent_max']}%"
     )
     return 0
 

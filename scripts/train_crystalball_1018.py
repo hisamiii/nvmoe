@@ -42,13 +42,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# Enforce ROCm safety env (never allow expandable_segments:True on gfx1151!)
-os.environ.setdefault("ROCFFT_RTC_PROCESS", "0")
-os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
-if "expandable_segments:True" in os.environ.get("PYTORCH_HIP_ALLOC_CONF", ""):
-    raise RuntimeError(
-        "Refusing PYTORCH_HIP_ALLOC_CONF with expandable_segments:True (banned on flowz13 gfx1151)"
-    )
+# Enforce ROCm safety env (never allow expandable_segments:True on gfx1151!).
+# Hard assignment (not setdefault): a pre-existing hostile value must not survive.
+os.environ["ROCFFT_RTC_PROCESS"] = "0"
+os.environ["TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL"] = "1"
+for _alloc_var in ("PYTORCH_HIP_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+    if "expandable_segments:true" in os.environ.get(_alloc_var, "").replace(" ", "").lower():
+        raise RuntimeError(
+            f"Refusing {_alloc_var} with expandable_segments:True (banned on flowz13 gfx1151)"
+        )
 
 from engine.config import assert_rss_within_cap, process_hwm_gib, process_rss_gib
 from engine.crystalball_head import (
@@ -57,6 +59,7 @@ from engine.crystalball_head import (
     DEFAULT_THETA_FULL,
     DEFAULT_THETA_W1,
     H_DIM,
+    MEAN_FULL_SLAB_BYTES,
     N_EXPERTS,
     N_MOE_LAYERS,
     TOPK_EXPERTS,
@@ -288,6 +291,13 @@ def _train_rocm_eager_bf16(
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
+
+    def _banned_torch_compile(*a: object, **k: object) -> None:
+        raise RuntimeError(
+            "torch.compile is banned for #1018 ROCm BF16 training on gfx1151 (eager mode mandatory)"
+        )
+
+    torch.compile = _banned_torch_compile  # runtime enforcement: eager only, zero torch.compile
 
     if not torch.cuda.is_available():
         raise RuntimeError("ROCm GPU requested but torch.cuda.is_available() is False")
@@ -733,6 +743,7 @@ def simulate_crystalball_nvme_stall(
     expected_accepted: float = 8.0,
     block_k: int = 16,
     nvme_bw_gbs: float = 5.20,
+    slab_full_mib: float = MEAN_FULL_SLAB_BYTES / (1024.0 * 1024.0),
     n_blocks_mc: int = 120,
     seed: int = 1018,
 ) -> SimResult:
@@ -745,7 +756,7 @@ def simulate_crystalball_nvme_stall(
     )
     gpu_ms = 31.6 if block_k <= 4 else (48.4 if block_k >= 16 else 31.6 + 16.8 * ((block_k - 4.0) / 12.0))
     nvme_mib_per_ms = nvme_bw_gbs * (1e6 / (1024.0 * 1024.0))
-    slab_mib = 2.755
+    slab_mib = float(slab_full_mib)
     npu_draft_ms = 4.00
     pred_head_ms = 0.35
     dense_prologue_ms = 4.0
@@ -872,6 +883,7 @@ def train_and_export(
     device_req: str = "auto",
     seed: int = 1018,
     max_rss_gib: float = 10.0,
+    slab_full_mib: float = MEAN_FULL_SLAB_BYTES / (1024.0 * 1024.0),
     report_json: Optional[Path] = None,
 ) -> Dict[str, object]:
     """Trains `#1018` Crystal-Ball head, exports `CB1018V1` INT8 binary, and evaluates OOS."""
@@ -1090,6 +1102,7 @@ def train_and_export(
                 expected_accepted=8.0,
                 block_k=16,
                 nvme_bw_gbs=5.20,
+                slab_full_mib=slab_full_mib,
             )
         )
         for hit in (0.75, 0.85, 0.90)
@@ -1122,6 +1135,7 @@ def train_and_export(
             "max_abs_diff": float(diff_max),
         },
         "sim_nvme_stall_reduction": sim_rows,
+        "slab_full_mib": float(slab_full_mib),
         "elapsed_sec": elapsed,
         "peak_rss_gib": process_hwm_gib(),
         "rss_gib": process_rss_gib(),
@@ -1158,6 +1172,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--early-layer-weight", type=float, default=1.35)
     ap.add_argument("--no-aux-tables", action="store_true", help="Omit optional L+2..L+4/stride/think tables")
     ap.add_argument("--device", choices=("auto", "cpu", "rocm"), default="auto")
+    ap.add_argument("--no-compile", action="store_true", default=True,
+                    help="eager mode is mandatory for #1018 (torch.compile is banned at runtime); "
+                         "flag accepted for turnkey CLI compatibility")
+    ap.add_argument("--slab-full-mib", type=float, default=None,
+                    help="mean full expert slab MiB for the #1073 NVMe simulator "
+                         "(default: measured v7.nc16 TOC mean)")
     ap.add_argument("--seed", type=int, default=1018)
     ap.add_argument("--max-rss-gib", type=float, default=10.0)
     args = ap.parse_args(argv)
@@ -1176,6 +1196,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         device_req=args.device,
         seed=args.seed,
         max_rss_gib=args.max_rss_gib,
+        slab_full_mib=(args.slab_full_mib if args.slab_full_mib is not None
+                       else MEAN_FULL_SLAB_BYTES / (1024.0 * 1024.0)),
         report_json=args.report_json,
     )
     i8 = rep["int8_test"]

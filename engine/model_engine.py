@@ -429,8 +429,10 @@ class NemoChonkEngine:
         if cb_path is not None and cb_path.is_file():
             try:
                 from .crystalball_head import CrystalBallHead
-                self.crystalball_head = CrystalBallHead.from_file(cb_path)
-            except Exception:
+                self.crystalball_head = CrystalBallHead.load_optional(cb_path)
+            except Exception as exc:
+                print(f"[engine] crystalball head load failed: {exc}; continuing without it",
+                      file=sys.stderr)
                 self.crystalball_head = None
         self.suffix_max_draft_len = max(1, min(int(suffix_max_draft_len), NC16_VERIFY_MAX_K - 1))
         self.vk_max_k = (self.suffix_max_draft_len + 1) if self.enable_suffix_spec else 0
@@ -538,6 +540,28 @@ class NemoChonkEngine:
         self.archive: Optional[Nc16Archive] = (
             Nc16Archive(nc16_path) if nc16_path is not None else None
         )
+
+        # #1018: validate the crystalball head against the archive geometry and calibrate
+        # pacing slab bytes from the live expert TOC (v7.nc16 uses 512 B-aligned b128
+        # split w1/w2 slabs whose byte means differ from the v6 HUF_PAIR layout).
+        if self.crystalball_head is not None and self.archive is not None:
+            try:
+                from .crystalball_head import slab_byte_stats_from_expert_toc
+                ah = self.archive.hdr
+                head = self.crystalball_head
+                if (int(ah.n_moe_layers) != head.n_moe_layers
+                        or int(ah.n_experts) != head.n_experts):
+                    print(f"[engine] crystalball dim mismatch vs archive "
+                          f"(head {head.n_moe_layers}x{head.n_experts} vs archive "
+                          f"{int(ah.n_moe_layers)}x{int(ah.n_experts)}); head disabled",
+                          file=sys.stderr)
+                    self.crystalball_head = None
+                elif self.archive.expert_toc:
+                    mf, mw = slab_byte_stats_from_expert_toc(self.archive.expert_toc)
+                    head.calibrate_slab_bytes(mf, mw)
+            except Exception as exc:
+                print(f"[engine] crystalball archive calibration skipped: {exc}",
+                      file=sys.stderr)
 
         # Prepare zero-duplicate progressive Penumbra file BEFORE allocating dense/slab
         # pools so output.weight is excluded from dense_buf (+366.3 MiB freed RAM ->

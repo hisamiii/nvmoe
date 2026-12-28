@@ -50,8 +50,15 @@ cleanup() {
 trap cleanup INT TERM EXIT
 
 EXTRA_ARGS=()
-if [ -n "${NC16_CRYSTALBALL_BIN:-}" ] && [ -f "${NC16_CRYSTALBALL_BIN}" ]; then
-  EXTRA_ARGS+=(--crystalball-bin "$NC16_CRYSTALBALL_BIN")
+# #1018 Crystal-Ball head: explicit NC16_CRYSTALBALL_BIN wins; otherwise auto-detect the
+# turnkey export at models/crystalball_r256_int8.bin (produced by run_1018_crystalball.sh).
+CB_BIN="${NC16_CRYSTALBALL_BIN:-}"
+if [ -z "$CB_BIN" ] && [ -f "$REPO_ROOT/models/crystalball_r256_int8.bin" ]; then
+  CB_BIN="$REPO_ROOT/models/crystalball_r256_int8.bin"
+  echo "[start_flight] auto-detected crystalball bin: $CB_BIN"
+fi
+if [ -n "$CB_BIN" ] && [ -f "$CB_BIN" ]; then
+  EXTRA_ARGS+=(--crystalball-bin "$CB_BIN")
 fi
 DEFAULT_NCAB_V2_BIN="$REPO_ROOT/models/ncab_v2.bin"
 if [ -z "${NC16_NCAB_V2_BIN+x}" ] && [ -f "$DEFAULT_NCAB_V2_BIN" ]; then
