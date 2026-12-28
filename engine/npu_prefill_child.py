@@ -1573,13 +1573,17 @@ def run_v7_pure_npu_prefill(
             pos = 0
             while pos < L:
                 rem = L - pos
+                is_warm = (start_pos > 0) or (pos > 0)
+                suf = "_warm" if is_warm else ""
                 L_chunk = 0
                 for _cand_L in (4096, 2048, 512):
                     if rem >= _cand_L and (
                         not want_ckpt or ckpt_rel <= pos or ckpt_rel >= pos + _cand_L
                     ):
-                        L_chunk = _cand_L
-                        break
+                        _cand_elf = REPO_ROOT / "runtime" / "build" / "npu_kernels" / f"nc16_4k_gdp_{_cand_L}{suf}.xdna"
+                        if _cand_elf.is_file():
+                            L_chunk = _cand_L
+                            break
                 if L_chunk == 0:
                     tail_ckpt = (ckpt_rel - pos) if (want_ckpt and ckpt_rel > pos) else 0
                     y_tail, c_res = repack.gdp_recurrence_proj_f32(
@@ -1593,8 +1597,6 @@ def run_v7_pure_npu_prefill(
                     pos = L
                     break
 
-                is_warm = (start_pos > 0) or (pos > 0)
-                suf = "_warm" if is_warm else ""
                 elf_4k_gdp = REPO_ROOT / "runtime" / "build" / "npu_kernels" / f"nc16_4k_gdp_{L_chunk}{suf}.xdna"
                 if not elf_4k_gdp.is_file():
                     raise RuntimeError(f"missing required 4k GDP kernel: {elf_4k_gdp}")
