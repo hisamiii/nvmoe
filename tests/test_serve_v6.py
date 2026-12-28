@@ -473,6 +473,194 @@ class TestReasoningSplit(FixtureTestCase):
         self.assertEqual(reasoning, msg.get("reasoning_content") or "")
         self.assertEqual(content, msg.get("content") or "")
 
+    def test_quoted_think_in_prose_never_hijacks_content(self):
+        """Ordinary prose quoting literal '[THINK]' (non-special tokens) stays in content."""
+
+        class QuotedThinkEngine(MockEngine):
+            def _emission_plan(self, prompt_ids, max_tokens, seed):
+                # allow_special=False encodes literal "[THINK]" as ordinary BPE tokens
+                ids = self.tokenizer.encode(
+                    'in docs we write "[THINK]" and "[/THINK]" literally',
+                    add_bos=False,
+                    allow_special=False,
+                )
+                return (ids + [EOS_ID])[:max_tokens]
+
+        engine = QuotedThinkEngine(MockEngineConfig())
+        state = NemoChonkServer(engine, engine.tokenizer, config=ServerConfig())
+        httpd = create_server(state, host="127.0.0.1", port=0)
+        port = int(httpd.server_address[1])
+        base = f"http://127.0.0.1:{port}"
+        th = threading.Thread(
+            target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        th.start()
+        try:
+            # Non-streaming
+            req = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps({
+                    "messages": [{"role": "user", "content": "quote think"}],
+                    "max_tokens": 64,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as r:
+                body = json.loads(r.read().decode())
+            msg = body["choices"][0]["message"]
+            self.assertEqual(
+                msg["content"], 'in docs we write "[THINK]" and "[/THINK]" literally'
+            )
+            self.assertIsNone(msg.get("reasoning_content"))
+
+            # Streaming
+            req_s = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps({
+                    "messages": [{"role": "user", "content": "quote think"}],
+                    "max_tokens": 64,
+                    "stream": True,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_s, timeout=10) as r:
+                raw = r.read().decode()
+            reasoning = ""
+            content = ""
+            for blk in raw.split("\n\n"):
+                blk = blk.strip()
+                if blk.startswith("data: ") and blk != "data: [DONE]":
+                    delta = json.loads(blk[6:])["choices"][0].get("delta") or {}
+                    reasoning += delta.get("reasoning_content") or ""
+                    content += delta.get("content") or ""
+            self.assertEqual(reasoning, "")
+            self.assertEqual(
+                content, 'in docs we write "[THINK]" and "[/THINK]" literally'
+            )
+        finally:
+            state.begin_drain()
+            httpd.shutdown()
+            httpd.server_close()
+            state.close()
+            th.join(timeout=5)
+
+    def test_tool_calls_inside_reasoning_does_not_suppress_content(self):
+        """[TOOL_CALLS] inside [THINK]...[/THINK] (literal OR special token) never hides content."""
+        # Test both special token ID 9 inside think AND ordinary text "[TOOL_CALLS]" inside think
+        fx = ServerFixture(
+            mock_cfg=MockEngineConfig(
+                script={
+                    "TC-IN-THINK": "[THINK]maybe [TOOL_CALLS]foo later[/THINK]visible reply"
+                }
+            )
+        )
+        self.addCleanup(fx.close)
+        # Non-streaming
+        status, _, body = fx.post(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "TC-IN-THINK"}], "max_tokens": 64},
+        )
+        self.assertEqual(status, 200)
+        choice = body["choices"][0]
+        self.assertEqual(choice["finish_reason"], "stop")
+        self.assertEqual(choice["message"]["content"], "visible reply")
+        self.assertNotIn("tool_calls", choice["message"])
+        self.assertIn("maybe", choice["message"]["reasoning_content"])
+
+        # Streaming
+        status, _, payloads, _ = fx.post_stream(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "TC-IN-THINK"}],
+             "max_tokens": 64, "stream": True},
+        )
+        self.assertEqual(status, 200)
+        reasoning = ""
+        content = ""
+        for p in payloads[:-1]:
+            delta = json.loads(p)["choices"][0].get("delta") or {}
+            reasoning += delta.get("reasoning_content") or ""
+            content += delta.get("content") or ""
+            self.assertNotIn("tool_calls", delta)
+        self.assertEqual(content, "visible reply")
+        self.assertIn("maybe", reasoning)
+
+    def test_preopened_think_in_prompt_routes_initial_tokens_to_reasoning(self):
+        """If chat template pre-opens [THINK] in prompt_ids, generation starts in reasoning."""
+
+        class PreOpenThinkTokenizer(MockTokenizer):
+            def format_chat(self, messages, tools=None, add_generation_prompt=True, reasoning_effort=None):
+                ids = super().format_chat(
+                    messages=messages,
+                    tools=tools,
+                    add_generation_prompt=add_generation_prompt,
+                    reasoning_effort=reasoning_effort,
+                )
+                if add_generation_prompt:
+                    ids.append(self.special_str_to_id["[THINK]"])
+                return ids
+
+        tok = PreOpenThinkTokenizer()
+        engine = MockEngine(
+            MockEngineConfig(script={"PREOPEN": "inner thought[/THINK]final answer"}),
+            tokenizer=tok,
+        )
+        state = NemoChonkServer(engine, tok, config=ServerConfig())
+        httpd = create_server(state, host="127.0.0.1", port=0)
+        port = int(httpd.server_address[1])
+        base = f"http://127.0.0.1:{port}"
+        th = threading.Thread(
+            target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        th.start()
+        try:
+            # Non-streaming
+            req = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps({
+                    "messages": [{"role": "user", "content": "PREOPEN"}],
+                    "max_tokens": 64,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as r:
+                body = json.loads(r.read().decode())
+            msg = body["choices"][0]["message"]
+            self.assertEqual(msg.get("reasoning_content"), "inner thought")
+            self.assertEqual(msg.get("content"), "final answer")
+
+            # Streaming
+            req_s = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps({
+                    "messages": [{"role": "user", "content": "PREOPEN"}],
+                    "max_tokens": 64,
+                    "stream": True,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_s, timeout=10) as r:
+                raw = r.read().decode()
+            reasoning = ""
+            content = ""
+            for blk in raw.split("\n\n"):
+                blk = blk.strip()
+                if blk.startswith("data: ") and blk != "data: [DONE]":
+                    delta = json.loads(blk[6:])["choices"][0].get("delta") or {}
+                    reasoning += delta.get("reasoning_content") or ""
+                    content += delta.get("content") or ""
+            self.assertEqual(reasoning, "inner thought")
+            self.assertEqual(content, "final answer")
+        finally:
+            state.begin_drain()
+            httpd.shutdown()
+            httpd.server_close()
+            state.close()
+            th.join(timeout=5)
+
 
 # ---------------------------------------------------------------------------
 # tool calls + output parsing
@@ -700,7 +888,7 @@ class TestConcurrencyQueuing(FixtureTestCase):
         self.assertEqual(results["a"][0], 200)
         self.assertEqual(results["b"][0], 200)
         self.assertEqual(self.engine.max_concurrent, 1, "decode lock did not serialize generation")
-        self.assertEqual(self.state.active_requests, 0)
+        self.assertTrue(_wait_for(lambda: self.state.active_requests == 0, timeout=5))
 
     def test_queue_full_returns_429(self):
         results = {}
@@ -740,7 +928,7 @@ class TestConcurrencyQueuing(FixtureTestCase):
         tb.join(timeout=30)
         self.assertEqual(results["a"][0], 200)
         self.assertEqual(results["b"][0], 200)
-        self.assertEqual(self.state.active_requests, 0)
+        self.assertTrue(_wait_for(lambda: self.state.active_requests == 0, timeout=5))
 
 
 class TestQueueTimeout(FixtureTestCase):
