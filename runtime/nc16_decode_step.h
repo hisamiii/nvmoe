@@ -599,6 +599,9 @@ int nc16_penumbra_ensure_file_from_nc16(const char* nc16_path,
 
 // Returns exact byte requirement for Verify-K workspace buffer for `max_k` (<= 16).
 uint64_t nc16_decode_verify_k_ws_bytes(uint32_t max_k, uint32_t vocab_size);
+uint64_t nc16_decode_verify_k_ws_bytes_for_version(uint32_t archive_version,
+                                                   uint32_t max_k,
+                                                   uint32_t vocab_size);
 
 void* nc16_decode_ctx_create(const nc16_decode_init_t* init);
 void nc16_decode_ctx_destroy(void* ctx);
@@ -713,6 +716,18 @@ int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
 // nc16_decode_verify_k and nc16_decode_verify_commit). No-op when no window
 // is active. Returns 0 on success.
 int nc16_decode_verify_abort(void* ctx);
+
+// #1018 Crystal-Ball live hot-loop hooks: UringPriorityQueue draft staging,
+// epoch reject-cancel / commit, and OmniSuffix horizon-token prefetch.
+int nc16_decode_stage_crystalball_prefetch(void* ctx, const int32_t* layers,
+                                           const int32_t* experts,
+                                           const float* probs,
+                                           const int32_t* modes, uint32_t n,
+                                           uint32_t epoch);
+int nc16_decode_cancel_crystalball_epoch(void* ctx, uint32_t min_epoch);
+int nc16_decode_commit_crystalball_epoch(void* ctx, uint32_t valid_epoch);
+int nc16_decode_set_horizon_tokens(void* ctx, const int32_t* tokens,
+                                   uint32_t n);
 
 // Projects [k_tokens, 3072] BF16 hidden states (e.g. rows 1..k from XDNA2
 // nc16_tlwu_daemon return_hidden=True) through the GPU Penumbra / LM-head

@@ -18,16 +18,43 @@ void DecodeContext::ReleaseEvictedItems(const std::vector<int32_t>& evicted) {
 }
 
 void DecodeContext::H1cRecordAccess(int32_t iid) {
+  H1cRecordAccessForTok(h1c_cur_tok, iid);
+}
+
+void DecodeContext::H1cRecordAccessForTok(uint32_t tok, int32_t iid) {
   if (!h1c_window) return;
-  if (h1c_cur_tok < h1c_tok_access.size()) {
-    h1c_tok_access[h1c_cur_tok].push_back(iid);
+  if (tok < h1c_tok_access.size()) {
+    h1c_tok_access[tok].push_back(iid);
   }
 }
 
 void DecodeContext::H1cRecordNewSlot(int32_t iid, int32_t slot) {
+  H1cRecordNewSlotForTok(h1c_cur_tok, iid, slot);
+}
+
+void DecodeContext::H1cRecordNewSlotForTok(uint32_t tok, int32_t iid,
+                                           int32_t slot) {
   if (!h1c_window) return;
-  if (h1c_cur_tok < h1c_tok_newslots.size()) {
-    h1c_tok_newslots[h1c_cur_tok].emplace_back(iid, slot);
+  if (tok < h1c_tok_newslots.size()) {
+    h1c_tok_newslots[tok].emplace_back(iid, slot);
+  }
+}
+
+void DecodeContext::H1cRecordBatchRls(uint32_t moe_idx, uint32_t k_cur,
+                                      const float* h_lat_all,
+                                      const int32_t top10[][16],
+                                      uint32_t k_topk) {
+  if (!h1c_window) return;
+  const uint32_t lim = std::min<uint32_t>(
+      k_cur, static_cast<uint32_t>(h1c_rls_log.size()));
+  for (uint32_t t = 0; t < lim; ++t) {
+    H1cRlsEntry e{};
+    e.moe_idx = moe_idx;
+    std::memcpy(e.h_lat, h_lat_all + static_cast<size_t>(t) * 768u,
+                sizeof(e.h_lat));
+    std::memcpy(e.top10, top10[t],
+                sizeof(int32_t) * std::min<uint32_t>(k_topk, 16u));
+    h1c_rls_log[t].push_back(e);
   }
 }
 
@@ -81,6 +108,8 @@ void DecodeContext::H1cWindowAbort() {
   h1c_tok_newslots.clear();
   h1c_rls_log.clear();
   h1c_tok_cache_tok.clear();
+  h1c_tok_input_id.clear();
+  h1c_batched = false;
   h1c_cur_tok = 0;
 }
 
@@ -89,12 +118,31 @@ void DecodeContext::H1cCommitWindow(uint32_t n_accepted, uint32_t k_exec) {
   h1c_window = false;
   const uint32_t n_tok = static_cast<uint32_t>(h1c_tok_access.size());
   const uint32_t k_lim = std::min(k_exec, n_tok);
+  std::vector<uint8_t> accepted_iid_mask;
+  if (n_accepted > 0u && !item_to_slot.empty()) {
+    accepted_iid_mask.assign(item_to_slot.size(), 0u);
+    const uint32_t acc_lim = std::min(n_accepted, n_tok);
+    for (uint32_t t = 0; t < acc_lim; ++t) {
+      for (int32_t iid : h1c_tok_access[t]) {
+        if (iid >= 0 && static_cast<size_t>(iid) < accepted_iid_mask.size()) {
+          accepted_iid_mask[static_cast<size_t>(iid)] = 1u;
+        }
+      }
+    }
+  }
   // 1. Rejected tails: return first-loaded slots + unpublish (these items
   //    were never logically admitted inside the window).
-  for (uint32_t t = n_accepted; t < k_lim; ++t) {
+  //    Iterate to n_tok (not k_lim): batched verify_k mid-layer truncation
+  //    can shrink k_exec below k_init after early layers already first-loaded
+  //    experts for the truncated tail tokens, which are also rejected.
+  for (uint32_t t = n_accepted; t < n_tok; ++t) {
     for (const auto& pr : h1c_tok_newslots[t]) {
       const int32_t iid = pr.first;
       const int32_t ss = pr.second;
+      if (iid >= 0 && static_cast<size_t>(iid) < accepted_iid_mask.size() &&
+          accepted_iid_mask[static_cast<size_t>(iid)] != 0u) {
+        continue;  // also used by an accepted token in another layer
+      }
       if (iid >= 0 && static_cast<size_t>(iid) < item_to_slot.size() &&
           item_to_slot[static_cast<size_t>(iid)] == ss) {
         item_to_slot[static_cast<size_t>(iid)] = -1;
@@ -110,6 +158,8 @@ void DecodeContext::H1cCommitWindow(uint32_t n_accepted, uint32_t k_exec) {
             ? static_cast<int32_t>(h1c_tok_cache_tok[t])
             : global_cache_tok;
     bool began = false;
+    const int32_t input_tok =
+        (t < h1c_tok_input_id.size()) ? h1c_tok_input_id[t] : -1;
     for (const auto& e : h1c_rls_log[t]) {
       if (e.moe_idx >= n_moe_layers) continue;
       rls->PredictLayer(e.moe_idx, e.h_lat,
@@ -120,8 +170,7 @@ void DecodeContext::H1cCommitWindow(uint32_t n_accepted, uint32_t k_exec) {
         began = true;
       } else {
         cache->UpdateLayerPreds(static_cast<int32_t>(e.moe_idx),
-                                pred_all_buf.data() +
-                                    static_cast<size_t>(e.moe_idx) * n_experts);
+                                pred_all_buf.data());
       }
       for (uint32_t sk = 0; sk < topk && sk < 16u; ++sk) {
         const int32_t eid = e.top10[sk];
@@ -135,6 +184,10 @@ void DecodeContext::H1cCommitWindow(uint32_t n_accepted, uint32_t k_exec) {
         ReleaseEvictedItems(evicted_scratch);
       }
       rls->ObserveLayer(e.moe_idx, e.h_lat, e.top10, topk);
+      if (omni_suffix && input_tok >= 0 &&
+          e.moe_idx < nc16::kHoptPrefetchLayers) {
+        omni_suffix->ObserveLayerRouting(input_tok, e.moe_idx, e.top10, topk);
+      }
     }
     if (began) rls->EndToken();
   }
@@ -143,6 +196,8 @@ void DecodeContext::H1cCommitWindow(uint32_t n_accepted, uint32_t k_exec) {
   h1c_tok_newslots.clear();
   h1c_rls_log.clear();
   h1c_tok_cache_tok.clear();
+  h1c_tok_input_id.clear();
+  h1c_batched = false;
   h1c_cur_tok = 0;
 }
 

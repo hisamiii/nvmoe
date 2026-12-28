@@ -127,6 +127,7 @@ from .radix_prefix import (
     GdpSpecRing,
     GdpSpecRingConfig,
 )
+from .dynk_controller import CausalCut
 from .omni_suffix import OmniSpecConfig, OmniSuffixSpecEngine
 from .draft_minmax import (
     DraftBackendKind,
@@ -140,6 +141,18 @@ from .suffix_spec import (
     compute_target_probs,
     verify_stochastic_leviathan,
 )
+
+# Calibrated CausalCut confidence-collapse threshold for TLWU drafts (tau_d
+# range 0.42..0.54 from results/frontier_spec_2026.md; default 0.5 matches
+# engine.dynk_controller.CausalCut).  Per-step p_top1 only; no aggressive
+# cumulative-product cutoff.
+TLWU_CAUSAL_CUT_TAU = 0.5
+
+# NCAB v2 false-refusal steering blocks whose post-block hidden states alter
+# TLWU tap slots 2/3/4 (sublayers 39/57/final).  Prompt prefill is deliberately
+# unsteered (shared prefix cache), so a steered decode request must not mix
+# steered decode taps with unsteered prompt taps in the TLWU drafter context.
+NCAB_V2_TAP_MISMATCH_BLOCKS = (15, 16, 17, 18, 23, 26)
 from .warm_prefill import (
     DualHorizonExpertPinner,
     ExactRadixStateCache,
@@ -419,7 +432,10 @@ class NemoChonkEngine:
         self._last_npu_prompt_taps_bf16 = None
         self._tlwu_spawner_pool = None
         self._tlwu_dynk = None
+        self._tlwu_causal_cut = CausalCut(tau=TLWU_CAUSAL_CUT_TAU)
         self._tlwu_step_id = 0
+        self._cb_epoch = 0
+        self._ablit_tap_warned = False
         self._tlwu_lm_head_note = ""
         self._npu_device_lock = threading.Lock()
         self.npu_prefill_min_tokens = int(os.environ.get("NC16_NPU_PREFILL_MIN_TOKENS", "256"))
@@ -716,24 +732,30 @@ class NemoChonkEngine:
 
         # WarmPrefillEngine (#886): FP32-exact GDP + full 8L DSA KV RadixPrefix cache +
         # Dual-Horizon Expert Pinner + zero-bubble io_uring streaming engine.
+        # v7 batched verify_k uses the GPU-side GDP snapshot (0.15 ms copy)
+        # for rollback; the host GdpSpecRing is dead code there and wastes
+        # ~28.8 MiB.  Keep it only for non-v7 archives / cpu_mock tests.
         if self.enable_gdp_ring:
-            self.gdp_spec_ring = GdpSpecRing(
-                GdpSpecRingConfig(
-                    n_layers=self.cfg.n_gdp_layers,
-                    max_k=max(1, self.vk_max_k) if self.vk_max_k > 0 else 16,
-                    state_precision=GDP_PREC_BF16,
-                    delta_precision=GDP_PREC_BF16,
+            if self.archive is not None and getattr(self.archive, "is_v7", False):
+                self.enable_gdp_ring = False
+            else:
+                self.gdp_spec_ring = GdpSpecRing(
+                    GdpSpecRingConfig(
+                        n_layers=self.cfg.n_gdp_layers,
+                        max_k=max(1, self.vk_max_k) if self.vk_max_k > 0 else 16,
+                        state_precision=GDP_PREC_BF16,
+                        delta_precision=GDP_PREC_BF16,
+                    )
                 )
-            )
-            self.gdp_edit_ring = GdpEditRing(
-                GdpEditRingConfig(
-                    stride_tokens=self.gdp_edit_ring_stride,
-                    ring_slots=self.gdp_edit_ring_slots,
-                    max_ram_bytes=self.gdp_edit_ring_ram_mib * 1024 * 1024,
-                    spill_path=str(self.state_dir / "gdp_edit_ring_spill.bin"),
-                    spill_use_o_direct=(backend == "loom_gpu"),
+                self.gdp_edit_ring = GdpEditRing(
+                    GdpEditRingConfig(
+                        stride_tokens=self.gdp_edit_ring_stride,
+                        ring_slots=self.gdp_edit_ring_slots,
+                        max_ram_bytes=self.gdp_edit_ring_ram_mib * 1024 * 1024,
+                        spill_path=str(self.state_dir / "gdp_edit_ring_spill.bin"),
+                        spill_use_o_direct=(backend == "loom_gpu"),
+                    )
                 )
-            )
         self.radix_cache: Optional[ExactRadixStateCache] = None
         self.expert_pinner: Optional[DualHorizonExpertPinner] = None
         self.warm_prefill_engine: Optional[WarmPrefillEngine] = None
@@ -905,9 +927,10 @@ class NemoChonkEngine:
         # active when the archive is v7, the env override NC16_V7_WIDE is not "0",
         # and all 7 b128 kernel handles resolved from nc16_v7_wide_bitstream.hsaco.
         self._v7_wide_env = os.environ.get("NC16_V7_WIDE", "1") != "0"
-        # #1035 packed slab arena opt-in (default 0 = legacy fixed worst-case
-        # slots, bit-identical). Requires the c++ decode-step path.
-        self._packed_slab_arena_env = os.environ.get("NC16_PACKED_SLAB_ARENA", "0") == "1"
+        # #1035 packed slab arena: audited compatible with suffix-spec / v7
+        # verify_k (slot_byte_off dynamic + arena OOM-safe eviction, slot ids
+        # capped to 4096 GPU descriptor table entries); default ON.
+        self._packed_slab_arena_env = os.environ.get("NC16_PACKED_SLAB_ARENA", "1") != "0"
         self._packed_slab_active = False
         self._packed_slab_granularity = 0
 
@@ -1120,21 +1143,32 @@ class NemoChonkEngine:
             ) / (1024.0**3)
             rls_ws_gib = 0.115
             kv_hot_gib = (self.cfg.dsa_hot_ram_cap_bytes / (1024.0**3))
+            # WarmPrefillEngine staging ring is lazy/never constructed (stays
+            # None); only the radix prefix cache actually reserves RAM.
             warm_gib = (
-                (self.warm_prefill_radix_ram_mib + self.warm_prefill_staging_mib) / 1024.0
+                self.warm_prefill_radix_ram_mib / 1024.0
                 if self.enable_warm_prefill
                 else 0.0
             )
             vk_gib = 0.0
             if self.enable_suffix_spec and self.vk_max_k > 0:
-                vk_ws_b = decode_verify_k_ws_bytes(self.vk_max_k, self.cfg.vocab_size)
+                vk_ws_b = decode_verify_k_ws_bytes(
+                    self.vk_max_k,
+                    self.cfg.vocab_size,
+                    int(self.archive.version) if self.archive is not None else 0,
+                )
                 vk_gib = (vk_ws_b + 32 * 1024 * 1024 + 32 * 1024 * 1024) / (1024.0**3)
             os_rocm_state_gib = 0.56  # Python/ROCr/IREE/HSACO + 30.2 MiB GDP + 10 MiB ws + margin
             reserved_gib = lmh_gib + dsa_hot_gib + rls_ws_gib + kv_hot_gib + warm_gib + vk_gib + os_rocm_state_gib
         else:
             reserved_gib = 0.90
 
-        avail_gib = max(MIN_EXPERT_CACHE_GIB, self.max_rss_gib - dense_gib - reserved_gib)
+        avail_gib = max(0.0, self.max_rss_gib - dense_gib - reserved_gib)
+        if avail_gib < MIN_EXPERT_CACHE_GIB:
+            raise MemoryError(
+                f"expert cache budget too small: avail={avail_gib:.3f} GiB "
+                f"< MIN_EXPERT_CACHE_GIB={MIN_EXPERT_CACHE_GIB:.2f} GiB"
+            )
         chosen_gib = min(float(requested_gib), avail_gib) if requested_gib > 0 else avail_gib
         n_slots = max(16, int((chosen_gib * (1024.0**3)) // slot_bytes))
         return n_slots * slot_bytes, slot_bytes
@@ -1538,7 +1572,11 @@ class NemoChonkEngine:
         self._dsa_hot_kv_buf.u8()[:] = 0
 
         if self.enable_suffix_spec and self.vk_max_k > 0:
-            vk_bytes = decode_verify_k_ws_bytes(self.vk_max_k, self.cfg.vocab_size)
+            vk_bytes = decode_verify_k_ws_bytes(
+                self.vk_max_k,
+                self.cfg.vocab_size,
+                int(self.archive.version) if self.archive is not None else 0,
+            )
             self._vk_ws_buf = self.hal.alloc_buffer(vk_bytes, min_alignment=NC16_PAGE_ALIGN)
             self._vk_ws_buf.u8()[:] = 0
 
@@ -1578,11 +1616,16 @@ class NemoChonkEngine:
             (22.0 / 1024.0 if self._k1_active else 0.0)
             + (0.40 if (self.enable_lm_head_cs and not self._exclude_output_weight_from_dense) else 0.0)
             + (self.cfg.dsa_hot_ram_cap_bytes / (1024.0**3))
-            + ((self.warm_prefill_radix_ram_mib + self.warm_prefill_staging_mib) / 1024.0 if self.enable_warm_prefill else 0.0)
+            + (self.warm_prefill_radix_ram_mib / 1024.0 if self.enable_warm_prefill else 0.0)
             + (0.07 if self.enable_suffix_spec else 0.0)
             + 0.075  # ~76 MiB safety margin for Cholesky scratch, slot_hdrs, RLS/Python decode-time growth
         )
-        avail_gib = max(MIN_EXPERT_CACHE_GIB, self.max_rss_gib - live_rss_gib - hal_dev_gib - extra_res_gib)
+        avail_gib = max(0.0, self.max_rss_gib - live_rss_gib - hal_dev_gib - extra_res_gib)
+        if avail_gib <= 0.0:
+            raise MemoryError(
+                f"no RAM left for expert slab pool: live_rss={live_rss_gib:.3f} "
+                f"hal_dev={hal_dev_gib:.3f} reserved={extra_res_gib:.3f} GiB"
+            )
         chosen_gib = min(float(expert_cache_gib), avail_gib) if expert_cache_gib > 0 else avail_gib
         avail_bytes = int(chosen_gib * (1024.0**3))
 
@@ -1600,7 +1643,6 @@ class NemoChonkEngine:
             self._packed_slab_arena_env
             and self.archive is not None
             and len(sizes_arr) > 0
-            and not self.enable_suffix_spec
         )
         if use_packed:
             gran = 512 if getattr(self.archive, "is_v7", False) else NC16_PAGE_ALIGN
@@ -1623,7 +1665,15 @@ class NemoChonkEngine:
             # dense slot ids must cover the worst-case simultaneous resident
             # count (capacity // smallest item) plus the spare slots.
             n_slots = self.cache_capacity_bytes // max(min_aligned, 1) + spare
-            self._slab_total_slots = int(max(16, min(n_slots, len(sizes_arr))))
+            # Audit: GPU 1-CB slot descriptor table (kGpuSlotDescMaxSlots =
+            # 4096 in runtime/nc16_decode_internal.h) only supports slot ids
+            # < 4096; SyncGpuSlotEntry drops higher ids.  The 4096 smallest
+            # v7 slabs total > 10.67 GiB, above the <= 10.5 GiB expert budget,
+            # so capping the dense slot count at 4096 never binds before the
+            # byte capacity and keeps every slot GPU-descriptor-addressable.
+            self._slab_total_slots = int(
+                max(16, min(n_slots, len(sizes_arr), 4096))
+            )
             self.slab_slot_bytes = int(max_aligned)  # bounce pool + legacy mirror
             self._packed_slab_granularity = int(gran)
             self._packed_slab_active = True
@@ -2719,8 +2769,13 @@ class NemoChonkEngine:
         self.decode_step = DecodeStepBridge(init, max_surv=16384)
         if self.gdp_spec_ring is not None and getattr(self.gdp_spec_ring, "_handle", None):
             self.decode_step.attach_gdp_spec_ring(self.gdp_spec_ring._handle)
+        omni_handle = 0
         if self.draft_minmax is not None and self.draft_minmax.omni_handle:
-            self.decode_step.attach_omni_suffix(self.draft_minmax.omni_handle)
+            omni_handle = int(self.draft_minmax.omni_handle)
+        elif self.omni_suffix is not None and getattr(self.omni_suffix, "_handle", None):
+            omni_handle = int(self.omni_suffix._handle)
+        if omni_handle:
+            self.decode_step.attach_omni_suffix(omni_handle)
             if self.draft_mode == "hybrid_dflash2":
                 self.decode_step.enable_dflash_taps(True)
 
@@ -4104,7 +4159,7 @@ class NemoChonkEngine:
         expected_gdp = n_gdp * 247296  # GDP_LAYER_ELEMS
         gdp = np.ascontiguousarray(state.gdp_state_f32, dtype=np.float32).ravel()
         if gdp.size == expected_gdp:
-            self.restore_gdp_state_fp32_bytes(gdp.tobytes())
+            self.restore_gdp_state_fp32_bytes(gdp)
         # Final 3-stream hidden state -> decode workspace / CPU mirror.
         if self.backend == "loom_gpu" and self._ws_buf is not None:
             st_off, _ = self._ws["streams"]
@@ -4148,7 +4203,10 @@ class NemoChonkEngine:
 
         self.token_history = list(token_ids)
         self.seq_len = int(state.prompt_len)
-        self.last_prefill_handoff = state
+        # All state sections were copied into GPU/CPU decode buffers (or the
+        # pager / radix cache); drop the deserialized handoff views immediately
+        # so the large KV/GDP arrays (76-92+ MiB) are not retained.
+        self.last_prefill_handoff = None
         return "fd_isolated_npu"
 
     def run_fd_isolated_npu_prefill(
@@ -4245,6 +4303,70 @@ class NemoChonkEngine:
                     pass
             self._tlwu_daemon = None
 
+    def _cut_tlwu_draft(
+        self, chosen: Sequence[int], step_probs: Sequence[float]
+    ) -> Tuple[List[int], Optional[List[float]]]:
+        """Calibrated pre-verify draft truncation (p_top1 collapse only)."""
+        cut = self._tlwu_causal_cut.cut(list(chosen), list(step_probs))
+        kept = [int(t) for t in cut.tokens]
+        if not kept:
+            return [], None
+        cum_p: List[float] = [1.0]
+        acc_p = 1.0
+        for sp in cut.confs:
+            acc_p *= max(0.0, min(1.0, float(sp)))
+            cum_p.append(acc_p)
+        return kept, cum_p
+
+    def _stage_crystalball_from_tlwu(
+        self,
+        tlwu_daemon,
+        draft_tokens: Sequence[int],
+        path_probs: Optional[Sequence[float]],
+        epoch: int,
+    ) -> int:
+        """Runs CrystalBallHead on TLWU draft hidden rows and stages the
+        resulting cold-union slabs in the C++ decode-step priority queue."""
+        head = self.crystalball_head
+        if (
+            head is None
+            or not getattr(head, "enabled", False)
+            or self.decode_step is None
+            or not draft_tokens
+            or not hasattr(self.decode_step, "stage_crystalball_prefetch")
+        ):
+            return 0
+        n = min(len(draft_tokens), int(self.tlwu_max_draft_k), 15)
+        if n <= 0:
+            return 0
+        raw_h = tlwu_daemon.last_hidden_bf16()
+        dim = int(self.cfg.dim)
+        row_bytes = dim * 2
+        if not raw_h or len(raw_h) < (n + 1) * row_bytes:
+            return 0
+        rows = np.frombuffer(
+            raw_h[row_bytes : (n + 1) * row_bytes], dtype=np.uint16
+        ).reshape(n, dim)
+        h_f32 = (rows.astype(np.uint32) << 16).view(np.float32)
+        w = None
+        if path_probs is not None and len(path_probs) >= n + 1:
+            w = np.asarray(path_probs[1 : n + 1], dtype=np.float32)
+        plan = head.plan_prefetch(
+            h_f32, path_weights=w, resident_bitmap=None, max_candidates=64
+        )
+        if not plan:
+            return 0
+        items = [
+            (
+                int(it.layer_id),
+                int(it.expert_id),
+                float(it.p_need),
+                int(it.slab_mode),
+            )
+            for it in plan
+        ]
+        return int(self.decode_step.stage_crystalball_prefetch(items, epoch=int(epoch)))
+
     def generate_stream(
         self,
         prompt_ids: Sequence[int],
@@ -4269,6 +4391,7 @@ class NemoChonkEngine:
 
         # 1. Try restoring longest prefix checkpoint (FP32 GDP + DSA KV via WarmPrefillEngine!)
         self.reset_state()
+        self._last_npu_prompt_taps_bf16 = None
         # Reset the C++ prefill router histogram so this request's warm
         # seeding only reflects this prompt (NC16_WARM_SEED).
         if self.warm_seed and self.decode_step is not None and self.backend == "loom_gpu":
@@ -4333,7 +4456,10 @@ class NemoChonkEngine:
                     ckpt_pos=ckpt_target,
                 )
                 self.import_handoff_state(fd_result.state, prefill_ids, start_pos=start_pos)
-                self._last_npu_prompt_taps_bf16 = getattr(fd_result.state, "tlwu_taps_bf16", None)
+                _taps_view = getattr(fd_result.state, "tlwu_taps_bf16", None)
+                self._last_npu_prompt_taps_bf16 = (
+                    None if _taps_view is None else np.ascontiguousarray(_taps_view).copy()
+                )
                 pf = PrefillResult(
                     final_streams=fd_result.state.streams.copy(),
                     prompt_tokens=len(prefill_ids),
@@ -4372,6 +4498,8 @@ class NemoChonkEngine:
                             saved_exact_ckpt = True
                         except OSError:
                             pass
+                # Release the zero-copy handoff views + mmap after all consumers.
+                fd_result.state = None
             elif isinstance(self.npu_driver, XdnaNpuPrefillDriver) and os.environ.get("NC16_NPU_DIRECT_SMOKE", "0") == "1":
                 # Real /dev/accel/accel0 NPU prefill: NEVER calls self.forward_token() on GPU!
                 pf: PrefillResult = self.npu_driver.prefill(prefill_ids, start_pos, step_fn=None)
@@ -4401,6 +4529,36 @@ class NemoChonkEngine:
                     t_pf0 = time.monotonic()
                     pos = start_pos
                     end = len(prefill_ids)
+                    prompt_tap_rows: List[np.ndarray] = []
+
+                    def _collect_prefill_taps(k_rows: int, single: bool) -> None:
+                        if (
+                            self.draft_mode != "tlwu"
+                            or not self.tap_capture
+                            or self.decode_step is None
+                        ):
+                            return
+                        try:
+                            if single:
+                                x_taps, _r, _m = self.decode_step.read_taps()
+                                if int(_m[2]) != 0x1F:
+                                    return
+                                u32 = np.ascontiguousarray(x_taps, dtype=np.float32).view(np.uint32)
+                                row = (u32 >> 16).astype(np.uint16).reshape(5, int(self.cfg.dim))
+                                prompt_tap_rows.append(row.copy())
+                            elif k_rows > 0 and hasattr(self.decode_step, "read_vk_taps"):
+                                xt = self.decode_step.read_vk_taps(int(k_rows))
+                                u32 = np.ascontiguousarray(xt, dtype=np.float32).view(np.uint32)
+                                bf = (u32 >> 16).astype(np.uint16).reshape(
+                                    int(k_rows), 5, int(self.cfg.dim)
+                                )
+                                for ti in range(int(bf.shape[0])):
+                                    prompt_tap_rows.append(bf[ti].copy())
+                            while len(prompt_tap_rows) > 64:
+                                del prompt_tap_rows[0]
+                        except Exception:
+                            return
+
                     while pos < end:
                         target_end = ckpt_boundary if (ckpt_boundary > pos) else end
                         rem = target_end - pos
@@ -4417,6 +4575,7 @@ class NemoChonkEngine:
                                 mode=NC16_DECODE_NO_LOGITS,
                                 cs_margin=-1e-4,
                             )
+                            _collect_prefill_taps(1, True)
                             pos += 1
                             gpu_steps += 1
                         else:
@@ -4429,6 +4588,7 @@ class NemoChonkEngine:
                                 cs_margin=-1e-4,
                                 match_len=0,
                             )
+                            _collect_prefill_taps(int(k_exec), False)
                             self.decode_step.verify_commit(int(k_exec), pos)
                             pos += int(k_exec)
                             gpu_steps += 1
@@ -4445,6 +4605,10 @@ class NemoChonkEngine:
                                     gdp_fp32_override=gpu_ckpt_gdp,
                                 )
                                 saved_exact_ckpt = True
+                    if prompt_tap_rows:
+                        self._last_npu_prompt_taps_bf16 = np.stack(
+                            prompt_tap_rows[-64:], axis=0
+                        )
                     pf = PrefillResult(
                         final_streams=np.zeros((3, self.cfg.dim), dtype=np.float32),
                         prompt_tokens=len(prefill_ids),
@@ -4508,7 +4672,7 @@ class NemoChonkEngine:
             self.draft_minmax.append_session(list(prompt_ids), is_prompt=True)
         elif spec_on and spec_engine is not None:
             spec_engine.reset(clear_corpus=False)
-            spec_engine.append_session(list(prompt_ids))
+            spec_engine.append_session(list(prompt_ids), is_prompt=True)
 
         # 3. Autoregressive decode (pure K=1 default OR bit-exact opt-in --suffix-spec)
         # Steering is armed HERE and below only: prompt_ids[-1] (emits assistant
@@ -4526,7 +4690,34 @@ class NemoChonkEngine:
             )
 
         # Reset per-request TLWU NPU daemon context + DynK when draft_mode=="tlwu"
-        tlwu_daemon = self._ensure_tlwu_daemon() if (spec_on and self.draft_mode == "tlwu" and self.backend == "loom_gpu") else None
+        # NCAB v2 steering blocks [15,16,17,18,23,26] alter TLWU tap slots
+        # 2/3/4 after block 23; prompt prefill is deliberately unsteered, so a
+        # steered request would mix steered decode taps with unsteered prompt
+        # taps.  Skip TLWU drafting for such requests (target math is still
+        # exact; OmniSuffix remains active).
+        if (
+            ablit
+            and self.draft_mode == "tlwu"
+            and self.backend == "loom_gpu"
+            and not self._ablit_tap_warned
+        ):
+            self._ablit_tap_warned = True
+            print(
+                "[tlwu] warning: abliterate=True skips TLWU drafting "
+                f"(NCAB v2 tap mismatch blocks {NCAB_V2_TAP_MISMATCH_BLOCKS}: "
+                "prompt prefill is unsteered while decode taps are steered)",
+                file=sys.stderr,
+            )
+        tlwu_daemon = (
+            self._ensure_tlwu_daemon()
+            if (
+                spec_on
+                and self.draft_mode == "tlwu"
+                and self.backend == "loom_gpu"
+                and not ablit
+            )
+            else None
+        )
         self._tlwu_step_id = 0
         if self._tlwu_dynk is not None:
             try:
@@ -4596,22 +4787,9 @@ class NemoChonkEngine:
                     chosen, step_probs = self._tlwu_selector.select_greedy(
                         rows_1_to_k, cids, clgs, anchor_id
                     )
-                    # CausalCut: on NVMe-bound MoE caches, low-confidence draft
-                    # tokens trigger expensive cold SSD misses that get rejected.
-                    # Keep only the high-confidence prefix (step_p >= 0.35 and
-                    # cumulative path_p >= 0.18).
-                    kept: List[int] = []
-                    cum_p: List[float] = [1.0]
-                    acc_p = 1.0
-                    for tok_c, sp in zip(chosen[:k_draft], step_probs[:k_draft]):
-                        sp_f = max(0.0, min(1.0, float(sp)))
-                        next_p = acc_p * sp_f
-                        if sp_f < 0.35 or next_p < 0.18:
-                            break
-                        kept.append(int(tok_c))
-                        acc_p = next_p
-                        cum_p.append(acc_p)
-                    return kept, (cum_p if kept else None)
+                    return self._cut_tlwu_draft(
+                        chosen[:k_draft], step_probs[:k_draft]
+                    )
                 return [int(cids[i, 0]) for i in range(k_draft)], None
             ids_arr, _ = self.decode_step.project_lm_head_bf16(
                 rows_1_to_k, k_draft, cs_margin=-1e-4
@@ -4621,6 +4799,10 @@ class NemoChonkEngine:
         try:
             while emitted_total < max_new:
                 did_spec = False
+                tlwu_used = False
+                tlwu_draft_req = 0
+                horizon_tokens: List[int] = []
+                cb_epoch_here = 0
                 if spec_on and (spec_engine is not None or self.draft_minmax is not None or tlwu_daemon is not None) and (max_new - emitted_total) >= 2:
                     dm_prop = None
                     prop = None
@@ -4631,6 +4813,8 @@ class NemoChonkEngine:
                         prop_tokens = dm_prop.tokens[1:]
                         prop_match_len = dm_prop.omni_match_len
                         prop_path_probs = dm_prop.path_probs
+                        if getattr(dm_prop, "horizon_tokens", None):
+                            horizon_tokens = [int(t) for t in dm_prop.horizon_tokens]
                     else:
                         prop_dlen = 0
                         prop_tokens = []
@@ -4642,13 +4826,25 @@ class NemoChonkEngine:
                             prop_tokens = list(prop.tokens)
                             prop_match_len = prop.match_len
                             prop_source = "omnisuffix"
+                            if prop.path_probs:
+                                prop_path_probs = [1.0] + [float(p) for p in prop.path_probs]
+                            if prop.horizon_tokens:
+                                horizon_tokens = [int(t) for t in prop.horizon_tokens]
                         # Hybrid OmniSuffix -> FD-isolated XDNA2 nc16_tlwu_daemon + Penumbra Q4 screen + CandidateSelector + CausalCut!
                         if prop_dlen == 0 and tlwu_daemon is not None:
-                            # Draft up to K=6 on NPU+screen (~10 ms fixed cost), then
-                            # CausalCut prunes the low-confidence tail before verify_k
-                            # so only high-acceptance prefixes pay NVMe miss cost!
-                            dyn_k = min(6, self.tlwu_max_draft_k, self.vk_max_k - 1 if self.vk_max_k > 1 else 6)
-                            dyn_k = max(2, dyn_k)
+                            # Adaptive K in {1,2,4,8,15} chosen by DynKController
+                            # (no hardcoded K<=6 cap); calibrated CausalCut then
+                            # trims only on p_top1 collapse before verify_k.
+                            if self._tlwu_dynk is not None:
+                                try:
+                                    dyn_k = int(self._tlwu_dynk.choose_k())
+                                except Exception:
+                                    dyn_k = 4
+                            else:
+                                dyn_k = 4
+                            vk_cap = max(1, self.vk_max_k - 1) if self.vk_max_k > 1 else 1
+                            dyn_k = max(1, min(dyn_k, self.tlwu_max_draft_k, vk_cap))
+                            tlwu_draft_req = int(dyn_k)
                             d_res = None
                             try:
                                 d_res = tlwu_daemon.propose(
@@ -4670,11 +4866,13 @@ class NemoChonkEngine:
                                     prop_match_len = 0
                                     prop_path_probs = proj_probs
                                     prop_source = "tlwu_xdna2"
+                                    tlwu_used = True
                                 elif d_res.tokens:
                                     prop_tokens = [int(t) for t in d_res.tokens[:dyn_k]]
                                     prop_dlen = len(prop_tokens)
                                     prop_match_len = 0
                                     prop_source = "tlwu_xdna2"
+                                    tlwu_used = True
                     max_d = min(
                         prop_dlen,
                         max_new - emitted_total - 1,
@@ -4689,6 +4887,32 @@ class NemoChonkEngine:
                             if (self.draft_minmax is not None and dm_prop is not None)
                             else 0
                         )
+                        if self.decode_step is not None and hasattr(
+                            self.decode_step, "set_horizon_tokens"
+                        ):
+                            try:
+                                self.decode_step.set_horizon_tokens(horizon_tokens)
+                            except Exception:
+                                pass
+                        # #1018 Crystal-Ball live hot-loop: predictions from the
+                        # TLWU draft hidden rows are staged into the C++ decode
+                        # step's userspace priority queue (reject-cancelled on
+                        # partial acceptance).
+                        if (
+                            self.decode_step is not None
+                            and self.crystalball_head is not None
+                            and getattr(self.crystalball_head, "enabled", False)
+                            and prop_source == "tlwu_xdna2"
+                            and tlwu_daemon is not None
+                        ):
+                            cb_epoch_here = self._cb_epoch + 1
+                            self._cb_epoch = cb_epoch_here
+                            try:
+                                self._stage_crystalball_from_tlwu(
+                                    tlwu_daemon, draft_toks, prop_path_probs, cb_epoch_here
+                                )
+                            except Exception:
+                                cb_epoch_here = 0
 
                         if self.backend == "loom_gpu" and self.decode_step is not None and self._vk_ws_buf is not None:
                             try:
@@ -4733,6 +4957,15 @@ class NemoChonkEngine:
                                 # H1C: abort any open verify window so rejected speculative
                                 # tails never pollute the expert cache.
                                 self.decode_step.verify_abort()
+                                if cb_epoch_here and hasattr(
+                                    self.decode_step, "cancel_crystalball_epoch"
+                                ):
+                                    try:
+                                        self.decode_step.cancel_crystalball_epoch(
+                                            cb_epoch_here + 1
+                                        )
+                                    except Exception:
+                                        pass
                                 raise
                         else:
                             # CPU mock backend: snapshot state, run K steps, verify, exact rollback
@@ -4781,6 +5014,31 @@ class NemoChonkEngine:
                                 for i in range(acc + 1):
                                     self._step_cpu_mock(batch_toks[i], cur_pos + i, abliterate=ablit)
 
+                        if (
+                            cb_epoch_here
+                            and self.decode_step is not None
+                            and hasattr(self.decode_step, "cancel_crystalball_epoch")
+                        ):
+                            try:
+                                if acc < len(draft_toks):
+                                    # Partial acceptance: zero-I/O cancel staged
+                                    # draft-tier prefetches, drain in-flight as
+                                    # H1c polluted (never admitted to cache).
+                                    self.decode_step.cancel_crystalball_epoch(
+                                        cb_epoch_here + 1
+                                    )
+                                    self._cb_epoch = max(
+                                        self._cb_epoch, cb_epoch_here + 1
+                                    )
+                                elif hasattr(
+                                    self.decode_step, "commit_crystalball_epoch"
+                                ):
+                                    self.decode_step.commit_crystalball_epoch(
+                                        cb_epoch_here
+                                    )
+                            except Exception:
+                                pass
+
                         if self.draft_minmax is not None and dm_prop is not None:
                             self.draft_minmax.observe_external(
                                 dm_prop,
@@ -4799,9 +5057,9 @@ class NemoChonkEngine:
                         elif self.suffix_spec is not None:
                             self.suffix_spec.observe(prop_match_len, k_exec - 1, acc, len(emitted))
                             self.suffix_spec.append_session(emitted)
-                        if self._tlwu_dynk is not None:
+                        if self._tlwu_dynk is not None and tlwu_used:
                             try:
-                                self._tlwu_dynk.observe(acc, max(1, k_exec - 1))
+                                self._tlwu_dynk.observe(acc, max(1, len(draft_toks)))
                             except Exception:
                                 pass
                         stats.suffix_spec_steps += 1
@@ -4838,6 +5096,11 @@ class NemoChonkEngine:
                         continue
 
                 if not did_spec:
+                    if tlwu_used and self._tlwu_dynk is not None:
+                        try:
+                            self._tlwu_dynk.observe(0, max(1, tlwu_draft_req))
+                        except Exception:
+                            pass
                     next_tok = self.step_and_sample(cur_tok, cur_pos, params, rng, abliterate=ablit)
                     if tlwu_daemon is not None:
                         _tp1 = _read_taps_bf16()

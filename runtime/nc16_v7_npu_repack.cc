@@ -575,8 +575,13 @@ struct XdnaHalApi {
   const char* (*last_error)(void) = nullptr;
 };
 
-static constexpr int kMoeRingSlots = 128;  // 128 * 8.26 MiB = 1057 MiB zero-memcpy XDNA BO ring
-static constexpr int kMoeIoSlots = 160;    // 160 * 4.5 MiB = 720 MiB persistent 4K-aligned io_uring ring
+// Revert 032c776's undocumented 96->128 / 128->160 bump (+396.0 MiB binary /
+// +415.2 MB decimal) to protect the combined <= 16.00 GiB GPU+NPU RSS budget
+// alongside #1117 double-buffered dense prefetch (~208 MiB steady):
+//   96 * (3.375 + 4.500) MiB = 756.0 MiB XDNA BO ring (vs 1008.0 MiB at 128)
+//   128 * 4.500 MiB          = 576.0 MiB io_uring ring (vs 720.0 MiB at 160)
+static constexpr int kMoeRingSlots = 96;
+static constexpr int kMoeIoSlots = 128;
 static constexpr size_t kMoeIoSlotCap = 4718592ULL;  // 4.5 MiB (covers largest v7 slab + 4K lead/tail)
 static constexpr int kMoePipeWave = 8;    // 8 batches/wave -> QD=8..24 continuous XDNA2 stream
 static constexpr int kMoePipeBanks = 3;   // 3 banks -> mathematically ZERO queue drains!
@@ -4600,8 +4605,19 @@ int RunDense4kPrepackedCore(V7RepackContext* ctx,
         uint32_t acc[4] = {1U, 1U, 1U, 2U};
         if (ctx->hal.dispatch_async(xdna_ctx, kh_4k, bufs, offs, lens, acc, 4,
                                     0, &last_sig) != 0) {
-          SetErr(std::string("dense_prepacked dispatch_async failed: ") +
-                 ctx->hal.last_error());
+          std::string err_msg =
+              std::string("dense_prepacked dispatch_async failed: ") +
+              ctx->hal.last_error();
+          // Drain any in-flight XDNA2 DMA before returning so freed/reused BOs
+          // cannot be overwritten asynchronously by the NPU.
+          if (prev.valid) {
+            (void)ctx->hal.wait_signal(xdna_ctx, prev.last_sig);
+            prev.valid = false;
+          }
+          if (mc > 0 && last_sig != 0) {
+            (void)ctx->hal.wait_signal(xdna_ctx, last_sig);
+          }
+          SetErr(err_msg);
           return -61;
         }
         ++total_disp;
@@ -4807,8 +4823,17 @@ int nc16_v7_run_dense_linear_npu_4k(
         uint32_t acc[4] = {1U, 1U, 1U, 2U};
         if (ctx->hal.dispatch_async(xdna_ctx, kh_4k, bufs, offs, lens, acc, 4,
                                     0, &last_sig) != 0) {
-          SetErr(std::string("dense_4k dispatch_async failed: ") +
-                 ctx->hal.last_error());
+          std::string err_msg =
+              std::string("dense_4k dispatch_async failed: ") +
+              ctx->hal.last_error();
+          if (prev.valid) {
+            (void)ctx->hal.wait_signal(xdna_ctx, prev.last_sig);
+            prev.valid = false;
+          }
+          if (mc > 0 && last_sig != 0) {
+            (void)ctx->hal.wait_signal(xdna_ctx, last_sig);
+          }
+          SetErr(err_msg);
           return -61;
         }
         ++total_disp;

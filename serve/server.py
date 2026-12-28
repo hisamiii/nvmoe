@@ -134,6 +134,28 @@ def _default_output_parser() -> Callable[[str], Tuple[str, Optional[str], List[D
     return _engine_parse_assistant_output or _local_parse_assistant_output
 
 
+def _resolve_special_token_id(
+    tokenizer: Any, token_str: str, default_id: int
+) -> Optional[int]:
+    """Resolves a special marker token ID cleanly from a tokenizer or mock tokenizer."""
+    mapping = getattr(tokenizer, "special_str_to_id", None)
+    if isinstance(mapping, dict) and token_str in mapping:
+        try:
+            return int(mapping[token_str])
+        except (TypeError, ValueError):
+            pass
+    decode_tok = getattr(tokenizer, "decode_token", None)
+    if callable(decode_tok):
+        try:
+            raw = decode_tok(default_id, skip_special_tokens=False)
+            stripped = decode_tok(default_id, skip_special_tokens=True)
+            if raw == token_str and stripped == "":
+                return int(default_id)
+        except Exception:
+            pass
+    return None
+
+
 # ---------------------------------------------------------------------------
 # duck-typed protocols + small value types
 # ---------------------------------------------------------------------------
@@ -431,6 +453,7 @@ class NemoChonkServer:
         self.config = config or ServerConfig()
         self.params_factory = params_factory or (lambda **kw: SamplingParams(**kw))
         self.prefix_hook = prefix_hook or ExactPrefixCache()
+        self._custom_output_parser = output_parser is not None
         self.output_parser = output_parser or _default_output_parser()
         self.rss_guard = rss_guard or RssGuard(
             cap_gib=self.config.max_rss_gib, warn_gib=self.config.warn_rss_gib
@@ -674,12 +697,42 @@ class NemoChonkServer:
         """
         kind = prep["kind"]
         eos_id = int(self.tokenizer.eos_id)
+        think_id = _resolve_special_token_id(self.tokenizer, "[THINK]", 34)
+        think_end_id = _resolve_special_token_id(self.tokenizer, "[/THINK]", 35)
+        tool_calls_id = _resolve_special_token_id(self.tokenizer, "[TOOL_CALLS]", 9)
+        inst_id = _resolve_special_token_id(self.tokenizer, "[INST]", 3)
+        inst_end_id = _resolve_special_token_id(self.tokenizer, "[/INST]", 4)
+
+        # Detect pre-opened [THINK] in prompt (e.g., chat templates that emit
+        # a trailing [THINK] token so generation begins inside reasoning).
+        prompt_in_think = False
+        if kind == "chat" and think_id is not None:
+            reset_ids = {eos_id}
+            if inst_id is not None:
+                reset_ids.add(inst_id)
+            if inst_end_id is not None:
+                reset_ids.add(inst_end_id)
+            for ptid in prep["prompt_ids"]:
+                ptid_i = int(ptid)
+                if ptid_i == think_id:
+                    prompt_in_think = True
+                elif think_end_id is not None and ptid_i == think_end_id:
+                    prompt_in_think = False
+                elif ptid_i in reset_ids:
+                    prompt_in_think = False
+
+        in_think = prompt_in_think
+        saw_think = prompt_in_think
+        in_tool_calls = False
         params = prep["params"]
         stop_ids = set(_stat(params, "stop_token_ids", default=()) or ())
         stop_ids.add(eos_id)
         max_tokens = int(prep["max_tokens"])
         gen_tokens: List[int] = []
         accum_raw = ""
+        content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        tool_raw_parts: List[str] = []
         finish = "length"
         last_stats: Any = None
         engine_stream: Any = None
@@ -700,20 +753,38 @@ class NemoChonkServer:
                     finish = "stop"
                     break
                 gen_tokens.append(tid)
-                accum_raw += self._decode_piece(tid, skip_special=False)
+                raw_piece = self._decode_piece(tid, skip_special=False)
+                accum_raw += raw_piece
                 delta = self._decode_piece(tid, skip_special=True)
-                # Route deltas into reasoning_content while inside a [THINK] block.
-                # The [THINK]/[/THINK] markers are special tokens, so skip_special=True
-                # strips them from `delta` while the reasoning text between them is
-                # ordinary tokens and survives. Without this split the chain-of-thought
-                # streams out as visible `content` with its delimiters removed.
-                # accum_raw balances the markers; both absent -> -1 > -1 is False.
-                in_think = accum_raw.rfind("[THINK]") > accum_raw.rfind("[/THINK]")
-                if delta:
-                    if in_think and kind == "chat":
-                        yield {"type": "reasoning", "text": delta}
-                    # suppress content deltas once a tool-call region has started
-                    elif "[TOOL_CALLS]" not in accum_raw:
+                # Track reasoning and tool-call regions by special token IDs rather
+                # than string matching so literal "[THINK]" or "[TOOL_CALLS]" quoted
+                # in ordinary prose/code can never hijack streaming or non-streaming
+                # channels, and [TOOL_CALLS] inside a think block never suppresses
+                # subsequent visible content.
+                if kind == "chat":
+                    if think_id is not None and tid == think_id:
+                        in_think = True
+                        saw_think = True
+                    elif think_end_id is not None and tid == think_end_id:
+                        in_think = False
+                    elif in_think:
+                        if delta:
+                            reasoning_parts.append(delta)
+                            yield {"type": "reasoning", "text": delta}
+                    else:
+                        if (tool_calls_id is not None and tid == tool_calls_id) or (
+                            tool_calls_id is None and "[TOOL_CALLS]" in raw_piece
+                        ):
+                            in_tool_calls = True
+                            tool_raw_parts.append(raw_piece)
+                        elif in_tool_calls:
+                            tool_raw_parts.append(raw_piece)
+                        elif delta:
+                            content_parts.append(delta)
+                            yield {"type": "content", "text": delta}
+                else:
+                    if delta:
+                        content_parts.append(delta)
                         yield {"type": "content", "text": delta}
                 if any(s in accum_raw for s in prep["stop_strings"]):
                     finish = "stop"
@@ -743,7 +814,21 @@ class NemoChonkServer:
         if finish == "length" and len(gen_tokens) < max_tokens:
             finish = "stop"  # engine ended on its own before max_tokens
         total_ms = (time.perf_counter() - t0) * 1000.0
-        content, reasoning, tool_calls = self.output_parser(accum_raw)
+        if self._custom_output_parser or (kind == "chat" and think_id is None):
+            parse_input = ("[THINK]" + accum_raw) if prompt_in_think else accum_raw
+            content, reasoning, tool_calls = self.output_parser(parse_input)
+        elif kind == "chat":
+            reasoning = "".join(reasoning_parts) if saw_think else None
+            content = "".join(content_parts)
+            tool_calls = []
+            if tool_raw_parts:
+                _, _, tool_calls = self.output_parser("".join(tool_raw_parts))
+                if tool_calls:
+                    content = content.strip()
+        else:
+            content = "".join(content_parts)
+            reasoning = None
+            tool_calls = []
         if tool_calls:
             finish = "tool_calls"
         for s in prep["stop_strings"]:

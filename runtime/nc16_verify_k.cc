@@ -3497,6 +3497,7 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
                              int32_t mode, float cs_margin,
                              uint32_t match_len, uint32_t* out_next_moe_idx,
                              bool* out_used_pen, uint64_t* out_sig) {
+  if (ready_first_moe) rf_tracker.Reset();
   const auto& b = blocks[b_idx];
   uint32_t k_cur = *io_k_cur;
   const uint32_t moe_idx = static_cast<uint32_t>(b.moe_idx);
@@ -3644,6 +3645,10 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
   }
 
   // Cache h_lat & top10 for clean RLS observation on verify_commit!
+  if (h1c_window) {
+    h1c_cur_tok = k_cur;
+    H1cRecordBatchRls(moe_idx, k_cur, h_lat_loc, top10_k, topk);
+  }
   for (uint32_t t = 0; t < k_cur; ++t) {
     std::memcpy(
         vk_rls_h_lat_cache.data() +
@@ -3694,11 +3699,13 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
   rls->PredictLayer(
       moe_idx, h_lat_loc,
       pred_all_buf.data() + static_cast<size_t>(moe_idx) * n_experts);
-  if (moe_idx == 0) {
-    cache->BeginToken(global_cache_tok, pred_all_buf.data());
-  } else {
-    cache->UpdateLayerPreds(static_cast<int32_t>(moe_idx),
-                            pred_all_buf.data());
+  if (!h1c_window) {
+    if (moe_idx == 0) {
+      cache->BeginToken(global_cache_tok, pred_all_buf.data());
+    } else {
+      cache->UpdateLayerPreds(static_cast<int32_t>(moe_idx),
+                              pred_all_buf.data());
+    }
   }
 
   VkUniqueExpert hit_exps[NC16_VERIFY_MAX_K * 10];
@@ -3717,6 +3724,10 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
   for (uint32_t u = 0; u < n_unique; ++u) {
     auto& ue = unique_exps[u];
     const int32_t iid = ue.item_id;
+    const uint32_t owner_tok =
+        (ue.m_cnt > 0 && ue.tok_ids[0] >= 0)
+            ? static_cast<uint32_t>(ue.tok_ids[0])
+            : 0u;
     int32_t pf_idx = -1;
     if (enable_spec_prefetch && iid >= 0 &&
         static_cast<size_t>(iid) < prefetch_item_mask.size() &&
@@ -3731,7 +3742,15 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
     }
 
     evicted_scratch.clear();
-    const auto cres = cache->Access(iid, &evicted_scratch);
+    const auto cres = cache->Access(iid, &evicted_scratch, h1c_window);
+    if (h1c_window) {
+      for (uint32_t mi = 0; mi < ue.m_cnt; ++mi) {
+        const int32_t tt = ue.tok_ids[mi];
+        if (tt >= 0) {
+          H1cRecordAccessForTok(static_cast<uint32_t>(tt), iid);
+        }
+      }
+    }
     for (int32_t ev_id : evicted_scratch) {
       if (ev_id >= 0 && static_cast<size_t>(ev_id) < item_to_slot.size()) {
         int32_t old_s = item_to_slot[ev_id];
@@ -3746,7 +3765,7 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
         }
       }
     }
-    if (cres.hit && item_to_slot[iid] >= 0) {
+    if ((cres.hit || h1c_window) && item_to_slot[iid] >= 0) {
       if (pf_idx >= 0) {
         auto& pf = active_prefetches[static_cast<size_t>(pf_idx)];
         prefetch_item_mask[static_cast<size_t>(iid)] = 0u;
@@ -3780,6 +3799,9 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
         ReturnFreeSlot(item_to_slot[iid]);
       }
       item_to_slot[iid] = pf.slab_slot;
+      if (h1c_window) {
+        H1cRecordNewSlotForTok(owner_tok, iid, pf.slab_slot);
+      }
       pinned_slots[n_pinned++] = pf.slab_slot;
       ue.slab_slot = pf.slab_slot;
 
@@ -3821,11 +3843,25 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
           (void)ReclaimReadyPrefetches(cls, 4u);
           ss = AllocFreeSlot(cls, sb);
         }
+        if (ss < 0 && h1c_window) {
+          while (ss < 0 && H1cEvictOldestWindowLoad(pinned_slots, n_pinned)) {
+            ss = AllocFreeSlot(cls, sb);
+          }
+          if (ss < 0) {
+            evicted_scratch.clear();
+            (void)cache->Access(iid, &evicted_scratch);
+            ReleaseEvictedItems(evicted_scratch);
+            ss = AllocFreeSlot(cls, sb);
+          }
+        }
         if (ss < 0) {
           SetDecodeError("verify_k slab slot pool exhausted without eviction");
           return -1;
         }
         item_to_slot[iid] = ss;
+        if (h1c_window) {
+          H1cRecordNewSlotForTok(owner_tok, iid, ss);
+        }
       }
       ue.slab_slot = ss;
       ue.io_tag = next_io_tag++;
@@ -3838,9 +3874,14 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
   // Update online TokenExpertTable + L-1 -> L CoActTable using guaranteed-accepted t=0,
   // and release any stale prefetches for layers <= moe_idx (0-I/O cancel if staged!).
   if (enable_spec_prefetch) {
-    cur_step_token_id = vk_input_tokens[0];
-    ObserveTokenEarlyAndCoAct(moe_idx, top10_k[0], topk);
+    if (!h1c_window) {
+      cur_step_token_id = vk_input_tokens[0];
+      ObserveTokenEarlyAndCoAct(moe_idx, top10_k[0], topk);
+    }
     ReleaseStalePrefetches(static_cast<int32_t>(moe_idx));
+  }
+  if (!horizon_tokens.empty()) {
+    IssueHorizonPrefetches(moe_idx);
   }
 
   // Track exact MoE SSD expert-union amortization (unique vs unbatched misses).
@@ -3869,6 +3910,7 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
   const uint32_t vk_max_ready = std::max<uint32_t>(spec_max_ready, 24u);
   const uint32_t vk_min_res = std::max<uint32_t>(16u, k_cur * 2u);
   uint64_t demand_tags[NC16_VERIFY_MAX_K * 10];
+  MissReqInfo miss_reqs[NC16_VERIFY_MAX_K * 10];
   uint32_t n_demand_tags = 0;
   uring_reqs_scratch.clear();
   if (n_miss > 0) {
@@ -3884,9 +3926,16 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
     }
     uint32_t new_reads = 0;
     for (uint32_t i = 0; i < n_miss; ++i) {
-      demand_tags[n_demand_tags++] = miss_exps[i].io_tag;
-      if (miss_exps[i].already_submitted) continue;
       const auto& ed = expert_toc[miss_exps[i].item_id];
+      miss_reqs[i] = {static_cast<int32_t>(i), miss_exps[i].slab_slot,
+                      miss_exps[i].item_id, ed.file_offset, ed.slab_bytes,
+                      miss_exps[i].io_tag, miss_exps[i].already_submitted};
+      demand_tags[n_demand_tags++] = miss_exps[i].io_tag;
+      if (ready_first_moe) {
+        rf_tracker.RegisterMiss(miss_exps[i].io_tag, i,
+                                miss_exps[i].slab_slot);
+      }
+      if (miss_exps[i].already_submitted) continue;
       nc16::SlabReadRequest req;
       req.file_offset = ed.file_offset;
       req.length = ed.slab_bytes;
@@ -3993,12 +4042,20 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
     if (SubmitAsync(&b1_sig, /*device_only=*/true) != 0) return -1;
 
     const uint64_t t_io0 = NowUs();
-    uring_comps_scratch.clear();
-    int rc = enable_spec_prefetch
-                 ? uring->WaitForTags(demand_tags, n_demand_tags,
-                                      &uring_comps_scratch)
-                 : uring->WaitCompletions(n_miss, &uring_comps_scratch);
-    if (rc == 0) ProcessCqeCompletions(uring_comps_scratch);
+    SlotDispatchInfo miss_slots[NC16_VERIFY_MAX_K * 10];
+    bool rf_done[NC16_VERIFY_MAX_K * 10] = {};
+    int rc = 0;
+    if (ready_first_moe) {
+      rc = ReadyFirstWaitDemand(demand_tags, n_demand_tags, miss_reqs, n_miss,
+                                miss_slots, rf_done);
+    } else {
+      uring_comps_scratch.clear();
+      rc = enable_spec_prefetch
+               ? uring->WaitForTags(demand_tags, n_demand_tags,
+                                    &uring_comps_scratch)
+               : uring->WaitCompletions(n_miss, &uring_comps_scratch);
+      if (rc == 0) ProcessCqeCompletions(uring_comps_scratch);
+    }
     perf.uring_wait_us += (NowUs() - t_io0);
     if (rc != 0) {
       SetDecodeError("verify_k uring wait failed rc=" +
@@ -4027,6 +4084,10 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
     }
 
     for (uint32_t i = 0; i < n_miss; ++i) {
+      if (ready_first_moe && rf_done[i]) {
+        miss_exps[i].hdr = miss_slots[i].hdr;
+        continue;
+      }
       const auto& ed = expert_toc[miss_exps[i].item_id];
       uint8_t* dst_slot =
           slab_pool_host + SlotBaseOff(miss_exps[i].slab_slot);
@@ -4839,7 +4900,9 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
   const float* hlog = VkF32(vk.vk_h_lat_log);
   const int32_t* ucnt = VkI32(vk.vk_u_cnt);
   uint64_t sum_u = 0;
-  cache->BeginToken(global_cache_tok, pred_all_buf.data());
+  if (!h1c_window) {
+    cache->BeginToken(global_cache_tok, pred_all_buf.data());
+  }
   for (uint32_t m = 0; m < n_moe_layers; ++m) {
     sum_u += static_cast<uint64_t>(ucnt[m] > 0 ? ucnt[m] : 0);
     for (uint32_t t = 0; t < k_init; ++t) {
@@ -4852,15 +4915,26 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
       std::memcpy(
           vk_rls_top10_cache.data() + (static_cast<size_t>(m) * vk_max_k + t) * topk,
           t10_src, topk * sizeof(int32_t));
-      for (uint32_t sk = 0; sk < topk; ++sk) {
-        const int32_t eid = t10_src[sk];
-        if (eid >= 0 && static_cast<uint32_t>(eid) < n_experts) {
-          const int32_t iid =
-              expert_map[static_cast<size_t>(m) * n_experts +
-                         static_cast<size_t>(eid)];
-          evicted_scratch.clear();
-          (void)cache->Access(iid, &evicted_scratch);
-          ReleaseEvictedItems(evicted_scratch);
+      if (h1c_window) {
+        if (t < h1c_rls_log.size()) {
+          H1cRlsEntry e{};
+          e.moe_idx = m;
+          std::memcpy(e.h_lat, hl_src, sizeof(e.h_lat));
+          std::memcpy(e.top10, t10_src,
+                      sizeof(int32_t) * std::min<uint32_t>(topk, 16u));
+          h1c_rls_log[t].push_back(e);
+        }
+      } else {
+        for (uint32_t sk = 0; sk < topk; ++sk) {
+          const int32_t eid = t10_src[sk];
+          if (eid >= 0 && static_cast<uint32_t>(eid) < n_experts) {
+            const int32_t iid =
+                expert_map[static_cast<size_t>(m) * n_experts +
+                           static_cast<size_t>(eid)];
+            evicted_scratch.clear();
+            (void)cache->Access(iid, &evicted_scratch);
+            ReleaseEvictedItems(evicted_scratch);
+          }
         }
       }
     }
@@ -5987,11 +6061,16 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
     // accepted tokens causally, so only accepted tokens update residency/RLS.
     if (c->h1c_enabled) {
       c->h1c_window = true;
+      c->h1c_batched = false;
       c->h1c_cur_tok = 0;
       c->h1c_tok_access.assign(k_req, {});
       c->h1c_tok_newslots.assign(k_req, {});
       c->h1c_rls_log.assign(k_req, {});
       c->h1c_tok_cache_tok.assign(k_req, 0);
+      c->h1c_tok_input_id.assign(k_req, 0);
+      for (uint32_t t = 0; t < k_req; ++t) {
+        c->h1c_tok_input_id[t] = token_ids[t];
+      }
     }
 
     // Prefix-acceptance early exit (default on): stop at the first draft
@@ -6149,7 +6228,33 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
   const uint64_t t_start = NowUs();
   c->WaitAsyncRlsReplay();
   c->DrainAllPrefetches();
+  c->ActivatePendingCrystalBall();
   c->global_cache_tok++;
+  const bool h1c_win_open =
+      c->h1c_enabled && mode != NC16_DECODE_NO_LOGITS && k_init > 1u;
+  struct H1cOpenGuard {
+    DecodeContext* c;
+    bool armed;
+    ~H1cOpenGuard() {
+      if (armed) c->H1cWindowAbort();
+    }
+  } h1c_guard{c, false};
+  if (h1c_win_open) {
+    c->H1cWindowAbort();
+    c->h1c_window = true;
+    c->h1c_batched = true;
+    c->h1c_cur_tok = 0;
+    c->h1c_tok_access.assign(k_init, {});
+    c->h1c_tok_newslots.assign(k_init, {});
+    c->h1c_rls_log.assign(k_init, {});
+    c->h1c_tok_cache_tok.resize(k_init);
+    c->h1c_tok_input_id.resize(k_init);
+    for (uint32_t t = 0; t < k_init; ++t) {
+      c->h1c_tok_cache_tok[t] = c->global_cache_tok + static_cast<int64_t>(t);
+      c->h1c_tok_input_id[t] = token_ids[t];
+    }
+    h1c_guard.armed = true;
+  }
   c->vk_pending_dsa_kv.clear();
   c->vk_gdp_packed_mask = 0;
   c->dsa_kv_rollback.BeginStep();
@@ -6452,6 +6557,7 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
   c->perf.verify_k_calls++;
   c->perf.verify_k_tokens_eval += k_cur;
   c->perf.total_us += (NowUs() - t_start);
+  h1c_guard.armed = false;
   return 0;
 }
 
@@ -6557,8 +6663,8 @@ int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
     c->vk_last_k_executed = 0;
     return 0;
   }
-  // Defensive: a stale window must never leak into the batched commit path.
-  c->H1cWindowAbort();
+  const bool h1c_win_open = c->h1c_window;
+  const bool h1c_was_batched = c->h1c_batched;
   const uint32_t k_exec = c->vk_last_k_executed;
   if (k_exec == 0 || n_accepted_inputs == 0 || n_accepted_inputs > k_exec) {
     SetDecodeError("nc16_decode_verify_commit: invalid n_accepted_inputs");
@@ -6641,24 +6747,37 @@ int nc16_decode_verify_commit(void* ctx, uint32_t n_accepted_inputs,
     if (c->VkReplayGdpRollback(n_accepted_inputs) != 0) return -1;
   }
 
-  // 3. Cleanly observe RLS ONLY for accepted tokens!
-  for (uint32_t t = 0; t < n_accepted_inputs; ++t) {
-    for (uint32_t m = 0; m < c->n_moe_layers; ++m) {
-      if (!c->vk_rls_layer_valid[m]) continue;
-      const float* hl =
-          c->vk_rls_h_lat_cache.data() +
-          (static_cast<size_t>(m) * c->vk_max_k + t) * c->expert_latent_dim;
-      const int32_t* t10 =
-          c->vk_rls_top10_cache.data() +
-          (static_cast<size_t>(m) * c->vk_max_k + t) * c->topk;
-      c->rls->ObserveLayer(m, hl, t10, c->topk);
-      // Feed live H-OPT M00..M05 routing prior strictly for accepted tokens!
-      if (c->omni_suffix && m < nc16::kHoptPrefetchLayers) {
-        c->omni_suffix->ObserveLayerRouting(c->vk_input_tokens[t], m, t10,
-                                            c->topk);
-      }
+  if (h1c_win_open) {
+    // H1c zero-admit batched commit: evict rejected tails' first-loaded
+    // experts (attributed via first-token owner), then replay ONLY the
+    // accepted prefix causally (cache admission + RLS + H-OPT routing).
+    c->H1cCommitWindow(n_accepted_inputs, k_exec);
+    if (h1c_was_batched && n_accepted_inputs > 1u) {
+      c->global_cache_tok +=
+          static_cast<int64_t>(n_accepted_inputs - 1u);
     }
-    c->rls->EndToken();
+  }
+
+  // 3. Cleanly observe RLS ONLY for accepted tokens!
+  if (!h1c_win_open) {
+    for (uint32_t t = 0; t < n_accepted_inputs; ++t) {
+      for (uint32_t m = 0; m < c->n_moe_layers; ++m) {
+        if (!c->vk_rls_layer_valid[m]) continue;
+        const float* hl =
+            c->vk_rls_h_lat_cache.data() +
+            (static_cast<size_t>(m) * c->vk_max_k + t) * c->expert_latent_dim;
+        const int32_t* t10 =
+            c->vk_rls_top10_cache.data() +
+            (static_cast<size_t>(m) * c->vk_max_k + t) * c->topk;
+        c->rls->ObserveLayer(m, hl, t10, c->topk);
+        // Feed live H-OPT M00..M05 routing prior strictly for accepted tokens!
+        if (c->omni_suffix && m < nc16::kHoptPrefetchLayers) {
+          c->omni_suffix->ObserveLayerRouting(c->vk_input_tokens[t], m, t10,
+                                              c->topk);
+        }
+      }
+      c->rls->EndToken();
+    }
   }
 
   // 4. Publish exact last-accepted token's 5-layer taps into gpu_tap_xnorm_off
@@ -6691,6 +6810,41 @@ int nc16_decode_verify_abort(void* ctx) {
   if (!ctx) return -1;
   auto* c = static_cast<DecodeContext*>(ctx);
   c->H1cWindowAbort();
+  c->CancelCrystalBallEpoch(0xFFFFFFFFu);
+  return 0;
+}
+
+int nc16_decode_stage_crystalball_prefetch(void* ctx, const int32_t* layers,
+                                           const int32_t* experts,
+                                           const float* probs,
+                                           const int32_t* modes, uint32_t n,
+                                           uint32_t epoch) {
+  if (!ctx) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  return c->StageCrystalBallPrefetch(layers, experts, probs, modes, n, epoch);
+}
+
+int nc16_decode_cancel_crystalball_epoch(void* ctx, uint32_t min_epoch) {
+  if (!ctx) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  return static_cast<int>(c->CancelCrystalBallEpoch(min_epoch));
+}
+
+int nc16_decode_commit_crystalball_epoch(void* ctx, uint32_t valid_epoch) {
+  if (!ctx) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  return static_cast<int>(c->CommitCrystalBallEpoch(valid_epoch));
+}
+
+int nc16_decode_set_horizon_tokens(void* ctx, const int32_t* tokens,
+                                   uint32_t n) {
+  if (!ctx) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  c->horizon_tokens.clear();
+  if (tokens != nullptr && n > 0) {
+    const uint32_t lim = std::min<uint32_t>(n, 64u);
+    c->horizon_tokens.assign(tokens, tokens + lim);
+  }
   return 0;
 }
 

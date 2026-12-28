@@ -76,6 +76,7 @@ class MockTokenizer:
         self.eos_id = EOS_ID
         self.bos_id = BOS_ID
         self.pad_id = PAD_ID
+        self.special_str_to_id: Dict[str, int] = dict(_SPECIAL_TOKENS)
         self._id_to_text: Dict[int, str] = {}
 
     def _hash_chunk(self, chunk: str) -> int:
@@ -83,20 +84,21 @@ class MockTokenizer:
         self._id_to_text[tid] = chunk
         return tid
 
-    def encode(self, text: str, add_bos: bool = True) -> List[int]:
+    def encode(self, text: str, add_bos: bool = True, allow_special: bool = True) -> List[int]:
         ids: List[int] = []
         if add_bos:
             ids.append(BOS_ID)
         specials: List[Tuple[int, int, str]] = []
-        for tok_str, tok_id in _SPECIAL_TOKENS.items():
-            start = 0
-            while True:
-                pos = text.find(tok_str, start)
-                if pos == -1:
-                    break
-                specials.append((pos, tok_id, tok_str))
-                start = pos + 1
-        specials.sort(key=lambda x: x[0])
+        if allow_special:
+            for tok_str, tok_id in _SPECIAL_TOKENS.items():
+                start = 0
+                while True:
+                    pos = text.find(tok_str, start)
+                    if pos == -1:
+                        break
+                    specials.append((pos, tok_id, tok_str))
+                    start = pos + 1
+            specials.sort(key=lambda x: x[0])
         i = 0
         n = len(text)
         for pos, tok_id, tok_str in specials:

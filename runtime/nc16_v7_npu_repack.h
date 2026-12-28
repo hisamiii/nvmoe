@@ -57,6 +57,34 @@ int nc16_v7_decode_dense_bf16(void* ctx, const char* tensor_name,
 void nc16_v7_prefetch_dense(void* ctx, const char* const* weight_names,
                             uint32_t n_weights);
 
+// Async double-buffered dense block prefetch (#1117 Step 1): decodes dense
+// weight groups and packs them into AIE2P 4k bfp16ebs8 B tiles on a background
+// thread pool so block i+1 B-pack overlaps block i NPU compute.
+int nc16_v7_dense_prefetch_start(
+    void* ctx, const char* const* weight_names, uint32_t n_weights,
+    const uint32_t* group_begin, const uint32_t* group_end,
+    const uint32_t* group_n_tile, const uint32_t* group_k_chunk,
+    const uint32_t* group_k_blk, uint32_t n_groups);
+int nc16_v7_dense_prefetch_activate(void* ctx);
+int nc16_v7_dense_prefetch_reset(void* ctx);
+uint32_t nc16_v7_dense_prefetch_group_count(void* ctx);
+int nc16_v7_dense_prefetch_group_info(void* ctx, uint32_t group_idx,
+                                      uint32_t* out_N_tot, uint32_t* out_K,
+                                      uint32_t* out_n_tile,
+                                      uint32_t* out_k_chunk,
+                                      uint32_t* out_k_blk, uint32_t* out_n_nt,
+                                      uint32_t* out_n_kt);
+int nc16_v7_dense_prefetch_copy_b(void* ctx, uint32_t group_idx, uint32_t ki,
+                                  uint32_t ni, uint8_t* b_ev, uint8_t* b_od);
+
+// Runs dense linear using a prepacked group from the active dense-prefetch slot
+// on /dev/accel/accel0 using #1078 0-ERT VShare BF16-C kernels.
+int nc16_v7_run_dense_linear_npu_4k_prepacked(
+    void* ctx, uint32_t group_idx, const float* x_f32, uint32_t M, uint32_t K,
+    uint32_t m_chunk, uint32_t n_tile, uint32_t k_chunk, uint32_t k_blk,
+    void* kh_4k, const char* hal_so_path, void* xdna_ctx, float* y_out_f32,
+    uint64_t* out_dispatches);
+
 // Zero-Python-overhead dense linear Y[M, N_tot] = X[M, K] @ W[N_tot, K]^T on
 // /dev/accel/accel0 using #1078 0-ERT VShare BF16-C kernels
 // (nc16_4k_dense_m{M}_n{N_tile}_k{K_chunk}, 4 bindings: A, B_ev, B_od, C_bf16).

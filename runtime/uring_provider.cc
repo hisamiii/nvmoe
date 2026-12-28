@@ -915,6 +915,13 @@ void UringPriorityQueue::StagePrefetch(const StagedIoRequest& item) {
   staged_.push_back(item);
 }
 
+std::vector<StagedIoRequest> UringPriorityQueue::TakeStaged() {
+  std::vector<StagedIoRequest> out;
+  out.swap(staged_);
+  draft_staged_bytes_ = 0;
+  return out;
+}
+
 uint64_t UringPriorityQueue::DraftInFlightBytes() const {
   uint64_t sum = 0;
   for (const auto& e : draft_inflight_) sum += e.second;

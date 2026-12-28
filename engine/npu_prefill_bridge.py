@@ -30,6 +30,7 @@ and orchestrates the isolated subprocess. No /dev/kfd, /dev/dri/render* or
 from __future__ import annotations
 
 import ctypes
+import mmap
 import os
 import struct
 import subprocess
@@ -307,7 +308,7 @@ def serialize_handoff(
         buf[layout.tlwu_taps_off : layout.tlwu_taps_off + layout.tlwu_taps_bytes] = taps_arr.tobytes()
 
     # CRC over the whole payload region (everything after the header).
-    payload = bytes(buf[HANDOFF_HEADER_BYTES : layout.total_bytes])
+    payload = memoryview(buf)[HANDOFF_HEADER_BYTES : layout.total_bytes]
     crc = zlib_crc32(payload)
 
     # Header.
@@ -348,12 +349,22 @@ def serialize_handoff(
     return bytes(buf)
 
 
-def deserialize_handoff(buf: bytes) -> HandoffState:
+def deserialize_handoff(buf) -> HandoffState:
     """Deserializes a handoff buffer, validating magic + CRC. Bit-exact inverse
-    of serialize_handoff."""
-    if len(buf) < HANDOFF_HEADER_BYTES:
-        raise ValueError(f"handoff buffer too small: {len(buf)}")
-    hdr = HandoffHeader.from_buffer_copy(buf[0:HANDOFF_HEADER_BYTES])
+    of serialize_handoff.
+
+    Zero-copy: accepts bytes / bytearray / memoryview / mmap and returns NumPy
+    views into the same buffer (no payload copy, no per-section .copy()).
+    Callers that need ownership must copy explicitly."""
+    if isinstance(buf, memoryview):
+        mv = buf
+    else:
+        mv = memoryview(buf)
+    if mv.ndim != 1 or mv.format != "B":
+        mv = mv.cast("B")
+    if len(mv) < HANDOFF_HEADER_BYTES:
+        raise ValueError(f"handoff buffer too small: {len(mv)}")
+    hdr = HandoffHeader.from_buffer_copy(mv[0:HANDOFF_HEADER_BYTES])
     if bytes(hdr.magic) != HANDOFF_MAGIC:
         raise ValueError(f"bad handoff magic: {bytes(hdr.magic)!r}")
     if hdr.version != HANDOFF_VERSION:
@@ -361,10 +372,10 @@ def deserialize_handoff(buf: bytes) -> HandoffState:
     if hdr.header_bytes != HANDOFF_HEADER_BYTES:
         raise ValueError(f"bad header_bytes: {hdr.header_bytes}")
     total = int(hdr.total_bytes)
-    if total > len(buf):
-        raise ValueError(f"handoff total_bytes {total} > buffer {len(buf)}")
+    if total > len(mv):
+        raise ValueError(f"handoff total_bytes {total} > buffer {len(mv)}")
 
-    payload = bytes(buf[HANDOFF_HEADER_BYTES:total])
+    payload = mv[HANDOFF_HEADER_BYTES:total]
     crc = zlib_crc32(payload)
     if crc != int(hdr.payload_crc32):
         raise ValueError(f"handoff CRC mismatch: {crc:#x} != {hdr.payload_crc32:#x}")
@@ -386,36 +397,36 @@ def deserialize_handoff(buf: bytes) -> HandoffState:
     if layout.total_bytes != total:
         raise ValueError(f"layout total {layout.total_bytes} != header {total}")
 
-    streams = np.frombuffer(buf, dtype=np.float32, count=3 * int(hdr.dim),
-                            offset=layout.streams_off).reshape(3, int(hdr.dim)).copy()
-    gdp = np.frombuffer(buf, dtype=np.float32,
+    streams = np.frombuffer(mv, dtype=np.float32, count=3 * int(hdr.dim),
+                            offset=layout.streams_off).reshape(3, int(hdr.dim))
+    gdp = np.frombuffer(mv, dtype=np.float32,
                         count=int(hdr.n_gdp_layers) * GDP_LAYER_ELEMS,
-                        offset=layout.gdp_off).copy()
+                        offset=layout.gdp_off)
     n_kv = int(hdr.n_kv_tokens)
     if layout.dsa_kv_bytes > 0:
-        kv = np.frombuffer(buf, dtype=np.uint8, count=layout.dsa_kv_bytes,
+        kv = np.frombuffer(mv, dtype=np.uint8, count=layout.dsa_kv_bytes,
                            offset=layout.dsa_kv_off).reshape(
                                int(hdr.n_dsa_layers), n_kv, DSA_KV_BYTES_PER_TOK_PER_LAYER
-                           ).copy()
+                           )
     else:
         kv = np.zeros((int(hdr.n_dsa_layers), 0, DSA_KV_BYTES_PER_TOK_PER_LAYER), dtype=np.uint8)
     logits = None
     if layout.has_logits:
-        logits = np.frombuffer(buf, dtype=np.float32, count=int(hdr.vocab_size),
-                               offset=layout.logits_off).copy()
+        logits = np.frombuffer(mv, dtype=np.float32, count=int(hdr.vocab_size),
+                               offset=layout.logits_off)
     ckpt_gdp = None
     if layout.has_ckpt_gdp:
-        ckpt_gdp = np.frombuffer(buf, dtype=np.float32,
+        ckpt_gdp = np.frombuffer(mv, dtype=np.float32,
                                  count=int(hdr.n_gdp_layers) * GDP_LAYER_ELEMS,
-                                 offset=layout.ckpt_gdp_off).copy()
+                                 offset=layout.ckpt_gdp_off)
     tlwu_taps = None
     if layout.has_tlwu_taps and layout.tlwu_taps_tokens > 0:
         tlwu_taps = np.frombuffer(
-            buf,
+            mv,
             dtype=np.uint16,
             count=layout.tlwu_taps_tokens * 5 * int(hdr.dim),
             offset=layout.tlwu_taps_off,
-        ).reshape(layout.tlwu_taps_tokens, 5, int(hdr.dim)).copy()
+        ).reshape(layout.tlwu_taps_tokens, 5, int(hdr.dim))
 
     return HandoffState(
         prompt_len=int(hdr.prompt_len),
@@ -629,11 +640,19 @@ class FdIsolatedNpuPrefill:
         # child via pass_fds; the child's write left the offset at end-of-buffer.
         # Seek back to 0 before reading the full handoff.
         os.lseek(fd, 0, os.SEEK_SET)
-        with os.fdopen(os.dup(fd), "rb") as f:
-            buf = f.read()
-        os.close(fd)
-
-        state = deserialize_handoff(buf)
+        try:
+            mm = mmap.mmap(fd, total_bytes, access=mmap.ACCESS_READ)
+            os.close(fd)
+            fd = -1
+            try:
+                state = deserialize_handoff(memoryview(mm))
+            except Exception:
+                mm.close()
+                raise
+        except Exception:
+            if fd >= 0:
+                os.close(fd)
+            raise
         parent_kfd_after = scan_device_fds()["kfd"]
         isolation_clean = (
             len(parent_accel_during) == 0 and fd_isolation_violation() is None

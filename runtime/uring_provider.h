@@ -98,6 +98,8 @@ struct StagedIoRequest {
   SlabReadRequest req;
   IoPriority priority = IoPriority::kPrefetchL1;
   int32_t moe_layer = 0;
+  int32_t expert_id = -1;
+  int32_t slab_mode = 0;       // 0=full slab, 1=w1-only (Crystal-Ball)
   float score = 0.0f;
   uint64_t draft_epoch = 0;  // B3: draft proposal epoch (stale cancellation)
 };
@@ -342,6 +344,10 @@ class UringPriorityQueue {
   // Stages a speculative prefetch in userspace; does NOT submit until Pump()
   // (or immediately if pump_now is true and hw in-flight < hw_qd_target).
   void StagePrefetch(const StagedIoRequest& item);
+
+  // Extracts and clears all staged requests (used by DecodeContext to hand
+  // Crystal-Ball draft-tier entries to its slab-slot-aware pump).
+  std::vector<StagedIoRequest> TakeStaged();
 
   // Promotes highest-priority staged prefetches into kernel SQEs up to
   // hw_qd_target. Appends any promoted user_tags to out_promoted_tags.
