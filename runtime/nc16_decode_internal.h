@@ -911,6 +911,8 @@ struct DecodeContext {
   // legacy fixed-slot mode; in #1035 packed mode the arena span is allocated
   // for exactly this size (rounded to the arena granularity).
   int32_t AllocFreeSlot(uint8_t cls, uint64_t need_bytes = 0);
+  int32_t EvictForArenaSlot(uint8_t cls, uint64_t need_bytes,
+                            const int32_t* pinned, uint32_t n_pinned);
   void ReturnFreeSlot(int32_t slot);
   void FlushDeferredFreeSlots();
 

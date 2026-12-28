@@ -446,6 +446,13 @@ class UnifiedExpertCache {
                            std::vector<int32_t>* out_evicted = nullptr,
                            bool polluted = false);
 
+  // Evicts a single lowest-priority resident item (e.g., to relieve variable-size
+  // PackedSlabArena external fragmentation when total free bytes suffice but no
+  // single contiguous span fits). Items for which skip_fn(item_id, user) returns
+  // true are held back and restored to the heap. Returns evicted item_id or -1.
+  int32_t EvictOne(bool (*skip_fn)(int32_t, void*) = nullptr,
+                   void* user = nullptr);
+
   bool IsResident(int32_t item_id) const;
   uint64_t ResidentBytes() const { return static_cast<uint64_t>(used_bytes_); }
   uint64_t CapacityBytes() const { return cfg_.capacity_bytes; }

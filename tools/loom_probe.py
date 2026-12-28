@@ -374,9 +374,28 @@ def inject_probes(
                         for_end_stack.append(end_idx)
                         if depth <= max_loop_depth:
                             iv = fm.group(2).lstrip("%")
-                            ind = fm.group(1)
-                            rname = f"L{idx + 1}-L{end_idx + 1}:scf.for({iv})"
-                            found_regions.append((idx, end_idx, rname, "scf.for", ind))
+                            # If `scf.for` is the RHS of a multi-line `%a, %b,\n  %c = scf.for ...`
+                            # assignment, hoist the region start above all LHS continuation lines.
+                            s_idx = idx
+                            lhs_prefix = lines[idx].split("scf.for")[0].strip()
+                            if not lhs_prefix:
+                                prev = idx - 1
+                                while prev > body_open_line and (
+                                    not lines[prev].strip()
+                                    or lines[prev].lstrip().startswith("//")
+                                ):
+                                    prev -= 1
+                                if prev > body_open_line and _strip_line_comment(lines[prev]).rstrip().endswith("="):
+                                    s_idx = prev
+                            while s_idx > body_open_line + 1:
+                                p2 = s_idx - 1
+                                if _strip_line_comment(lines[p2]).rstrip().endswith(","):
+                                    s_idx = p2
+                                else:
+                                    break
+                            ind = lines[s_idx][: len(lines[s_idx]) - len(lines[s_idx].lstrip())]
+                            rname = f"L{s_idx + 1}-L{end_idx + 1}:scf.for({iv})"
+                            found_regions.append((s_idx, end_idx, rname, "scf.for", ind))
 
         if not found_regions:
             continue

@@ -3838,21 +3838,12 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
       if (ss < 0) {
         const uint8_t cls = ItemClass(iid);
         const uint64_t sb = expert_toc[static_cast<size_t>(iid)].slab_bytes;
-        ss = AllocFreeSlot(cls, sb);
-        if (ss < 0 && enable_spec_prefetch) {
-          (void)ReclaimReadyPrefetches(cls, 4u);
-          ss = AllocFreeSlot(cls, sb);
-        }
+        ss = EvictForArenaSlot(cls, sb, pinned_slots, n_pinned);
         if (ss < 0 && h1c_window) {
-          while (ss < 0 && H1cEvictOldestWindowLoad(pinned_slots, n_pinned)) {
-            ss = AllocFreeSlot(cls, sb);
-          }
-          if (ss < 0) {
-            evicted_scratch.clear();
-            (void)cache->Access(iid, &evicted_scratch);
-            ReleaseEvictedItems(evicted_scratch);
-            ss = AllocFreeSlot(cls, sb);
-          }
+          evicted_scratch.clear();
+          (void)cache->Access(iid, &evicted_scratch);
+          ReleaseEvictedItems(evicted_scratch);
+          ss = AllocFreeSlot(cls, sb);
         }
         if (ss < 0) {
           SetDecodeError("verify_k slab slot pool exhausted without eviction");

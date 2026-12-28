@@ -1425,29 +1425,14 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
       }
       int32_t ss = item_to_slot[iid];
       if (ss < 0) {
-        ss = AllocFreeSlot(ItemClass(iid),
-                               expert_toc[static_cast<size_t>(iid)].slab_bytes);
+        const uint8_t cls = ItemClass(iid);
+        const uint64_t sb = expert_toc[static_cast<size_t>(iid)].slab_bytes;
+        ss = EvictForArenaSlot(cls, sb, pinned_slots, n_pinned);
         if (ss < 0 && h1c_window) {
-          // H1c exhaustion relief, strict zero-admit preserved: the window
-          // runs with zero logical admissions, so a long window can drain
-          // the free list with orphan physical loads the eviction policy
-          // cannot see. Evict the oldest orphan first-load from an earlier
-          // token of this window (never logically admitted; compute-safe:
-          // every layer re-checks residency and re-loads on miss). Only when
-          // no earlier-token orphan remains do we force one real (admitting)
-          // access as the last resort; strict zero-admit is degraded only on
-          // that rare sub-path.
-          while (ss < 0 && H1cEvictOldestWindowLoad(pinned_slots, n_pinned)) {
-            ss = AllocFreeSlot(ItemClass(iid),
-                               expert_toc[static_cast<size_t>(iid)].slab_bytes);
-          }
-          if (ss < 0) {
-            evicted_scratch.clear();
-            (void)cache->Access(iid, &evicted_scratch);
-            ReleaseEvictedItems(evicted_scratch);
-            ss = AllocFreeSlot(ItemClass(iid),
-                               expert_toc[static_cast<size_t>(iid)].slab_bytes);
-          }
+          evicted_scratch.clear();
+          (void)cache->Access(iid, &evicted_scratch);
+          ReleaseEvictedItems(evicted_scratch);
+          ss = AllocFreeSlot(cls, sb);
         }
         if (ss < 0) {
           SetDecodeError("slab slot pool exhausted without eviction");

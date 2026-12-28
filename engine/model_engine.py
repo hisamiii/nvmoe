@@ -1674,7 +1674,7 @@ class NemoChonkEngine:
             self._slab_total_slots = int(
                 max(16, min(n_slots, len(sizes_arr), 4096))
             )
-            self.slab_slot_bytes = int(max_aligned)  # bounce pool + legacy mirror
+            self.slab_slot_bytes = int(align_up(max_aligned, NC16_PAGE_ALIGN))  # bounce pool + legacy mirror (4K O_DIRECT aligned)
             self._packed_slab_granularity = int(gran)
             self._packed_slab_active = True
             # charge the policy cache each item's actual aligned bytes

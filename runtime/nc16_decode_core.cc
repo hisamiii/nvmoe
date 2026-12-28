@@ -228,6 +228,60 @@ void DecodeContext::FlushDeferredFreeSlots() {
   }
 }
 
+int32_t DecodeContext::EvictForArenaSlot(uint8_t cls, uint64_t need_bytes,
+                                         const int32_t* pinned,
+                                         uint32_t n_pinned) {
+  int32_t ss = AllocFreeSlot(cls, need_bytes);
+  if (ss >= 0) return ss;
+  if (enable_spec_prefetch) {
+    (void)ReclaimReadyPrefetches(cls, UINT32_MAX);
+    ss = AllocFreeSlot(cls, need_bytes);
+    if (ss >= 0) return ss;
+  }
+  if (h1c_window) {
+    while (ss < 0 && H1cEvictOldestWindowLoad(pinned, n_pinned)) {
+      ss = AllocFreeSlot(cls, need_bytes);
+    }
+    if (ss >= 0) return ss;
+  }
+  // Relief for PackedSlabArena external fragmentation (free_bytes_ sufficient
+  // but largest contiguous span < need_bytes) or free-list pressure: evict the
+  // lowest-score unpinned resident cache item(s) until a contiguous span fits.
+  struct SkipCtx {
+    const DecodeContext* self;
+    const int32_t* pinned;
+    uint32_t n_pinned;
+    uint8_t cls;
+  } sctx{this, pinned, n_pinned, cls};
+  auto skip_fn = [](int32_t iid, void* u) -> bool {
+    const auto* sc = static_cast<const SkipCtx*>(u);
+    if (iid < 0 || static_cast<size_t>(iid) >= sc->self->item_to_slot.size()) {
+      return true;
+    }
+    const int32_t s = sc->self->item_to_slot[static_cast<size_t>(iid)];
+    if (s < 0) return true;
+    if (sc->self->use_multiclass_slabs && sc->self->ItemClass(iid) != sc->cls) {
+      return true;
+    }
+    for (uint32_t p = 0; p < sc->n_pinned; ++p) {
+      if (sc->pinned[p] == s) return true;
+    }
+    return false;
+  };
+  for (uint32_t tries = 0; tries < 256u && ss < 0; ++tries) {
+    const int32_t ev_id = cache->EvictOne(skip_fn, &sctx);
+    if (ev_id < 0) break;
+    const int32_t old_s = item_to_slot[static_cast<size_t>(ev_id)];
+    if (old_s >= 0) {
+      item_to_slot[static_cast<size_t>(ev_id)] = -1;
+      SyncGpuSlotEntry(ev_id, -1, nullptr);
+      ReturnFreeSlot(old_s);
+    }
+    ss = AllocFreeSlot(cls, need_bytes);
+  }
+  return ss;
+}
+
 void DecodeContext::ProcessCqeCompletions(
     const std::vector<nc16::SlabReadCompletion>& comps) {
   if (comps.empty()) return;

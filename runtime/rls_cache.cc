@@ -1595,6 +1595,64 @@ bool UnifiedExpertCache::IsResident(int32_t item_id) const {
   return in_c_[item_id] != 0;
 }
 
+int32_t UnifiedExpertCache::EvictOne(bool (*skip_fn)(int32_t, void*),
+                                     void* user) {
+  if (cfg_.policy == EvictionPolicy::kUS3Fifo ||
+      cfg_.policy == EvictionPolicy::kSieveGuarded) {
+    return -1;
+  }
+  if (nc_ <= 0) return -1;
+  const double td = static_cast<double>(cur_tok_ >= 0 ? cur_tok_ : 0);
+  if (scores_dirty_) {
+    for (int32_t j = 0; j < nc_; ++j) {
+      cscore_[j] = ComputeItemScore(clist_[j], td);
+    }
+    for (int32_t i = (nc_ >> 1) - 1; i >= 0; --i) {
+      HeapSiftDown(i);
+    }
+    scores_dirty_ = false;
+  }
+  guard_hold_buf_.clear();
+  int32_t victim = -1;
+  while (nc_ > 0) {
+    const int32_t v = clist_[0];
+    nc_--;
+    if (nc_ > 0) {
+      const int32_t mv = clist_[nc_];
+      clist_[0] = mv;
+      cscore_[0] = cscore_[nc_];
+      pos_[mv] = 0;
+      HeapSiftDown(0);
+    }
+    if (skip_fn != nullptr && skip_fn(v, user)) {
+      pos_[v] = -1;
+      guard_hold_buf_.push_back(v);
+      continue;
+    }
+    const double vsz = item_size_[v];
+    in_c_[v] = 0;
+    pos_[v] = -1;
+    used_bytes_ -= vsz;
+    if (used_bytes_ < 0.0) used_bytes_ = 0.0;
+    if (use_item_classes_ && item_class_[v] < class_cnt_.size() &&
+        class_cnt_[item_class_[v]] > 0) {
+      class_cnt_[item_class_[v]]--;
+    }
+    stats_.evictions++;
+    victim = v;
+    break;
+  }
+  for (int32_t g : guard_hold_buf_) {
+    const int32_t idx = nc_++;
+    pos_[g] = idx;
+    clist_[idx] = g;
+    cscore_[idx] = ComputeItemScore(g, td);
+    HeapSiftUp(idx);
+  }
+  guard_hold_buf_.clear();
+  return victim;
+}
+
 double UnifiedExpertCache::ComputeItemScore(int32_t x, double td) const {
   if (cfg_.policy == EvictionPolicy::kHoptNextUse) {
     return HoptKeyScore(x);
