@@ -34,40 +34,16 @@ KDIR = ROOT / "runtime" / "build" / "npu_kernels"
 RES_JSON = ROOT / "results" / "npu_strike6_mega_live.json"
 
 STRIKE6_MEGA_KERNELS = [
-    "nc16_4k_dense_hcwr_mega_m4096_n1536_k1536",
-    "nc16_4k_dense_hcwr_mega_m8192_n1024_k3072",
-    "nc16_4k_w2_hcwr_mega_m4096_n768_k3584_p256",
-    "nc16_4k_w2_hcw2r_mega_m4096_n768_k3584_p256",
-    "nc16_4k_w1_relu2_mega_m49152_n768_k3072",
+    "nc16_4k_dense_hcwr_mega_m5760_n1024_k1536",
+    "nc16_4k_dense_hcwr_mega_m11520_n512_k3072",
+    "nc16_4k_w2_hcwr_mega_m7680_n768_k3584_p256",
+    "nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256",
+    "nc16_4k_w1_relu2_mega_m49152_n1024_k3072",
 ]
 
+# ONE clean always-on fast path (ZERO opt-in flags!)
 AB_PROFILES = [
-    ("strike4_baseline", {
-        "NC16_STRIKE6_MEGA": "0",
-        "NC16_STRIKE5": "0",
-        "NC16_DENSE_MODE": "n1024",
-        "NC16_W2_2PASS_K3584": "1",
-        "NC16_HCWR_WIDE": "0",
-    }),
-    ("strike5_default", {
-        "NC16_STRIKE6_MEGA": "0",
-        "NC16_STRIKE5": "1",
-        "NC16_DENSE_MODE": "",
-        "NC16_W2_2PASS_K3584": "1",
-        "NC16_HCWR_WIDE": "1",
-    }),
-    ("strike6_mega_full", {
-        "NC16_STRIKE6_MEGA": "1",
-        "NC16_STRIKE5": "1",
-        "NC16_DENSE_MODE": "n768",
-        "NC16_W2_2PASS_K3584": "1",
-    }),
-    ("strike6_mega_cas640", {
-        "NC16_STRIKE6_MEGA": "1",
-        "NC16_STRIKE5": "1",
-        "NC16_DENSE_MODE": "cas_n640",
-        "NC16_W2_2PASS_K3584": "1",
-    }),
+    ("strike6_always_on", {}),
 ]
 
 
@@ -80,11 +56,11 @@ def build_strike6_kernels(out_dir: pathlib.Path, jobs: int = 4) -> None:
     import gen_4k_w1_qex_mega as gc
 
     specs = [
-        ("nc16_4k_dense_hcwr_mega_m4096_n1536_k1536", ga.generate_pair_dense_hcwr_mega(4096, 1536, 1536, "nc16_4k_dense_hcwr_mega_m4096_n1536_k1536")),
-        ("nc16_4k_dense_hcwr_mega_m8192_n1024_k3072", ga.generate_pair_dense_hcwr_mega(8192, 1024, 3072, "nc16_4k_dense_hcwr_mega_m8192_n1024_k3072")),
-        ("nc16_4k_w2_hcwr_mega_m4096_n768_k3584_p256", gb.generate_pair_w2_hcwr_mega(4096, 4096, 3584, 256, False, "nc16_4k_w2_hcwr_mega_m4096_n768_k3584_p256")),
-        ("nc16_4k_w2_hcw2r_mega_m4096_n768_k3584_p256", gb.generate_pair_w2_hcwr_mega(4096, 4096, 3584, 256, True, "nc16_4k_w2_hcw2r_mega_m4096_n768_k3584_p256")),
-        ("nc16_4k_w1_relu2_mega_m49152_n768_k3072", gc.generate_4k_w1_relu2_bfp8_mega(49152, 768, 3072, 3, 384, "nc16_4k_w1_relu2_mega_m49152_n768_k3072")),
+        ("nc16_4k_dense_hcwr_mega_m5760_n1024_k1536", ga.generate_pair_dense_hcwr_mega(5760, 1024, 1536, "nc16_4k_dense_hcwr_mega_m5760_n1024_k1536")),
+        ("nc16_4k_dense_hcwr_mega_m11520_n512_k3072", ga.generate_pair_dense_hcwr_mega(11520, 512, 3072, "nc16_4k_dense_hcwr_mega_m11520_n512_k3072")),
+        ("nc16_4k_w2_hcwr_mega_m7680_n768_k3584_p256", gb.generate_pair_w2_hcwr_mega(7680, 4096, 3584, 256, False, "nc16_4k_w2_hcwr_mega_m7680_n768_k3584_p256")),
+        ("nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256", gb.generate_pair_w2_hcwr_mega(7680, 4096, 3584, 256, True, "nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256")),
+        ("nc16_4k_w1_relu2_mega_m49152_n1024_k3072", gc.generate_4k_w1_relu2_bfp8_mega(49152, 1024, 3072, 2, 512, "nc16_4k_w1_relu2_mega_m49152_n1024_k3072")),
     ]
     loom_jobs = []
     for nm, src in specs:
@@ -184,8 +160,11 @@ def main() -> None:
                     b = res.base
                     print(
                         f"  [{mode:4s} r{rep_i}] {pname:20s}: {b.tok_per_s:7.1f} tok/s ({b.wall_ms:7.1f} ms) | "
-                        f"dense={b.dense_gemm_ms:6.1f}ms hcwr={res.fused_hcwr_ms:6.1f}ms w2={b.sparse_w2_ms:6.1f}ms "
-                        f"aux={res.hc_aux_ms:5.1f}ms fused_L={res.fused_hcwr_layers}"
+                        f"dense={b.dense_gemm_ms:6.1f}ms w2={b.sparse_w2_ms:6.1f}ms hcwr={res.fused_hcwr_ms:6.1f}ms "
+                        f"aux={b.aux_ms:5.1f}ms(hc={res.hc_aux_ms:4.1f},rt={res.router_ms:4.1f}) "
+                        f"gdp={b.gdp_ms:5.1f}ms dsa={b.dsa_ms:5.1f}ms unpack={b.mxfp4_unpack_ms:5.1f}ms "
+                        f"nvme={b.nvme_gbps:4.2f}GB/s cpu_ov={b.cpu_overhead_pct:4.2f}% "
+                        f"fused_L={res.fused_hcwr_layers}"
                     )
     finally:
         lib.nc16_zcpu_close(ctx)

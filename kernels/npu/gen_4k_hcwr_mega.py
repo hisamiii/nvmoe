@@ -23,14 +23,14 @@ import gen_npu_prefill_bridge as gb
 import gen_4k_dense_sparse as gd
 import gen_4k_hcwr_pair as ghcwr
 
-MEGA_M_BLK = 2
-K_BLK = 256
-A_STRIP_BYTES = (K_BLK // 8) * 144              # 4,608 B
+MEGA_M_BLK = 4
+K_BLK = 128
+A_STRIP_BYTES = (K_BLK // 8) * 144              # 2,304 B
 MEGA_A_PKT_BYTES = MEGA_M_BLK * A_STRIP_BYTES   # 9,216 B
-MEGA_B_REC_BYTES = 2 * A_STRIP_BYTES            # 9,216 B (spr=2)
+MEGA_B_REC_BYTES = 2 * A_STRIP_BYTES            # 4,608 B (spr=2)
 MEGA_S_REC_BYTES = 3 * 8 * 72                   # 1,728 B (3 streams x 8 blocks x 8 rows x 9 B BFP16EBS8)
-MEGA_OUT_WR_BYTES = 1728 + 576 + 128            # 2,432 B (S_new[1728] + mg[576] + ss[128])
-MEGA_OUT_W2R_BYTES = 1728 + 576 + 576 + 256     # 3,136 B (S_new[1728] + mg_a[576] + mg_b[576] + ss_ab[256])
+MEGA_OUT_WR_BYTES = 1728 + 576 + 64             # 2,368 B (S_new[1728] + mg[576] + ss_1mblk[64])
+MEGA_OUT_W2R_BYTES = 1728 + 576 + 576 + 128     # 3,008 B (S_new[1728] + mg_a[576] + mg_b[576] + ss_ab_1mblk[128])
 
 
 def _pack_diag_ret_bfp8(ret_val: float) -> np.ndarray:
@@ -48,21 +48,22 @@ def pack_mega_sin_and_hdr(
     norm_w: np.ndarray,          # [N] f32
     read_logit_b: np.ndarray | None = None,
     norm_w_b: np.ndarray | None = None,
+    m_blk: int = MEGA_M_BLK,
 ) -> np.ndarray:
     """Pack BFP16EBS8 S_old + 3-pkt header -> [8_col, 6 + n_mo*ep_chunks*4, 1728] uint8.
 
-    Supports both WR (N in {768, 1024, 1536}) and dual-read W2R (N=768, norm_w_b != None).
+    Supports both WR (N in {512, 768, 1024, 1536}) and dual-read W2R (N=768, norm_w_b != None).
     Each S_old chunk is [3_stream, 8_blk, 8_row, 9_B] = 1,728 B (3 x 576 B 64B-aligned streams).
     """
     M, S, N = S_old.shape
     dual = read_logit_b is not None
-    assert S == 3 and N in (768, 1024, 1536)
+    assert S == 3 and N in (512, 768, 1024, 1536)
     if dual:
         assert N == 768 and norm_w_b is not None
     n_strips = N // 128
-    n_blks = MEGA_M_BLK * n_strips * 4
+    n_blks = m_blk * n_strips * 4
     ep_chunks = n_blks // 8
-    M_tile = 4 * MEGA_M_BLK * 16  # 128
+    M_tile = 4 * m_blk * 16
     assert M % M_tile == 0
     n_mo = M // M_tile
 
@@ -72,10 +73,10 @@ def pack_mega_sin_and_hdr(
     ra_a = sig(read_logit).astype(np.float32)
     ra_b = sig(read_logit_b).astype(np.float32) if dual else np.zeros(3, dtype=np.float32)
 
-    # S_old [n_mo, 2_pair, 2_eo, 2_mblk, 2_rh, 8_r, 3_stream, 8_col, n_strips, 2_ch, 8_c]
+    # S_old [n_mo, 2_pair, 2_eo, m_blk, 2_rh, 8_r, 3_stream, 8_col, n_strips, 2_ch, 8_c]
     # -> [8_col, n_mo, 2_eo, 2_pair, ep_chunks, 3_stream, 8_blk, 8_r, 8_c]
     s_f32 = np.ascontiguousarray(S_old, dtype=np.float32).reshape(
-        n_mo, 2, 2, MEGA_M_BLK, 2, 8, 3, 8, n_strips, 2, 8
+        n_mo, 2, 2, m_blk, 2, 8, 3, 8, n_strips, 2, 8
     )
     s_ord = s_f32.transpose(7, 0, 2, 1, 3, 8, 4, 9, 6, 5, 10)
     s_chk = s_ord.reshape(8, n_mo, 2, 2, ep_chunks, 8, 3, 8, 8)
@@ -83,10 +84,10 @@ def pack_mega_sin_and_hdr(
     s_str = np.ascontiguousarray(s_chk.transpose(0, 1, 4, 2, 3, 6, 5, 7, 8))
     s_q = gb.quant_bfp16_ebs8_vec(s_str).reshape(8, n_mo * ep_chunks * 4, MEGA_S_REC_BYTES)
 
-    # Pack scalars into sc_u16[64] (128 B):
-    #   [0..5]:   ww_hi/lo[0..2]
-    #   [6..11]:  ra_a_hi/lo[0..2]
-    #   [12..17]: ra_b_hi/lo[0..2]
+    # Pack scalars into sc_u16[64] (128 B), duplicating each bf16 into a 32-bit pair [x, x] for vbcst.32!
+    #   bytes  0..23: ww_hi/lo[0..2]   (stride 8 B per stream: +0=hi, +4=lo)
+    #   bytes 24..47: ra_a_hi/lo[0..2] (+24=hi, +28=lo)
+    #   bytes 48..71: ra_b_hi/lo[0..2] (+48=hi, +52=lo)
     sc_u16 = np.zeros(64, dtype=np.uint16)
     vals = [
         ww[0], ww[1], ww[2],
@@ -95,8 +96,10 @@ def pack_mega_sin_and_hdr(
     ]
     for i, v in enumerate(vals):
         hi, lo = ghcwr._split_f32_bf16_pair(float(v))
-        sc_u16[2 * i] = hi
-        sc_u16[2 * i + 1] = lo
+        sc_u16[4 * i] = hi
+        sc_u16[4 * i + 1] = hi
+        sc_u16[4 * i + 2] = lo
+        sc_u16[4 * i + 3] = lo
 
     diag_ret = [_pack_diag_ret_bfp8(float(ret[s])) for s in range(3)]
     nw_a8 = ghcwr.f32_to_bf16_u16(norm_w).reshape(8, n_strips, 2, 8)
@@ -143,7 +146,7 @@ def _dequant_bfp8(raw_u8: np.ndarray) -> np.ndarray:
 
 
 def unpack_mega_hcwr_out(
-    raw_u8: np.ndarray, M: int, N: int, dual: bool = False
+    raw_u8: np.ndarray, M: int, N: int, dual: bool = False, m_blk: int = MEGA_M_BLK
 ) -> tuple[np.ndarray, ...]:
     """Unpack 16-S2MM BFP16EBS8-S pair output.
 
@@ -151,8 +154,8 @@ def unpack_mega_hcwr_out(
     If dual=True:  returns (S_new [M, 3, N], mg_a [M, N], mg_b [M, N], pss_a [M], pss_b [M]).
     """
     n_strips = N // 128
-    ep_chunks = (MEGA_M_BLK * n_strips * 4) // 8
-    M_tile = 4 * MEGA_M_BLK * 16
+    ep_chunks = (m_blk * n_strips * 4) // 8
+    M_tile = 4 * m_blk * 16
     n_mo = M // M_tile
     pkt_b = MEGA_OUT_W2R_BYTES if dual else MEGA_OUT_WR_BYTES
 
@@ -161,7 +164,7 @@ def unpack_mega_hcwr_out(
     s_raw = arr[..., :1728].reshape(8, 2, n_mo, ep_chunks, 2, 3, 8, 8, 9)
     s_dq = _dequant_bfp8(s_raw).reshape(8, 2, n_mo, ep_chunks, 2, 3, 8, 8, 8)
     s_blks = s_dq.transpose(0, 1, 2, 4, 3, 6, 5, 7, 8).reshape(
-        8, 2, n_mo, 2, MEGA_M_BLK, n_strips, 2, 2, 3, 8, 8
+        8, 2, n_mo, 2, m_blk, n_strips, 2, 2, 3, 8, 8
     )
     S_new = np.ascontiguousarray(s_blks.transpose(2, 1, 3, 4, 6, 9, 8, 0, 5, 7, 10).reshape(M, 3, N))
 
@@ -169,21 +172,24 @@ def unpack_mega_hcwr_out(
         b8 = arr[..., off : off + 576].reshape(8, 2, n_mo, ep_chunks, 2, 8, 8, 9)
         dq = _dequant_bfp8(b8).reshape(8, 2, n_mo, ep_chunks, 2, 8, 8, 8)
         dq_b = dq.transpose(0, 1, 2, 4, 3, 5, 6, 7).reshape(
-            8, 2, n_mo, 2, MEGA_M_BLK, n_strips, 2, 2, 8, 8
+            8, 2, n_mo, 2, m_blk, n_strips, 2, 2, 8, 8
         )
         return np.ascontiguousarray(dq_b.transpose(2, 1, 3, 4, 6, 8, 0, 5, 7, 9).reshape(M, N))
 
     mg_a = _unp_mg(1728)
+    cpm = n_strips // 2  # chunks per m_blk (each m_blk emits 16 FP32 ss on its last chunk!)
+    mblk_last_chks = [m * cpm + (cpm - 1) for m in range(m_blk)]
     if not dual:
-        ss_last = arr[:, :, :, ep_chunks - 1, :, 2304:2432].copy().view(np.float32).reshape(8, 2, n_mo, 2, 32)
-        pss = np.ascontiguousarray(ss_last.sum(axis=0).transpose(1, 0, 2, 3).reshape(M))
+        # [8, 2, n_mo, m_blk, 2, 16] -> sum over 8 cols -> [n_mo, 2_pair, 2_eo, m_blk, 16] -> [M]
+        ss_m = arr[:, :, :, mblk_last_chks, :, 2304:2368].copy().view(np.float32).reshape(8, 2, n_mo, m_blk, 2, 16)
+        pss = np.ascontiguousarray(ss_m.sum(axis=0).transpose(1, 0, 3, 2, 4).reshape(M))
         return S_new, mg_a, pss
 
     mg_b = _unp_mg(2304)
-    ssa = arr[:, :, :, ep_chunks - 1, :, 2880:3008].copy().view(np.float32).reshape(8, 2, n_mo, 2, 32)
-    ssb = arr[:, :, :, ep_chunks - 1, :, 3008:3136].copy().view(np.float32).reshape(8, 2, n_mo, 2, 32)
-    pss_a = np.ascontiguousarray(ssa.sum(axis=0).transpose(1, 0, 2, 3).reshape(M))
-    pss_b = np.ascontiguousarray(ssb.sum(axis=0).transpose(1, 0, 2, 3).reshape(M))
+    ssa = arr[:, :, :, mblk_last_chks, :, 2880:2944].copy().view(np.float32).reshape(8, 2, n_mo, m_blk, 2, 16)
+    ssb = arr[:, :, :, mblk_last_chks, :, 2944:3008].copy().view(np.float32).reshape(8, 2, n_mo, m_blk, 2, 16)
+    pss_a = np.ascontiguousarray(ssa.sum(axis=0).transpose(1, 0, 3, 2, 4).reshape(M))
+    pss_b = np.ascontiguousarray(ssb.sum(axis=0).transpose(1, 0, 3, 2, 4).reshape(M))
     return S_new, mg_a, mg_b, pss_a, pss_b
 
 
@@ -194,21 +200,22 @@ def emit_mega_bfp8s_epilogue_ops(
     dual_read: bool = False,
     transpose_c: bool = False,
 ) -> None:
-    """Zero-spill, zero-hazard BFP16EBS8-S HCWR / HCW2R epilogue microkernels.
+    """Zero-spill, zero-hazard BFP16EBS8-S HCWR / HCW2R epilogue microkernels (M_BLK=4!).
 
-    aux_buf layout:
+    hdr_buf layout (3,584 B, allocated ONLY on od and shared read-only with ev!):
       [   0..3072): gamma_a[0..23] (WR) or gamma_a[0..11] + gamma_b[0..11] (W2R)
       [3072..3200): sc_pair (128 B: ww_hi/lo[0..2], ra_a_hi/lo[0..2], ra_b_hi/lo[0..2])
       [3200..3584): diag_ret_bfp8[0..2] (3 x 128 B slots, 64B aligned: 3200, 3328, 3456)
-      [3584..4608): sq_acc_a[4, 64] FP32 (1,024 B)
-      [4608..5632): mix_a[8, 64] BF16 (1,024 B)
+
+    aux_buf layout (per-core, 1,536 B WR / 3,072 B W2R — 1 m_blk rolling sq_acc!):
+      [   0.. 512): sq_acc_a[2, 64] FP32 (512 B)
+      [ 512..1536): mix_a[8, 64] BF16 (1,024 B)
       (if dual_read):
-      [5632..6656): sq_acc_b[4, 64] FP32 (1,024 B)
-      [6656..7680): mix_b[8, 64] BF16 (1,024 B)
+      [1536..2048): sq_acc_b[2, 64] FP32 (512 B)
+      [2048..3072): mix_b[8, 64] BF16 (1,024 B)
     """
     e = L.append
-    m_blk = MEGA_M_BLK
-    ep_chunks = (m_blk * n_strips * 4) // 8
+    cpm = n_strips // 2  # chunks per m_blk (2 for N=512, 3 for N=768, 4 for N=1024, 6 for N=1536)
     out_pkt_bytes = MEGA_OUT_W2R_BYTES if dual_read else MEGA_OUT_WR_BYTES
 
     # 1. Fast 64 B/cycle pair egress copy (split vlda+vldb)
@@ -255,7 +262,8 @@ def emit_mega_bfp8s_epilogue_ops(
             "%c_base: reg<aie2p.ep>, %c_off: reg<aie2p.er>, "
             "%s_base: reg<aie2p.ep>, %s_off: reg<aie2p.er>, "
             "%out_base: reg<aie2p.ep>, %so_off: reg<aie2p.er>, "
-            "%aux_base: reg<aie2p.ep>, %ret_off: reg<aie2p.er>, %sc_s_off: reg<aie2p.er>) asm {"
+            "%hdr_base: reg<aie2p.ep>, %aux_base: reg<aie2p.ep>, "
+            "%ret_off: reg<aie2p.er>, %sc_s_off: reg<aie2p.er>) asm {"
         )
         e("  set.rounding 12")
         e("  %cm = mov.modifier %c_off")
@@ -266,15 +274,14 @@ def emit_mega_bfp8s_epilogue_ops(
         e("  %cp0 = padda.modifier %c_base, %cm")
         e("  %sp0 = padda.modifier %s_base, %sm")
         e("  %sop0 = padda.modifier %out_base, %som")
-        e("  %ab0 = copy %aux_base : reg<aie2p.ep> -> reg<aie2p.ep>")
-        e("  %ab1 = copy %aux_base : reg<aie2p.ep> -> reg<aie2p.ep>")
-        e("  %retp = padda.modifier %ab0, %retm")
-        e("  %scp = padda.modifier %ab1, %scm")
-        e("  %rmxa = mov.i32 4608")
+        e("  %hb0 = copy %hdr_base : reg<aie2p.ep> -> reg<aie2p.ep>")
+        e("  %retp = padda.modifier %hb0, %retm")
+        e("  %scp = padda.modifier %hdr_base, %scm")
+        e("  %rmxa = mov.i32 512")
         e("  %mmxa = mov.modifier %rmxa")
         e("  %mxap0 = padda.modifier %aux_base, %mmxa")
         if dual_read:
-            e("  %rmxb = mov.i32 2048")
+            e("  %rmxb = mov.i32 1536")
             e("  %mmxb = mov.modifier %rmxb")
             e("  %mxap_c = copy %mxap0 : reg<aie2p.ep> -> reg<aie2p.ep>")
             e("  %mxbp0 = padda.modifier %mxap_c, %mmxb")
@@ -346,9 +353,13 @@ def emit_mega_bfp8s_epilogue_ops(
             cap, caf, capos = f"%sp_{b}", f"%sf_{b}", f"%spos_{b}"
             s_pos = s_pos + 64 - 72
 
-            # Load C[b] (BF16x64), optionally 8x8 transpose via vshuffle 52/53
-            e(f"  %cvl_{b} = vlda.512.bf16x32 {cp_use}, {boff}")
-            e(f"  %cvh_{b} = vldb.512.bf16x32 {cp_use}, {boff + 64}")
+            # Load C[b] (BF16x64), optionally 8x8 transpose via vshuffle 52/53.
+            # Note: sparse W2 stores each 16x16 tile in [nh, mh] order (blocks 0, 2, 1, 3 vs [mh, nh]),
+            # so swap b%4 == 1 <-> 2 ONLY for C load when transpose_c=True (keep mix_a/b in linear boff!).
+            boff = (b % 4) * 128
+            c_boff = ((0, 2, 1, 3)[b % 4] if transpose_c else (b % 4)) * 128
+            e(f"  %cvl_{b} = vlda.512.bf16x32 {cp_use}, {c_boff}")
+            e(f"  %cvh_{b} = vldb.512.bf16x32 {cp_use}, {c_boff + 64}")
             if transpose_c:
                 e(f"  %ctl_{b} = vshuffle %cvl_{b}, %cvh_{b}, %m52")
                 e(f"  %cth_{b} = vshuffle %cvl_{b}, %cvh_{b}, %m53")
@@ -430,27 +441,22 @@ def emit_mega_bfp8s_epilogue_ops(
     # 3. Direct mix[8] -> sq_acc += mix^2 & mix * gamma -> vst.push.bfp16ebs8.from.fp32 (576 B)!
     e(
         f"low.func.def noinline target<amd.xdna.aie2p.core>(@{core_sym}) @hcwr_mega_mix_gam_pack8("
-        "%aux_base: reg<aie2p.ep>, %mix_off: reg<aie2p.er>, "
-        "%gam0_off: reg<aie2p.er>, %gam1_off: reg<aie2p.er>, "
-        "%sq0_off: reg<aie2p.er>, %sq1_off: reg<aie2p.er>, "
+        "%hdr_base: reg<aie2p.ep>, %gam0_off: reg<aie2p.er>, %gam1_off: reg<aie2p.er>, "
+        "%aux_base: reg<aie2p.ep>, %mix_off: reg<aie2p.er>, %sq_off: reg<aie2p.er>, "
         "%out_base: reg<aie2p.ep>, %mg_dst_off: reg<aie2p.er>) asm {"
     )
     e("  set.rounding 12")
-    e("  %mxm = mov.modifier %mix_off")
     e("  %g0m = mov.modifier %gam0_off")
     e("  %g1m = mov.modifier %gam1_off")
-    e("  %s0m = mov.modifier %sq0_off")
-    e("  %s1m = mov.modifier %sq1_off")
+    e("  %mxm = mov.modifier %mix_off")
+    e("  %sqm = mov.modifier %sq_off")
     e("  %dm = mov.modifier %mg_dst_off")
+    e("  %h0 = copy %hdr_base : reg<aie2p.ep> -> reg<aie2p.ep>")
+    e("  %gp0 = padda.modifier %h0, %g0m")
+    e("  %gp1 = padda.modifier %hdr_base, %g1m")
     e("  %a0 = copy %aux_base : reg<aie2p.ep> -> reg<aie2p.ep>")
-    e("  %a1 = copy %aux_base : reg<aie2p.ep> -> reg<aie2p.ep>")
-    e("  %a2 = copy %aux_base : reg<aie2p.ep> -> reg<aie2p.ep>")
-    e("  %a3 = copy %aux_base : reg<aie2p.ep> -> reg<aie2p.ep>")
     e("  %mxp0 = padda.modifier %a0, %mxm")
-    e("  %gp0 = padda.modifier %a1, %g0m")
-    e("  %gp1 = padda.modifier %a2, %g1m")
-    e("  %sqp0 = padda.modifier %a3, %s0m")
-    e("  %sqp1 = padda.modifier %aux_base, %s1m")
+    e("  %sqp0 = padda.modifier %aux_base, %sqm")
     e("  %dst = padda.modifier %out_base, %dm")
     e("  %m512 = mova.modifier 512")
     e("  %ctrl60 = mova.i32 60")
@@ -463,7 +469,7 @@ def emit_mega_bfp8s_epilogue_ops(
             e("  %mxp1 = padda.modifier %mxp0, %m512")
         mxp = "%mxp0" if q == 0 else "%mxp1"
         gp = "%gp0" if q == 0 else "%gp1"
-        sqp = "%sqp0" if q == 0 else "%sqp1"
+        sqp = "%sqp0"
         for rh in range(2):
             rt = f"q{q}_r{rh}"
             for k in range(4):
@@ -515,7 +521,7 @@ def emit_mega_bfp8s_epilogue_ops(
     e("  %m512 = mova.modifier 512")
     e("  %m64 = mova.modifier 64")
     e("  %one = mova.i32 1")
-    e("  %cnt = mova.i32 2")
+    e("  %cnt = mova.i32 1")
     e("  low.br ^rloop(%sqp0: reg<aie2p.ep>, %ssp0: reg<aie2p.ep>, %cnt: reg<aie2p.er>)")
     e("^rloop(%sqp: reg<aie2p.ep>, %ssp: reg<aie2p.ep>, %rem: reg<aie2p.er>):")
     for ti in range(2):
@@ -567,14 +573,34 @@ def emit_mega_bfp8s_epilogue_ops(
     e("}")
     e("")
 
-    # 5. Inline chunk wrapper
+    # 5. Inline chunk wrapper (1 m_blk rolling sq_acc -> emits 64B ss on every sub-chunk == cpm - 1!)
     e(
         "func.def inline @hcwr_mega_epilogue_chunk("
-        "%c_buf: buffer, %s_buf: buffer, %s_slot_off_i: i32, %out_buf: buffer, %o_slot_off_i: i32, %aux_buf: buffer, %chk_idx: index) {"
+        "%c_buf: buffer, %c_base_off: i32, %s_buf: buffer, %s_slot_off_i: i32, %out_buf: buffer, %o_slot_off_i: i32, "
+        "%hdr_buf: buffer, %aux_buf: buffer, %mb_idx: index, %sc_idx: index) {"
     )
-    e(f"  %c_last = index.constant {ep_chunks - 1} : index")
+    e("  %c0 = index.constant 0 : index")
+    e("  %c16 = index.constant 16 : index")
+    e("  %c128 = index.constant 128 : index")
+    e(f"  %c_last_sc = index.constant {cpm - 1} : index")
+    e("  %o0 = index.constant 0 : offset")
+    if dual_read:
+        e("  %o1536 = index.constant 1536 : offset")
+    e("  %z_f16 = vector.splatf 0.0 : vector<16xf32>")
+    e("  %is_first_sc = index.cmp eq, %sc_idx, %c0 : index")
+    e("  scf.if %is_first_sc {")
+    e("    %sqa_clr = buffer.view %aux_buf[%o0] : buffer -> view<128xf32>")
+    if dual_read:
+        e("    %sqb_clr = buffer.view %aux_buf[%o1536] : buffer -> view<128xf32>")
+    e("    scf.for %zi = [%c0 to %c128 step %c16] {")
+    e("      vector.store %z_f16, %sqa_clr[%zi] : vector<16xf32>, view<128xf32>")
+    if dual_read:
+        e("      vector.store %z_f16, %sqb_clr[%zi] : vector<16xf32>, view<128xf32>")
+    e("    }")
+    e("  }")
     e("  %i1 = scalar.constant 1 : i32")
     e("  %i2 = scalar.constant 2 : i32")
+    e(f"  %i_cpm = scalar.constant {cpm} : i32")
     e("  %i256 = scalar.constant 256 : i32")
     e("  %i512 = scalar.constant 512 : i32")
     e("  %i576 = scalar.constant 576 : i32")
@@ -587,67 +613,52 @@ def emit_mega_bfp8s_epilogue_ops(
     e("  %i_ret0 = scalar.constant 3200 : i32")
     e("  %i_ret1 = scalar.constant 3328 : i32")
     e("  %i_ret2 = scalar.constant 3456 : i32")
-    e("  %i_sqa = scalar.constant 3584 : i32")
-    e("  %i_mxa = scalar.constant 4608 : i32")
+    e("  %i_sqa = scalar.constant 0 : i32")
+    e("  %i_mxa = scalar.constant 512 : i32")
     if dual_read:
         e("  %i_gb = scalar.constant 1536 : i32")
-        e("  %i_sqb = scalar.constant 5632 : i32")
-        e("  %i_mxb = scalar.constant 6656 : i32")
+        e("  %i_sqb = scalar.constant 1536 : i32")
+        e("  %i_mxb = scalar.constant 2048 : i32")
         e("  %i2304 = scalar.constant 2304 : i32")
         e("  %i2880 = scalar.constant 2880 : i32")
-        e("  %i3008 = scalar.constant 3008 : i32")
+        e("  %i2944 = scalar.constant 2944 : i32")
     else:
         e("  %i2304 = scalar.constant 2304 : i32")
 
-    e("  %chk_i = index.cast %chk_idx : index to i32")
-    e("  %c_off = scalar.muli %chk_i, %i1024 : i32")
+    e("  %mb_i = index.cast %mb_idx : index to i32")
+    e("  %sc_i = index.cast %sc_idx : index to i32")
+    e("  %chk_base = scalar.muli %mb_i, %i_cpm : i32")
+    e("  %chk_i = scalar.addi %chk_base, %sc_i : i32")
+    e("  %c_rel = scalar.muli %chk_i, %i1024 : i32")
+    e("  %c_off = scalar.addi %c_base_off, %c_rel : i32")
     # Stream 0, 1, 2
-    e("  low.invoke @hcwr_mega_stream_first(%c_buf, %c_off, %s_buf, %s_slot_off_i, %out_buf, %o_slot_off_i, %aux_buf, %i_ret0, %i_sc0) : (buffer, i32, buffer, i32, buffer, i32, buffer, i32, i32)")
+    e("  low.invoke @hcwr_mega_stream_first(%c_buf, %c_off, %s_buf, %s_slot_off_i, %out_buf, %o_slot_off_i, %hdr_buf, %aux_buf, %i_ret0, %i_sc0) : (buffer, i32, buffer, i32, buffer, i32, buffer, buffer, i32, i32)")
     e("  %s_off1 = scalar.addi %s_slot_off_i, %i576 : i32")
     e("  %o_off1 = scalar.addi %o_slot_off_i, %i576 : i32")
-    e("  low.invoke @hcwr_mega_stream_acc(%c_buf, %c_off, %s_buf, %s_off1, %out_buf, %o_off1, %aux_buf, %i_ret1, %i_sc1) : (buffer, i32, buffer, i32, buffer, i32, buffer, i32, i32)")
+    e("  low.invoke @hcwr_mega_stream_acc(%c_buf, %c_off, %s_buf, %s_off1, %out_buf, %o_off1, %hdr_buf, %aux_buf, %i_ret1, %i_sc1) : (buffer, i32, buffer, i32, buffer, i32, buffer, buffer, i32, i32)")
     e("  %s_off2 = scalar.addi %s_slot_off_i, %i1152 : i32")
     e("  %o_off2 = scalar.addi %o_slot_off_i, %i1152 : i32")
-    e("  low.invoke @hcwr_mega_stream_acc(%c_buf, %c_off, %s_buf, %s_off2, %out_buf, %o_off2, %aux_buf, %i_ret2, %i_sc2) : (buffer, i32, buffer, i32, buffer, i32, buffer, i32, i32)")
+    e("  low.invoke @hcwr_mega_stream_acc(%c_buf, %c_off, %s_buf, %s_off2, %out_buf, %o_off2, %hdr_buf, %aux_buf, %i_ret2, %i_sc2) : (buffer, i32, buffer, i32, buffer, i32, buffer, buffer, i32, i32)")
 
-    # Compute (mb, st) for q0 = 2*chk_i and q1 = 2*chk_i + 1
-    e("  %q0 = scalar.muli %chk_i, %i2 : i32")
-    e("  %q1 = scalar.addi %q0, %i1 : i32")
-    if n_strips == 8:
-        e("  %i_sh = scalar.constant 3 : i32")
-        e("  %i_mk = scalar.constant 7 : i32")
-        for q in (0, 1):
-            e(f"  %mb_{q} = scalar.shrui %q{q}, %i_sh : i32")
-            e(f"  %st_{q} = scalar.andi %q{q}, %i_mk : i32")
-    else:
-        assert n_strips in (6, 12)
-        e(f"  %i_ns = scalar.constant {n_strips} : i32")
-        e("  %i_z0 = scalar.constant 0 : i32")
-        for q in (0, 1):
-            e(f"  %ge_{q} = scalar.cmpi uge, %q{q}, %i_ns : i32")
-            e(f"  %mb_{q} = scf.select %ge_{q}, %i1, %i_z0 : i32")
-            e(f"  %sub_{q} = scalar.subi %q{q}, %i_ns : i32")
-            e(f"  %st_{q} = scf.select %ge_{q}, %sub_{q}, %q{q} : i32")
-    for q in (0, 1):
-        e(f"  %ga_{q} = scalar.muli %st_{q}, %i256 : i32")
-        e(f"  %sqa_{q}_rel = scalar.muli %mb_{q}, %i512 : i32")
-        e(f"  %sqa_{q} = scalar.addi %i_sqa, %sqa_{q}_rel : i32")
+    e("  %st_0 = scalar.muli %sc_i, %i2 : i32")
+    e("  %st_1 = scalar.addi %st_0, %i1 : i32")
+    e("  %ga_0 = scalar.muli %st_0, %i256 : i32")
+    e("  %ga_1 = scalar.muli %st_1, %i256 : i32")
     e("  %mga_dst = scalar.addi %o_slot_off_i, %i1728 : i32")
-    e("  low.invoke @hcwr_mega_mix_gam_pack8(%aux_buf, %i_mxa, %ga_0, %ga_1, %sqa_0, %sqa_1, %out_buf, %mga_dst) : (buffer, i32, i32, i32, i32, i32, buffer, i32)")
+    e("  low.invoke @hcwr_mega_mix_gam_pack8(%hdr_buf, %ga_0, %ga_1, %aux_buf, %i_mxa, %i_sqa, %out_buf, %mga_dst) : (buffer, i32, i32, buffer, i32, i32, buffer, i32)")
 
     if dual_read:
-        for q in (0, 1):
-            e(f"  %gb_{q} = scalar.addi %ga_{q}, %i_gb : i32")
-            e(f"  %sqb_{q} = scalar.addi %i_sqb, %sqa_{q}_rel : i32")
+        e("  %gb_0 = scalar.addi %ga_0, %i_gb : i32")
+        e("  %gb_1 = scalar.addi %ga_1, %i_gb : i32")
         e("  %mgb_dst = scalar.addi %o_slot_off_i, %i2304 : i32")
-        e("  low.invoke @hcwr_mega_mix_gam_pack8(%aux_buf, %i_mxb, %gb_0, %gb_1, %sqb_0, %sqb_1, %out_buf, %mgb_dst) : (buffer, i32, i32, i32, i32, i32, buffer, i32)")
+        e("  low.invoke @hcwr_mega_mix_gam_pack8(%hdr_buf, %gb_0, %gb_1, %aux_buf, %i_mxb, %i_sqb, %out_buf, %mgb_dst) : (buffer, i32, i32, buffer, i32, i32, buffer, i32)")
 
-    e("  %is_last = index.cmp eq, %chk_idx, %c_last : index")
-    e("  scf.if %is_last {")
+    e("  %is_last_sc = index.cmp eq, %sc_idx, %c_last_sc : index")
+    e("  scf.if %is_last_sc {")
     if dual_read:
         e("    %ssa_dst = scalar.addi %o_slot_off_i, %i2880 : i32")
         e("    low.invoke @hcwr_rowsum_sq_low(%aux_buf, %i_sqa, %out_buf, %ssa_dst) : (buffer, i32, buffer, i32)")
-        e("    %ssb_dst = scalar.addi %o_slot_off_i, %i3008 : i32")
+        e("    %ssb_dst = scalar.addi %o_slot_off_i, %i2944 : i32")
         e("    low.invoke @hcwr_rowsum_sq_low(%aux_buf, %i_sqb, %out_buf, %ssb_dst) : (buffer, i32, buffer, i32)")
     else:
         e("    %ss_dst = scalar.addi %o_slot_off_i, %i2304 : i32")
@@ -658,60 +669,76 @@ def emit_mega_bfp8s_epilogue_ops(
     e("")
 
 
+def pack_mega_dense_b_spr1(W_nxk: np.ndarray, k_blk: int = 256) -> np.ndarray:
+    """Pack W [N, K] for spr=1 BFP16EBS8-S HCWR Mega: [8_col, n_k, n_strips, ks, 2_nh, 8_n, 9]."""
+    N, K = W_nxk.shape
+    assert N in (512, 1024) and K % k_blk == 0
+    n_strips, n_k, ks = N // 128, K // k_blk, k_blk // 8
+    blks = W_nxk.reshape(8, n_strips, 2, 8, n_k, ks, 8).transpose(0, 4, 1, 5, 2, 3, 6)
+    return np.ascontiguousarray(gb.quant_bfp16_ebs8_vec(blks)).ravel()
+
+
 def generate_pair_dense_hcwr_mega(
-    M: int = 4096,
-    N: int = 1536,
+    M: int = 5760,
+    N: int = 1024,
     K: int = 1536,
-    kernel_name: str = "nc16_4k_dense_hcwr_mega_m4096_n1536_k1536",
+    kernel_name: str = "nc16_4k_dense_hcwr_mega_m5760_n1024_k1536",
+    m_blk: int = 3,
+    k_blk: int = 256,
 ) -> str:
-    """Strike 6 Megakernel A: BFP16EBS8-S Wide-N spr=2 Fused Dense wo + HCWR."""
-    assert N in (1024, 1536) and K % K_BLK == 0
-    M_tile = 4 * MEGA_M_BLK * 16  # 128
+    """Strike 6 Megakernel A v3: Proven Strike-4 Schedule (m_blk=3, k_blk=256, spr=1) + BFP16EBS8-S HCWR."""
+    assert N in (512, 1024) and K % k_blk == 0 and k_blk % 8 == 0
+    M_tile = 4 * m_blk * 16       # 192
     assert M % M_tile == 0
     n_mo = M // M_tile
-    n_k = K // K_BLK
-    k_steps = K_BLK // 8          # 32
-    n_strips = N // 128           # 8 or 12
-    n_b_groups = n_strips // 2    # 4 or 6 (spr=2)
-    n_b_recs = n_k * n_b_groups   # 36 or 48
-    assert n_b_recs <= 48
-    c_bf16_bytes = MEGA_M_BLK * n_strips * 512  # 8,192 B or 12,288 B
-    ep_chunks = (MEGA_M_BLK * n_strips * 4) // 8  # 8 or 12
+    n_k = K // k_blk
+    k_steps = k_blk // 8          # 32
+    n_strips = N // 128           # 8 or 4
+    n_b_recs = n_k * n_strips     # 48
+    assert n_b_recs <= 48, f"n_b_recs={n_b_recs} > 48"
+    a_strip_b = k_steps * 144     # 4,608 B
+    a_pkt_b = m_blk * a_strip_b   # 13,824 B
+    b_rec_b = a_strip_b           # 4,608 B (spr=1)
+    c_bf16_bytes = m_blk * n_strips * 512
+    cpm = n_strips // 2           # chunks per m_blk (2 for N=512, 4 for N=1024)
+    ep_chunks = m_blk * cpm       # 6 (N=512) or 12 (N=1024)
 
-    a_i32 = MEGA_A_PKT_BYTES // 4
-    b_i32 = MEGA_B_REC_BYTES // 4
+    a_i32 = a_pkt_b // 4
+    b_i32 = b_rec_b // 4
     s_i32 = MEGA_S_REC_BYTES // 4
     o_i32 = MEGA_OUT_WR_BYTES // 4
     ta, tb, ts, to = f"tile<{a_i32}xi32>", f"tile<{b_i32}xi32>", f"tile<{s_i32}xi32>", f"tile<{o_i32}xi32>"
     total_a_iters = n_mo * n_k
     total_s_col = 6 + n_mo * ep_chunks * 4
     total_o_pair = n_mo * ep_chunks * 2
-    aux_bytes = 5632
+    aux_bytes = 1536
+    hdr_bytes = 3584
 
-    mt_b_bytes = n_b_recs * MEGA_B_REC_BYTES
-    mt_s_cap = 4
+    mt_b_bytes = n_b_recs * b_rec_b
+    mt_s_cap = 4 if total_s_col <= 1024 else (6 if total_s_col <= 1536 else 8)
+    assert total_s_col <= mt_s_cap * 256, f"total_s_col={total_s_col} > {mt_s_cap * 256}"
     mt_o_cap = 4 if total_o_pair <= 1024 else 6
     assert total_o_pair <= mt_o_cap * 256
-    mt_tot = mt_b_bytes + 2 * MEGA_A_PKT_BYTES + mt_s_cap * MEGA_S_REC_BYTES + 2 * mt_o_cap * MEGA_OUT_WR_BYTES
+    mt_tot = mt_b_bytes + 2 * a_pkt_b + mt_s_cap * MEGA_S_REC_BYTES + 2 * mt_o_cap * MEGA_OUT_WR_BYTES
     assert mt_tot <= 524288, f"Mega HCWR MemTile overflow: {mt_tot}"
 
     L: list[str] = []
     e = L.append
-    e(f"// Strike 6 Megakernel A: BFP16EBS8-S Wide-N Fused HCWR (M={M}, N={N}, K={K}, MT={mt_tot}B)")
+    e(f"// Strike 6 Megakernel A v3 (m_blk={m_blk}, k_blk={k_blk}, spr=1): BFP16EBS8-S Fused HCWR (M={M}, N={N}, K={K}, MT={mt_tot}B)")
     e("aie2p.target<core> @tile")
     e("aie2p.target<array> @array_8col")
     e("")
 
     c_row_stride = n_strips * 512
-    gd._emit_unrolled_dense_uk(L, "tile", "v3_uk_mmul", k_steps, MEGA_M_BLK, A_STRIP_BYTES, c_row_stride, is_mmul=True)
-    gd._emit_unrolled_dense_uk(L, "tile", "v3_uk_acc", k_steps, MEGA_M_BLK, A_STRIP_BYTES, c_row_stride, is_mmul=False)
+    gd._emit_unrolled_dense_uk(L, "tile", "v3_uk_mmul", k_steps, m_blk, a_strip_b, c_row_stride, is_mmul=True)
+    gd._emit_unrolled_dense_uk(L, "tile", "v3_uk_acc", k_steps, m_blk, a_strip_b, c_row_stride, is_mmul=False)
     emit_mega_bfp8s_epilogue_ops(L, "tile", n_strips, dual_read=False, transpose_c=False)
 
     e(f"func.def inline @p_a_ing(%src: buffer, %base: offset, %dst: channel<{ta}>) {{")
     e("  %c0 = index.constant 0 : index")
     e("  %c1 = index.constant 1 : index")
     e(f"  %cn = index.constant {total_a_iters} : index")
-    e(f"  %step = index.constant {MEGA_A_PKT_BYTES} : offset")
+    e(f"  %step = index.constant {a_pkt_b} : offset")
     e("  scf.for %p = [%c0 to %cn step %c1] {")
     e("    %rel = index.scale %p, %step : index, offset -> offset")
     e("    %off = index.add %base, %rel : offset")
@@ -747,7 +774,7 @@ def generate_pair_dense_hcwr_mega(
     e("  %c0 = index.constant 0 : index")
     e("  %c1 = index.constant 1 : index")
     e(f"  %cn = index.constant {n_b_recs} : index")
-    e(f"  %step = index.constant {MEGA_B_REC_BYTES} : offset")
+    e(f"  %step = index.constant {b_rec_b} : offset")
     e("  scf.for %i = [%c0 to %cn step %c1] {")
     e("    %rel = index.scale %i, %step : index, offset -> offset")
     e("    %off = index.add %base, %rel : offset")
@@ -869,9 +896,9 @@ def generate_pair_dense_hcwr_mega(
     e(f"  %cap_mtb = index.constant {n_b_recs} : index")
     e(f"  %cap_mts = index.constant {mt_s_cap} : index")
     e(f"  %cap_mto = index.constant {mt_o_cap} : index")
-    e(f"  %sz_a2 = index.constant {2 * MEGA_A_PKT_BYTES} : offset")
+    e(f"  %sz_a2 = index.constant {2 * a_pkt_b} : offset")
     e(f"  %sz_mtb = index.constant {mt_b_bytes} : offset")
-    e(f"  %sz_b2 = index.constant {2 * MEGA_B_REC_BYTES} : offset")
+    e(f"  %sz_b2 = index.constant {2 * b_rec_b} : offset")
     e(f"  %sz_mts = index.constant {mt_s_cap * MEGA_S_REC_BYTES} : offset")
     e(f"  %sz_s2 = index.constant {2 * MEGA_S_REC_BYTES} : offset")
     e(f"  %sz_c = index.constant {c_bf16_bytes} : offset")
@@ -879,11 +906,12 @@ def generate_pair_dense_hcwr_mega(
     e(f"  %sz_o2 = index.constant {2 * MEGA_OUT_WR_BYTES} : offset")
     e(f"  %sz_mto = index.constant {mt_o_cap * MEGA_OUT_WR_BYTES} : offset")
     e(f"  %sz_aux = index.constant {aux_bytes} : offset")
+    e(f"  %sz_hdr = index.constant {hdr_bytes} : offset")
     e("  %sz8 = index.constant 8 : offset")
 
     for col in range(8):
         e(f"  %mtp_{col} = pipeline.memory<workgroup>[{col}, 1] : pool")
-        if col < 4:
+        if 2 <= col <= 5:
             e(f"  %mt_a_{col} = buffer.alloca<workgroup> pool(%mtp_{col}) align(64) %sz_a2 : buffer")
             e(f"  %mt_av_{col} = buffer.view %mt_a_{col}[%o] : buffer -> view<2x{a_i32}xi32>")
             e(f"  %mt_ach_{col} = channel.bind<fifo> %mt_av_{col}, %cap2 : view<2x{a_i32}xi32>, index -> channel<{ta}>")
@@ -919,25 +947,31 @@ def generate_pair_dense_hcwr_mega(
                 e(f"  %sl_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %sz_s2 : buffer")
                 e(f"  %sv_{tid} = buffer.view %sl_{tid}[%o] : buffer -> view<2x{s_i32}xi32>")
                 e(f"  %sch_{tid} = channel.bind<fifo> %sv_{tid}, %cap2 : view<2x{s_i32}xi32>, index -> channel<{ts}>")
+                e(f"  %hdrl_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %sz_hdr : buffer")
             for sn in ("br", "bd", "sr", "sd", "or", "od"):
                 e(f"  %{sn}_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(4) %sz8 : buffer")
                 e(f"  %{sn}v_{tid} = buffer.view %{sn}_{tid}[%o] : buffer -> view<2x1xi32>")
                 e(f"  %{sn}ch_{tid} = channel.bind<fifo> %{sn}v_{tid}, %cap2 : view<2x1xi32>, index -> channel<tile<1xi32>>")
 
-    a_row_stride = total_a_iters * MEGA_A_PKT_BYTES
+    a_row_stride = total_a_iters * a_pkt_b
     for r in range(4):
+        ing_c = 2 + r
         e(f"  %aoff_{r} = index.constant {r * a_row_stride} : offset")
-        e(f"  pipeline.strand workers([{r}, 2], [1, 1], [1, 1]) {{ func.call @p_a_ing(%ag, %aoff_{r}, %mt_ach_{r}) : (buffer, offset, channel<{ta}>) }}")
+        e(f"  pipeline.strand workers([{ing_c}, 2], [1, 1], [1, 1]) {{ func.call @p_a_ing(%ag, %aoff_{r}, %mt_ach_{ing_c}) : (buffer, offset, channel<{ta}>) }}")
         dsts = ", ".join(f"%ach_{c * 4 + r}" for c in range(8))
-        e(f"  pipeline.strand workers([{r}, 2], [1, 1], [1, 1]) {{ func.call @p_a_dist8(%mt_ach_{r}, {dsts}) : (channel<{ta}>, {', '.join([f'channel<{ta}>']*8)}) }}")
+        e(f"  pipeline.strand workers([{ing_c}, 2], [1, 1], [1, 1]) {{ func.call @p_a_dist8(%mt_ach_{ing_c}, {dsts}) : (channel<{ta}>, {', '.join([f'channel<{ta}>']*8)}) }}")
 
-    b_col_bytes = n_b_recs * MEGA_B_REC_BYTES
+    b_col_bytes = n_b_recs * b_rec_b
     s_col_bytes = total_s_col * MEGA_S_REC_BYTES
     pair_out_bytes = total_o_pair * MEGA_OUT_WR_BYTES
     for col in range(8):
         e(f"  %boff_{col} = index.constant {col * b_col_bytes} : offset")
         e(f"  %soff_{col} = index.constant {col * s_col_bytes} : offset")
-        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @p_bs_ing_seq(%bg, %boff_{col}, %mt_bch_{col}, %sg, %soff_{col}, %mt_sch_{col}) : (buffer, offset, channel<{tb}>, buffer, offset, channel<{ts}>) }}")
+        if col in (0, 1, 6, 7):
+            e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @p_b_ing(%bg, %boff_{col}, %mt_bch_{col}) : (buffer, offset, channel<{tb}>) }}")
+            e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @p_s_ing(%sg, %soff_{col}, %mt_sch_{col}) : (buffer, offset, channel<{ts}>) }}")
+        else:
+            e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @p_bs_ing_seq(%bg, %boff_{col}, %mt_bch_{col}, %sg, %soff_{col}, %mt_sch_{col}) : (buffer, offset, channel<{tb}>, buffer, offset, channel<{ts}>) }}")
         e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @p_b_replay_dist2(%mt_bch_{col}, %bch_{col*4+0}, %bch_{col*4+2}) : (channel<{tb}>, channel<{tb}>, channel<{tb}>) }}")
         e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @p_s_dist2(%mt_sch_{col}, %sch_{col*4+1}, %sch_{col*4+3}) : (channel<{ts}>, channel<{ts}>, channel<{ts}>) }}")
         for p in range(2):
@@ -954,144 +988,161 @@ def generate_pair_dense_hcwr_mega(
             is_ev = (r & 1) == 0
             b_buf = f"%bl_{tid}" if is_ev else f"%bl_{peer}"
             s_buf = f"%sl_{peer}" if is_ev else f"%sl_{tid}"
+            hdr_buf = f"%hdrl_{peer}" if is_ev else f"%hdrl_{tid}"
             e(f"  pipeline.strand workers([{col}, {row}], [1, 1], [1, 1]) {{")
             e("    %c0 = index.constant 0 : index")
             e("    %c1 = index.constant 1 : index")
-            e("    %c2 = index.constant 2 : index")
-            e("    %c16 = index.constant 16 : index")
             e("    %c18 = index.constant 18 : index")
             e("    %c32 = index.constant 32 : index")
-            e("    %c256 = index.constant 256 : index")
             e("    %c384 = index.constant 384 : index")
             e(f"    %nmo = index.constant {n_mo} : index")
             e(f"    %nk = index.constant {n_k} : index")
-            e(f"    %nbg = index.constant {n_b_groups} : index")
-            e(f"    %nepc = index.constant {ep_chunks} : index")
-            e(f"    %i_apkt = scalar.constant {MEGA_A_PKT_BYTES} : i32")
-            e(f"    %i_bpkt = scalar.constant {MEGA_B_REC_BYTES} : i32")
-            e(f"    %i_bstrip = scalar.constant {A_STRIP_BYTES} : i32")
+            e(f"    %nst = index.constant {n_strips} : index")
+            e(f"    %nmblk = index.constant {m_blk} : index")
+            e(f"    %ncpm = index.constant {cpm} : index")
+            e(f"    %i_apkt = scalar.constant {a_pkt_b} : i32")
+            e(f"    %i_bpkt = scalar.constant {b_rec_b} : i32")
             e(f"    %i_spkt = scalar.constant {MEGA_S_REC_BYTES} : i32")
             e(f"    %i_opkt = scalar.constant {MEGA_OUT_WR_BYTES} : i32")
             e("    %i_512 = scalar.constant 512 : i32")
-            e("    %i_1024 = scalar.constant 1024 : i32")
-            e("    %i_z = scalar.constant 0 : i32")
+            e("    %i_0 = scalar.constant 0 : i32")
+            e("    %i_1 = scalar.constant 1 : i32")
             e("    %o0 = index.constant 0 : offset")
             e("    %o1536 = index.constant 1536 : offset")
             e("    %o3072 = index.constant 3072 : offset")
             e("    %o3200 = index.constant 3200 : offset")
             e("    %o3328 = index.constant 3328 : offset")
             e("    %o3456 = index.constant 3456 : offset")
-            e("    %o3584 = index.constant 3584 : offset")
             e(f"    %o_h1 = index.constant {MEGA_S_REC_BYTES} : offset")
             e(f"    %o_h0_r0 = index.constant {1536} : offset")
             e(f"    %o_h1_r1 = index.constant {MEGA_S_REC_BYTES + 1536} : offset")
             e(f"    %o_h2_sc = index.constant {128} : offset")
 
-            # Load 3-pkt header from s_buf (h0 in slot 0, h1 in slot 1, h2 in slot 0)
+            # Load 3-pkt header ONLY on od into %hdrl_{od} (shared read-only with ev!)
             if not is_ev:
                 e(f"    %hr0, %hv0 = channel.acquire %sch_{tid} : channel<{ts}> -> (read<{ts}>, view<{s_i32}xi32>)")
                 e(f"    %hr1, %hv1 = channel.acquire %sch_{tid} : channel<{ts}> -> (read<{ts}>, view<{s_i32}xi32>)")
-                e(f"    %ws0, %wsv0 = channel.reserve %srch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
-                e("    channel.publish %ws0 : write<tile<1xi32>>")
-            else:
-                e(f"    %rs0, %rsv0 = channel.acquire %srch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-            # Copy gamma[0..11] + diag_ret[0] from h0 (slot 0), gamma[12..23] + diag_ret[1] from h1 (slot 1)
-            e(f"    %g0_src = buffer.view {s_buf}[%o0] : buffer -> view<384xi32>")
-            e(f"    %g0_dst = buffer.view %auxl_{tid}[%o0] : buffer -> view<384xi32>")
-            e("    scf.for %gi = [%c0 to %c384 step %c1] {")
-            e("      %v = view.load %g0_src[%gi] : view<384xi32> -> i32")
-            e("      view.store %v, %g0_dst[%gi] : i32, view<384xi32>")
-            e("    }")
-            e(f"    %g1_src = buffer.view {s_buf}[%o_h1] : buffer -> view<384xi32>")
-            e(f"    %g1_dst = buffer.view %auxl_{tid}[%o1536] : buffer -> view<384xi32>")
-            e("    scf.for %gi = [%c0 to %c384 step %c1] {")
-            e("      %v = view.load %g1_src[%gi] : view<384xi32> -> i32")
-            e("      view.store %v, %g1_dst[%gi] : i32, view<384xi32>")
-            e("    }")
-            e(f"    %r0_src = buffer.view {s_buf}[%o_h0_r0] : buffer -> view<18xi32>")
-            e(f"    %r0_dst = buffer.view %auxl_{tid}[%o3200] : buffer -> view<18xi32>")
-            e("    scf.for %ri = [%c0 to %c18 step %c1] {")
-            e("      %v = view.load %r0_src[%ri] : view<18xi32> -> i32")
-            e("      view.store %v, %r0_dst[%ri] : i32, view<18xi32>")
-            e("    }")
-            e(f"    %r1_src = buffer.view {s_buf}[%o_h1_r1] : buffer -> view<18xi32>")
-            e(f"    %r1_dst = buffer.view %auxl_{tid}[%o3328] : buffer -> view<18xi32>")
-            e("    scf.for %ri = [%c0 to %c18 step %c1] {")
-            e("      %v = view.load %r1_src[%ri] : view<18xi32> -> i32")
-            e("      view.store %v, %r1_dst[%ri] : i32, view<18xi32>")
-            e("    }")
-            if is_ev:
-                e("    channel.release %rs0 : read<tile<1xi32>>")
-                e(f"    %wd0, %wdv0 = channel.reserve %sdch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
-                e("    channel.publish %wd0 : write<tile<1xi32>>")
-            else:
-                e(f"    %rd0, %rdv0 = channel.acquire %sdch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-                e("    channel.release %rd0 : read<tile<1xi32>>")
+                e(f"    %g0_src = buffer.view {s_buf}[%o0] : buffer -> view<384xi32>")
+                e(f"    %g0_dst = buffer.view {hdr_buf}[%o0] : buffer -> view<384xi32>")
+                e("    scf.for %gi = [%c0 to %c384 step %c1] {")
+                e("      %v = view.load %g0_src[%gi] : view<384xi32> -> i32")
+                e("      view.store %v, %g0_dst[%gi] : i32, view<384xi32>")
+                e("    }")
+                e(f"    %g1_src = buffer.view {s_buf}[%o_h1] : buffer -> view<384xi32>")
+                e(f"    %g1_dst = buffer.view {hdr_buf}[%o1536] : buffer -> view<384xi32>")
+                e("    scf.for %gi = [%c0 to %c384 step %c1] {")
+                e("      %v = view.load %g1_src[%gi] : view<384xi32> -> i32")
+                e("      view.store %v, %g1_dst[%gi] : i32, view<384xi32>")
+                e("    }")
+                e(f"    %r0_src = buffer.view {s_buf}[%o_h0_r0] : buffer -> view<18xi32>")
+                e(f"    %r0_dst = buffer.view {hdr_buf}[%o3200] : buffer -> view<18xi32>")
+                e("    scf.for %ri = [%c0 to %c18 step %c1] {")
+                e("      %v = view.load %r0_src[%ri] : view<18xi32> -> i32")
+                e("      view.store %v, %r0_dst[%ri] : i32, view<18xi32>")
+                e("    }")
+                e(f"    %r1_src = buffer.view {s_buf}[%o_h1_r1] : buffer -> view<18xi32>")
+                e(f"    %r1_dst = buffer.view {hdr_buf}[%o3328] : buffer -> view<18xi32>")
+                e("    scf.for %ri = [%c0 to %c18 step %c1] {")
+                e("      %v = view.load %r1_src[%ri] : view<18xi32> -> i32")
+                e("      view.store %v, %r1_dst[%ri] : i32, view<18xi32>")
+                e("    }")
                 e(f"    channel.release %hr0 : read<{ts}>")
                 e(f"    channel.release %hr1 : read<{ts}>")
                 e(f"    %hr2, %hv2 = channel.acquire %sch_{tid} : channel<{ts}> -> (read<{ts}>, view<{s_i32}xi32>)")
-                e(f"    %ws2, %wsv2 = channel.reserve %srch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
-                e("    channel.publish %ws2 : write<tile<1xi32>>")
-            if is_ev:
-                e(f"    %rs2, %rsv2 = channel.acquire %srch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-            # Copy diag_ret[2] + sc_pair from h2 (slot 0)
-            e(f"    %r2_src = buffer.view {s_buf}[%o0] : buffer -> view<18xi32>")
-            e(f"    %r2_dst = buffer.view %auxl_{tid}[%o3456] : buffer -> view<18xi32>")
-            e("    scf.for %ri = [%c0 to %c18 step %c1] {")
-            e("      %v = view.load %r2_src[%ri] : view<18xi32> -> i32")
-            e("      view.store %v, %r2_dst[%ri] : i32, view<18xi32>")
-            e("    }")
-            e(f"    %sc_src = buffer.view {s_buf}[%o_h2_sc] : buffer -> view<32xi32>")
-            e(f"    %sc_dst = buffer.view %auxl_{tid}[%o3072] : buffer -> view<32xi32>")
-            e("    scf.for %si = [%c0 to %c32 step %c1] {")
-            e("      %v = view.load %sc_src[%si] : view<32xi32> -> i32")
-            e("      view.store %v, %sc_dst[%si] : i32, view<32xi32>")
-            e("    }")
-            if is_ev:
-                e("    channel.release %rs2 : read<tile<1xi32>>")
-                e(f"    %wd2, %wdv2 = channel.reserve %sdch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
-                e("    channel.publish %wd2 : write<tile<1xi32>>")
-            else:
-                e(f"    %rd2, %rdv2 = channel.acquire %sdch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-                e("    channel.release %rd2 : read<tile<1xi32>>")
+                e(f"    %r2_src = buffer.view {s_buf}[%o0] : buffer -> view<18xi32>")
+                e(f"    %r2_dst = buffer.view {hdr_buf}[%o3456] : buffer -> view<18xi32>")
+                e("    scf.for %ri = [%c0 to %c18 step %c1] {")
+                e("      %v = view.load %r2_src[%ri] : view<18xi32> -> i32")
+                e("      view.store %v, %r2_dst[%ri] : i32, view<18xi32>")
+                e("    }")
+                e(f"    %sc_src = buffer.view {s_buf}[%o_h2_sc] : buffer -> view<32xi32>")
+                e(f"    %sc_dst = buffer.view {hdr_buf}[%o3072] : buffer -> view<32xi32>")
+                e("    scf.for %si = [%c0 to %c32 step %c1] {")
+                e("      %v = view.load %sc_src[%si] : view<32xi32> -> i32")
+                e("      view.store %v, %sc_dst[%si] : i32, view<32xi32>")
+                e("    }")
                 e(f"    channel.release %hr2 : read<{ts}>")
+                e(f"    %ws_h, %wsv_h = channel.reserve %srch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                e("    channel.publish %ws_h : write<tile<1xi32>>")
+            else:
+                e(f"    %rs_h, %rsv_h = channel.acquire %srch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                e("    channel.release %rs_h : read<tile<1xi32>>")
 
-            # Main M-tile loop (note: after 3 header pkts, next s_slot is (3 + idx) % 2!)
-            e("    %z_f16 = vector.splatf 0.0 : vector<16xf32>")
-            e(f"    %sq_clr = buffer.view %auxl_{tid}[%o3584] : buffer -> view<256xf32>")
-            e("    scf.for %mo = [%c0 to %nmo step %c1] {")
-            # 1. GEMM (spr=2)
-            e("      scf.for %ki = [%c0 to %nk step %c1] {")
+            def _emit_ep_one(c_ep_off: str, mb_v: str, sc_v: str, tag_s: str, ind: str = "        "):
+                if is_ev:
+                    e(f"{ind}%rs_ev_{tag_s}, %rsv_ev_{tag_s} = channel.acquire %srch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                    e(f"{ind}%ow0_{tag_s}, %ov0_{tag_s} = channel.reserve %och_{tid} : channel<{to}> -> (write<{to}>, view<{o_i32}xi32>)")
+                    e(f"{ind}func.call @hcwr_mega_epilogue_chunk(%cl_{tid}, {c_ep_off}, {s_buf}, %i_spkt, %ol_{tid}, %i_0, {hdr_buf}, %auxl_{tid}, {mb_v}, {sc_v}) : (buffer, i32, buffer, i32, buffer, i32, buffer, buffer, index, index)")
+                    e(f"{ind}channel.release %rs_ev_{tag_s} : read<tile<1xi32>>")
+                    e(f"{ind}%wd_ev_{tag_s}, %wdv_ev_{tag_s} = channel.reserve %sdch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                    e(f"{ind}channel.publish %wd_ev_{tag_s} : write<tile<1xi32>>")
+                    e(f"{ind}channel.publish %ow0_{tag_s} : write<{to}>")
+                    e(f"{ind}%ow1_{tag_s}, %ov1_{tag_s} = channel.reserve %och_{tid} : channel<{to}> -> (write<{to}>, view<{o_i32}xi32>)")
+                    e(f"{ind}%ro_{tag_s}, %rov_{tag_s} = channel.acquire %orch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                    e(f"{ind}low.invoke @hcw_copy_out(%ol_{peer}, %ol_{tid}, %i_opkt) : (buffer, buffer, i32)")
+                    e(f"{ind}channel.release %ro_{tag_s} : read<tile<1xi32>>")
+                    e(f"{ind}%wod_{tag_s}, %wodv_{tag_s} = channel.reserve %odch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                    e(f"{ind}channel.publish %wod_{tag_s} : write<tile<1xi32>>")
+                    e(f"{ind}channel.publish %ow1_{tag_s} : write<{to}>")
+                else:
+                    e(f"{ind}%sr_ev_{tag_s}, %sv_ev_{tag_s} = channel.acquire %sch_{tid} : channel<{ts}> -> (read<{ts}>, view<{s_i32}xi32>)")
+                    e(f"{ind}%ws_ev_{tag_s}, %wsv_ev_{tag_s} = channel.reserve %srch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                    e(f"{ind}channel.publish %ws_ev_{tag_s} : write<tile<1xi32>>")
+                    e(f"{ind}%sr_od_{tag_s}, %sv_od_{tag_s} = channel.acquire %sch_{tid} : channel<{ts}> -> (read<{ts}>, view<{s_i32}xi32>)")
+                    e(f"{ind}func.call @hcwr_mega_epilogue_chunk(%cl_{tid}, {c_ep_off}, {s_buf}, %i_0, %ol_{tid}, %i_0, {hdr_buf}, %auxl_{tid}, {mb_v}, {sc_v}) : (buffer, i32, buffer, i32, buffer, i32, buffer, buffer, index, index)")
+                    e(f"{ind}%woc_{tag_s}, %wocv_{tag_s} = channel.reserve %orch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                    e(f"{ind}channel.publish %woc_{tag_s} : write<tile<1xi32>>")
+                    e(f"{ind}%rd_ev_{tag_s}, %rdv_ev_{tag_s} = channel.acquire %sdch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                    e(f"{ind}channel.release %rd_ev_{tag_s} : read<tile<1xi32>>")
+                    e(f"{ind}channel.release %sr_ev_{tag_s} : read<{ts}>")
+                    e(f"{ind}channel.release %sr_od_{tag_s} : read<{ts}>")
+                    e(f"{ind}%rod_{tag_s}, %rodv_{tag_s} = channel.acquire %odch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                    e(f"{ind}channel.release %rod_{tag_s} : read<tile<1xi32>>")
+
+            # Main M-tile loop (proven Strike-4 m_blk=3, k_blk=256, spr=1 + BFP16EBS8-S epilogue!)
+            e("    %a_fin, %b_fin = scf.for %mo = [%c0 to %nmo step %c1](%ac_mo = %i_0 : i32, %bc_mo = %i_0 : i32) -> (i32, i32) {")
+            # Peeled ki == 0 (mmul, ZERO scf.if in st loop!)
+            e(f"      %ar0, %av0 = channel.acquire %ach_{tid} : channel<{ta}> -> (read<{ta}>, view<{a_i32}xi32>)")
+            e("      %aoff0 = scalar.muli %ac_mo, %i_apkt : i32")
+            e("      %ac_k1 = scalar.xori %ac_mo, %i_1 : i32")
+            e("      %bc_k1 = scf.for %st = [%c0 to %nst step %c1](%bc_g = %bc_mo : i32) -> (i32) {")
+            e("        %boff = scalar.muli %bc_g, %i_bpkt : i32")
+            e("        %st_i = index.cast %st : index to i32")
+            e("        %coff = scalar.muli %st_i, %i_512 : i32")
+            if is_ev:
+                e(f"        %br0, %bv0 = channel.acquire %bch_{tid} : channel<{tb}> -> (read<{tb}>, view<{b_i32}xi32>)")
+                e(f"        %wbr0, %wbrv0 = channel.reserve %brch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                e("        channel.publish %wbr0 : write<tile<1xi32>>")
+            else:
+                e(f"        %rbr0, %rbrv0 = channel.acquire %brch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+            e(f"        low.invoke @v3_uk_mmul(%al_{tid}, %aoff0, {b_buf}, %boff, %cl_{tid}, %coff) : (buffer, i32, buffer, i32, buffer, i32)")
+            if is_ev:
+                e(f"        %rbd0, %rbdv0 = channel.acquire %bdch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                e("        channel.release %rbd0 : read<tile<1xi32>>")
+                e(f"        channel.release %br0 : read<{tb}>")
+            else:
+                e("        channel.release %rbr0 : read<tile<1xi32>>")
+                e(f"        %wbd0, %wbdv0 = channel.reserve %bdch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                e("        channel.publish %wbd0 : write<tile<1xi32>>")
+            e("        %bc_gn = scalar.xori %bc_g, %i_1 : i32")
+            e("        scf.yield %bc_gn : i32")
+            e("      }")
+            e(f"      channel.release %ar0 : read<{ta}>")
+            e("      %ac_end, %bc_end = scf.for %ki = [%c1 to %nk step %c1](%ac_k = %ac_k1 : i32, %bc_k = %bc_k1 : i32) -> (i32, i32) {")
             e(f"        %ar, %av = channel.acquire %ach_{tid} : channel<{ta}> -> (read<{ta}>, view<{a_i32}xi32>)")
-            e("        %ak_t = index.mul %mo, %nk : index")
-            e("        %ak_g = index.add %ak_t, %ki : index")
-            e("        %asl = index.rem %ak_g, %c2 : index")
-            e("        %asl_i = index.cast %asl : index to i32")
-            e("        %aoff_i = scalar.muli %asl_i, %i_apkt : i32")
-            e("        %is_k0 = index.cmp eq, %ki, %c0 : index")
-            e("        scf.for %bg = [%c0 to %nbg step %c1] {")
-            e("          %b_t = index.mul %ak_g, %nbg : index")
-            e("          %b_g = index.add %b_t, %bg : index")
-            e("          %bsl = index.rem %b_g, %c2 : index")
-            e("          %bsl_i = index.cast %bsl : index to i32")
-            e("          %boff0 = scalar.muli %bsl_i, %i_bpkt : i32")
-            e("          %boff1 = scalar.addi %boff0, %i_bstrip : i32")
-            e("          %bg_i = index.cast %bg : index to i32")
-            e("          %coff0 = scalar.muli %bg_i, %i_1024 : i32")
-            e("          %coff1 = scalar.addi %coff0, %i_512 : i32")
+            e("        %aoff = scalar.muli %ac_k, %i_apkt : i32")
+            e("        %ac_kn = scalar.xori %ac_k, %i_1 : i32")
+            e("        %bc_kn = scf.for %st = [%c0 to %nst step %c1](%bc_g = %bc_k : i32) -> (i32) {")
+            e("          %boff = scalar.muli %bc_g, %i_bpkt : i32")
+            e("          %st_i = index.cast %st : index to i32")
+            e("          %coff = scalar.muli %st_i, %i_512 : i32")
             if is_ev:
                 e(f"          %br, %bv = channel.acquire %bch_{tid} : channel<{tb}> -> (read<{tb}>, view<{b_i32}xi32>)")
                 e(f"          %wbr, %wbrv = channel.reserve %brch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
                 e("          channel.publish %wbr : write<tile<1xi32>>")
             else:
                 e(f"          %rbr, %rbrv = channel.acquire %brch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-            e("          scf.if %is_k0 {")
-            e(f"            low.invoke @v3_uk_mmul(%al_{tid}, %aoff_i, {b_buf}, %boff0, %cl_{tid}, %coff0) : (buffer, i32, buffer, i32, buffer, i32)")
-            e(f"            low.invoke @v3_uk_mmul(%al_{tid}, %aoff_i, {b_buf}, %boff1, %cl_{tid}, %coff1) : (buffer, i32, buffer, i32, buffer, i32)")
-            e("          } else {")
-            e(f"            low.invoke @v3_uk_acc(%al_{tid}, %aoff_i, {b_buf}, %boff0, %cl_{tid}, %coff0) : (buffer, i32, buffer, i32, buffer, i32)")
-            e(f"            low.invoke @v3_uk_acc(%al_{tid}, %aoff_i, {b_buf}, %boff1, %cl_{tid}, %coff1) : (buffer, i32, buffer, i32, buffer, i32)")
-            e("          }")
+            e(f"          low.invoke @v3_uk_acc(%al_{tid}, %aoff, {b_buf}, %boff, %cl_{tid}, %coff) : (buffer, i32, buffer, i32, buffer, i32)")
             if is_ev:
                 e(f"          %rbd, %rbdv = channel.acquire %bdch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
                 e("          channel.release %rbd : read<tile<1xi32>>")
@@ -1100,46 +1151,18 @@ def generate_pair_dense_hcwr_mega(
                 e("          channel.release %rbr : read<tile<1xi32>>")
                 e(f"          %wbd, %wbdv = channel.reserve %bdch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
                 e("          channel.publish %wbd : write<tile<1xi32>>")
+            e("          %bc_gn = scalar.xori %bc_g, %i_1 : i32")
+            e("          scf.yield %bc_gn : i32")
             e("        }")
             e(f"        channel.release %ar : read<{ta}>")
+            e("        scf.yield %ac_kn, %bc_kn : i32, i32")
             e("      }")
-
-            # 2. Zero sq_acc + BFP16EBS8-S HCWR Epilogue (8 blocks/chunk, o_cap=2!)
-            e("      scf.for %zi = [%c0 to %c256 step %c16] {")
-            e("        vector.store %z_f16, %sq_clr[%zi] : vector<16xf32>, view<256xf32>")
+            e("      scf.for %mb = [%c0 to %nmblk step %c1] {")
+            e("        scf.for %sc = [%c0 to %ncpm step %c1] {")
+            _emit_ep_one("%i_0", "%mb", "%sc", "ep", "          ")
+            e("        }")
             e("      }")
-            e("      scf.for %chk = [%c0 to %nepc step %c1] {")
-            if is_ev:
-                # Pair ev: S_old for ev is in slot 1 (since 3 header pkts consumed slots 0,1,0!), od in slot 0!
-                e(f"        %rs_ev, %rsv_ev = channel.acquire %srch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-                e(f"        %ow0, %ov0 = channel.reserve %och_{tid} : channel<{to}> -> (write<{to}>, view<{o_i32}xi32>)")
-                e(f"        func.call @hcwr_mega_epilogue_chunk(%cl_{tid}, {s_buf}, %i_spkt, %ol_{tid}, %i_z, %auxl_{tid}, %chk) : (buffer, buffer, i32, buffer, i32, buffer, index)")
-                e("        channel.release %rs_ev : read<tile<1xi32>>")
-                e(f"        %wd_ev, %wdv_ev = channel.reserve %sdch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
-                e("        channel.publish %wd_ev : write<tile<1xi32>>")
-                e(f"        channel.publish %ow0 : write<{to}>")
-                e(f"        %ow1, %ov1 = channel.reserve %och_{tid} : channel<{to}> -> (write<{to}>, view<{o_i32}xi32>)")
-                e(f"        %ro, %rov = channel.acquire %orch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-                e(f"        low.invoke @hcw_copy_out(%ol_{peer}, %ol_{tid}, %i_opkt) : (buffer, buffer, i32)")
-                e("        channel.release %ro : read<tile<1xi32>>")
-                e(f"        %wod, %wodv = channel.reserve %odch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
-                e("        channel.publish %wod : write<tile<1xi32>>")
-                e(f"        channel.publish %ow1 : write<{to}>")
-            else:
-                e(f"        %sr_ev, %sv_ev = channel.acquire %sch_{tid} : channel<{ts}> -> (read<{ts}>, view<{s_i32}xi32>)")
-                e(f"        %ws_ev, %wsv_ev = channel.reserve %srch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
-                e("        channel.publish %ws_ev : write<tile<1xi32>>")
-                e(f"        %sr_od, %sv_od = channel.acquire %sch_{tid} : channel<{ts}> -> (read<{ts}>, view<{s_i32}xi32>)")
-                e(f"        func.call @hcwr_mega_epilogue_chunk(%cl_{tid}, {s_buf}, %i_z, %ol_{tid}, %i_z, %auxl_{tid}, %chk) : (buffer, buffer, i32, buffer, i32, buffer, index)")
-                e(f"        %woc, %wocv = channel.reserve %orch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
-                e("        channel.publish %woc : write<tile<1xi32>>")
-                e(f"        %rd_ev, %rdv_ev = channel.acquire %sdch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-                e("        channel.release %rd_ev : read<tile<1xi32>>")
-                e(f"        channel.release %sr_ev : read<{ts}>")
-                e(f"        channel.release %sr_od : read<{ts}>")
-                e(f"        %rod, %rodv = channel.acquire %odch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-                e("        channel.release %rod : read<tile<1xi32>>")
-            e("      }")
+            e("      scf.yield %ac_end, %bc_end : i32, i32")
             e("    }")
             e("  }")
     e("}")
@@ -1152,9 +1175,13 @@ def main() -> None:
     ap.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("runtime/build/npu_kernels"))
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    for M, N, K in [(4096, 1536, 1536), (8192, 1024, 3072)]:
+    specs = [
+        (5760, 1024, 1536, 3, 256),
+        (11520, 512, 3072, 3, 256),
+    ]
+    for M, N, K, mb, kb in specs:
         name = f"nc16_4k_dense_hcwr_mega_m{M}_n{N}_k{K}"
-        src = generate_pair_dense_hcwr_mega(M, N, K, name)
+        src = generate_pair_dense_hcwr_mega(M, N, K, name, m_blk=mb, k_blk=kb)
         p = args.out_dir / f"{name}.loom"
         p.write_text(src)
         print(f"Wrote {p} ({len(src)} B)")

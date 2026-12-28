@@ -153,71 +153,74 @@ def _emit_dense_w1_relu2_bfp8_uk(
     e("")
 
 
-def unpack_w1_relu2_bfp8_c(raw_u8: np.ndarray, M: int, N: int = 768, m_blk: int = 3) -> np.ndarray:
+def unpack_w1_relu2_bfp8_c(raw_u8: np.ndarray, M: int, N: int = 1024, m_blk: int = 2) -> np.ndarray:
     """Unpack 16-S2MM coalesced pair BFP16EBS8 ReLU^2 output -> [M, N] f32.
 
+    In-place safe layout: [8_col, 2_pair, n_mo, 2_eo, half_strips, 2_mhalf, m_blk, 320 B].
     Each 16x16 tile is stored in a 320 B (5 x 64 B) slot where [0..288) holds 4x8x9 BFP16EBS8.
     """
     M_tile = 4 * m_blk * 16
     n_mo = M // M_tile
     n_strips = N // 128
     half_strips = n_strips // 2
-    # [8_col, 2_pair, n_mo, 2_eo, 2_mhalf, m_blk, half_strips, 320 B]
-    arr = raw_u8.reshape(8, 2, n_mo, 2, 2, m_blk, half_strips, 320)
-    b4 = arr[..., :288].reshape(8, 2, n_mo, 2, 2, m_blk, half_strips, 2, 2, 8, 9)
-    dq = gmega._dequant_bfp8(b4).reshape(8, 2, n_mo, 2, 2, m_blk, half_strips, 2, 2, 8, 8)
-    return np.ascontiguousarray(dq.transpose(2, 1, 4, 5, 7, 9, 0, 3, 6, 8, 10).reshape(M, N))
+    arr = raw_u8.reshape(8, 2, n_mo, 2, half_strips, 2, m_blk, 320)
+    b4 = arr[..., :288].reshape(8, 2, n_mo, 2, half_strips, 2, m_blk, 2, 2, 8, 9)
+    dq = gmega._dequant_bfp8(b4).reshape(8, 2, n_mo, 2, half_strips, 2, m_blk, 2, 2, 8, 8)
+    return np.ascontiguousarray(dq.transpose(2, 1, 5, 6, 7, 9, 0, 3, 4, 8, 10).reshape(M, N))
 
 
 def generate_4k_w1_relu2_bfp8_mega(
     M: int = 49152,
-    N: int = 768,
+    N: int = 1024,
     K: int = 3072,
-    m_blk: int = 3,
-    k_blk: int = 384,
-    kernel_name: str = "nc16_4k_w1_relu2_mega_m49152_n768_k3072",
+    m_blk: int = 2,
+    k_blk: int = 512,
+    kernel_name: str = "nc16_4k_w1_relu2_mega_m49152_n1024_k3072",
 ) -> str:
-    """Strike 6 Megakernel C: A-Share Dense W1 + Fused ReLU^2 + BFP16EBS8 Egress."""
-    assert N == 768 and K % k_blk == 0
-    M_tile = 4 * m_blk * 16  # 192
+    """Strike 6 Megakernel C v3: Exact Strike-4 k_blk=512 N=1024 A-Share + In-Place Fused ReLU^2 + BFP16EBS8 Egress."""
+    assert N in (768, 1024) and K % k_blk == 0
+    M_tile = 4 * m_blk * 16  # 128 (m_blk=2)
     assert M % M_tile == 0
     n_mo = M // M_tile
-    n_k = K // k_blk         # 8
-    k_steps = k_blk // 8     # 48
-    n_strips = N // 128      # 6
-    half_strips = n_strips // 2  # 3
-    a_strip = k_steps * 144      # 6,912 B
-    a_pkt = m_blk * a_strip      # 20,736 B
-    b_pkt = k_steps * 144        # 6,912 B
-    c_half = m_blk * half_strips * 512   # 4,608 B (workspace for k < n_k-1)
-    c_core = 2 * c_half                  # 9,216 B
-    # Output per 16x16 tile = 288 B padded to 320 B (64B aligned) -> half = 3*3*320 = 2,880 B, core = 5,760 B (-37.5%!)
+    n_k = K // k_blk         # 6 (k_blk=512!)
+    k_steps = k_blk // 8     # 64
+    n_strips = N // 128      # 8 (N=1024)
+    half_strips = n_strips // 2  # 4
+    a_strip = k_steps * 144      # 9,216 B
+    a_pkt = m_blk * a_strip      # 18,432 B
+    b_pkt = k_steps * 144        # 9,216 B
+    c_mhalf_stride = m_blk * 512         # 1,024 B (2 m_blk x 512 B)
+    c_gi_stride = 2 * c_mhalf_stride     # 2,048 B per gi
+    c_core = half_strips * c_gi_stride   # 8,192 B (also holds in-place 5,120 B O!)
     o_tile_stride = 320
-    o_half = m_blk * half_strips * o_tile_stride  # 2,880 B
-    o_core = 2 * o_half                           # 5,760 B (exact 64B multiple!)
+    o_mhalf_stride = m_blk * o_tile_stride  # 640 B
+    o_gi_stride = 2 * o_mhalf_stride        # 1,280 B
+    o_core = half_strips * o_gi_stride      # 5,120 B (-37.5% vs 8,192 B!)
     a_i32, b_i32, o_i32 = a_pkt // 4, b_pkt // 4, o_core // 4
     ta, tb, to = f"tile<{a_i32}xi32>", f"tile<{b_i32}xi32>", f"tile<{o_i32}xi32>"
 
     total_a_iters = n_mo * n_k
-    total_b_recs = n_k * half_strips  # 24
-    mt_b_bytes = total_b_recs * b_pkt # 165,888 B per half -> 331,776 B total!
+    total_b_recs = n_k * half_strips  # 24 <= 48!
+    assert total_b_recs <= 48
+    mt_b_bytes = total_b_recs * b_pkt # 221,184 B per half -> 442,368 B total!
     mt_o_cap = 2 if (2 * n_mo <= 512) else 4
     assert 2 * n_mo <= mt_o_cap * 256
     mt_tot = 2 * mt_b_bytes + 2 * a_pkt + 2 * mt_o_cap * o_core
     assert mt_tot <= 524288, f"W1 Mega MemTile overflow: {mt_tot}"
+    # In-place O inside cl_{tid}: ev Core SRAM = 2*18432 + 2*9216 + 8192 = 63,488 B <= 64,768 B (IDENTICAL to Strike 4!)
+    a_core_cap = 2
+    assert 2 * a_pkt + 2 * b_pkt + c_core <= 64768
 
     L: list[str] = []
     e = L.append
-    e(f"// Strike 6 Megakernel C: Fused W1 Dense + ReLU^2 + BFP16EBS8 (M={M}, N={N}, K={K}, O={o_core}B vs {c_core}B, MT={mt_tot}B)")
+    e(f"// Strike 6 Megakernel C v3: k_blk={k_blk} m_blk={m_blk} N={N} In-Place ReLU^2+BFP8 (M={M}, O={o_core}B vs {c_core}B, MT={mt_tot}B)")
     e("aie2p.target<core> @tile")
     e("aie2p.target<array> @array_8col")
     e("")
 
-    c_row_stride = half_strips * 512
-    o_row_stride = half_strips * o_tile_stride
-    gds._emit_unrolled_dense_uk(L, "tile", "uk_mmul", k_steps, m_blk, a_strip, c_row_stride, is_mmul=True)
-    gds._emit_unrolled_dense_uk(L, "tile", "uk_acc", k_steps, m_blk, a_strip, c_row_stride, is_mmul=False)
-    _emit_dense_w1_relu2_bfp8_uk(L, "tile", "uk_last_relu2", k_steps, m_blk, a_strip, c_row_stride, o_row_stride)
+    gds._emit_unrolled_dense_uk(L, "tile", "uk_mmul", k_steps, m_blk, a_strip, 512, is_mmul=True)
+    gds._emit_unrolled_dense_uk(L, "tile", "uk_acc", k_steps, m_blk, a_strip, 512, is_mmul=False)
+    _emit_dense_w1_relu2_bfp8_uk(L, "tile", "uk_last_relu2", k_steps, m_blk, a_strip, 512, o_tile_stride)
 
     # Copy helper for o_core (5,760 B = 22*256 + 2*64)
     e("low.func.def noinline target<amd.xdna.aie2p.core>(@tile) @copy_o_pair(%src: reg<aie2p.ep>, %dst: reg<aie2p.ep>, %dst_off: reg<aie2p.er>) asm {")
@@ -390,7 +393,7 @@ def generate_4k_w1_relu2_bfp8_mega(
 
     for col in range(8):
         e(f"  %mtp_{col} = pipeline.memory<workgroup>[{col}, 1] : pool")
-        if col < 4:
+        if 2 <= col <= 5:
             e(f"  %mt_a_{col} = buffer.alloca<workgroup> pool(%mtp_{col}) align(64) %sz_a2 : buffer")
             e(f"  %mt_av_{col} = buffer.view %mt_a_{col}[%o] : buffer -> view<2x{a_i32}xi32>")
             e(f"  %mt_ach_{col} = channel.bind<fifo> %mt_av_{col}, %cap2 : view<2x{a_i32}xi32>, index -> channel<{ta}>")
@@ -407,21 +410,17 @@ def generate_4k_w1_relu2_bfp8_mega(
         for r in range(4):
             row, tid = 2 + r, col * 4 + r
             is_ev = (r & 1) == 0
-            # Core SRAM: A(41.5 KB? Wait: 2*20,736 = 41,472) + B(2*6,912=13,824? 55.3K) + C(9,216) -> 64.5K!
-            # Use a_cap=1 (20,736 B) or b_cap=1? Wait: in A-share dense N=768, check Core SRAM:
-            # A_cap=1 (20,736) + B_cap=2 (13,824) + C (9,216) + O (ev: 11,520, od: 5,760) = 55,296 B <= 64 KB!
             e(f"  %pool_{tid} = pipeline.memory<workgroup>[{col}, {row}] : pool")
-            e(f"  %al_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %sz_a1 : buffer" if False else f"  %al_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %sz_a1_core : buffer")
+            e(f"  %al_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %sz_a2 : buffer")
             e(f"  %bl_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %sz_b2 : buffer")
             e(f"  %cl_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) %sz_c : buffer")
-            e(f"  %ol_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(64) {'%sz_o2' if is_ev else '%sz_o1'} : buffer")
-            e(f"  %av_{tid} = buffer.view %al_{tid}[%o] : buffer -> view<1x{a_i32}xi32>")
-            e(f"  %ach_{tid} = channel.bind<fifo> %av_{tid}, %cap1 : view<1x{a_i32}xi32>, index -> channel<{ta}>")
+            e(f"  %av_{tid} = buffer.view %al_{tid}[%o] : buffer -> view<2x{a_i32}xi32>")
+            e(f"  %ach_{tid} = channel.bind<fifo> %av_{tid}, %cap2 : view<2x{a_i32}xi32>, index -> channel<{ta}>")
             e(f"  %bv_{tid} = buffer.view %bl_{tid}[%o] : buffer -> view<2x{b_i32}xi32>")
             e(f"  %bch_{tid} = channel.bind<fifo> %bv_{tid}, %cap2 : view<2x{b_i32}xi32>, index -> channel<{tb}>")
             if is_ev:
-                e(f"  %ov_{tid} = buffer.view %ol_{tid}[%o] : buffer -> view<2x{o_i32}xi32>")
-                e(f"  %och_{tid} = channel.bind<fifo> %ov_{tid}, %cap2 : view<2x{o_i32}xi32>, index -> channel<{to}>")
+                e(f"  %ov_{tid} = buffer.view %cl_{tid}[%o] : buffer -> view<1x{o_i32}xi32>")
+                e(f"  %och_{tid} = channel.bind<fifo> %ov_{tid}, %cap1 : view<1x{o_i32}xi32>, index -> channel<{to}>")
             for sn in ("ar", "ad", "or", "od"):
                 e(f"  %{sn}_{tid} = buffer.alloca<workgroup> pool(%pool_{tid}) align(4) %sz8 : buffer")
                 e(f"  %{sn}v_{tid} = buffer.view %{sn}_{tid}[%o] : buffer -> view<2x1xi32>")
@@ -433,16 +432,21 @@ def generate_4k_w1_relu2_bfp8_mega(
 
     a_row_stride = total_a_iters * a_pkt
     for r in range(4):
+        ing_c = 2 + r
         e(f"  %aoff_{r} = index.constant {r * a_row_stride} : offset")
-        e(f"  pipeline.strand workers([{r}, 2], [1, 1], [1, 1]) {{ func.call @w1_a_ing(%ag, %aoff_{r}, %mt_ach_{r}) : (buffer, offset, channel<{ta}>) }}")
+        e(f"  pipeline.strand workers([{ing_c}, 2], [1, 1], [1, 1]) {{ func.call @w1_a_ing(%ag, %aoff_{r}, %mt_ach_{ing_c}) : (buffer, offset, channel<{ta}>) }}")
         dsts = ", ".join(f"%ach_{c * 4 + r}" for c in range(8))
-        e(f"  pipeline.strand workers([{r}, 2], [1, 1], [1, 1]) {{ func.call @w1_a_dist8(%mt_ach_{r}, {dsts}) : (channel<{ta}>, {', '.join([f'channel<{ta}>']*8)}) }}")
+        e(f"  pipeline.strand workers([{ing_c}, 2], [1, 1], [1, 1]) {{ func.call @w1_a_dist8(%mt_ach_{ing_c}, {dsts}) : (channel<{ta}>, {', '.join([f'channel<{ta}>']*8)}) }}")
 
     b_col_bytes = total_b_recs * b_pkt
     pair_out_bytes = 2 * n_mo * o_core
     for col in range(8):
         e(f"  %boff_{col} = index.constant {col * b_col_bytes} : offset")
-        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w1_b_ing_seq(%beg, %boff_{col}, %mt_bch_{col}_0, %bog, %boff_{col}, %mt_bch_{col}_1) : (buffer, offset, channel<{tb}>, buffer, offset, channel<{tb}>) }}")
+        if col in (0, 1, 6, 7):
+            e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w1_b_ing(%beg, %boff_{col}, %mt_bch_{col}_0) : (buffer, offset, channel<{tb}>) }}")
+            e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w1_b_ing(%bog, %boff_{col}, %mt_bch_{col}_1) : (buffer, offset, channel<{tb}>) }}")
+        else:
+            e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w1_b_ing_seq(%beg, %boff_{col}, %mt_bch_{col}_0, %bog, %boff_{col}, %mt_bch_{col}_1) : (buffer, offset, channel<{tb}>, buffer, offset, channel<{tb}>) }}")
         e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w1_b_replay_dist2(%mt_bch_{col}_0, %bch_{col*4+0}, %bch_{col*4+2}) : (channel<{tb}>, channel<{tb}>, channel<{tb}>) }}")
         e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w1_b_replay_dist2(%mt_bch_{col}_1, %bch_{col*4+1}, %bch_{col*4+3}) : (channel<{tb}>, channel<{tb}>, channel<{tb}>) }}")
         for p in range(2):
@@ -465,65 +469,71 @@ def generate_4k_w1_relu2_bfp8_mega(
             e(f"    %nk = index.constant {n_k} : index")
             e(f"    %nk_last = index.constant {n_k - 1} : index")
             e(f"    %nhs = index.constant {half_strips} : index")
+            e(f"    %i_apkt = scalar.constant {a_pkt} : i32")
             e(f"    %i_bpkt = scalar.constant {b_pkt} : i32")
-            e("    %i_512 = scalar.constant 512 : i32")
-            e(f"    %i_320 = scalar.constant {o_tile_stride} : i32")
-            e(f"    %i_chalf = scalar.constant {c_half} : i32")
-            e(f"    %i_ohalf = scalar.constant {o_half} : i32")
-            e(f"    %i_ocore = scalar.constant {o_core} : i32")
-            e("    %i_z = scalar.constant 0 : i32")
-            e("    scf.for %mo = [%c0 to %nmo step %c1] {")
+            e("    %i_0 = scalar.constant 0 : i32")
+            e("    %i_1 = scalar.constant 1 : i32")
+            # Bank-disjoint A-Share + peeled ki==0 and ki==n_k-1 + unrolled hs + IN-PLACE O in cl_{tid}!
+            def _emit_ki_w1(ind: str, tag: str, ac_in: str, bc_in: str, kind: str) -> tuple[str, str]:
+                e(f"{ind}%ar_{tag}, %av_{tag} = channel.acquire %ach_{tid} : channel<{ta}> -> (read<{ta}>, view<{a_i32}xi32>)")
+                e(f"{ind}%aoff_{tag} = scalar.muli {ac_in}, %i_apkt : i32")
+                e(f"{ind}%ac_nx_{tag} = scalar.xori {ac_in}, %i_1 : i32")
+                e(f"{ind}%war_{tag}, %warv_{tag} = channel.reserve %arch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                e(f"{ind}channel.publish %war_{tag} : write<tile<1xi32>>")
+                e(f"{ind}%rpa_{tag}, %rpav_{tag} = channel.acquire %arch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                bc_cur = bc_in
+                for gi in range(half_strips):
+                    gt = f"{tag}_g{gi}"
+                    e(f"{ind}%br_{gt}, %bv_{gt} = channel.acquire %bch_{tid} : channel<{tb}> -> (read<{tb}>, view<{b_i32}xi32>)")
+                    if half_strips % 2 == 0:
+                        e(f"{ind}%boff_{gt} = scalar.constant {(gi % 2) * b_pkt} : i32")
+                        bc_nxt = bc_cur
+                    else:
+                        e(f"{ind}%boff_{gt} = scalar.muli {bc_cur}, %i_bpkt : i32")
+                        bc_nxt = f"%bc_{gt}"
+                        e(f"{ind}{bc_nxt} = scalar.xori {bc_cur}, %i_1 : i32")
+                    e(f"{ind}%c_m0_{gt} = scalar.constant {gi * c_gi_stride} : i32")
+                    e(f"{ind}%c_m1_{gt} = scalar.constant {gi * c_gi_stride + c_mhalf_stride} : i32")
+                    if kind == "last":
+                        # In-place safe: m0 MUST precede m1 so O[gi] never overwrites unread C[gi]!
+                        e(f"{ind}%o_m0_{gt} = scalar.constant {gi * o_gi_stride} : i32")
+                        e(f"{ind}%o_m1_{gt} = scalar.constant {gi * o_gi_stride + o_mhalf_stride} : i32")
+                        a_m0 = f"%al_{tid}" if is_ev else f"%al_{peer}"
+                        a_m1 = f"%al_{peer}" if is_ev else f"%al_{tid}"
+                        e(f"{ind}low.invoke @uk_last_relu2({a_m0}, %aoff_{tag}, %bl_{tid}, %boff_{gt}, %cl_{tid}, %c_m0_{gt}, %cl_{tid}, %o_m0_{gt}) : (buffer, i32, buffer, i32, buffer, i32, buffer, i32)")
+                        e(f"{ind}low.invoke @uk_last_relu2({a_m1}, %aoff_{tag}, %bl_{tid}, %boff_{gt}, %cl_{tid}, %c_m1_{gt}, %cl_{tid}, %o_m1_{gt}) : (buffer, i32, buffer, i32, buffer, i32, buffer, i32)")
+                    else:
+                        uk = "@uk_mmul" if kind == "first" else "@uk_acc"
+                        if is_ev:
+                            e(f"{ind}low.invoke {uk}(%al_{tid}, %aoff_{tag}, %bl_{tid}, %boff_{gt}, %cl_{tid}, %c_m0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke {uk}(%al_{peer}, %aoff_{tag}, %bl_{tid}, %boff_{gt}, %cl_{tid}, %c_m1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                        else:
+                            e(f"{ind}low.invoke {uk}(%al_{tid}, %aoff_{tag}, %bl_{tid}, %boff_{gt}, %cl_{tid}, %c_m1_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                            e(f"{ind}low.invoke {uk}(%al_{peer}, %aoff_{tag}, %bl_{tid}, %boff_{gt}, %cl_{tid}, %c_m0_{gt}) : (buffer, i32, buffer, i32, buffer, i32)")
+                    e(f"{ind}channel.release %br_{gt} : read<{tb}>")
+                    bc_cur = bc_nxt
+                e(f"{ind}channel.release %rpa_{tag} : read<tile<1xi32>>")
+                e(f"{ind}%wad_{tag}, %wadv_{tag} = channel.reserve %adch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
+                e(f"{ind}channel.publish %wad_{tag} : write<tile<1xi32>>")
+                e(f"{ind}%rad_{tag}, %radv_{tag} = channel.acquire %adch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
+                e(f"{ind}channel.release %rad_{tag} : read<tile<1xi32>>")
+                e(f"{ind}channel.release %ar_{tag} : read<{ta}>")
+                return f"%ac_nx_{tag}", bc_cur
+
+            e("    %a_fin, %b_fin = scf.for %mo = [%c0 to %nmo step %c1](%ac_mo = %i_0 : i32, %bc_mo = %i_0 : i32) -> (i32, i32) {")
             if is_ev:
                 e(f"      %ow0, %ov0 = channel.reserve %och_{tid} : channel<{to}> -> (write<{to}>, view<{o_i32}xi32>)")
-            e("      scf.for %ki = [%c0 to %nk step %c1] {")
-            e(f"        %ar, %av = channel.acquire %ach_{tid} : channel<{ta}> -> (read<{ta}>, view<{a_i32}xi32>)")
-            e(f"        %war, %warv = channel.reserve %arch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
-            e("        channel.publish %war : write<tile<1xi32>>")
-            e(f"        %rpa, %rpav = channel.acquire %arch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-            e("        %is_k0 = index.cmp eq, %ki, %c0 : index")
-            e("        %is_klast = index.cmp eq, %ki, %nk_last : index")
-            e("        scf.for %hs = [%c0 to %nhs step %c1] {")
-            e("          %b_t = index.mul %mo, %nk : index")
-            e("          %b_tk = index.add %b_t, %ki : index")
-            e("          %b_g0 = index.mul %b_tk, %nhs : index")
-            e("          %b_g = index.add %b_g0, %hs : index")
-            e("          %bsl = index.rem %b_g, %c2 : index")
-            e("          %bsl_i = index.cast %bsl : index to i32")
-            e("          %boff = scalar.muli %bsl_i, %i_bpkt : i32")
-            e("          %hs_i = index.cast %hs : index to i32")
-            e("          %c_off0 = scalar.muli %hs_i, %i_512 : i32")
-            e("          %c_off1 = scalar.addi %c_off0, %i_chalf : i32")
-            e("          %o_off0 = scalar.muli %hs_i, %i_320 : i32")
-            e("          %o_off1 = scalar.addi %o_off0, %i_ohalf : i32")
-            e(f"          %br, %bv = channel.acquire %bch_{tid} : channel<{tb}> -> (read<{tb}>, view<{b_i32}xi32>)")
-            a_m0 = f"%al_{tid}" if is_ev else f"%al_{peer}"
-            a_m1 = f"%al_{peer}" if is_ev else f"%al_{tid}"
-            e("          scf.if %is_k0 {")
-            e(f"            low.invoke @uk_mmul({a_m0}, %i_z, %bl_{tid}, %boff, %cl_{tid}, %c_off0) : (buffer, i32, buffer, i32, buffer, i32)")
-            e(f"            low.invoke @uk_mmul({a_m1}, %i_z, %bl_{tid}, %boff, %cl_{tid}, %c_off1) : (buffer, i32, buffer, i32, buffer, i32)")
-            e("          } else {")
-            e("            scf.if %is_klast {")
-            e(f"              low.invoke @uk_last_relu2({a_m0}, %i_z, %bl_{tid}, %boff, %cl_{tid}, %c_off0, %ol_{tid}, %o_off0) : (buffer, i32, buffer, i32, buffer, i32, buffer, i32)")
-            e(f"              low.invoke @uk_last_relu2({a_m1}, %i_z, %bl_{tid}, %boff, %cl_{tid}, %c_off1, %ol_{tid}, %o_off1) : (buffer, i32, buffer, i32, buffer, i32, buffer, i32)")
-            e("            } else {")
-            e(f"              low.invoke @uk_acc({a_m0}, %i_z, %bl_{tid}, %boff, %cl_{tid}, %c_off0) : (buffer, i32, buffer, i32, buffer, i32)")
-            e(f"              low.invoke @uk_acc({a_m1}, %i_z, %bl_{tid}, %boff, %cl_{tid}, %c_off1) : (buffer, i32, buffer, i32, buffer, i32)")
-            e("            }")
-            e("          }")
-            e(f"          channel.release %br : read<{tb}>")
-            e("        }")
-            e("        channel.release %rpa : read<tile<1xi32>>")
-            e(f"        %wad, %wadv = channel.reserve %adch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
-            e("        channel.publish %wad : write<tile<1xi32>>")
-            e(f"        %rad, %radv = channel.acquire %adch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-            e("        channel.release %rad : read<tile<1xi32>>")
-            e(f"        channel.release %ar : read<{ta}>")
+            ac1, bc1 = _emit_ki_w1("      ", "k0", "%ac_mo", "%bc_mo", "first")
+            e(f"      %ac_mid, %bc_mid = scf.for %ki = [%c1 to %nk_last step %c1](%ac_k = {ac1} : i32, %bc_k = {bc1} : i32) -> (i32, i32) {{")
+            ac_m, bc_m = _emit_ki_w1("        ", "km", "%ac_k", "%bc_k", "mid")
+            e(f"        scf.yield {ac_m}, {bc_m} : i32, i32")
             e("      }")
+            ac_end, bc_end = _emit_ki_w1("      ", "kl", "%ac_mid", "%bc_mid", "last")
             if is_ev:
                 e(f"      channel.publish %ow0 : write<{to}>")
                 e(f"      %ow1, %ov1 = channel.reserve %och_{tid} : channel<{to}> -> (write<{to}>, view<{o_i32}xi32>)")
                 e(f"      %ro, %rov = channel.acquire %orch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-                e(f"      low.invoke @copy_o_pair(%ol_{peer}, %ol_{tid}, %i_ocore) : (buffer, buffer, i32)")
+                e(f"      low.invoke @copy_o_pair(%cl_{peer}, %cl_{tid}, %i_0) : (buffer, buffer, i32)")
                 e("      channel.release %ro : read<tile<1xi32>>")
                 e(f"      %wod, %wodv = channel.reserve %odch_{tid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
                 e("      channel.publish %wod : write<tile<1xi32>>")
@@ -533,6 +543,7 @@ def generate_4k_w1_relu2_bfp8_mega(
                 e("      channel.publish %woc : write<tile<1xi32>>")
                 e(f"      %rod, %rodv = channel.acquire %odch_{peer} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
                 e("      channel.release %rod : read<tile<1xi32>>")
+            e(f"      scf.yield {ac_end}, {bc_end} : i32, i32")
             e("    }")
             e("  }")
     e("}")
@@ -545,8 +556,8 @@ def main() -> None:
     ap.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("runtime/build/npu_kernels"))
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    name = "nc16_4k_w1_relu2_mega_m49152_n768_k3072"
-    src = generate_4k_w1_relu2_bfp8_mega(49152, 768, 3072, 3, 384, name)
+    name = "nc16_4k_w1_relu2_mega_m49152_n1024_k3072"
+    src = generate_4k_w1_relu2_bfp8_mega(49152, 1024, 3072, 2, 512, name)
     p = args.out_dir / f"{name}.loom"
     p.write_text(src)
     print(f"Wrote {p} ({len(src)} B)")

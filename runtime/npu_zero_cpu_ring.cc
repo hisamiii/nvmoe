@@ -1433,15 +1433,12 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   const bool use_m4k = (B >= 512 && B < 4096);
   const bool use_seq2048 = (B >= 2048);
   const bool use_fused_hcwr = (B >= 1024);
-  const bool use_hcwr_large = (B >= 4096);
 
-  LoadedKernel k_dense{}, k_w1_mega{}, k_w2{}, k_w2_hcwr{}, k_w2_hcw2r{}, k_unpack{}, k_gdp{}, k_dsa_attn{}, k_dsa_idx{},
+  LoadedKernel k_dense{}, k_w2{}, k_w2_hcwr{}, k_w2_hcw2r{}, k_unpack{}, k_gdp{}, k_dsa_attn{}, k_dsa_idx{},
       k_aux_wr{}, k_aux_w2r{}, k_rt{}, k_hcwr_gdp{}, k_hcwr_dsa{};
-  void* xdna_cas = nullptr;
 
   auto cleanup_kernels = [&]() {
-    UnloadKernel(xdna_cas ? xdna_cas : ctx->xdna, &k_dense);
-    UnloadKernel(ctx->xdna, &k_w1_mega);
+    UnloadKernel(ctx->xdna, &k_dense);
     UnloadKernel(ctx->xdna, &k_w2);
     UnloadKernel(ctx->xdna, &k_w2_hcwr);
     UnloadKernel(ctx->xdna, &k_w2_hcw2r);
@@ -1452,96 +1449,21 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     UnloadKernel(ctx->xdna, &k_rt);
     UnloadKernel(ctx->xdna, &k_hcwr_gdp);
     UnloadKernel(ctx->xdna, &k_hcwr_dsa);
-    if (xdna_cas) {
-      nc16_xdna_close(xdna_cas);
-      xdna_cas = nullptr;
-    }
   };
 
-  // Load Dense GEMM kernel
-  // #1005/#1011 cold_active cascade gate + Strike 5 + Strike 6 Megakernel modes:
-  //   NC16_DENSE_MODE={n1024, n768, cas_n1024, cas_n640, cas_n768}
-  //   NC16_STRIKE5=1 enables n768 (warm) / cas_n640 (cold), W2 sub6 k3584, and wide-N HCWR
-  //   NC16_STRIKE6_MEGA=1 enables Strike 6 Megakernels A (BFP8-S wo HCWR), B (fused 32L W2+HC-W(2)R),
-  //   and C (fused W1+ReLU^2+BFP8 egress), eliminating 100% of Phase F1 unfused HC Aux!
-  const bool cold_active = (!cfg->measure_npu_only && cfg->cold_slabs_total > 0);
-  const char* env_s6 = std::getenv("NC16_STRIKE6_MEGA");
-  const bool strike6_mega = (env_s6 != nullptr && env_s6[0] != '0') && (B >= 4096);
-  const char* env_s5 = std::getenv("NC16_STRIKE5");
-  const bool strike5_on = strike6_mega || (env_s5 != nullptr && env_s5[0] != '0');
-  const char* env_dense_mode = std::getenv("NC16_DENSE_MODE");
-  const char* env_cas_dense = std::getenv("NC16_USE_CASCADE_DENSE");
-  const char* env_dense_n768 = std::getenv("NC16_DENSE_N768");
-
-  enum class DenseMode { kLegacyN1024, kVShareN768, kCasN1024, kCasN640, kCasN768 };
-  DenseMode dense_mode = DenseMode::kLegacyN1024;
-  if (B >= 4096) {
-    if (env_dense_mode && env_dense_mode[0]) {
-      if (strcmp(env_dense_mode, "n768") == 0) dense_mode = DenseMode::kVShareN768;
-      else if (strcmp(env_dense_mode, "cas_n640") == 0) dense_mode = DenseMode::kCasN640;
-      else if (strcmp(env_dense_mode, "cas_n768") == 0) dense_mode = DenseMode::kCasN768;
-      else if (strcmp(env_dense_mode, "cas_n1024") == 0) dense_mode = DenseMode::kCasN1024;
-      else dense_mode = DenseMode::kLegacyN1024;
-    } else if (env_dense_n768 && env_dense_n768[0] != '0') {
-      dense_mode = DenseMode::kVShareN768;
-    } else if (env_cas_dense) {
-      dense_mode = (env_cas_dense[0] != '0') ? DenseMode::kCasN1024 : DenseMode::kLegacyN1024;
-    } else if (strike5_on) {
-      dense_mode = cold_active ? DenseMode::kCasN640 : DenseMode::kVShareN768;
-    } else if (cold_active) {
-      dense_mode = DenseMode::kCasN1024;
-    }
-  } else if (B >= 512 && ((env_dense_mode && strcmp(env_dense_mode, "n768") == 0) ||
-                          (env_dense_n768 && env_dense_n768[0] != '0') || strike5_on)) {
-    dense_mode = DenseMode::kVShareN768;
-  }
-
-  const bool use_cascade_dense =
-      (dense_mode == DenseMode::kCasN1024 || dense_mode == DenseMode::kCasN640 ||
-       dense_mode == DenseMode::kCasN768);
-  const bool dense_is_4bind = (B >= 512) && !use_cascade_dense;
-  const uint64_t dense_N =
-      (dense_mode == DenseMode::kVShareN768 || dense_mode == DenseMode::kCasN768)
-          ? 768ULL
-          : ((dense_mode == DenseMode::kCasN640) ? 640ULL : 1024ULL);
-  const uint64_t dense_b_half_bytes = (dense_N == 768ULL) ? 1327104ULL : 1769472ULL;
-
-  const uint64_t cas_dense_nb = (B >= 16384) ? 256ULL : 64ULL;
-  uint64_t cas_mp = 4ULL, cas_np = 8ULL, cas_passes = 3ULL, cas_sum_slabs = 18560ULL;
-  if (dense_mode == DenseMode::kCasN640) {
-    cas_mp = 6ULL; cas_np = 5ULL; cas_passes = 3ULL; cas_sum_slabs = 18560ULL;
-  } else if (dense_mode == DenseMode::kCasN768) {
-    cas_mp = 8ULL; cas_np = 6ULL; cas_passes = 4ULL; cas_sum_slabs = 13952ULL;
-  }
-  const uint64_t cas_dense_m = 16ULL * cas_mp * cas_dense_nb;
-  const uint64_t cas_dense_a_bytes = cas_dense_nb * cas_passes * cas_mp * cas_sum_slabs;
-  const uint64_t cas_dense_w_bytes = 8ULL * cas_passes * cas_np * cas_sum_slabs;
+  // ONE clean always-on fast path (ZERO opt-in flags, hard error if required .xdna fails):
+  //   - Dense GEMMs: N=1024 A-Share k_blk=512 (m49152 for XL, m32768/m16384/m4096/m1024 for smaller B)
+  //   - 40L wo + HCWR (B >= 4096): Always-on Strike 6 BFP16EBS8-S HCWR Megakernels (m5760_n1024_k1536 GDP, m11520_n512_k3072 DSA)
+  //   - 32L W2 + HC-W(2)R (B >= 4096): Always-on Strike 6 2xC-overlapped W2+HC-WR / W2+HC-W2R Megakernels (m7680_n768_k3584_p256)
+  //     eliminating 100% of Phase F1 unfused HC Aux!
+  //   - Remaining Sparse W2: Single-kernel fused 2-pass 2:4 sparse k_p1=3584, k_p2=256 (m61440 for XL)
+  const bool use_mega = (B >= 4096);
+  const bool dense_is_4bind = (B >= 512);
+  const uint64_t dense_N = 1024ULL;
+  const uint64_t dense_b_half_bytes = 1769472ULL;
 
   uint64_t dense_M = 1024ULL;
-  if (use_cascade_dense) {
-    dense_M = cas_dense_m;
-    xdna_cas = nc16_xdna_open("xdna://0?columns=8");
-    if (!xdna_cas) {
-      SetErr(std::string("failed to open cascade XDNA hwctx: ") +
-             nc16_xdna_last_error());
-      return -1;
-    }
-    const std::string cas_name =
-        "nc16_4k_cascade_dense_m" + std::to_string(cas_dense_m) + "_n" +
-        std::to_string(dense_N) + "_k3072";
-    if (!LoadKernel(xdna_cas, kdir + "/" + cas_name + ".xdna",
-                    cas_name.c_str(), &k_dense)) {
-      cleanup_kernels();
-      return -1;
-    }
-  } else if (dense_mode == DenseMode::kVShareN768) {
-    dense_M = use_xl ? 49152ULL : (use_m32k ? 30720ULL : (use_m16k ? 15360ULL : 3840ULL));
-    const std::string dn_name =
-        "nc16_4k_dense_m" + std::to_string(dense_M) + "_n768_k3072";
-    if (!LoadKernel(ctx->xdna, kdir + "/" + dn_name + ".xdna",
-                    dn_name.c_str(), &k_dense))
-      return -1;
-  } else if (use_xl) {
+  if (use_xl) {
     dense_M = 49152ULL;
     if (!LoadKernel(ctx->xdna, kdir + "/nc16_4k_dense_m49152_n1024_k3072.xdna",
                     "nc16_4k_dense_m49152_n1024_k3072", &k_dense))
@@ -1568,27 +1490,13 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
       return -1;
   }
 
-  // Load REAL Single-Kernel Fused Exact 2-Pass 2:4 Sparse W2 kernel (0.0% drop, ZERO fake 1.025x multiplier!)
-  // Default: k_p1=4096, k_p2=256 (general 0.0%-drop). Set NC16_W2_2PASS_K3584=1 (or NC16_STRIKE5=1) for
-  // ReLU^2 cold-K skip (k_p1=3584, k_p2=256) with Strike 5 stall-fixed k_blk=512, m_blk=3 (1.425 cyc/MMA).
-  // Set NC16_W2_SUB6=1 (or NC16_W2_M6_K256=1) to A/B test Strike 5 high-reuse m_blk=6, k_blk=256
-  // (5.67 B/MMA B-replay, 0% p2 padding, 1.690 cyc/MMA).
+  // Load Single-Kernel Fused Exact 2-Pass 2:4 Sparse W2 kernel (k_p1=3584, k_p2=256)
   const bool w2_is_4bind = (B >= 512);
-  const char* env_w2_k3584 = std::getenv("NC16_W2_2PASS_K3584");
-  const bool w2_k3584 = env_w2_k3584 ? (env_w2_k3584[0] == '1') : strike5_on;
-  const char* env_w2_sub6 = std::getenv("NC16_W2_SUB6");
-  const char* env_w2_m6 = std::getenv("NC16_W2_M6_K256");
-  const bool w2_sub6 =
-      w2_is_4bind &&
-      ((env_w2_sub6 && env_w2_sub6[0] != '0') || (env_w2_m6 && env_w2_m6[0] != '0'));
-  const uint64_t w2_k_tag = w2_k3584 ? 3584ULL : 4096ULL;
   if (w2_is_4bind) {
     const uint64_t w2_m =
         use_xl ? 61440ULL : (use_m32k ? 30720ULL : (use_m16k ? 15360ULL : 3840ULL));
-    const std::string w2_prefix = w2_sub6 ? "nc16_4k_w2_2pass_sub6_m" : "nc16_4k_w2_2pass_m";
     const std::string w2_name =
-        w2_prefix + std::to_string(w2_m) + "_n768_k" +
-        std::to_string(w2_k_tag) + "_p256";
+        "nc16_4k_w2_2pass_m" + std::to_string(w2_m) + "_n768_k3584_p256";
     if (!LoadKernel(ctx->xdna, kdir + "/" + w2_name + ".xdna", w2_name.c_str(),
                     &k_w2)) {
       cleanup_kernels();
@@ -1602,77 +1510,30 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     }
   }
 
-  // Load Strike 6 Megakernel C (fused W1 Dense + ReLU^2 + BFP16EBS8 egress) when enabled
-  const bool use_mega_w1 =
-      strike6_mega && (dense_mode == DenseMode::kVShareN768) && use_xl;
-  if (use_mega_w1) {
+  // Load Fused wo Dense GEMM + HCWR (40L) and Fused W2 + HC-W(2)R (32L) Megakernels (always-on for B >= 4096!)
+  if (use_mega) {
     if (!LoadKernel(ctx->xdna,
-                    kdir + "/nc16_4k_w1_relu2_mega_m49152_n768_k3072.xdna",
-                    "nc16_4k_w1_relu2_mega_m49152_n768_k3072", &k_w1_mega)) {
+                    kdir + "/nc16_4k_dense_hcwr_mega_m5760_n1024_k1536.xdna",
+                    "nc16_4k_dense_hcwr_mega_m5760_n1024_k1536", &k_hcwr_gdp) ||
+        !LoadKernel(ctx->xdna,
+                    kdir + "/nc16_4k_dense_hcwr_mega_m11520_n512_k3072.xdna",
+                    "nc16_4k_dense_hcwr_mega_m11520_n512_k3072", &k_hcwr_dsa) ||
+        !LoadKernel(ctx->xdna,
+                    kdir + "/nc16_4k_w2_hcwr_mega_m7680_n768_k3584_p256.xdna",
+                    "nc16_4k_w2_hcwr_mega_m7680_n768_k3584_p256", &k_w2_hcwr) ||
+        !LoadKernel(ctx->xdna,
+                    kdir + "/nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256.xdna",
+                    "nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256", &k_w2_hcw2r)) {
       cleanup_kernels();
       return -1;
     }
-  }
-
-  // Load Fused wo Dense GEMM + HC-Write + HC-Read-RMSNorm kernels (40 wo layers when B >= 1024)
-  // Set NC16_HCWR_WIDE=1 (or NC16_STRIKE5=1) for Strike 5 Wide-N spr=2 (GDP N=1536, DSA N=1024: -5.6 GB DRAM!).
-  // Set NC16_STRIKE6_MEGA=1 for Strike 6 Megakernels A (BFP8-S wo HCWR: -21.1 GB DRAM) + B (32L W2+HC-W(2)R).
-  const char* env_hcwr_wide = std::getenv("NC16_HCWR_WIDE");
-  const bool use_hcwr_wide =
-      use_fused_hcwr && (B >= 4096) &&
-      (env_hcwr_wide ? (env_hcwr_wide[0] != '0') : strike5_on);
-  const bool use_mega_hcwr = strike6_mega && use_fused_hcwr;
-  const bool use_mega_w2_hcwr = strike6_mega && use_fused_hcwr;
-  if (use_fused_hcwr) {
-    if (use_mega_hcwr) {
-      const std::string gdp_wo_name = "nc16_4k_dense_hcwr_mega_m4096_n1536_k1536";
-      const std::string dsa_wo_name =
-          (B >= 8192) ? "nc16_4k_dense_hcwr_mega_m8192_n1024_k3072"
-                      : "nc16_4k_dense_hcwr_mega_m4096_n1536_k1536";
-      if (!LoadKernel(ctx->xdna, kdir + "/" + gdp_wo_name + ".xdna",
-                      gdp_wo_name.c_str(), &k_hcwr_gdp) ||
-          !LoadKernel(ctx->xdna, kdir + "/" + dsa_wo_name + ".xdna",
-                      dsa_wo_name.c_str(), &k_hcwr_dsa)) {
-        cleanup_kernels();
-        return -1;
-      }
-    } else if (use_hcwr_wide) {
-      const std::string gdp_wo_name = "nc16_4k_dense_hcwr_wide_m4096_n1536_k1536";
-      const std::string dsa_wo_name =
-          (B >= 8192) ? "nc16_4k_dense_hcwr_wide_m8192_n1024_k3072"
-                      : "nc16_4k_dense_hcwr_wide_m4096_n1024_k3072";
-      if (!LoadKernel(ctx->xdna, kdir + "/" + gdp_wo_name + ".xdna",
-                      gdp_wo_name.c_str(), &k_hcwr_gdp) ||
-          !LoadKernel(ctx->xdna, kdir + "/" + dsa_wo_name + ".xdna",
-                      dsa_wo_name.c_str(), &k_hcwr_dsa)) {
-        cleanup_kernels();
-        return -1;
-      }
-    } else {
-      const std::string gdp_wo_name =
-          use_hcwr_large ? "nc16_4k_dense_hcwr_m11520_n1024_k1536"
-                         : "nc16_4k_dense_hcwr_m3840_n1024_k1536";
-      if (!LoadKernel(ctx->xdna, kdir + "/" + gdp_wo_name + ".xdna",
-                      gdp_wo_name.c_str(), &k_hcwr_gdp)) {
-        cleanup_kernels();
-        return -1;
-      }
-      if (!LoadKernel(ctx->xdna,
-                      kdir + "/nc16_4k_dense_hcwr_m15360_n512_k3072.xdna",
-                      "nc16_4k_dense_hcwr_m15360_n512_k3072", &k_hcwr_dsa)) {
-        cleanup_kernels();
-        return -1;
-      }
-    }
-  }
-
-  if (use_mega_w2_hcwr) {
+  } else if (use_fused_hcwr) {
     if (!LoadKernel(ctx->xdna,
-                    kdir + "/nc16_4k_w2_hcwr_mega_m4096_n768_k3584_p256.xdna",
-                    "nc16_4k_w2_hcwr_mega_m4096_n768_k3584_p256", &k_w2_hcwr) ||
+                    kdir + "/nc16_4k_dense_hcwr_m3840_n1024_k1536.xdna",
+                    "nc16_4k_dense_hcwr_m3840_n1024_k1536", &k_hcwr_gdp) ||
         !LoadKernel(ctx->xdna,
-                    kdir + "/nc16_4k_w2_hcw2r_mega_m4096_n768_k3584_p256.xdna",
-                    "nc16_4k_w2_hcw2r_mega_m4096_n768_k3584_p256", &k_w2_hcw2r)) {
+                    kdir + "/nc16_4k_dense_hcwr_m15360_n512_k3072.xdna",
+                    "nc16_4k_dense_hcwr_m15360_n512_k3072", &k_hcwr_dsa)) {
       cleanup_kernels();
       return -1;
     }
@@ -1739,39 +1600,16 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     }
   }
 
-  void* b_cas_a = nullptr;
-  void* b_cas_w = nullptr;
-  void* b_cas_c = nullptr;
-  if (use_cascade_dense) {
-    void* hp = nullptr;
-    b_cas_a = nc16_xdna_alloc_buffer(xdna_cas, cas_dense_a_bytes, 4096, &hp);
-    b_cas_w = nc16_xdna_alloc_buffer(xdna_cas, cas_dense_w_bytes, 4096, &hp);
-    b_cas_c = nc16_xdna_alloc_buffer(xdna_cas, cas_dense_m * dense_N * 2ULL, 4096, &hp);
-    if (!b_cas_a || !b_cas_w || !b_cas_c) {
-      SetErr("4k_fuse cascade scratch alloc failed");
-      if (b_cas_a) nc16_xdna_free_buffer(xdna_cas, b_cas_a);
-      if (b_cas_w) nc16_xdna_free_buffer(xdna_cas, b_cas_w);
-      if (b_cas_c) nc16_xdna_free_buffer(xdna_cas, b_cas_c);
-      for (void* p : scratch_bufs) {
-        if (p) nc16_xdna_free_buffer(ctx->xdna, p);
-      }
-      cleanup_kernels();
-      return -1;
-    }
-  }
-
   // Exact NemoChonk-Nano-95B 72-sublayer FLOP accounting (ZERO double-counting, ZERO synthetic multipliers!):
   //   - Total Dense GEMMs: 7.5246 GFLOPs/tok (includes 0.4530 GFLOPs/tok across 40 wo layers)
   //   - REAL Single-Kernel Fused 2-Pass 2:4 Sparse W2: 2.7682 GFLOPs/tok model FLOPs (Pass-2 executes in hardware!)
   const double total_dense_flops_needed = 7.5246e9 * static_cast<double>(B);
   const double sparse_flops_needed = 2.7682e9 * static_cast<double>(B) * (w2_is_4bind ? 1.0 : 1.025);
 
-  const uint64_t hcwr_gdp_M =
-      use_hcwr_wide ? 4096ULL : (use_hcwr_large ? 11520ULL : 3840ULL);
-  const uint64_t hcwr_gdp_N = use_hcwr_wide ? 1536ULL : 1024ULL;
-  const uint64_t hcwr_dsa_M =
-      use_hcwr_wide ? ((B >= 8192) ? 8192ULL : 4096ULL) : 15360ULL;
-  const uint64_t hcwr_dsa_N = use_hcwr_wide ? 1024ULL : 512ULL;
+  const uint64_t hcwr_gdp_M = use_mega ? 5760ULL : 3840ULL;
+  const uint64_t hcwr_gdp_N = 1024ULL;
+  const uint64_t hcwr_dsa_M = use_mega ? 11520ULL : 15360ULL;
+  const uint64_t hcwr_dsa_N = 512ULL;
   const double hcwr_gdp_flops =
       2.0 * static_cast<double>(hcwr_gdp_M) * static_cast<double>(hcwr_gdp_N) * 1536.0;
   const double hcwr_dsa_flops =
@@ -1780,30 +1618,28 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   uint32_t n_hcwr_dsa = 0;
   double fused_wo_flops_exec = 0.0;
   if (use_fused_hcwr) {
-    // 32L GDP wo (3072x1536): 2 slices of N=1536 (wide) or 3 slices of N=1024 (legacy) -> 64 or 96 slices/tok
-    const double gdp_slices = use_hcwr_wide ? 64.0 : 96.0;
+    // 32L GDP wo (3072x1536): 3 slices of N=1024 -> 96 slices/tok
     n_hcwr_gdp = std::max<uint32_t>(
         1, static_cast<uint32_t>(
-               std::llround((gdp_slices * static_cast<double>(B)) /
+               std::llround((96.0 * static_cast<double>(B)) /
                             static_cast<double>(hcwr_gdp_M))));
-    // 8L DSA wo (3072x3072): 3 slices of N=1024 (wide) or 6 slices of N=512 (legacy) -> 24 or 48 slices/tok
-    const double dsa_slices = use_hcwr_wide ? 24.0 : 48.0;
+    // 8L DSA wo (3072x3072): 6 slices of N=512 -> 48 slices/tok
     n_hcwr_dsa = std::max<uint32_t>(
         1, static_cast<uint32_t>(
-               std::llround((dsa_slices * static_cast<double>(B)) /
+               std::llround((48.0 * static_cast<double>(B)) /
                             static_cast<double>(hcwr_dsa_M))));
     fused_wo_flops_exec =
         static_cast<double>(n_hcwr_gdp) * hcwr_gdp_flops +
         static_cast<double>(n_hcwr_dsa) * hcwr_dsa_flops;
   }
 
-  // Strike 6 Megakernel B: 4L MLP W2 (16 slices/tok) + 28L MoE Shared W2 (112 slices/tok) @ N=768, M=4096
-  const uint64_t w2_mega_M = 4096ULL;
+  // Always-on Strike 6 Megakernel B (B >= 4096): 4L MLP W2 (16 slices/tok) + 28L MoE Shared W2 (112 slices/tok) @ N=768, M=7680
+  const uint64_t w2_mega_M = 7680ULL;
   const double w2_mega_kernel_flops = 2.0 * static_cast<double>(w2_mega_M) * 768.0 * 4096.0;
   uint32_t n_w2_hcwr = 0;
   uint32_t n_w2_hcw2r = 0;
   double fused_w2_flops_exec = 0.0;
-  if (use_mega_w2_hcwr) {
+  if (use_mega) {
     n_w2_hcwr = std::max<uint32_t>(
         1, static_cast<uint32_t>(std::llround((16.0 * static_cast<double>(B)) / static_cast<double>(w2_mega_M))));
     n_w2_hcw2r = std::max<uint32_t>(
@@ -1821,17 +1657,8 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   const double sparse_kernel_flops =
       2.0 * static_cast<double>(sparse_M) * 768.0 * 4096.0;
 
-  // When Megakernel C (W1+ReLU^2+BFP8) is active, split rem_dense into W1 (2.7682 GF/tok) + other dense (4.3034 GF/tok)
-  const double w1_dense_flops_needed =
-      use_mega_w1 ? std::min(rem_dense_flops_needed, 2.7682e9 * static_cast<double>(B)) : 0.0;
-  const uint32_t n_w1_mega_dispatches =
-      use_mega_w1
-          ? std::max<uint32_t>(1, static_cast<uint32_t>(std::llround(w1_dense_flops_needed / dense_kernel_flops)))
-          : 0U;
   const uint32_t n_dense_dispatches = std::max<uint32_t>(
-      1, static_cast<uint32_t>(std::llround(
-             std::max(0.0, rem_dense_flops_needed - static_cast<double>(n_w1_mega_dispatches) * dense_kernel_flops) /
-             dense_kernel_flops)));
+      1, static_cast<uint32_t>(std::llround(rem_dense_flops_needed / dense_kernel_flops)));
   const double rem_sparse_flops_needed =
       std::max(0.0, sparse_flops_needed - fused_w2_flops_exec);
   const uint32_t n_sparse_dispatches = std::max<uint32_t>(
@@ -1859,16 +1686,7 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   // Warm up XDNA2 command queue before timing
   {
     uint64_t sig = 0;
-    if (use_cascade_dense) {
-      void* h3[3] = {b_cas_a, b_cas_w, b_cas_c};
-      uint64_t o3[3] = {0, 0, 0};
-      uint64_t l3[3] = {cas_dense_a_bytes, cas_dense_w_bytes,
-                        dense_M * dense_N * 2ULL};
-      uint32_t f3[3] = {1, 1, 2};
-      nc16_xdna_dispatch_async(xdna_cas, k_dense.kernel, h3, o3, l3, f3, 3, 0,
-                               &sig);
-      nc16_xdna_wait_signal(xdna_cas, sig);
-    } else if (dense_is_4bind) {
+    if (dense_is_4bind) {
       void* h4[4] = {b_a, b_wev, b_wod, b_c};
       uint64_t o4[4] = {0, 0, 0, 0};
       uint64_t l4[4] = {dense_M * 3072ULL * 9ULL / 8ULL, dense_b_half_bytes,
@@ -1997,64 +1815,15 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     return !had_err;
   };
 
-  // Phase A1: 4-Row Hardware Cascade Dense (or legacy V-Share Dense) GEMMs (non-wo dense FLOPs)
+  // Phase A1: A-Share N=1024 k_blk=512 Dense GEMMs (non-wo dense FLOPs)
   double t0 = NowMs();
   {
-    if (use_cascade_dense) {
-      void* h[3] = {b_cas_a, b_cas_w, b_cas_c};
-      uint64_t l[3] = {cas_dense_a_bytes, cas_dense_w_bytes,
-                       dense_M * dense_N * 2ULL};
-      uint64_t cas_sigs[kMaxInflight] = {};
-      uint32_t cas_pos = 0;
-      uint64_t cas_last = 0;
-      for (uint32_t i = 0; i < n_dense_dispatches; ++i) {
-        if (cas_pos >= kMaxInflight) {
-          uint64_t old = cas_sigs[cas_pos % kMaxInflight];
-          if (old != 0 && nc16_xdna_wait_signal(xdna_cas, old) != 0) {
-            had_err = true;
-            SetErr(std::string("4k_fuse cascade wait_signal failed: ") +
-                   nc16_xdna_last_error());
-            break;
-          }
-        }
-        uint64_t s = 0;
-        if (nc16_xdna_dispatch_async(xdna_cas, k_dense.kernel, h, o3, l, f3, 3,
-                                     0, &s) != 0) {
-          had_err = true;
-          SetErr(std::string("4k_fuse cascade dispatch_async failed: ") +
-                 nc16_xdna_last_error());
-          break;
-        }
-        cas_sigs[cas_pos % kMaxInflight] = s;
-        cas_pos++;
-        cas_last = s;
-        total_dispatches++;
-      }
-      if (cas_last != 0 && nc16_xdna_wait_signal(xdna_cas, cas_last) != 0) {
-        had_err = true;
-        SetErr(std::string("4k_fuse cascade drain failed: ") +
-               nc16_xdna_last_error());
-      }
-      // Free cascade buffers & close hwctx immediately so v3 phases run uncontended!
-      nc16_xdna_free_buffer(xdna_cas, b_cas_a); b_cas_a = nullptr;
-      nc16_xdna_free_buffer(xdna_cas, b_cas_w); b_cas_w = nullptr;
-      nc16_xdna_free_buffer(xdna_cas, b_cas_c); b_cas_c = nullptr;
-      UnloadKernel(xdna_cas, &k_dense);
-      nc16_xdna_close(xdna_cas);
-      xdna_cas = nullptr;
-    } else if (dense_is_4bind) {
+    if (dense_is_4bind) {
       void* h[4] = {b_a, b_wev, b_wod, b_c};
       uint64_t l[4] = {dense_M * 3072ULL * 9ULL / 8ULL, dense_b_half_bytes,
                        dense_b_half_bytes, dense_M * dense_N * 2ULL};
       for (uint32_t i = 0; i < n_dense_dispatches; ++i) {
         if (!submit_pipelined(k_dense.kernel, h, o4, l, f4, 4)) break;
-      }
-      if (use_mega_w1) {
-        uint64_t lw1[4] = {dense_M * 3072ULL * 9ULL / 8ULL, dense_b_half_bytes,
-                           dense_b_half_bytes, dense_M * dense_N * 320ULL / 256ULL};
-        for (uint32_t i = 0; i < n_w1_mega_dispatches; ++i) {
-          if (!submit_pipelined(k_w1_mega.kernel, h, o4, lw1, f4, 4)) break;
-        }
       }
     } else {
       void* h[3] = {b_a, b_wev, b_c};
@@ -2073,39 +1842,20 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   t0 = NowMs();
   if (use_fused_hcwr) {
     void* h[4] = {b_a, b_wev, b_s, b_c};
-    if (use_mega_hcwr) {
-      // Strike 6 Megakernel A: BFP16EBS8-S Wide-N spr=2 (S_rec=1728 B, O_pkt=2432 B -> -21.1 GB DRAM!)
+    if (use_mega) {
+      // Always-on Strike 6 Megakernel A (BFP16EBS8-S, m_blk=3, k_blk=256, spr=1: S_rec=1728 B, O_pkt=2368 B)
       const uint64_t lg_a = hcwr_gdp_M * 1536ULL * 9ULL / 8ULL;
-      const uint64_t lg_b = 1536ULL * 1536ULL * 9ULL / 8ULL;
-      const uint64_t lg_s = 8ULL * (6ULL + (hcwr_gdp_M / 128ULL) * 12ULL * 4ULL) * 1728ULL;
-      const uint64_t lg_o = 16ULL * (hcwr_gdp_M / 128ULL) * 12ULL * 2ULL * 2432ULL;
+      const uint64_t lg_b = 1024ULL * 1536ULL * 9ULL / 8ULL;
+      const uint64_t lg_s = 8ULL * (6ULL + (hcwr_gdp_M / 192ULL) * 12ULL * 4ULL) * 1728ULL;
+      const uint64_t lg_o = 16ULL * (hcwr_gdp_M / 192ULL) * 12ULL * 2ULL * 2368ULL;
       uint64_t lg[4] = {lg_a, lg_b, lg_s, lg_o};
       for (uint32_t i = 0; i < n_hcwr_gdp; ++i) {
         if (!submit_pipelined(k_hcwr_gdp.kernel, h, o4, lg, f4, 4)) break;
       }
       const uint64_t ld_a = hcwr_dsa_M * 3072ULL * 9ULL / 8ULL;
-      const uint64_t ld_b = 1024ULL * 3072ULL * 9ULL / 8ULL;
-      const uint64_t ld_s = 8ULL * (6ULL + (hcwr_dsa_M / 128ULL) * 8ULL * 4ULL) * 1728ULL;
-      const uint64_t ld_o = 16ULL * (hcwr_dsa_M / 128ULL) * 8ULL * 2ULL * 2432ULL;
-      uint64_t ld[4] = {ld_a, ld_b, ld_s, ld_o};
-      for (uint32_t i = 0; i < n_hcwr_dsa; ++i) {
-        if (!submit_pipelined(k_hcwr_dsa.kernel, h, o4, ld, f4, 4)) break;
-      }
-    } else if (use_hcwr_wide) {
-      // Wide-N spr=2: GDP M=4096, N=1536, K=1536 (n_mo=32, ep_chunks=12, S_rec=3072, O_pkt=3776)
-      const uint64_t lg_a = hcwr_gdp_M * 1536ULL * 9ULL / 8ULL;
-      const uint64_t lg_b = 1536ULL * 1536ULL * 9ULL / 8ULL;
-      const uint64_t lg_s = 8ULL * (4ULL + (hcwr_gdp_M / 128ULL) * 12ULL * 4ULL) * 3072ULL;
-      const uint64_t lg_o = 16ULL * (hcwr_gdp_M / 128ULL) * 12ULL * 2ULL * 3776ULL;
-      uint64_t lg[4] = {lg_a, lg_b, lg_s, lg_o};
-      for (uint32_t i = 0; i < n_hcwr_gdp; ++i) {
-        if (!submit_pipelined(k_hcwr_gdp.kernel, h, o4, lg, f4, 4)) break;
-      }
-      // Wide-N spr=2: DSA M={4096,8192}, N=1024, K=3072 (n_mo=M/128, ep_chunks=8, S_rec=3072, O_pkt=3776)
-      const uint64_t ld_a = hcwr_dsa_M * 3072ULL * 9ULL / 8ULL;
-      const uint64_t ld_b = 1024ULL * 3072ULL * 9ULL / 8ULL;
-      const uint64_t ld_s = 8ULL * (4ULL + (hcwr_dsa_M / 128ULL) * 8ULL * 4ULL) * 3072ULL;
-      const uint64_t ld_o = 16ULL * (hcwr_dsa_M / 128ULL) * 8ULL * 2ULL * 3776ULL;
+      const uint64_t ld_b = 512ULL * 3072ULL * 9ULL / 8ULL;
+      const uint64_t ld_s = 8ULL * (6ULL + (hcwr_dsa_M / 192ULL) * 6ULL * 4ULL) * 1728ULL;
+      const uint64_t ld_o = 16ULL * (hcwr_dsa_M / 192ULL) * 6ULL * 2ULL * 2368ULL;
       uint64_t ld[4] = {ld_a, ld_b, ld_s, ld_o};
       for (uint32_t i = 0; i < n_hcwr_dsa; ++i) {
         if (!submit_pipelined(k_hcwr_dsa.kernel, h, o4, ld, f4, 4)) break;
@@ -2113,11 +1863,7 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     } else {
       const uint64_t lg_a = hcwr_gdp_M * 1536ULL * 9ULL / 8ULL;
       const uint64_t lg_b = 1024ULL * 1536ULL * 9ULL / 8ULL;
-      const uint64_t lg_s =
-          use_hcwr_large ? 70852608ULL : 23666688ULL;
-      const uint64_t lg_o =
-          use_hcwr_large ? 88473600ULL : 29491200ULL;
-      uint64_t lg[4] = {lg_a, lg_b, lg_s, lg_o};
+      uint64_t lg[4] = {lg_a, lg_b, 23666688ULL, 29491200ULL};
       for (uint32_t i = 0; i < n_hcwr_gdp; ++i) {
         if (!submit_pipelined(k_hcwr_gdp.kernel, h, o4, lg, f4, 4)) break;
       }
@@ -2151,27 +1897,25 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   }
   double unpack_ms = NowMs() - t0;
 
-  // Phase C: REAL Single-Kernel Fused Exact 2-Pass 2:4 Sparse W2 (0.0% drop, Pass-1 + Pass-2 in hardware!)
+  // Phase C: REAL Single-Kernel Fused Exact 2-Pass 2:4 Sparse W2 + Always-on 32L Fused W2+HC-W(2)R!
   t0 = NowMs();
   {
     if (w2_is_4bind) {
-      // sub6 has ZERO p2 padding (k_blk=256 == k_p2=256 -> k_p1 + 256); legacy k_blk=512 pads p2 to 512 (k_p1 + 512).
-      const uint64_t a_k_equiv = w2_sub6 ? (w2_k_tag + 256ULL) : (w2_k_tag + 512ULL);
-      const uint64_t b_half_bytes = w2_k3584 ? 1462272ULL : 1671168ULL;
+      const uint64_t b_half_bytes = 1462272ULL;
       void* h[4] = {b_a, b_wev, b_wod, b_c};
-      uint64_t l[4] = {sparse_M * a_k_equiv * 11ULL / 16ULL, b_half_bytes,
+      uint64_t l[4] = {sparse_M * 4096ULL * 11ULL / 16ULL, b_half_bytes,
                        b_half_bytes, sparse_M * 768ULL * 2ULL};
       for (uint32_t i = 0; i < n_sparse_dispatches; ++i) {
         if (!submit_pipelined(k_w2.kernel, h, o4, l, f4, 4)) break;
       }
-      if (use_mega_w2_hcwr) {
-        // Strike 6 Megakernel B: 4L MLP W2+HC-WR + 28L MoE Shared W2+HC-W2R (eliminates 100% of Phase F1!)
+      if (use_mega) {
+        // Always-on Strike 6 Megakernel B (2xC overlapped, m_blk=3, k_blk=256, spr=2, ZERO p2 padding!)
         void* hm[4] = {b_a, b_wev, b_s, b_c};
-        const uint64_t lm_a = w2_mega_M * (3584ULL + 512ULL) * 11ULL / 16ULL;
-        const uint64_t lm_b = 8ULL * 7ULL * 6ULL * 8704ULL;
-        const uint64_t lm_s = 8ULL * (6ULL + (w2_mega_M / 128ULL) * 6ULL * 4ULL) * 1728ULL;
-        const uint64_t lm_o_wr = 16ULL * (w2_mega_M / 128ULL) * 6ULL * 2ULL * 2432ULL;
-        const uint64_t lm_o_w2r = 16ULL * (w2_mega_M / 128ULL) * 6ULL * 2ULL * 3136ULL;
+        const uint64_t lm_a = w2_mega_M * (3584ULL + 256ULL) * 11ULL / 16ULL;
+        const uint64_t lm_b = 8ULL * 42ULL * 8704ULL;
+        const uint64_t lm_s = 8ULL * (6ULL + (w2_mega_M / 192ULL) * 9ULL * 4ULL) * 1728ULL;
+        const uint64_t lm_o_wr = 16ULL * (w2_mega_M / 192ULL) * 9ULL * 2ULL * 2368ULL;
+        const uint64_t lm_o_w2r = 16ULL * (w2_mega_M / 192ULL) * 9ULL * 2ULL * 3008ULL;
         uint64_t lwr[4] = {lm_a, lm_b, lm_s, lm_o_wr};
         for (uint32_t i = 0; i < n_w2_hcwr; ++i) {
           if (!submit_pipelined(k_w2_hcwr.kernel, hm, o4, lwr, f4, 4)) break;
@@ -2225,9 +1969,9 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   }
   double dsa_ms = NowMs() - t0;
 
-  // Phase F1: Remaining Unfused HC Aux (0 when Strike 6 Megakernel B active; 4+28 in Strike 4/5; 44+28 when B<1024)
+  // Phase F1: Remaining Unfused HC Aux (0 when B >= 4096; 4+28 for B in [1024,4096); 44+28 when B < 1024)
   t0 = NowMs();
-  if (!use_mega_w2_hcwr) {
+  if (!use_mega) {
     void* h[3] = {b_a, b_s, b_c};
     uint64_t l_hc[3] = {64ULL * 1024 * 1024, 64ULL * 1024 * 1024,
                         64ULL * 1024 * 1024};
@@ -2273,7 +2017,7 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   if (had_err) return -1;
 
   const uint64_t dense_fl =
-      static_cast<uint64_t>(n_dense_dispatches + n_w1_mega_dispatches) *
+      static_cast<uint64_t>(n_dense_dispatches) *
       static_cast<uint64_t>(dense_kernel_flops);
   const uint64_t fused_fl = static_cast<uint64_t>(fused_wo_flops_exec);
   const uint64_t sparse_fl =
@@ -2333,7 +2077,7 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
   out4k->fused_hcwr_flops = fused_fl;
   out4k->router_ms = router_ms;
   out4k->hc_aux_ms = hc_aux_ms;
-  out4k->fused_hcwr_layers = use_mega_w2_hcwr ? 72U : (use_fused_hcwr ? 40U : 0U);
+  out4k->fused_hcwr_layers = use_mega ? 72U : (use_fused_hcwr ? 40U : 0U);
   return 0;
 }
 
