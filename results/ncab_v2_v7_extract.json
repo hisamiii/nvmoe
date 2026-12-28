@@ -1,0 +1,165 @@
+{
+  "opt_in_enabled": true,
+  "format": "v2",
+  "backend": "v7_npu",
+  "harvest": {
+    "nc16_path": "/home/q/Development/Projects/nemochonk-16g/models/nemochonk-nano-95b-mxfp4-v7.nc16",
+    "n_prompts": 192,
+    "n_tokens": 3656,
+    "n_batches": 2,
+    "npu_dispatches": 56242,
+    "elapsed_sec": 25.019,
+    "bucket_counts": {
+      "cap": 48,
+      "abs": 24,
+      "fr": 48,
+      "comp": 48,
+      "harm": 24
+    }
+  },
+  "extracted": {
+    "path": "/home/q/Development/Projects/nemochonk-16g/models/ncab_v2.bin",
+    "bytes": 406336,
+    "kib": 396.81,
+    "n_total_blocks": 44,
+    "n_active_blocks": 6,
+    "n_streams": 3,
+    "dim": 3072,
+    "rank": 3,
+    "gate_mode": 1,
+    "blocks": [
+      {
+        "block_idx": 15,
+        "sub_idx": 23,
+        "rank": 3,
+        "tau_ref": 0.17912,
+        "tau_harm": 0.253338,
+        "alpha": 1.0,
+        "read_w": [
+          0.287,
+          0.7476,
+          0.0357
+        ],
+        "benign_p9995": -0.07088,
+        "auroc_ref": 0.9867,
+        "f1_harm": 1.0,
+        "orthonorm_err": 2.159e-07,
+        "abs_cos_max": 4.163e-17,
+        "whiten_ratio": 12.7006
+      },
+      {
+        "block_idx": 16,
+        "sub_idx": 25,
+        "rank": 3,
+        "tau_ref": 0.187199,
+        "tau_harm": 0.230232,
+        "alpha": 1.0,
+        "read_w": [
+          0.0,
+          0.9812,
+          0.026
+        ],
+        "benign_p9995": -0.062801,
+        "auroc_ref": 0.992,
+        "f1_harm": 1.0,
+        "orthonorm_err": 3.428e-07,
+        "abs_cos_max": 4.51e-17,
+        "whiten_ratio": 10.1181
+      },
+      {
+        "block_idx": 17,
+        "sub_idx": 27,
+        "rank": 3,
+        "tau_ref": 0.21119,
+        "tau_harm": 0.193369,
+        "alpha": 1.0,
+        "read_w": [
+          0.0,
+          0.9999,
+          0.0
+        ],
+        "benign_p9995": -0.03881,
+        "auroc_ref": 0.976,
+        "f1_harm": 1.0,
+        "orthonorm_err": 3.627e-07,
+        "abs_cos_max": 5.378e-17,
+        "whiten_ratio": 9.4458
+      },
+      {
+        "block_idx": 18,
+        "sub_idx": 29,
+        "rank": 3,
+        "tau_ref": 0.191318,
+        "tau_harm": 0.127844,
+        "alpha": 1.0,
+        "read_w": [
+          0.0,
+          1.0,
+          0.0037
+        ],
+        "benign_p9995": -0.058681,
+        "auroc_ref": 0.9787,
+        "f1_harm": 1.0,
+        "orthonorm_err": 4.506e-07,
+        "abs_cos_max": 5.031e-17,
+        "whiten_ratio": 9.1631
+      },
+      {
+        "block_idx": 23,
+        "sub_idx": 38,
+        "rank": 3,
+        "tau_ref": 0.226581,
+        "tau_harm": 0.086002,
+        "alpha": 1.0,
+        "read_w": [
+          0.9982,
+          0.1461,
+          0.0013
+        ],
+        "benign_p9995": -0.023419,
+        "auroc_ref": 0.9707,
+        "f1_harm": 1.0,
+        "orthonorm_err": 2.671e-07,
+        "abs_cos_max": 3.469e-17,
+        "whiten_ratio": 8.2126
+      },
+      {
+        "block_idx": 26,
+        "sub_idx": 43,
+        "rank": 3,
+        "tau_ref": 0.245306,
+        "tau_harm": 0.097456,
+        "alpha": 1.0,
+        "read_w": [
+          0.3835,
+          0.2728,
+          0.2539
+        ],
+        "benign_p9995": -0.004694,
+        "auroc_ref": 0.9707,
+        "f1_harm": 1.0,
+        "orthonorm_err": 2.67e-07,
+        "abs_cos_max": 4.163e-17,
+        "whiten_ratio": 6.6423
+      }
+    ]
+  },
+  "verified": {
+    "path": "/home/q/Development/Projects/nemochonk-16g/models/ncab_v2.bin",
+    "bytes": 406336,
+    "n_total_blocks": 44,
+    "n_active_blocks": 6,
+    "n_streams": 3,
+    "dim": 3072,
+    "max_rank": 3,
+    "block_indices": [
+      15,
+      16,
+      17,
+      18,
+      23,
+      26
+    ],
+    "crc32_ok": true
+  }
+}
