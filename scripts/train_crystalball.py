@@ -1708,8 +1708,8 @@ def forward_logits_int8_reference(
     wr2d = w_route_i8.reshape(N_MOE_LAYERS * N_EXPERTS, -1)
     acc2 = z_q.astype(np.int32) @ wr2d.astype(np.int32).T
     acc2 = acc2.reshape(B, N_MOE_LAYERS, N_EXPERTS)
-    wr_sc = np.asarray(w_route_scale, dtype=np.float16).astype(np.float32)
-    br = np.asarray(b_route_f16, dtype=np.float16).astype(np.float32)
+    wr_sc = np.asarray(w_route_scale, dtype=np.float16).astype(np.float32).reshape(N_MOE_LAYERS, N_EXPERTS)
+    br = np.asarray(b_route_f16, dtype=np.float16).astype(np.float32).reshape(N_MOE_LAYERS, N_EXPERTS)
     return (
         acc2.astype(np.float32) * (s_z[:, None, None] * wr_sc[None, :, :]) + br[None, :, :]
     ).astype(np.float32)
@@ -1860,6 +1860,14 @@ def _train_rocm_eager_bf16(
         )
 
     torch.compile = _banned_torch_compile
+    # Hard redline: never open /dev/accel/accel0 and /dev/kfd in the same process.
+    for _fd_name in os.listdir("/proc/self/fd"):
+        try:
+            _target = os.readlink(f"/proc/self/fd/{_fd_name}")
+        except OSError:
+            continue
+        if "/dev/accel" in _target:
+            raise RuntimeError(f"Refusing ROCm init while NPU device fd is open: {_target}")
     if not torch.cuda.is_available():
         raise RuntimeError("ROCm GPU requested but torch.cuda.is_available() is False")
     device = torch.device("cuda")
@@ -1942,6 +1950,7 @@ def _train_rocm_eager_bf16(
     best_state = None
     step_idx = 0
     for ep in range(epochs):
+        t_ep = time.perf_counter()
         model.train()
         use_qat = ep >= max(0, epochs - int(qat_final_epochs))
         ep_loss = 0.0
@@ -2022,6 +2031,14 @@ def _train_rocm_eager_bf16(
             best_score = score
             best_val_bce = float(val_m.get("bce", 0.0))
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        print(
+            f"[rocm_ep {ep + 1}/{epochs}] loss={ep_loss / max(1, ep_steps):.5f} "
+            f"val_R@10={val_m.get('recall@10', 0.0) * 100:.2f}% "
+            f"val_R@16={val_m.get('recall@16', 0.0) * 100:.2f}% "
+            f"val_bce={val_m.get('bce', 0.0):.5f} lr={_cur_lr(max(0, step_idx - 1)):.2e} "
+            f"qat={int(use_qat)} dt={time.perf_counter() - t_ep:.1f}s",
+            flush=True,
+        )
     if best_state is not None:
         model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
     ws = model.w_shared.detach().cpu().float().numpy()
@@ -2142,7 +2159,9 @@ def train_and_export(
     router_state: Optional[Dict[str, object]] = None
     ri = router_init.lower().strip()
     if ri in ("auto", "nc16"):
-        if manifest_mode == "dry_run_synthetic" and ri == "auto":
+        if backend_mode == "rocm_bf16":
+            router_diag["reason"] = "skipped on rocm_bf16 to avoid importing NPU repack module alongside /dev/kfd"
+        elif manifest_mode == "dry_run_synthetic" and ri == "auto":
             router_diag["reason"] = "synthetic dry-run trace; router alignment skipped in auto mode"
         else:
             router_state, router_diag = try_load_router_alignment_from_nc16(
@@ -2314,6 +2333,7 @@ def train_and_export(
             )
         )
         wr_norm = wr_norm_flat.reshape(N_MOE_LAYERS, N_EXPERTS, rank).copy()
+        br_f32 = br_f32.reshape(N_MOE_LAYERS, N_EXPERTS).copy()
         dev_label = str(dev_label)
         use_bf16 = True
 
