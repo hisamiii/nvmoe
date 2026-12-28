@@ -1387,12 +1387,14 @@ int DecodeContext::VkRecordNonMoeBlock(uint32_t k_cur, const nc16_block_desc_t& 
           ? &k1_blocks[static_cast<size_t>(b.block_idx)]
           : nullptr;
   if (b.ltype == NC16_BLOCK_MLP) {
+    const bool is_tap_block =
+        tap_capture_enabled && (TapSlotForSubIdx(b.sub_idx) >= 0);
     const bool use_mega = UseVkMegakernel() && k1b && k1b->mlp_w1_ks.valid &&
-                          !tap_capture_enabled && k_cur >= 2u && k_cur <= 16u;
+                          k_cur >= 2u && k_cur <= 16u;
     if (use_mega) perf.vk_megakernel_blocks++;
     const uint32_t kt_pad = (k_cur <= 8u) ? 8u : 16u;
     const bool can_direct_xt =
-        use_mega && (k_cur >= 5u) && (vk_max_k >= kt_pad);
+        use_mega && !is_tap_block && (k_cur >= 5u) && (vk_max_k >= kt_pad);
     if (can_direct_xt) {
       if (VkDispatchReadStreamsRmsNormXt(k_cur, kt_pad, b.ffn_read_logit,
                                          b.ffn_norm_w, vk.x_norm, 1) != 0)
@@ -1494,13 +1496,15 @@ int DecodeContext::VkRecordNonMoeBlock(uint32_t k_cur, const nc16_block_desc_t& 
       return -1;
     return VkDispatchMaybeAbliterate(k_cur, b, abliterate);
   } else if (b.ltype == NC16_BLOCK_LINEAR_ATTN) {
+    const bool is_tap_block =
+        tap_capture_enabled && (TapSlotForSubIdx(b.sub_idx) >= 0);
     const bool use_mega = UseVkMegakernel() && k1b && k1b->gdp_multi.valid &&
                           k1b->gdp_multi.is_v7 && k1b->gdp_wo_ks.valid &&
-                          !tap_capture_enabled && k_cur >= 2u && k_cur <= 16u;
+                          k_cur >= 2u && k_cur <= 16u;
     if (use_mega) perf.vk_megakernel_blocks++;
     const uint32_t kt_pad = (k_cur <= 8u) ? 8u : 16u;
     const bool can_direct_xt =
-        use_mega && (k_cur >= 5u) && (vk_max_k >= kt_pad);
+        use_mega && !is_tap_block && (k_cur >= 5u) && (vk_max_k >= kt_pad);
     if (can_direct_xt) {
       if (VkDispatchReadStreamsRmsNormXt(k_cur, kt_pad, b.attn_read_logit,
                                          b.attn_norm_w, vk.x_norm, 1) != 0)
@@ -3889,9 +3893,7 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
   }
   const bool use_mega = UseVkMegakernel() && k_init >= 2u && k_init <= 16u;
   const uint32_t kt_pad = (k_init <= 8u) ? 8u : 16u;
-  const bool direct_xt =
-      use_mega && use_xt && (vk_max_k >= kt_pad) && !tap_capture_enabled;
-  const uint32_t mega_xt_arg = direct_xt ? kt_pad : 0u;
+  const bool base_direct_xt = use_mega && use_xt && (vk_max_k >= kt_pad);
   const uint64_t w2_rel_base = vk.v6_w2_scales.off - vk.v6_w1_scales.off;
   const uint64_t e8_out_total = w2_rel_base + vk.v6_w2_scales.len;
   const uint64_t h_lat_len =
@@ -3928,11 +3930,15 @@ int DecodeContext::VkTryRunV6Chained1Cb(uint32_t k_init,
       //   - Wave 9: shared_w2 DWZ-48 || persistent fused moe_up (mode=0)
       //   - Wave 10: 1-dispatch combine(shared_w2, mode=3 add routed_out + streams)
       // =====================================================================
+      const bool is_tap_block =
+          tap_capture_enabled && (TapSlotForSubIdx(b.sub_idx) >= 0);
+      const bool direct_xt = base_direct_xt && !is_tap_block;
+      const uint32_t mega_xt_arg = direct_xt ? kt_pad : 0u;
       if (VkDispatchReadStreamsRmsNormDual(
               k_init, mega_xt_arg, b.moe_read_logit, b.moe_pre_norm_w,
               b.attn_read_logit, b.attn_norm_w, vk.routed_in, vk.x_norm, 1) != 0)
         return -1;
-      if (VkMaybeCaptureTap(0u, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
+      if (VkCaptureTapRows(k_init, TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
 
       const bool need_rin_xt = use_xt && !direct_xt;
       if (need_rin_xt) {
@@ -6464,6 +6470,185 @@ int nc16_decode_project_lm_head_bf16(void* ctx, const uint16_t* hidden_bf16,
     }
     out_argmax_ids[t] = best_id;
     if (out_argmax_logits) out_argmax_logits[t] = best_val;
+  }
+  return 0;
+}
+
+int nc16_decode_read_vk_taps(void* ctx, uint32_t n_tokens, float* out_xnorm) {
+  if (!ctx || !out_xnorm || n_tokens == 0u || n_tokens > 16u) {
+    SetDecodeError("nc16_decode_read_vk_taps: invalid args");
+    return -1;
+  }
+  auto* c = static_cast<DecodeContext*>(ctx);
+  if (!c->tap_capture_enabled || !c->k1_aux_host ||
+      c->gpu_vk_tap_xnorm_off == 0) {
+    SetDecodeError("nc16_decode_read_vk_taps: tap capture disabled");
+    return -1;
+  }
+  const size_t bytes =
+      static_cast<size_t>(n_tokens) * 5ULL * 3072ULL * sizeof(float);
+  std::memcpy(out_xnorm, c->k1_aux_host + c->gpu_vk_tap_xnorm_off, bytes);
+  return 0;
+}
+
+int nc16_decode_project_lm_head_screen_topk_bf16(
+    void* ctx, const uint16_t* hidden_bf16, uint32_t k_tokens, uint32_t top_k,
+    int32_t* out_ids, float* out_logits) {
+  if (!ctx || !hidden_bf16 || !out_ids || !out_logits || k_tokens == 0u ||
+      top_k == 0u) {
+    SetDecodeError("nc16_decode_project_lm_head_screen_topk_bf16: invalid args");
+    return -1;
+  }
+  auto* c = static_cast<DecodeContext*>(ctx);
+  if (!c->vk_ws_buf || !c->vk_ws_host || c->vk_max_k == 0) {
+    SetDecodeError(
+        "nc16_decode_project_lm_head_screen_topk_bf16: vk_ws_buf not initialized");
+    return -1;
+  }
+  if (k_tokens > c->vk_max_k) {
+    SetDecodeError(
+        "nc16_decode_project_lm_head_screen_topk_bf16: k_tokens > vk_max_k");
+    return -1;
+  }
+  if (!c->pen_ready || !c->pen_wrad_ready) {
+    SetDecodeError(
+        "nc16_decode_project_lm_head_screen_topk_bf16: penumbra screen unavailable");
+    return -1;
+  }
+  const uint32_t V = c->pen_vocab;
+  const uint32_t K = c->pen_k;
+  const uint32_t n_sh =
+      (c->cs_n_shards == 256u) ? 200u : std::min<uint32_t>(c->cs_n_shards, 256u);
+  if (top_k > n_sh) top_k = n_sh;
+
+  const size_t n_elems = static_cast<size_t>(k_tokens) * c->dim;
+  float* dst = c->VkF32(c->vk.x_norm);
+  for (size_t i = 0; i < n_elems; ++i) {
+    const uint32_t u = static_cast<uint32_t>(hidden_bf16[i]) << 16;
+    std::memcpy(&dst[i], &u, sizeof(float));
+  }
+
+  const uint64_t x_len = static_cast<uint64_t>(k_tokens) * K * 4ULL;
+  const uint64_t ub_len = static_cast<uint64_t>(k_tokens) * V * 4ULL;
+  const uint64_t sh_len = static_cast<uint64_t>(k_tokens) * n_sh * 4ULL;
+  const uint64_t k4_len = static_cast<uint64_t>(k_tokens) * 4ULL;
+
+  if (nc16_hal_batch_begin(c->hal) != 0) {
+    SetDecodeError(nc16_hal_last_error());
+    return -1;
+  }
+  if (k_tokens == 1u && c->kernels.pen_screen_w) {
+    const uint64_t sc[2] = {V, K};
+    void* const bufs[10] = {c->vk_ws_buf, c->pen_buf,   c->pen_buf,
+                            c->pen_buf,   c->pen_buf,   c->vk_ws_buf,
+                            c->vk_ws_buf, c->vk_ws_buf, c->vk_ws_buf,
+                            c->vk_ws_buf};
+    const uint64_t offs[10] = {c->vk.x_norm.off,        c->pen_q4_nib_off,
+                               c->pen_q4_scale_off,     c->pen_wrad_off,
+                               c->pen_inv_d_off,        c->vk.lmh_ub.off,
+                               c->vk.lmh_shard_ids.off, c->vk.lmh_shard_q.off,
+                               c->vk.lmh_surv_cnt.off,  c->vk.lmh_overflow.off};
+    const uint64_t lens[10] = {x_len,               c->pen_q4_nib_len,
+                               c->pen_q4_scale_len, c->pen_wrad_len,
+                               c->pen_inv_d_len,    ub_len,
+                               sh_len,              sh_len,
+                               k4_len,              k4_len};
+    if (c->Dispatch(c->kernels.pen_screen_w, n_sh, 1, 1, sc, 2, bufs, offs,
+                    lens, 10, 1) != 0)
+      return -1;
+  } else if (k_tokens <= 4u && c->kernels.vk_v6_pen_screen_w_k4) {
+    const uint64_t sc[3] = {V, K, k_tokens};
+    void* const bufs[10] = {c->vk_ws_buf, c->pen_buf,   c->pen_buf,
+                            c->pen_buf,   c->pen_buf,   c->vk_ws_buf,
+                            c->vk_ws_buf, c->vk_ws_buf, c->vk_ws_buf,
+                            c->vk_ws_buf};
+    const uint64_t offs[10] = {c->vk.x_norm.off,        c->pen_q4_nib_off,
+                               c->pen_q4_scale_off,     c->pen_wrad_off,
+                               c->pen_inv_d_off,        c->vk.lmh_ub.off,
+                               c->vk.lmh_shard_ids.off, c->vk.lmh_shard_q.off,
+                               c->vk.lmh_surv_cnt.off,  c->vk.lmh_overflow.off};
+    const uint64_t lens[10] = {x_len,               c->pen_q4_nib_len,
+                               c->pen_q4_scale_len, c->pen_wrad_len,
+                               c->pen_inv_d_len,    ub_len,
+                               sh_len,              sh_len,
+                               k4_len,              k4_len};
+    if (c->Dispatch(c->kernels.vk_v6_pen_screen_w_k4, n_sh, 1, 1, sc, 3, bufs,
+                    offs, lens, 10, 1) != 0)
+      return -1;
+  } else if (c->kernels.vk_v6_pen_screen_w_k8 && c->kernels.vk_v6_transpose_x) {
+    const uint32_t n_tb = (k_tokens + 7u) / 8u;
+    const uint64_t half_xt = 8ULL * K * 4ULL;
+    for (uint32_t tb = 0; tb < n_tb; ++tb) {
+      const uint32_t k_sub = std::min<uint32_t>(8u, k_tokens - tb * 8u);
+      nc16_buf_slice_t src_sl{c->vk.x_norm.off + tb * half_xt,
+                              static_cast<uint64_t>(k_sub) * K * 4ULL};
+      nc16_buf_slice_t dst_sl{c->vk.mlp_z.off + tb * half_xt, half_xt};
+      if (c->VkDispatchV6TransposeX(k_sub, static_cast<uint32_t>(K), src_sl,
+                                    dst_sl, (tb + 1u == n_tb) ? 1 : 0) != 0)
+        return -1;
+    }
+    for (uint32_t tb = 0; tb < n_tb; ++tb) {
+      const uint32_t k_sub = std::min<uint32_t>(8u, k_tokens - tb * 8u);
+      const uint64_t t_off = static_cast<uint64_t>(tb) * 8ULL;
+      const uint64_t sc[3] = {V, K, k_sub};
+      void* const bufs[10] = {c->vk_ws_buf, c->pen_buf,   c->pen_buf,
+                              c->pen_buf,   c->pen_buf,   c->vk_ws_buf,
+                              c->vk_ws_buf, c->vk_ws_buf, c->vk_ws_buf,
+                              c->vk_ws_buf};
+      const uint64_t offs[10] = {
+          c->vk.mlp_z.off + tb * half_xt,
+          c->pen_q4_nib_off,
+          c->pen_q4_scale_off,
+          c->pen_wrad_off,
+          c->pen_inv_d_off,
+          c->vk.lmh_ub.off + t_off * V * 4ULL,
+          c->vk.lmh_shard_ids.off + t_off * n_sh * 4ULL,
+          c->vk.lmh_shard_q.off + t_off * n_sh * 4ULL,
+          c->vk.lmh_surv_cnt.off + t_off * 4ULL,
+          c->vk.lmh_overflow.off + t_off * 4ULL};
+      const uint64_t lens[10] = {
+          half_xt,
+          c->pen_q4_nib_len,
+          c->pen_q4_scale_len,
+          c->pen_wrad_len,
+          c->pen_inv_d_len,
+          static_cast<uint64_t>(k_sub) * V * 4ULL,
+          static_cast<uint64_t>(k_sub) * n_sh * 4ULL,
+          static_cast<uint64_t>(k_sub) * n_sh * 4ULL,
+          static_cast<uint64_t>(k_sub) * 4ULL,
+          static_cast<uint64_t>(k_sub) * 4ULL};
+      if (c->Dispatch(c->kernels.vk_v6_pen_screen_w_k8, n_sh, 1, 1, sc, 3, bufs,
+                      offs, lens, 10, (tb + 1u == n_tb) ? 1 : 0) != 0)
+        return -1;
+    }
+  } else {
+    SetDecodeError(
+        "nc16_decode_project_lm_head_screen_topk_bf16: missing screen kernel");
+    return -1;
+  }
+
+  uint64_t sig = 0;
+  if (c->SubmitAsync(&sig) != 0) return -1;
+  if (c->WaitSignal(sig) != 0) return -1;
+
+  const int32_t* sh_ids = c->VkI32(c->vk.lmh_shard_ids);
+  const float* sh_q = c->VkF32(c->vk.lmh_shard_q);
+  uint32_t order[256];
+  for (uint32_t t = 0; t < k_tokens; ++t) {
+    const int32_t* row_ids = sh_ids + static_cast<size_t>(t) * n_sh;
+    const float* row_q = sh_q + static_cast<size_t>(t) * n_sh;
+    for (uint32_t s = 0; s < n_sh; ++s) order[s] = s;
+    std::partial_sort(order, order + top_k, order + n_sh,
+                      [row_q](uint32_t a, uint32_t b) {
+                        return row_q[a] > row_q[b];
+                      });
+    int32_t* dst_ids = out_ids + static_cast<size_t>(t) * top_k;
+    float* dst_lg = out_logits + static_cast<size_t>(t) * top_k;
+    for (uint32_t j = 0; j < top_k; ++j) {
+      const uint32_t s = order[j];
+      dst_ids[j] = row_ids[s];
+      dst_lg[j] = row_q[s];
+    }
   }
   return 0;
 }

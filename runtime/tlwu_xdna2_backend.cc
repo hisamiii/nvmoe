@@ -927,7 +927,22 @@ bool Xdna2LoomBackend::Propose(const TlwuRequestView& req,
   if (!ctx_ || !resp || !resp->draft_tokens || !resp->draft_conf) return false;
 
   // 1. Update context KV cache state
-  if (req.step_id == 0u || req.n_ctx == 0u) {
+  if (req.step_id == 0u) {
+    ctx_len_ = 0;
+    total_ingested_ = 0;
+  }
+  // Ingest-only mode (max_draft_k == 0): appends one 5-layer tap into the
+  // sliding KV cache (~1.5 ms) and returns immediately without running the
+  // 5-layer block-16 forward pass.
+  if (req.max_draft_k == 0u) {
+    if (req.n_taps == kNLayers && req.tap_hidden) {
+      if (!IngestOneTap(req.tap_hidden, req.tap_dtype)) return false;
+    }
+    resp->n_draft = 0;
+    resp->status = kTlwuStatusOk;
+    return true;
+  }
+  if (req.n_ctx == 0u) {
     ctx_len_ = 0;
     total_ingested_ = 0;
   }

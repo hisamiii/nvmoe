@@ -777,6 +777,21 @@ int nc16_decode_read_taps_h(void* ctx, float* out_h_lat);
 // meta + [28][16] i32 host router mirror, 256-byte aligned.
 uint64_t nc16_decode_tap_capture_bytes(void);
 
+// Copies the first `n_tokens` (<= 16) verified tokens' 5-layer taps out of
+// gpu_vk_tap_xnorm_off into `out_xnorm` ([n_tokens][5][3072] float32).
+// Returns 0 on success, -1 when tap capture is disabled or args are invalid.
+int nc16_decode_read_vk_taps(void* ctx, uint32_t n_tokens, float* out_xnorm);
+
+// Fast draft-only LM-head projection: runs ONLY Penumbra Phase A Q4_G128
+// weighted screen (single GPU dispatch, ~2-3 ms vs ~58 ms for exact Phase B
+// fallback) and returns the top-`top_k` (<= n_shards, e.g. 32) candidate IDs
+// and Q4 logits per token row for CandidateSelector or greedy drafting.
+// Acceptance is always verified by the exact target model, so Q4 screen
+// approximation never affects output correctness.
+int nc16_decode_project_lm_head_screen_topk_bf16(
+    void* ctx, const uint16_t* hidden_bf16, uint32_t k_tokens, uint32_t top_k,
+    int32_t* out_ids, float* out_logits);
+
 // Opt-in hook: attaches an external nc16::OmniSuffixEngine* for Cumulative
 // SpecFit + HybridSpec mid-layer truncation and live H-OPT M00..M05 updates.
 int nc16_decode_attach_omni_suffix(void* ctx, void* omni_suffix);

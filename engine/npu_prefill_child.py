@@ -1807,17 +1807,27 @@ def run_v7_pure_npu_prefill(
         for _pf_i in range(min(3, len(schedule))):
             repack.prefetch_dense(_block_dense_names(schedule[_pf_i]))
 
+        # Capture last <=64 prompt tokens' 5-layer TLWU taps (sublayers 5, 21, 39, 57 + final 72)
+        _tap_slot_map = {5: 0, 21: 1, 39: 2, 57: 3}
+        n_tap_tail = min(computed, 64)
+        tlwu_taps_bf16 = np.zeros((n_tap_tail, 5, cfg.dim), dtype=np.uint16)
+
         # Stream all 44 blocks (72 sublayers) 1 block at a time!
         for _sched_i, spec in enumerate(schedule):
             if _sched_i + 3 < len(schedule):
                 repack.prefetch_dense(_block_dense_names(schedule[_sched_i + 3]))
             p = f"layers.{spec.sub_idx}."
+            _tslot = _tap_slot_map.get(spec.sub_idx, -1)
             if spec.ltype == "mlp":
                 read_l = repack.dense_f32(p + "ffn_connection.reader.read_logit")
                 write_l = repack.dense_f32(p + "ffn_connection.writer.write_logit")
                 ret_l = repack.dense_f32(p + "ffn_connection.writer.discount.retention_logit")
                 norm_w = repack.dense_f32(p + "ffn_norm.weight")
                 x_norm = repack.hc_read_rmsnorm(streams, read_l, norm_w, cfg.rms_eps)
+                if _tslot >= 0 and n_tap_tail > 0:
+                    tlwu_taps_bf16[:, _tslot, :] = (
+                        np.ascontiguousarray(x_norm[-n_tap_tail:], dtype=np.float32).view(np.uint32) >> 16
+                    ).astype(np.uint16)
                 z = repack.run_dense_linear_npu(drv, xdna_ctx_ptr, x_norm, [p + "ffn.ffn.w1.weight"], out_slot=0)
                 a = repack.clamped_relu2_inplace(z, cfg.clamp_relu2)
                 upd = repack.run_dense_linear_npu(drv, xdna_ctx_ptr, a, [p + "ffn.ffn.w2.weight"], out_slot=1)
@@ -1830,6 +1840,10 @@ def run_v7_pure_npu_prefill(
                 ret_l = repack.dense_f32(p + "attention_connection.writer.discount.retention_logit")
                 norm_w = repack.dense_f32(p + "attention_norm.weight")
                 x_norm = repack.hc_read_rmsnorm(streams, read_l, norm_w, cfg.rms_eps)
+                if _tslot >= 0 and n_tap_tail > 0:
+                    tlwu_taps_bf16[:, _tslot, :] = (
+                        np.ascontiguousarray(x_norm[-n_tap_tail:], dtype=np.float32).view(np.uint32) >> 16
+                    ).astype(np.uint16)
                 upd = _run_gdp_layer(x_norm, spec.sub_idx, spec.gdp_idx)
                 streams = repack.hc_write_inplace(streams, upd, write_l, ret_l, cfg.max_forget)
 
@@ -1884,6 +1898,10 @@ def run_v7_pure_npu_prefill(
                 m_ret = repack.dense_f32(p + "attention_connection.writer.discount.retention_logit")
                 attn_norm = repack.dense_f32(p + "attention_norm.weight")
                 mixer_in = repack.hc_read_rmsnorm(streams, m_read, attn_norm, cfg.rms_eps)
+                if _tslot >= 0 and n_tap_tail > 0:
+                    tlwu_taps_bf16[:, _tslot, :] = (
+                        np.ascontiguousarray(mixer_in[-n_tap_tail:], dtype=np.float32).view(np.uint32) >> 16
+                    ).astype(np.uint16)
                 if spec.ltype == "shortcut_moe_gdp":
                     m_upd = _run_gdp_layer(mixer_in, spec.sub_idx, spec.gdp_idx)
                 else:
@@ -1932,6 +1950,15 @@ def run_v7_pure_npu_prefill(
             # Keep RSS tightly bounded: evict per-block weight cache every block!
             drv._packed_w_cache.clear()
 
+        # Capture final readout slot 4 for TLWU prompt tail seeding
+        if n_tap_tail > 0:
+            fin_read = repack.dense_f32("wide_residual_readout.read_logit")
+            fin_norm = repack.dense_f32("norm.weight")
+            fin_x = repack.hc_read_rmsnorm(streams[-n_tap_tail:], fin_read, fin_norm, cfg.rms_eps)
+            tlwu_taps_bf16[:, 4, :] = (
+                np.ascontiguousarray(fin_x, dtype=np.float32).view(np.uint32) >> 16
+            ).astype(np.uint16)
+
         if trace_tap is not None:
             # #1018 Crystal-Ball trace tap: final per-token hidden states via the
             # model's exact wide_residual_readout (same readout the legacy
@@ -1954,6 +1981,7 @@ def run_v7_pure_npu_prefill(
             "ckpt_pos": int(ckpt_pos) if want_ckpt else 0,
             "ckpt_gdp_f32": ckpt_flat,
             "npu_dispatches": npu_dispatches,
+            "tlwu_taps_bf16": tlwu_taps_bf16 if n_tap_tail > 0 else None,
         }
     finally:
         repack.moe_prefetch_cancel()
@@ -2275,6 +2303,7 @@ def pack_v7_npu_prefill(handoff_fd: int) -> None:
         ckpt_pos=res["ckpt_pos"],
         ckpt_gdp_f32=res["ckpt_gdp_f32"],
         npu_dispatches=res["npu_dispatches"],
+        tlwu_taps_bf16=res.get("tlwu_taps_bf16"),
     )
     os.ftruncate(handoff_fd, len(blob))
     os.lseek(handoff_fd, 0, os.SEEK_SET)

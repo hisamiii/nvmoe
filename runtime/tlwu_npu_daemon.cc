@@ -703,7 +703,6 @@ int TlwuDaemon::Run() {
 
     const bool valid = req.n_taps <= kTlwuMaxTaps &&
                        req.n_ctx <= kTlwuMaxCtxTokens &&
-                       req.max_draft_k >= 1 &&
                        req.max_draft_k <= kTlwuMaxDraftK &&
                        req.tap_dtype <= kTlwuTapDtypeF32;
 

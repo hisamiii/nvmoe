@@ -82,7 +82,10 @@ class HandoffHeader(ctypes.Structure):
         ("ckpt_gdp_off", ctypes.c_uint64),     # offset of optional ckpt 32L FP32 GDP state
         ("ckpt_gdp_bytes", ctypes.c_uint64),   # bytes of optional ckpt 32L FP32 GDP state
         ("npu_dispatches", ctypes.c_uint64),   # live NPU dispatch count reported by child
-        ("reserved", ctypes.c_uint32 * 26),    # pad to 256 B
+        ("tlwu_taps_off", ctypes.c_uint64),    # offset of optional [N, 5, dim] BF16 TLWU prompt tail taps
+        ("tlwu_taps_bytes", ctypes.c_uint64),  # byte size of optional TLWU prompt tail taps
+        ("tlwu_taps_tokens", ctypes.c_uint32), # number of tail prompt tokens captured (<= 64)
+        ("reserved", ctypes.c_uint32 * 21),    # pad to 256 B
     ]
 
 
@@ -92,6 +95,7 @@ assert ctypes.sizeof(HandoffHeader) == HANDOFF_HEADER_BYTES, (
 
 HANDOFF_FLAG_HAS_LOGITS = 0x1
 HANDOFF_FLAG_HAS_CKPT_GDP = 0x2
+HANDOFF_FLAG_HAS_TLWU_TAPS = 0x4
 
 # GDP per-layer FP32 element counts (must match engine/warm_prefill.py +
 # NemoChonkEngine.serialize_gdp_state_fp32_bytes exactly).
@@ -132,6 +136,10 @@ class HandoffLayout:
     ckpt_gdp_off: int = 0
     ckpt_gdp_bytes: int = 0
     has_ckpt_gdp: bool = False
+    tlwu_taps_off: int = 0
+    tlwu_taps_bytes: int = 0
+    tlwu_taps_tokens: int = 0
+    has_tlwu_taps: bool = False
 
 
 def compute_handoff_layout(
@@ -142,6 +150,7 @@ def compute_handoff_layout(
     vocab_size: int = 0,
     has_logits: bool = False,
     has_ckpt_gdp: bool = False,
+    tlwu_taps_tokens: int = 0,
 ) -> HandoffLayout:
     """Computes the exact byte layout. All sections 256 B aligned; total 4 KiB aligned."""
     streams_bytes = 3 * dim * 4  # [3, dim] FP32
@@ -149,6 +158,8 @@ def compute_handoff_layout(
     dsa_kv_bytes = n_dsa_layers * n_kv_tokens * DSA_KV_BYTES_PER_TOK_PER_LAYER
     logits_bytes = (vocab_size * 4) if (has_logits and vocab_size > 0) else 0
     ckpt_gdp_bytes = gdp_bytes if has_ckpt_gdp else 0
+    n_taps = max(0, int(tlwu_taps_tokens))
+    tlwu_taps_bytes = (n_taps * 5 * dim * 2) if n_taps > 0 else 0
 
     off = HANDOFF_HEADER_BYTES
     streams_off = off
@@ -162,6 +173,9 @@ def compute_handoff_layout(
     ckpt_gdp_off = off if has_ckpt_gdp else 0
     if has_ckpt_gdp:
         off = _align_up(ckpt_gdp_off + ckpt_gdp_bytes, 256)
+    tlwu_taps_off = off if tlwu_taps_bytes > 0 else 0
+    if tlwu_taps_bytes > 0:
+        off = _align_up(tlwu_taps_off + tlwu_taps_bytes, 256)
     total_bytes = max(HANDOFF_HEADER_BYTES, _align_up(off, 4096))
 
     return HandoffLayout(
@@ -183,6 +197,10 @@ def compute_handoff_layout(
         ckpt_gdp_off=ckpt_gdp_off,
         ckpt_gdp_bytes=ckpt_gdp_bytes,
         has_ckpt_gdp=bool(has_ckpt_gdp and ckpt_gdp_bytes > 0),
+        tlwu_taps_off=tlwu_taps_off,
+        tlwu_taps_bytes=tlwu_taps_bytes,
+        tlwu_taps_tokens=n_taps,
+        has_tlwu_taps=bool(tlwu_taps_bytes > 0),
     )
 
 
@@ -201,6 +219,7 @@ class HandoffState:
     ckpt_pos: int = 0
     ckpt_gdp_f32: Optional[np.ndarray] = None
     npu_dispatches: int = 0
+    tlwu_taps_bf16: Optional[np.ndarray] = None  # [n_tap_toks, 5, dim] uint16
 
 
 def _crc32(data: bytes) -> int:
@@ -225,6 +244,7 @@ def serialize_handoff(
     ckpt_pos: int = 0,
     ckpt_gdp_f32: Optional[np.ndarray] = None,
     npu_dispatches: int = 0,
+    tlwu_taps_bf16: Optional[np.ndarray] = None,
 ) -> bytes:
     """Serializes one handoff buffer bit-exactly.
 
@@ -249,6 +269,14 @@ def serialize_handoff(
     has_logits = logits_f32 is not None
     vocab_size = int(logits_f32.shape[0]) if has_logits else 0
     has_ckpt = ckpt_gdp_f32 is not None and int(ckpt_pos) > 0
+    taps_arr = None
+    n_tap_tokens = 0
+    if tlwu_taps_bf16 is not None:
+        taps_arr = np.ascontiguousarray(tlwu_taps_bf16, dtype=np.uint16)
+        assert taps_arr.ndim == 3 and taps_arr.shape[1] == 5 and taps_arr.shape[2] == dim, (
+            f"tlwu_taps_bf16 shape {taps_arr.shape} != (N, 5, {dim})"
+        )
+        n_tap_tokens = int(taps_arr.shape[0])
 
     layout = compute_handoff_layout(
         n_gdp_layers=n_gdp_layers,
@@ -258,6 +286,7 @@ def serialize_handoff(
         vocab_size=vocab_size,
         has_logits=has_logits,
         has_ckpt_gdp=has_ckpt,
+        tlwu_taps_tokens=n_tap_tokens,
     )
 
     buf = bytearray(layout.total_bytes)
@@ -274,6 +303,8 @@ def serialize_handoff(
         cg = np.ascontiguousarray(ckpt_gdp_f32, dtype=np.float32).ravel()
         assert cg.size == expected_gdp, f"ckpt_gdp elems {cg.size} != {expected_gdp}"
         buf[layout.ckpt_gdp_off : layout.ckpt_gdp_off + layout.ckpt_gdp_bytes] = cg.tobytes()
+    if layout.has_tlwu_taps and taps_arr is not None:
+        buf[layout.tlwu_taps_off : layout.tlwu_taps_off + layout.tlwu_taps_bytes] = taps_arr.tobytes()
 
     # CRC over the whole payload region (everything after the header).
     payload = bytes(buf[HANDOFF_HEADER_BYTES : layout.total_bytes])
@@ -293,6 +324,8 @@ def serialize_handoff(
     flags = HANDOFF_FLAG_HAS_LOGITS if layout.has_logits else 0
     if layout.has_ckpt_gdp:
         flags |= HANDOFF_FLAG_HAS_CKPT_GDP
+    if layout.has_tlwu_taps:
+        flags |= HANDOFF_FLAG_HAS_TLWU_TAPS
     hdr.flags = flags
     hdr.streams_off = layout.streams_off
     hdr.streams_bytes = layout.streams_bytes
@@ -308,6 +341,9 @@ def serialize_handoff(
     hdr.ckpt_gdp_off = layout.ckpt_gdp_off
     hdr.ckpt_gdp_bytes = layout.ckpt_gdp_bytes
     hdr.npu_dispatches = int(npu_dispatches)
+    hdr.tlwu_taps_off = layout.tlwu_taps_off
+    hdr.tlwu_taps_bytes = layout.tlwu_taps_bytes
+    hdr.tlwu_taps_tokens = layout.tlwu_taps_tokens
     buf[0:HANDOFF_HEADER_BYTES] = bytes(hdr)
     return bytes(buf)
 
@@ -341,6 +377,11 @@ def deserialize_handoff(buf: bytes) -> HandoffState:
         vocab_size=int(hdr.vocab_size),
         has_logits=bool(hdr.flags & HANDOFF_FLAG_HAS_LOGITS),
         has_ckpt_gdp=bool(hdr.flags & HANDOFF_FLAG_HAS_CKPT_GDP),
+        tlwu_taps_tokens=(
+            int(hdr.tlwu_taps_tokens)
+            if (hdr.flags & HANDOFF_FLAG_HAS_TLWU_TAPS)
+            else 0
+        ),
     )
     if layout.total_bytes != total:
         raise ValueError(f"layout total {layout.total_bytes} != header {total}")
@@ -367,6 +408,14 @@ def deserialize_handoff(buf: bytes) -> HandoffState:
         ckpt_gdp = np.frombuffer(buf, dtype=np.float32,
                                  count=int(hdr.n_gdp_layers) * GDP_LAYER_ELEMS,
                                  offset=layout.ckpt_gdp_off).copy()
+    tlwu_taps = None
+    if layout.has_tlwu_taps and layout.tlwu_taps_tokens > 0:
+        tlwu_taps = np.frombuffer(
+            buf,
+            dtype=np.uint16,
+            count=layout.tlwu_taps_tokens * 5 * int(hdr.dim),
+            offset=layout.tlwu_taps_off,
+        ).reshape(layout.tlwu_taps_tokens, 5, int(hdr.dim)).copy()
 
     return HandoffState(
         prompt_len=int(hdr.prompt_len),
@@ -380,6 +429,7 @@ def deserialize_handoff(buf: bytes) -> HandoffState:
         ckpt_pos=int(hdr.ckpt_pos) if layout.has_ckpt_gdp else 0,
         ckpt_gdp_f32=ckpt_gdp,
         npu_dispatches=int(hdr.npu_dispatches),
+        tlwu_taps_bf16=tlwu_taps,
     )
 
 

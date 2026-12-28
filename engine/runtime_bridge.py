@@ -1928,6 +1928,23 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_float),
     ]
     lib.nc16_decode_project_lm_head_bf16.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_project_lm_head_screen_topk_bf16"):
+        lib.nc16_decode_project_lm_head_screen_topk_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.nc16_decode_project_lm_head_screen_topk_bf16.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_read_vk_taps"):
+        lib.nc16_decode_read_vk_taps.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.nc16_decode_read_vk_taps.restype = ctypes.c_int
     lib.nc16_decode_preload_experts.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_int32),
@@ -2416,6 +2433,58 @@ class DecodeStepBridge:
                 f"nc16_decode_project_lm_head_bf16 failed: {self.last_error()}"
             )
         return out_ids, out_lgs
+
+    def project_lm_head_screen_topk_bf16(
+        self,
+        hidden_bf16: bytes | bytearray | memoryview | np.ndarray,
+        k_tokens: int,
+        top_k: int = 32,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Fast draft-only Penumbra Phase A Q4 screen projection (~2-3 ms vs
+        ~58 ms for full Phase B exact fallback). Returns (ids [k, top_k] i32,
+        logits [k, top_k] f32)."""
+        k = int(k_tokens)
+        tk = int(top_k)
+        if isinstance(hidden_bf16, np.ndarray):
+            h_u16 = np.ascontiguousarray(hidden_bf16.view(np.uint16)).ravel()
+        else:
+            h_u16 = np.ascontiguousarray(np.frombuffer(hidden_bf16, dtype=np.uint16))
+        if h_u16.size < k * 3072:
+            raise ValueError(
+                f"project_lm_head_screen_topk_bf16: expected >= {k * 3072} uint16s, got {h_u16.size}"
+            )
+        out_ids = np.empty((k, tk), dtype=np.int32)
+        out_lgs = np.empty((k, tk), dtype=np.float32)
+        rc = int(
+            self._lib.nc16_decode_project_lm_head_screen_topk_bf16(
+                self._handle,
+                h_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                k,
+                tk,
+                out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                out_lgs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"nc16_decode_project_lm_head_screen_topk_bf16 failed: {self.last_error()}"
+            )
+        return out_ids, out_lgs
+
+    def read_vk_taps(self, n_tokens: int) -> np.ndarray:
+        """Copies [n_tokens, 5, 3072] f32 taps captured during verify_k."""
+        n = int(n_tokens)
+        out = np.empty((n, 5, 3072), dtype=np.float32)
+        rc = int(
+            self._lib.nc16_decode_read_vk_taps(
+                self._handle,
+                n,
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nc16_decode_read_vk_taps failed: {self.last_error()}")
+        return out
 
     def preload_experts(self, item_ids) -> int:
         """Sequentially preloads expert item ids into free slab-pool slots

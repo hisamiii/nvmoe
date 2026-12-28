@@ -457,12 +457,12 @@ class TlwuDaemonClient:
 
         n_taps = len(tap_hidden)
         n_ctx = len(context_tokens)
-        if not (1 <= n_taps <= MAX_TAPS):
-            raise ValueError(f"n_taps {n_taps} outside 1..{MAX_TAPS}")
+        if not (0 <= n_taps <= MAX_TAPS):
+            raise ValueError(f"n_taps {n_taps} outside 0..{MAX_TAPS}")
         if not (0 <= n_ctx <= MAX_CTX_TOKENS):
             raise ValueError(f"n_ctx {n_ctx} outside 0..{MAX_CTX_TOKENS}")
-        if not (1 <= max_draft_k <= MAX_DRAFT_K):
-            raise ValueError(f"max_draft_k {max_draft_k} outside 1..{MAX_DRAFT_K}")
+        if not (0 <= max_draft_k <= MAX_DRAFT_K):
+            raise ValueError(f"max_draft_k {max_draft_k} outside 0..{MAX_DRAFT_K}")
         if tap_dtype == "bf16":
             dtype_code = TAP_DTYPE_BF16
             tap_len = Bf16TapBytes

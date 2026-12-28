@@ -415,6 +415,8 @@ class NemoChonkEngine:
         self.tlwu_lm_head_mode = str(tlwu_lm_head_mode)
         self._tlwu_driver = None
         self._tlwu_daemon = None
+        self._tlwu_selector = None
+        self._last_npu_prompt_taps_bf16 = None
         self._tlwu_spawner_pool = None
         self._tlwu_dynk = None
         self._tlwu_step_id = 0
@@ -1001,6 +1003,12 @@ class NemoChonkEngine:
             except Exception:
                 pass
             self._tlwu_daemon = None
+        if self._tlwu_selector is not None:
+            try:
+                self._tlwu_selector.close()
+            except Exception:
+                pass
+            self._tlwu_selector = None
         if self._tlwu_spawner_pool is not None:
             try:
                 self._tlwu_spawner_pool.shutdown(wait=False)
@@ -4325,6 +4333,7 @@ class NemoChonkEngine:
                     ckpt_pos=ckpt_target,
                 )
                 self.import_handoff_state(fd_result.state, prefill_ids, start_pos=start_pos)
+                self._last_npu_prompt_taps_bf16 = getattr(fd_result.state, "tlwu_taps_bf16", None)
                 pf = PrefillResult(
                     final_streams=fd_result.state.streams.copy(),
                     prompt_tokens=len(prefill_ids),
@@ -4524,11 +4533,6 @@ class NemoChonkEngine:
                 self._tlwu_dynk.reset()
             except Exception:
                 pass
-        pearl_pool = None
-        pearl_fut = None
-        if tlwu_daemon is not None:
-            from concurrent.futures import ThreadPoolExecutor
-            pearl_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pearl-npu")
 
         def _read_taps_bf16() -> Optional[List[bytes]]:
             if self.decode_step is None or not self.tap_capture:
@@ -4543,22 +4547,76 @@ class NemoChonkEngine:
             except Exception:
                 return None
 
-        def _project_tlwu_hidden(k_draft: int) -> Optional[List[int]]:
+        def _tlwu_ingest_one(taps_bf16: List[bytes]) -> None:
+            if tlwu_daemon is None or not taps_bf16:
+                return
+            try:
+                tlwu_daemon.propose(
+                    taps_bf16,
+                    [],
+                    0,
+                    tap_dtype="bf16",
+                    step_id=self._tlwu_step_id,
+                    timeout_s=2.0,
+                )
+                self._tlwu_step_id += 1
+            except Exception:
+                pass
+
+        # Seed TLWU KV cache with prompt tail taps (from NPU prefill or GPU prefill)
+        if tlwu_daemon is not None:
+            npu_taps = self._last_npu_prompt_taps_bf16
+            self._last_npu_prompt_taps_bf16 = None
+            if npu_taps is not None and npu_taps.ndim == 3 and npu_taps.shape[0] > 0:
+                for ti in range(int(npu_taps.shape[0])):
+                    _tlwu_ingest_one([npu_taps[ti, s].tobytes() for s in range(5)])
+            else:
+                init_tp = _read_taps_bf16()
+                if init_tp is not None:
+                    _tlwu_ingest_one(init_tp)
+
+        def _project_tlwu_hidden(k_draft: int, anchor_id: int) -> Tuple[Optional[List[int]], Optional[List[float]]]:
             """Projects rows 1..k_draft of tlwu's [16, 3072] BF16 hidden states
-            through the GPU Penumbra / LM-head into exact draft token IDs."""
+            through fast Penumbra Phase A Q4 screen (~2.5 ms) + mmap'd
+            CandidateSelector (< 2 ms) into exact draft token IDs + path probs."""
             if tlwu_daemon is None or self.decode_step is None or k_draft <= 0:
-                return None
+                return None, None
             raw_h = tlwu_daemon.last_hidden_bf16()
             row_bytes = int(self.cfg.dim) * 2  # 6,144 B per BF16 row
             end_off = (k_draft + 1) * row_bytes
             if not raw_h or len(raw_h) < end_off:
-                return None
+                return None, None
             # Row 0 is the anchor output; rows 1..k_draft are the k_draft drafts!
             rows_1_to_k = raw_h[row_bytes:end_off]
+            if hasattr(self.decode_step, "project_lm_head_screen_topk_bf16"):
+                cids, clgs = self.decode_step.project_lm_head_screen_topk_bf16(
+                    rows_1_to_k, k_draft, top_k=32
+                )
+                if self._tlwu_selector is not None:
+                    chosen, step_probs = self._tlwu_selector.select_greedy(
+                        rows_1_to_k, cids, clgs, anchor_id
+                    )
+                    # CausalCut: on NVMe-bound MoE caches, low-confidence draft
+                    # tokens trigger expensive cold SSD misses that get rejected.
+                    # Keep only the high-confidence prefix (step_p >= 0.35 and
+                    # cumulative path_p >= 0.18).
+                    kept: List[int] = []
+                    cum_p: List[float] = [1.0]
+                    acc_p = 1.0
+                    for tok_c, sp in zip(chosen[:k_draft], step_probs[:k_draft]):
+                        sp_f = max(0.0, min(1.0, float(sp)))
+                        next_p = acc_p * sp_f
+                        if sp_f < 0.35 or next_p < 0.18:
+                            break
+                        kept.append(int(tok_c))
+                        acc_p = next_p
+                        cum_p.append(acc_p)
+                    return kept, (cum_p if kept else None)
+                return [int(cids[i, 0]) for i in range(k_draft)], None
             ids_arr, _ = self.decode_step.project_lm_head_bf16(
                 rows_1_to_k, k_draft, cs_margin=-1e-4
             )
-            return [int(t) for t in ids_arr[:k_draft]]
+            return [int(t) for t in ids_arr[:k_draft]], None
 
         try:
             while emitted_total < max_new:
@@ -4584,53 +4642,36 @@ class NemoChonkEngine:
                             prop_tokens = list(prop.tokens)
                             prop_match_len = prop.match_len
                             prop_source = "omnisuffix"
-                        # Hybrid OmniSuffix -> FD-isolated XDNA2 nc16_tlwu_daemon + GPU Penumbra + PEARL + DynK!
+                        # Hybrid OmniSuffix -> FD-isolated XDNA2 nc16_tlwu_daemon + Penumbra Q4 screen + CandidateSelector + CausalCut!
                         if prop_dlen == 0 and tlwu_daemon is not None:
-                            dyn_k = (
-                                int(self._tlwu_dynk.choose_k())
-                                if (self._tlwu_dynk is not None and hasattr(self._tlwu_dynk, "choose_k"))
-                                else min(4, self.tlwu_max_draft_k)
-                            )
-                            dyn_k = max(1, min(dyn_k, self.vk_max_k - 1 if self.vk_max_k > 1 else 15))
+                            # Draft up to K=6 on NPU+screen (~10 ms fixed cost), then
+                            # CausalCut prunes the low-confidence tail before verify_k
+                            # so only high-acceptance prefixes pay NVMe miss cost!
+                            dyn_k = min(6, self.tlwu_max_draft_k, self.vk_max_k - 1 if self.vk_max_k > 1 else 6)
+                            dyn_k = max(2, dyn_k)
                             d_res = None
-                            d_k = dyn_k
-                            if pearl_fut is not None:
-                                fut_anchor, fut_k, fut_obj = pearl_fut
-                                pearl_fut = None
-                                # Always drain background PEARL propose() before touching shm!
-                                try:
-                                    fut_res = fut_obj.result(timeout=2.0)
-                                except Exception:
-                                    fut_res = None
-                                if fut_res is not None and fut_anchor == cur_tok:
-                                    d_res = fut_res
-                                    d_k = fut_k
-                            if d_res is None:
-                                taps_bf16 = _read_taps_bf16()
-                                if taps_bf16 is not None:
-                                    ctx_tail = (self.token_history[-4095:] + [cur_tok])[-4096:]
-                                    try:
-                                        d_res = tlwu_daemon.propose(
-                                            taps_bf16,
-                                            ctx_tail,
-                                            dyn_k,
-                                            tap_dtype="bf16",
-                                            step_id=self._tlwu_step_id,
-                                            timeout_s=2.0,
-                                        )
-                                        self._tlwu_step_id += 1
-                                        d_k = dyn_k
-                                    except Exception:
-                                        d_res = None
+                            try:
+                                d_res = tlwu_daemon.propose(
+                                    [],
+                                    [cur_tok],
+                                    dyn_k,
+                                    tap_dtype="bf16",
+                                    step_id=self._tlwu_step_id,
+                                    timeout_s=2.0,
+                                )
+                                self._tlwu_step_id += 1
+                            except Exception:
+                                d_res = None
                             if d_res is not None and getattr(d_res, "status", 1) == 0:
-                                proj_toks = _project_tlwu_hidden(d_k)
-                                if proj_toks:
+                                proj_toks, proj_probs = _project_tlwu_hidden(dyn_k, cur_tok)
+                                if proj_toks is not None:
                                     prop_tokens = proj_toks
                                     prop_dlen = len(prop_tokens)
                                     prop_match_len = 0
+                                    prop_path_probs = proj_probs
                                     prop_source = "tlwu_xdna2"
                                 elif d_res.tokens:
-                                    prop_tokens = [int(t) for t in d_res.tokens[:d_k]]
+                                    prop_tokens = [int(t) for t in d_res.tokens[:dyn_k]]
                                     prop_dlen = len(prop_tokens)
                                     prop_match_len = 0
                                     prop_source = "tlwu_xdna2"
@@ -4648,34 +4689,6 @@ class NemoChonkEngine:
                             if (self.draft_minmax is not None and dm_prop is not None)
                             else 0
                         )
-                        # PEARL concurrent overlap: speculatively kick off next NPU draft
-                        # assuming full acceptance (using t-1 taps) while GPU verifies!
-                        if pearl_pool is not None and tlwu_daemon is not None and pearl_fut is None and prop_source == "tlwu_xdna2":
-                            taps_next = _read_taps_bf16()
-                            if taps_next is not None:
-                                pred_anchor = int(batch_toks[-1])
-                                pred_ctx = (self.token_history[-4080:] + batch_toks)[-4096:]
-                                next_k = (
-                                    int(self._tlwu_dynk.choose_k())
-                                    if (self._tlwu_dynk is not None and hasattr(self._tlwu_dynk, "choose_k"))
-                                    else min(4, self.tlwu_max_draft_k)
-                                )
-                                next_k = max(1, min(next_k, self.vk_max_k - 1 if self.vk_max_k > 1 else 15, self.tlwu_max_draft_k))
-                                step_for_fut = self._tlwu_step_id
-                                self._tlwu_step_id += 1
-                                pearl_fut = (
-                                    pred_anchor,
-                                    next_k,
-                                    pearl_pool.submit(
-                                        tlwu_daemon.propose,
-                                        taps_next,
-                                        pred_ctx,
-                                        next_k,
-                                        tap_dtype="bf16",
-                                        step_id=step_for_fut,
-                                        timeout_s=2.0,
-                                    ),
-                                )
 
                         if self.backend == "loom_gpu" and self.decode_step is not None and self._vk_ws_buf is not None:
                             try:
@@ -4701,6 +4714,21 @@ class NemoChonkEngine:
                                 else:
                                     emitted.append(int(argmax_ids[k_exec - 1]))
                                 self.decode_step.verify_commit(acc + 1, cur_pos)
+                                if tlwu_daemon is not None and self.tap_capture:
+                                    try:
+                                        if hasattr(self.decode_step, "read_vk_taps"):
+                                            vk_taps = self.decode_step.read_vk_taps(acc + 1)
+                                            bf16_all = (
+                                                np.ascontiguousarray(vk_taps, dtype=np.float32).view(np.uint32) >> 16
+                                            ).astype(np.uint16)
+                                            for _jt in range(acc + 1):
+                                                _tlwu_ingest_one([bf16_all[_jt, _s].tobytes() for _s in range(5)])
+                                        else:
+                                            _tp1 = _read_taps_bf16()
+                                            if _tp1 is not None:
+                                                _tlwu_ingest_one(_tp1)
+                                    except Exception:
+                                        pass
                             except Exception:
                                 # H1C: abort any open verify window so rejected speculative
                                 # tails never pollute the expert cache.
@@ -4811,6 +4839,10 @@ class NemoChonkEngine:
 
                 if not did_spec:
                     next_tok = self.step_and_sample(cur_tok, cur_pos, params, rng, abliterate=ablit)
+                    if tlwu_daemon is not None:
+                        _tp1 = _read_taps_bf16()
+                        if _tp1 is not None:
+                            _tlwu_ingest_one(_tp1)
                     if spec_on and self.draft_minmax is not None:
                         self.draft_minmax.append_session([next_tok], is_prompt=False)
                     elif spec_on and spec_engine is not None:
@@ -4839,14 +4871,6 @@ class NemoChonkEngine:
                         break
                     cur_tok = next_tok
         finally:
-            if pearl_fut is not None:
-                try:
-                    pearl_fut[2].result(timeout=2.0)
-                except Exception:
-                    pass
-                pearl_fut = None
-            if pearl_pool is not None:
-                pearl_pool.shutdown(wait=False)
             if exact_rng is not None:
                 exact_rng.close()
 
@@ -4933,6 +4957,12 @@ class NemoChonkEngine:
                 )
                 self._tlwu_spawner_pool.submit(client.start).result()
                 self._tlwu_daemon = client
+                if self._tlwu_selector is None:
+                    try:
+                        from .tlwu_selector import MmapCandidateSelector
+                        self._tlwu_selector = MmapCandidateSelector.load_optional(model_path)
+                    except Exception:
+                        self._tlwu_selector = None
                 return self._tlwu_daemon
             except Exception as exc:
                 print(
