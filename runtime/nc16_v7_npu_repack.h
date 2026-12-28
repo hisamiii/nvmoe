@@ -200,6 +200,15 @@ int nc16_v7_pack_gdp_inputs_proj(
     const float* dt_bias, const float* o_norm, uint8_t* dst_raw_u8,
     uint32_t* out_bad_mask);
 
+// Warm-start variant: prepends conv_init (pkt 1) and BFP16EBS8 S_init (pkts 2, 3)
+// per head for chunked NPU GDP beyond 4096 tokens and warm continuations!
+int nc16_v7_pack_gdp_inputs_proj_warm(
+    void* ctx, uint32_t L, const float* proj_18528, const float* cw_v,
+    const float* cw_k, const float* cw_q, const float* a_log,
+    const float* dt_bias, const float* o_norm, const float* S_init,
+    const float* cv_init, const float* ck_init, const float* cq_init,
+    uint8_t* dst_raw_u8, uint32_t* out_bad_mask);
+
 // Zero-copy strided exact FP32 GDP recurrence reading directly from contiguous
 // proj[n_tokens, 18528] (eliminates 150 MB Python slice copies per layer!).
 int nc16_v7_gdp_recurrence_proj_f32(
@@ -243,6 +252,12 @@ int nc16_v7_pack_dsa_q(void* ctx, const float* Q, uint32_t L_real,
 int nc16_v7_pack_dsa_kv_causal(void* ctx, const float* K, const float* V,
                                uint32_t L_real, uint32_t L_pad,
                                uint8_t* dst_u8);
+
+// Sliding-window 2048 KV packer for queries [q_start, q_start + L_pad) (q_start >= 2048):
+// emits n_qb * 66 blocks (18,432 B each) covering [q_start + qb*64 - 2048, q_start + qb*64 + 64).
+int nc16_v7_pack_dsa_kv_window(void* ctx, const float* K, const float* V,
+                               uint32_t total_kv_len, uint32_t q_start,
+                               uint32_t L_pad, uint8_t* dst_u8);
 
 int nc16_v7_unpack_fast_dsa_o(void* ctx, const uint8_t* raw_u8, uint32_t L_pad,
                               uint32_t L_real, float* O_out);

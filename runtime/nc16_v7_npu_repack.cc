@@ -450,8 +450,8 @@ struct XdnaHalApi {
   const char* (*last_error)(void) = nullptr;
 };
 
-static constexpr int kMoeRingSlots = 32;  // 32 * 8.26 MiB = 264 MiB zero-memcpy XDNA BO ring
-static constexpr int kMoeIoSlots = 96;    // 96 * 4.5 MiB = 432 MiB persistent 4K-aligned io_uring ring (zero CPU contention during Mixer+Shared!)
+static constexpr int kMoeRingSlots = 96;  // 96 * 8.26 MiB = 793 MiB zero-memcpy XDNA BO ring
+static constexpr int kMoeIoSlots = 128;   // 128 * 4.5 MiB = 576 MiB persistent 4K-aligned io_uring ring
 static constexpr size_t kMoeIoSlotCap = 4718592ULL;  // 4.5 MiB (covers largest v7 slab + 4K lead/tail)
 static constexpr int kMoePipeWave = 8;    // 8 batches/wave -> QD=8..24 continuous XDNA2 stream
 static constexpr int kMoePipeBanks = 3;   // 3 banks -> mathematically ZERO queue drains!
@@ -2087,10 +2087,10 @@ int DecodeV7ExpertSlabDenseFast(const V7RepackContext* ctx,
 // Generalized M=64 (m_strips=1) or M=256 (m_strips=4) W1 -> clamped_relu2 -> W2 A packer!
 // Register-only 8-wide AVX2 tanh + RNE-BF16 + square -> direct QuantBfp16Ebs8Vec
 // (ZERO 128 KiB LUT misses, ZERO scalar branches, ~10x faster!).
-inline void FusedW1OutRelu2ToW2InM(const float* __restrict c_raw,
-                                   uint32_t m_strips, uint32_t n_real,
-                                   float clamp_val,
-                                   uint8_t* __restrict w2_a_out) {
+inline void FusedW1OutRelu2ToW2InRow(const float* __restrict c_raw,
+                                     uint32_t row, uint32_t m_strips,
+                                     uint32_t n_real, float clamp_val,
+                                     uint8_t* __restrict w2_a_out) {
 #if defined(__AVX2__)
   const __m256 v_zero = _mm256_setzero_ps();
   const __m256 v_one = _mm256_set1_ps(1.0f);
@@ -2109,7 +2109,7 @@ inline void FusedW1OutRelu2ToW2InM(const float* __restrict c_raw,
   const float* __restrict lut = g_relu2_lut.tbl;
 #endif
   const size_t core_stride = static_cast<size_t>(m_strips) * 8U * 256U;
-  for (uint32_t row = 0; row < 4U; ++row) {
+  {
     for (uint32_t ms = 0; ms < m_strips; ++ms) {
       const uint32_t tok_row_base = (row * m_strips + ms) * 16U;
       if (tok_row_base >= n_real) {
@@ -2515,41 +2515,62 @@ void Unpack4kDenseCToF32Mt(WorkerPool* pool, const uint16_t* __restrict c_u16,
             p += 256U;
             if (m_mb_base >= M || n_hs_base >= N_tot) continue;
             for (size_t rh = 0; rh < 2U; ++rh) {
-              for (size_t ch = 0; ch < 2U; ++ch) {
-                const uint16_t* t88 = tile + (rh * 2U + ch) * 64U;
-                const size_t n_col = n_hs_base + ch * 8U;
-                if (n_col >= N_tot) continue;
-                const size_t c_len = std::min<size_t>(8U, N_tot - n_col);
+              const uint16_t* t88_0 = tile + (rh * 2U + 0U) * 64U;
+              const uint16_t* t88_1 = tile + (rh * 2U + 1U) * 64U;
+              const size_t n_col0 = n_hs_base;
+              const size_t n_col1 = n_hs_base + 8U;
+              const bool full16 = (n_col0 + 16U <= N_tot);
+              const bool use_nt =
+                  !accumulate &&
+                  (static_cast<size_t>(M) * N_tot >= 524288U);
+              if (full16) {
                 for (size_t r8 = 0; r8 < 8U; ++r8) {
                   const size_t m_idx = m_mb_base + rh * 8U + r8;
                   if (m_idx >= M) break;
-                  float* dst = Y_out + m_idx * N_tot + n_col;
-                  const uint16_t* s8 = t88 + r8 * 8U;
-                  if (c_len == 8U) {
+                  float* dst = Y_out + m_idx * N_tot + n_col0;
+                  const uint16_t* s0 = t88_0 + r8 * 8U;
+                  const uint16_t* s1 = t88_1 + r8 * 8U;
 #if defined(__AVX2__)
-                    __m128i h8 = _mm_loadu_si128(
-                        reinterpret_cast<const __m128i*>(s8));
-                    __m256 vf = _mm256_castsi256_ps(
-                        _mm256_slli_epi32(_mm256_cvtepu16_epi32(h8), 16));
-                    if (accumulate) {
-                      vf = _mm256_add_ps(_mm256_loadu_ps(dst), vf);
-                      _mm256_storeu_ps(dst, vf);
-                    } else if ((reinterpret_cast<uintptr_t>(dst) & 31U) == 0U &&
-                               static_cast<size_t>(M) * N_tot >= 16777216U) {
-                      _mm256_stream_ps(dst, vf);
-                    } else {
-                      _mm256_storeu_ps(dst, vf);
-                    }
-#else
-                    if (!accumulate) {
-                      for (size_t ci = 0; ci < 8U; ++ci)
-                        dst[ci] = Bf16ToF32(s8[ci]);
-                    } else {
-                      for (size_t ci = 0; ci < 8U; ++ci)
-                        dst[ci] += Bf16ToF32(s8[ci]);
-                    }
-#endif
+                  __m256 vf0 = _mm256_castsi256_ps(_mm256_slli_epi32(
+                      _mm256_cvtepu16_epi32(
+                          _mm_loadu_si128(reinterpret_cast<const __m128i*>(s0))),
+                      16));
+                  __m256 vf1 = _mm256_castsi256_ps(_mm256_slli_epi32(
+                      _mm256_cvtepu16_epi32(
+                          _mm_loadu_si128(reinterpret_cast<const __m128i*>(s1))),
+                      16));
+                  if (accumulate) {
+                    _mm256_storeu_ps(dst, _mm256_add_ps(_mm256_loadu_ps(dst), vf0));
+                    _mm256_storeu_ps(dst + 8, _mm256_add_ps(_mm256_loadu_ps(dst + 8), vf1));
+                  } else if (use_nt && (reinterpret_cast<uintptr_t>(dst) & 31U) == 0U) {
+                    // Full 64-byte cache-line NT store -> 100% write-combining fill, zero RFO!
+                    _mm256_stream_ps(dst, vf0);
+                    _mm256_stream_ps(dst + 8, vf1);
                   } else {
+                    _mm256_storeu_ps(dst, vf0);
+                    _mm256_storeu_ps(dst + 8, vf1);
+                  }
+#else
+                  if (!accumulate) {
+                    for (size_t ci = 0; ci < 8U; ++ci) dst[ci] = Bf16ToF32(s0[ci]);
+                    for (size_t ci = 0; ci < 8U; ++ci) dst[8U + ci] = Bf16ToF32(s1[ci]);
+                  } else {
+                    for (size_t ci = 0; ci < 8U; ++ci) dst[ci] += Bf16ToF32(s0[ci]);
+                    for (size_t ci = 0; ci < 8U; ++ci) dst[8U + ci] += Bf16ToF32(s1[ci]);
+                  }
+#endif
+                }
+              } else {
+                for (size_t ch = 0; ch < 2U; ++ch) {
+                  const uint16_t* t88 = ch ? t88_1 : t88_0;
+                  const size_t n_col = ch ? n_col1 : n_col0;
+                  if (n_col >= N_tot) continue;
+                  const size_t c_len = std::min<size_t>(8U, N_tot - n_col);
+                  for (size_t r8 = 0; r8 < 8U; ++r8) {
+                    const size_t m_idx = m_mb_base + rh * 8U + r8;
+                    if (m_idx >= M) break;
+                    float* dst = Y_out + m_idx * N_tot + n_col;
+                    const uint16_t* s8 = t88 + r8 * 8U;
                     if (!accumulate) {
                       for (size_t ci = 0; ci < c_len; ++ci)
                         dst[ci] = Bf16ToF32(s8[ci]);
@@ -2566,7 +2587,7 @@ void Unpack4kDenseCToF32Mt(WorkerPool* pool, const uint16_t* __restrict c_u16,
       }
     }
 #if defined(__AVX2__)
-    if (!accumulate && static_cast<size_t>(M) * N_tot >= 16777216U) {
+    if (!accumulate && static_cast<size_t>(M) * N_tot >= 524288U) {
       _mm_sfence();
     }
 #endif
@@ -4396,10 +4417,7 @@ int nc16_v7_moe_prefetch_start(
       }
     });
   };
-  int bg_dec = std::min<int>(2, static_cast<int>(pf.jobs.size()));
-  if (const char* ev = std::getenv("NC16_MOE_BG_DEC"); ev && ev[0]) {
-    bg_dec = std::max(0, std::min<int>(std::atoi(ev), static_cast<int>(pf.jobs.size())));
-  }
+  const int bg_dec = std::min<int>(2, static_cast<int>(pf.jobs.size()));
   pf.dec_threads.clear();
   pf.dec_threads.reserve(32);
   for (int ti = 0; ti < bg_dec; ++ti) spawn_bg_dec();
@@ -4430,14 +4448,11 @@ int nc16_v7_moe_run_prefetched(
   auto& pf = *ctx->moe_pf;
   const double t_run0 = NowSec();
 
-  // Ramp decode threads up to full throughput (default 28 -> 6.1 GB/s NVMe saturation!).
+  // Ramp decode threads to 12: saturates NVMe (wr ~17ms) while leaving 16 cores
+  // free for parallel FusedW1OutRelu2ToW2InRow + PackH + ScatterAdd.
   int hw = static_cast<int>(std::thread::hardware_concurrency());
   if (hw <= 0) hw = 16;
-  int max_dec = std::max(8, std::min(28, hw > 4 ? hw - 4 : hw));
-  if (const char* ev = std::getenv("NC16_MOE_DEC_THREADS"); ev && ev[0]) {
-    int v = std::atoi(ev);
-    if (v >= 1 && v <= 32) max_dec = v;
-  }
+  const int max_dec = std::max(8, std::min(12, hw > 4 ? hw - 4 : hw));
   const int n_dec =
       std::max(1, std::min<int>(max_dec, static_cast<int>(pf.jobs.size())));
   const size_t cons_threads = 8U;
@@ -4733,9 +4748,26 @@ int nc16_v7_moe_run_prefetched(
           ctx->hal.invalidate_buffer(
               ctx->moe_b_w1c[sp], 0,
               is256 ? kMoeW1OutF32BytesM256 : kMoeW1OutF32Bytes);
-          FusedW1OutRelu2ToW2InM(static_cast<const float*>(ctx->moe_p_w1c[sp]),
-                                 it.m_strips, it.n_real, clamp_relu2,
-                                 static_cast<uint8_t*>(ctx->moe_p_w2a[sp]));
+        },
+        1U, cons_threads);
+    ctx->pool->ParallelFor(
+        static_cast<size_t>(w.count) * 4U,
+        [&](size_t task) {
+          const size_t wi = task >> 2;
+          const uint32_t row = static_cast<uint32_t>(task & 3U);
+          const auto& it = w.items[wi];
+          const int sp = base_sp + static_cast<int>(wi);
+          FusedW1OutRelu2ToW2InRow(static_cast<const float*>(ctx->moe_p_w1c[sp]),
+                                   row, it.m_strips, it.n_real, clamp_relu2,
+                                   static_cast<uint8_t*>(ctx->moe_p_w2a[sp]));
+        },
+        1U, 16U);
+    ctx->pool->ParallelFor(
+        static_cast<size_t>(w.count),
+        [&](size_t wi) {
+          const auto& it = w.items[wi];
+          const int sp = base_sp + static_cast<int>(wi);
+          const bool is256 = (it.m_chunk == 256U);
           ctx->hal.flush_buffer(
               ctx->moe_b_w2a[sp], 0,
               is256 ? kMoeW2InEbs8BytesM256 : kMoeW2InEbs8Bytes);
@@ -5450,21 +5482,25 @@ int nc16_v7_clamped_relu2_f32(void* handle, float* x_io, size_t n_elems,
   return 0;
 }
 
-int nc16_v7_pack_gdp_inputs_proj(
+static int PackGdpInputsProjImpl(
     void* handle, uint32_t L, const float* proj_18528, const float* cw_v,
     const float* cw_k, const float* cw_q, const float* a_log,
-    const float* dt_bias, const float* o_norm, uint8_t* dst_raw_u8,
-    uint32_t* out_bad_mask) {
+    const float* dt_bias, const float* o_norm, const float* S_init,
+    const float* cv_init, const float* ck_init, const float* cq_init,
+    uint8_t* dst_raw_u8, uint32_t* out_bad_mask) {
   if (!handle || (L % 16U) != 0U || !proj_18528 || !cw_v || !cw_k || !cw_q ||
       !a_log || !dt_bias || !o_norm || !dst_raw_u8) {
     return -1;
   }
+  const bool warm = (S_init != nullptr);
+  if (warm && (!cv_init || !ck_init || !cq_init)) return -1;
   auto* ctx = static_cast<V7RepackContext*>(handle);
   constexpr size_t kProjStride = 18528U;
   constexpr size_t kTokBytes = 1600U;
   constexpr size_t kPktBytes = 6400U;
   const size_t n_tok_grps = L / 4U;
-  const size_t pkts_per_col = 3U * (1U + n_tok_grps);
+  const size_t hdr_pkts = warm ? 4U : 1U;
+  const size_t pkts_per_col = 3U * (hdr_pkts + n_tok_grps);
   const size_t col_stride = pkts_per_col * kPktBytes;
 
   uint16_t masks_bf16[4 * 8 * 8] = {};
@@ -5548,6 +5584,47 @@ int nc16_v7_pack_gdp_inputs_proj(
     std::memcpy(hdr + 5768U, inv_ops, sizeof(inv_ops));
     std::memcpy(hdr + 5888U, masks_bf16, sizeof(masks_bf16));
 
+    if (warm) {
+      // Warm pkt 1: conv_init [3_tok, 704_bf16] = 4,224 B
+      uint8_t* conv_pkt = col_base + (3U + r) * kPktBytes;
+      std::memset(conv_pkt, 0, kPktBytes);
+      uint16_t* c_dst = reinterpret_cast<uint16_t*>(conv_pkt);
+      const float* cv_h = cv_init + h * 192U * 3U;
+      const float* ck_h = ck_init + h * 384U * 3U;
+      const float* cq_h = cq_init + h * 128U * 3U;
+      for (uint32_t kt = 0; kt < 3U; ++kt) {
+        uint16_t* row = c_dst + kt * 704U;
+        for (uint32_t c = 0; c < 192U; ++c) row[c] = F32ToBf16U16Fast(cv_h[c * 3U + kt]);
+        for (uint32_t c = 0; c < 384U; ++c) row[192U + c] = F32ToBf16U16Fast(ck_h[c * 3U + kt]);
+        for (uint32_t c = 0; c < 128U; ++c) row[576U + c] = F32ToBf16U16Fast(cq_h[c * 3U + kt]);
+      }
+      // Warm pkts 2 & 3: S_init [128, 64] packed into 128 x 72B BFP16EBS8 blocks (2 x 4,608 B)
+      uint8_t* slo_pkt = col_base + (6U + r) * kPktBytes;
+      uint8_t* shi_pkt = col_base + (9U + r) * kPktBytes;
+      std::memset(slo_pkt, 0, kPktBytes);
+      std::memset(shi_pkt, 0, kPktBytes);
+      const float* s_src = S_init + h * 128U * 64U;
+      for (size_t blk = 0; blk < 128U; ++blk) {
+        uint8_t* dst_blk = (blk < 64U) ? (slo_pkt + blk * 72U)
+                                       : (shi_pkt + (blk - 64U) * 72U);
+        if (is_bad) {
+          std::memset(dst_blk, 0, 72U);
+          continue;
+        }
+        const size_t a = (blk >> 5) & 3U;
+        const size_t b = (blk >> 1) & 15U;
+        const size_t c = blk & 1U;
+        for (size_t d = 0; d < 8U; ++d) {
+          alignas(32) float vals[8];
+          const size_t col_s = a * 16U + c * 8U + d;
+          for (size_t e = 0; e < 8U; ++e) {
+            vals[e] = s_src[(b * 8U + e) * 64U + col_s];
+          }
+          QuantBfp16Ebs8(vals, dst_blk + d * 9U);
+        }
+      }
+    }
+
     const size_t off_g = h * 64U;
     const size_t off_v = 1536U + h * 192U;
     const size_t off_k = 6144U + h * 384U;
@@ -5556,7 +5633,7 @@ int nc16_v7_pack_gdp_inputs_proj(
     const size_t off_d = 18504U + h;
 
     for (size_t grp = 0; grp < n_tok_grps; ++grp) {
-      uint8_t* pkt = col_base + (3U + grp * 3U + r) * kPktBytes;
+      uint8_t* pkt = col_base + ((hdr_pkts + grp) * 3U + r) * kPktBytes;
       for (size_t ti = 0; ti < 4U; ++ti) {
         const size_t t = grp * 4U + ti;
         const float* pr = proj_18528 + t * kProjStride;
@@ -5579,6 +5656,27 @@ int nc16_v7_pack_gdp_inputs_proj(
   });
   if (out_bad_mask) *out_bad_mask = bad_mask.load();
   return 0;
+}
+
+int nc16_v7_pack_gdp_inputs_proj(
+    void* handle, uint32_t L, const float* proj_18528, const float* cw_v,
+    const float* cw_k, const float* cw_q, const float* a_log,
+    const float* dt_bias, const float* o_norm, uint8_t* dst_raw_u8,
+    uint32_t* out_bad_mask) {
+  return PackGdpInputsProjImpl(handle, L, proj_18528, cw_v, cw_k, cw_q, a_log,
+                               dt_bias, o_norm, nullptr, nullptr, nullptr,
+                               nullptr, dst_raw_u8, out_bad_mask);
+}
+
+int nc16_v7_pack_gdp_inputs_proj_warm(
+    void* handle, uint32_t L, const float* proj_18528, const float* cw_v,
+    const float* cw_k, const float* cw_q, const float* a_log,
+    const float* dt_bias, const float* o_norm, const float* S_init,
+    const float* cv_init, const float* ck_init, const float* cq_init,
+    uint8_t* dst_raw_u8, uint32_t* out_bad_mask) {
+  return PackGdpInputsProjImpl(handle, L, proj_18528, cw_v, cw_k, cw_q, a_log,
+                               dt_bias, o_norm, S_init, cv_init, ck_init,
+                               cq_init, dst_raw_u8, out_bad_mask);
 }
 
 int nc16_v7_gdp_recurrence_proj_f32(
@@ -6169,6 +6267,68 @@ int nc16_v7_pack_dsa_kv_causal(void* handle, const float* K, const float* V,
     const size_t n_copy = 2U * qb + 2U;
     std::memcpy(dst_u8 + blk_off * kBlkBytes, kv_blks.data(),
                 n_copy * kBlkBytes);
+  });
+  return 0;
+}
+
+int nc16_v7_pack_dsa_kv_window(void* handle, const float* K, const float* V,
+                               uint32_t total_kv_len, uint32_t q_start,
+                               uint32_t L_pad, uint8_t* dst_u8) {
+  if (!handle || !K || !V || !dst_u8 || (L_pad % 64U) != 0U ||
+      q_start < 2048U) {
+    return -1;
+  }
+  auto* ctx = static_cast<V7RepackContext*>(handle);
+  const size_t k_base0 = static_cast<size_t>(q_start - 2048U);
+  const size_t n_qb = L_pad / 64U;
+  const size_t n_kv = (2048U + L_pad) / 32U;  // unique 32-key blocks covering [q_start-2048, q_start+L_pad)
+  constexpr size_t kBlkBytes = 18432U;
+  constexpr size_t kWinBlks = 66U;
+  std::vector<uint8_t> kv_blks(n_kv * kBlkBytes);
+
+  ctx->pool->ParallelFor(n_kv, [&](size_t kv) {
+    uint8_t* dst_k = kv_blks.data() + kv * kBlkBytes;
+    uint8_t* dst_v = dst_k + 9216U;
+    const size_t tok0 = k_base0 + kv * 32U;
+    for (size_t k16 = 0; k16 < 2U; ++k16) {
+      for (size_t d8 = 0; d8 < 32U; ++d8) {
+        for (size_t k8 = 0; k8 < 2U; ++k8) {
+          for (size_t kt = 0; kt < 8U; ++kt) {
+            const size_t tok = tok0 + k16 * 16U + k8 * 8U + kt;
+            uint8_t* out9 = dst_k + (((k16 * 32U + d8) * 2U + k8) * 8U + kt) * 9U;
+            if (tok >= total_kv_len) {
+              std::memset(out9, 0, 9U);
+            } else {
+              QuantBfp16Ebs8(K + tok * 256U + d8 * 8U, out9);
+            }
+          }
+        }
+      }
+    }
+    alignas(32) float v8[8];
+    for (size_t d16 = 0; d16 < 16U; ++d16) {
+      for (size_t k8 = 0; k8 < 4U; ++k8) {
+        const size_t t_base = tok0 + k8 * 8U;
+        for (size_t d8 = 0; d8 < 2U; ++d8) {
+          for (size_t dl = 0; dl < 8U; ++dl) {
+            const size_t d = d16 * 16U + d8 * 8U + dl;
+            for (size_t kt = 0; kt < 8U; ++kt) {
+              const size_t tok = t_base + kt;
+              v8[kt] = (tok < total_kv_len) ? V[tok * 256U + d] : 0.0f;
+            }
+            uint8_t* out9 = dst_v + (((d16 * 4U + k8) * 2U + d8) * 8U + dl) * 9U;
+            QuantBfp16Ebs8(v8, out9);
+          }
+        }
+      }
+    }
+  });
+
+  // Sliding-2048 expansion: qb gets kv_blks[2*qb .. 2*qb + 66)
+  ctx->pool->ParallelFor(n_qb, [&](size_t qb) {
+    std::memcpy(dst_u8 + qb * kWinBlks * kBlkBytes,
+                kv_blks.data() + (2U * qb) * kBlkBytes,
+                kWinBlks * kBlkBytes);
   });
   return 0;
 }

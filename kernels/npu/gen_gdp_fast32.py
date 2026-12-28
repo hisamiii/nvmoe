@@ -1170,16 +1170,17 @@ def _emit_c5_wy_part2_helpers(L: list[str]) -> None:
     e("")
 
 
-def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str) -> None:
+def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str, warm: bool = False) -> None:
     e = L.append
     assert seq_len % (GDP_CHUNK * OUT_CHUNKS_PER_PKT) == 0
     n_tok_grps = seq_len // IN_TOKS_PER_PKT
     n_out_y = seq_len // (GDP_CHUNK * OUT_CHUNKS_PER_PKT)
     n_chunks = n_out_y * 2
     n_out_pkts = n_out_y + S_OUT_PKTS
-    n_in_pkts_col = HEADS_PER_COL * (HDR_PKTS_PER_HEAD + n_tok_grps)
-    n_in_groups = HDR_PKTS_PER_HEAD + n_tok_grps
-    n_ho_pkts_per_head = 1 + 2 * n_chunks  # 1 header + 2 halves per chunk!
+    hdr_pkts = (HDR_PKTS_PER_HEAD + 3) if warm else HDR_PKTS_PER_HEAD
+    n_in_pkts_col = HEADS_PER_COL * (hdr_pkts + n_tok_grps)
+    n_in_groups = hdr_pkts + n_tok_grps
+    n_ho_pkts_per_head = (3 if warm else 1) + 2 * n_chunks  # 1 (or 3 warm) header + 2 halves per chunk!
 
     in_i32 = IN_PKT_BYTES // 4
     out_i32 = OUT_PKT_BYTES // 4
@@ -1406,9 +1407,10 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str) -> None:
             e("    %o_aux = index.constant 20480 : offset")
             e("    %o_m = index.constant 22528 : offset")
             e(f"    %hist_v = buffer.view %scrb_{h}[%o_hist] : buffer -> view<2112xbf16>")
-            e("    scf.for %hi = [%c0 to %c2112 step %c64] {")
-            e("      vector.store %z64b, %hist_v[%hi] : vector<64xbf16>, view<2112xbf16>")
-            e("    }")
+            if not warm:
+                e("    scf.for %hi = [%c0 to %c2112 step %c64] {")
+                e("      vector.store %z64b, %hist_v[%hi] : vector<64xbf16>, view<2112xbf16>")
+                e("    }")
             e(f"    %cw_i32 = buffer.view %scrb_{h}[%o_cw] : buffer -> view<1408xi32>")
             e(f"    %aux_i32 = buffer.view %scrb_{h}[%o_aux] : buffer -> view<512xi32>")
             e(f"    %hr0, %hv0 = channel.acquire %ich_{h} : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
@@ -1432,6 +1434,27 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str) -> None:
             e("    %von_hdr = vector.load %aux_bf0[%c0] : view<64xbf16> -> vector<64xbf16>")
             e("    vector.store %von_hdr, %ho_bf0[%c0] : vector<64xbf16>, view<64xbf16>")
             e(f"    channel.publish %hw0 : write<{tho}>")
+            if warm:
+                # Warm pkt 1: conv_init (2,112 bf16 = 1,056 i32) -> %hist_i32[0..1056)
+                e("    %c1056 = index.constant 1056 : index")
+                e("    %c1152 = index.constant 1152 : index")
+                e(f"    %hist_i32 = buffer.view %scrb_{h}[%o_hist] : buffer -> view<1056xi32>")
+                e(f"    %hrc, %hvc = channel.acquire %ich_{h} : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
+                e("    scf.for %ci = [%c0 to %c1056 step %c16] {")
+                e(f"      %cv = vector.load %hvc[%ci] : view<{in_i32}xi32> -> vector<16xi32>")
+                e("      vector.store %cv, %hist_i32[%ci] : vector<16xi32>, view<1056xi32>")
+                e("    }")
+                e(f"    channel.release %hrc : read<{tin}>")
+                # Warm pkts 2 & 3: S_init_lo (4,608 B = 1,152 i32) and S_init_hi -> forward to Row 5 over %hoch_{h}
+                for sp_i in range(2):
+                    e(f"    %hrs{sp_i}, %hvs{sp_i} = channel.acquire %ich_{h} : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
+                    e(f"    %hws{sp_i}, %hvo_s{sp_i} = channel.reserve %hoch_{h} : channel<{tho}> -> (write<{tho}>, view<{HO_HALF_I32}xi32>)")
+                    e(f"    scf.for %si{sp_i} = [%c0 to %c1152 step %c16] {{")
+                    e(f"      %sv{sp_i} = vector.load %hvs{sp_i}[%si{sp_i}] : view<{in_i32}xi32> -> vector<16xi32>")
+                    e(f"      vector.store %sv{sp_i}, %hvo_s{sp_i}[%si{sp_i}] : vector<16xi32>, view<{HO_HALF_I32}xi32>")
+                    e("    }")
+                    e(f"    channel.release %hrs{sp_i} : read<{tin}>")
+                    e(f"    channel.publish %hws{sp_i} : write<{tho}>")
             # Init I_8x8 in m_blks[15] once
             e(f"    %m_blks_init = buffer.view %scrb_{h}[%o_m] : buffer -> view<16x64xbf16>")
             e("    vector.store %z64b, %m_blks_init[%c15, %c0] : vector<64xbf16>, view<16x64xbf16>")
@@ -1443,8 +1466,11 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str) -> None:
             e("      scf.for %pk = [%c0 to %c2 step %c1] {")
             e(f"        %ir, %iv = channel.acquire %ich_{h} : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
             e("        %tk_b = index.mul %pk, %c4 : index")
-            e("        %in_slot = index.sub %c1, %pk : index")
-            e(f"        func.call @gdp_prep_4tok(%inb_{h}, %in_slot, %scrb_{h}, %tk_b) : (buffer, index, buffer, index)")
+            if warm:
+                e(f"        func.call @gdp_prep_4tok(%inb_{h}, %pk, %scrb_{h}, %tk_b) : (buffer, index, buffer, index)")
+            else:
+                e("        %in_slot = index.sub %c1, %pk : index")
+                e(f"        func.call @gdp_prep_4tok(%inb_{h}, %in_slot, %scrb_{h}, %tk_b) : (buffer, index, buffer, index)")
             e(f"        channel.release %ir : read<{tin}>")
             e("      }")
             e(f"      func.call @gdp_chunk_meta(%scrb_{h}) : (buffer)")
@@ -1472,12 +1498,13 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str) -> None:
         e(f"    %n_out_y = index.constant {n_out_y} : index")
         e("    %z64b = vector.splatf 0.0 : vector<64xbf16>")
         e("    %one_b = scalar.constant 1.0 : bf16")
-        for r in range(3):
-            e(f"    %s_bf_{r} = buffer.view %c5_s_{col}_{r}[%o] : buffer -> view<4608xbf16>")
-        e("    scf.for %si = [%c0 to %c4608 step %c64] {")
-        for r in range(3):
-            e(f"      vector.store %z64b, %s_bf_{r}[%si] : vector<64xbf16>, view<4608xbf16>")
-        e("    }")
+        if not warm:
+            for r in range(3):
+                e(f"    %s_bf_{r} = buffer.view %c5_s_{col}_{r}[%o] : buffer -> view<4608xbf16>")
+            e("    scf.for %si = [%c0 to %c4608 step %c64] {")
+            for r in range(3):
+                e(f"      vector.store %z64b, %s_bf_{r}[%si] : vector<64xbf16>, view<4608xbf16>")
+            e("    }")
         e("    %o_id = index.constant 3136 : offset")
         for sl in range(2):
             e(f"    %id_v_init_{sl} = buffer.view %c5_scr_{col}_{sl}[%o_id] : buffer -> view<64xbf16>")
@@ -1485,8 +1512,12 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str) -> None:
         e("    scf.for %ir = [%c0 to %c8 step %c1] {")
         e("      %id_i = index.mul %ir, %c9 : index")
         for sl in range(2):
-            e(f"      view.store %one_b, %id_v_init_{sl}[%id_i] : bf16, view<64xbf16>")
+            e(f"      view.store %one_b, %id_v_init_{sl}[%id_i] : bf16, view<64x64xbf16>" if False else f"      view.store %one_b, %id_v_init_{sl}[%id_i] : bf16, view<64xbf16>")
         e("    }")
+        if warm:
+            e("    %c16_s = index.constant 16 : index")
+            e("    %c1152_s = index.constant 1152 : index")
+            e("    %o_s_hi = index.constant 4608 : offset")
         for r in range(3):
             ho_ch = f"%c5_hoch_{col}_{r}" if r < 2 else f"%hoch_{col * 3 + 2}"
             ho_buf = f"%c5_hob_{col}_{r}" if r < 2 else f"%hob_{col * 3 + 2}"
@@ -1498,6 +1529,21 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str) -> None:
             e(f"    %von_v_{r} = vector.load %ho_hdr_bf_{r}[%c0] : view<64xbf16> -> vector<64xbf16>")
             e(f"    vector.store %von_v_{r}, %von_dst_{r}[%c0] : vector<64xbf16>, view<64xbf16>")
             e(f"    channel.release %hr_{r} : read<{tho}>")
+            if warm:
+                e(f"    %s_lo_i32_{r} = buffer.view %c5_s_{col}_{r}[%o] : buffer -> view<1152xi32>")
+                e(f"    %s_hi_i32_{r} = buffer.view %c5_s_{col}_{r}[%o_s_hi] : buffer -> view<1152xi32>")
+                e(f"    %hs0_{r}, %hvs0_{r} = channel.acquire {ho_ch} : channel<{tho}> -> (read<{tho}>, view<{HO_HALF_I32}xi32>)")
+                e(f"    scf.for %sli_{r} = [%c0 to %c1152_s step %c16_s] {{")
+                e(f"      %slv_{r} = vector.load %hvs0_{r}[%sli_{r}] : view<{HO_HALF_I32}xi32> -> vector<16xi32>")
+                e(f"      vector.store %slv_{r}, %s_lo_i32_{r}[%sli_{r}] : vector<16xi32>, view<1152xi32>")
+                e("    }")
+                e(f"    channel.release %hs0_{r} : read<{tho}>")
+                e(f"    %hs1_{r}, %hvs1_{r} = channel.acquire {ho_ch} : channel<{tho}> -> (read<{tho}>, view<{HO_HALF_I32}xi32>)")
+                e(f"    scf.for %shi_{r} = [%c0 to %c1152_s step %c16_s] {{")
+                e(f"      %shv_{r} = vector.load %hvs1_{r}[%shi_{r}] : view<{HO_HALF_I32}xi32> -> vector<16xi32>")
+                e(f"      vector.store %shv_{r}, %s_hi_i32_{r}[%shi_{r}] : vector<16xi32>, view<1152xi32>")
+                e("    }")
+                e(f"    channel.release %hs1_{r} : read<{tho}>")
         e("    %c512 = index.constant 512 : index")
         e("    %c1024 = index.constant 1024 : index")
         e("    scf.for %op = [%c0 to %n_out_y step %c1] {")
@@ -1558,7 +1604,7 @@ def _emit_32core_pipeline(L: list[str], seq_len: int, kernel_name: str) -> None:
     e("")
 
 
-def generate_gdp_fast32_module(seq_len: int = 2048) -> str:
+def generate_gdp_fast32_module(seq_len: int = 2048, warm: bool = False) -> str:
     L: list[str] = []
     e = L.append
     e(f"// Stage-3 32-Core (24 Producer + 8 Consumer) AIE2P Chunkwise WY GDP Prefill (L={seq_len})")
@@ -1626,7 +1672,7 @@ def generate_gdp_fast32_module(seq_len: int = 2048) -> str:
         L.append(cl)
     _emit_pack_handoff_helpers(L)
     _emit_c5_wy_part2_helpers(L)
-    _emit_32core_pipeline(L, seq_len, "nc16_gdp_fused_24core")
+    _emit_32core_pipeline(L, seq_len, "nc16_gdp_fused_24core", warm=warm)
     return "\n".join(L) + "\n"
 
 
@@ -1635,11 +1681,15 @@ def main() -> None:
     ap.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("runtime/build/npu_kernels"))
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    for L in (512, 2048):
-        src = generate_gdp_fast32_module(seq_len=L)
+    for L in (512, 2048, 4096):
+        src = generate_gdp_fast32_module(seq_len=L, warm=False)
         p = args.out_dir / f"nc16_4k_gdp_{L}.loom"
         p.write_text(src)
         print(f"Wrote {p} ({len(src)} B)")
+        src_w = generate_gdp_fast32_module(seq_len=L, warm=True)
+        pw = args.out_dir / f"nc16_4k_gdp_{L}_warm.loom"
+        pw.write_text(src_w)
+        print(f"Wrote {pw} ({len(src_w)} B)")
 
 
 if __name__ == "__main__":

@@ -343,6 +343,13 @@ class V7NpuRepackLib:
             ctypes.POINTER(ctypes.c_uint8), u32_p,
         ]
         lib.nc16_v7_pack_gdp_inputs_proj.restype = ctypes.c_int
+        lib.nc16_v7_pack_gdp_inputs_proj_warm.argtypes = [
+            vp, ctypes.c_uint32, f32_p,
+            f32_p, f32_p, f32_p, f32_p, f32_p, f32_p,
+            f32_p, f32_p, f32_p, f32_p,
+            ctypes.POINTER(ctypes.c_uint8), u32_p,
+        ]
+        lib.nc16_v7_pack_gdp_inputs_proj_warm.restype = ctypes.c_int
         lib.nc16_v7_gdp_recurrence_proj_f32.argtypes = [
             vp, ctypes.c_uint32, i32_p, ctypes.c_uint32, f32_p,
             f32_p, f32_p, f32_p, f32_p, f32_p, f32_p,
@@ -379,6 +386,11 @@ class V7NpuRepackLib:
             ctypes.POINTER(ctypes.c_uint8),
         ]
         lib.nc16_v7_pack_dsa_kv_causal.restype = ctypes.c_int
+        lib.nc16_v7_pack_dsa_kv_window.argtypes = [
+            vp, f32_p, f32_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.nc16_v7_pack_dsa_kv_window.restype = ctypes.c_int
         lib.nc16_v7_unpack_fast_dsa_o.argtypes = [
             vp, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_uint32, f32_p
         ]
@@ -470,8 +482,9 @@ class V7NpuRepackLib:
     def _get_dense4k_plan(
         self, drv: XdnaNpuPrefillDriver, M: int, N_tot: int, K: int
     ) -> Optional[tuple]:
-        """Resolves a prebuilt #1078 0-ERT VShare BF16-C dense kernel for (M, N_tot, K)."""
-        if os.environ.get("NC16_V7_4K_DENSE", "1") == "0" or M < 1024:
+        """Resolves a prebuilt #1078 0-ERT VShare BF16-C dense kernel for (M, N_tot, K).
+        Hard-fails for M >= 1024 if required .xdna kernel is missing (zero silent fallback!)."""
+        if M < 1024:
             return None
         key = (M, N_tot, K)
         if key in self._dense4k_plan_cache:
@@ -488,8 +501,9 @@ class V7NpuRepackLib:
         elif K == 768:
             n_tile, k_chunk, k_blk = 1024, 768, 256
         else:
-            self._dense4k_plan_cache[key] = None
-            return None
+            raise RuntimeError(
+                f"no 4k dense kernel shape rule for M={M}, N_tot={N_tot}, K={K}"
+            )
 
         # Choose tightest prebuilt m_chunk >= M (or largest <= M for multi-chunk)
         cand_ms = [2048, 4096, 16384, 32768, 49152]
@@ -498,8 +512,9 @@ class V7NpuRepackLib:
             if (kdir / f"nc16_4k_dense_m{mc}_n{n_tile}_k{k_chunk}.xdna").is_file()
         ]
         if not avail:
-            self._dense4k_plan_cache[key] = None
-            return None
+            raise RuntimeError(
+                f"missing required 4k dense .xdna kernel for n{n_tile}_k{k_chunk} in {kdir}"
+            )
         chosen = None
         for mc in avail:
             if mc >= M:
@@ -1033,6 +1048,36 @@ class V7NpuRepackLib:
             raise RuntimeError(f"pack_gdp_inputs_proj rc={rc}")
         return int(bad_mask.value)
 
+    def pack_gdp_inputs_proj_warm_into_ptr(
+        self, L: int, proj: np.ndarray,
+        cw_v: np.ndarray, cw_k: np.ndarray, cw_q: np.ndarray,
+        a_log: np.ndarray, dt_bias: np.ndarray, o_norm: np.ndarray,
+        S_init: np.ndarray, cv_init: np.ndarray, ck_init: np.ndarray, cq_init: np.ndarray,
+        dst_host_ptr: int,
+    ) -> int:
+        f32p = ctypes.POINTER(ctypes.c_float)
+        u8p = ctypes.POINTER(ctypes.c_uint8)
+        bad_mask = ctypes.c_uint32(0)
+        rc = self.lib.nc16_v7_pack_gdp_inputs_proj_warm(
+            self.ctx, int(L),
+            proj.ctypes.data_as(f32p),
+            cw_v.ctypes.data_as(f32p),
+            cw_k.ctypes.data_as(f32p),
+            cw_q.ctypes.data_as(f32p),
+            a_log.ctypes.data_as(f32p),
+            dt_bias.ctypes.data_as(f32p),
+            o_norm.ctypes.data_as(f32p),
+            S_init.ctypes.data_as(f32p),
+            cv_init.ctypes.data_as(f32p),
+            ck_init.ctypes.data_as(f32p),
+            cq_init.ctypes.data_as(f32p),
+            ctypes.cast(ctypes.c_void_p(int(dst_host_ptr)), u8p),
+            ctypes.byref(bad_mask),
+        )
+        if rc != 0:
+            raise RuntimeError(f"pack_gdp_inputs_proj_warm rc={rc}")
+        return int(bad_mask.value)
+
     def gdp_recurrence_proj_f32(
         self,
         head_ids: np.ndarray,
@@ -1185,6 +1230,23 @@ class V7NpuRepackLib:
         )
         if rc != 0:
             raise RuntimeError(f"pack_dsa_kv_causal rc={rc}")
+
+    def pack_dsa_kv_window_into_ptr(
+        self, K: np.ndarray, V: np.ndarray, total_kv_len: int, q_start: int, L_pad: int, dst_host_ptr: int
+    ) -> None:
+        ka = np.ascontiguousarray(K, dtype=np.float32)
+        va = np.ascontiguousarray(V, dtype=np.float32)
+        rc = self.lib.nc16_v7_pack_dsa_kv_window(
+            self.ctx,
+            ka.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            va.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            int(total_kv_len),
+            int(q_start),
+            int(L_pad),
+            ctypes.cast(ctypes.c_void_p(int(dst_host_ptr)), ctypes.POINTER(ctypes.c_uint8)),
+        )
+        if rc != 0:
+            raise RuntimeError(f"pack_dsa_kv_window rc={rc}")
 
     def unpack_fast_dsa_o_from_ptr(
         self, src_host_ptr: int, L_pad: int, L_real: int
@@ -1440,41 +1502,66 @@ def run_v7_pure_npu_prefill(
             dt_bias = repack.dense_f32(p + "decay.dt_bias")
             o_norm = repack.dense_f32(p + "o_norm.weight").reshape(24, 64)
 
-            # Cold NPU path uses pre-compiled fixed buckets (512 or 2048) to avoid
-            # any runtime loom-compile JIT; C++ AVX2 strided exact FP32 handles
-            # bad_heads (overlapped with NPU!), warm continuations, tails, and ckpt_rel!
-            L_npu = 0
-            if start_pos == 0:
-                if L >= 2048 and (not want_ckpt or ckpt_rel >= 2048):
-                    L_npu = 2048
-                elif L >= 512 and (not want_ckpt or ckpt_rel >= 512):
-                    L_npu = 512
+            # Chunked NPU GDP across 4096/2048/512 buckets (cold first chunk + warm
+            # state-carrying subsequent chunks -> ZERO CPU GDP tail for any L >= 512!).
+            # Only bad_heads (overlapped with NPU!) and tiny <512 remainders use C++ AVX2.
+            S_cur = np.ascontiguousarray(gdp_S[gdp_idx], dtype=np.float32)
+            cv_cur = np.ascontiguousarray(gdp_cv[gdp_idx], dtype=np.float32)
+            ck_cur = np.ascontiguousarray(gdp_ck[gdp_idx], dtype=np.float32)
+            cq_cur = np.ascontiguousarray(gdp_cq[gdp_idx], dtype=np.float32)
+            y_parts: List[np.ndarray] = []
+            pos = 0
+            while pos < L:
+                rem = L - pos
+                L_chunk = 0
+                for _cand_L in (4096, 2048, 512):
+                    if rem >= _cand_L and (
+                        not want_ckpt or ckpt_rel <= pos or ckpt_rel >= pos + _cand_L
+                    ):
+                        L_chunk = _cand_L
+                        break
+                if L_chunk == 0:
+                    tail_ckpt = (ckpt_rel - pos) if (want_ckpt and ckpt_rel > pos) else 0
+                    y_tail, c_res = repack.gdp_recurrence_proj_f32(
+                        all_heads_i32, proj[pos:],
+                        cw_v, cw_k, cw_q, a_log, dt_bias, o_norm,
+                        S_cur, cv_cur, ck_cur, cq_cur, ckpt_after_step=tail_ckpt,
+                    )
+                    if c_res is not None:
+                        ckpt_S[gdp_idx], ckpt_cv[gdp_idx], ckpt_ck[gdp_idx], ckpt_cq[gdp_idx] = c_res
+                    y_parts.append(y_tail)
+                    pos = L
+                    break
 
-            if L_npu > 0:
-                use_4k_gdp = os.environ.get("NC16_V7_4K_GDP", "1") != "0"
-                elf_4k_gdp = REPO_ROOT / "runtime" / "build" / "npu_kernels" / f"nc16_4k_gdp_{L_npu}.xdna"
-                if use_4k_gdp and elf_4k_gdp.is_file():
-                    elf = elf_4k_gdp
-                else:
-                    elf = drv.kernel_cache.get_gdp_elf(L_npu)
-                kh = hal.load_kernel(elf, "nc16_gdp_fused_24core")
+                is_warm = (start_pos > 0) or (pos > 0)
+                suf = "_warm" if is_warm else ""
+                elf_4k_gdp = REPO_ROOT / "runtime" / "build" / "npu_kernels" / f"nc16_4k_gdp_{L_chunk}{suf}.xdna"
+                if not elf_4k_gdp.is_file():
+                    raise RuntimeError(f"missing required 4k GDP kernel: {elf_4k_gdp}")
+                kh = hal.load_kernel(elf_4k_gdp, "nc16_gdp_fused_24core")
 
-                raw_bytes = 8 * 3 * (1 + (L_npu // gg.IN_TOKS_PER_PKT)) * gg.IN_PKT_BYTES
+                hdr_pkts = 4 if is_warm else 1
+                raw_bytes = 8 * 3 * (hdr_pkts + (L_chunk // gg.IN_TOKS_PER_PKT)) * gg.IN_PKT_BYTES
                 out_pkts_per_head = (
-                    L_npu // (gg.GDP_CHUNK * gg.OUT_CHUNKS_PER_PKT)
+                    L_chunk // (gg.GDP_CHUNK * gg.OUT_CHUNKS_PER_PKT)
                 ) + gg.S_OUT_PKTS
                 ys_bytes = gg.GDP_HEADS * out_pkts_per_head * gg.OUT_PKT_BYTES
                 raw_buf = hal.get_scratch_buffer("gdp_raw", raw_bytes)
                 ys_buf = hal.get_scratch_buffer("gdp_ys", ys_bytes)
-                # Zero-copy C++ strided pack + exact bad_heads bitmask directly from proj[L, 18528]!
-                bad_mask = repack.pack_gdp_inputs_proj_into_ptr(
-                    L_npu, proj, cw_v, cw_k, cw_q, a_log, dt_bias, o_norm, raw_buf.host_ptr
-                )
+                proj_seg = np.ascontiguousarray(proj[pos : pos + L_chunk])
+                if is_warm:
+                    bad_mask = repack.pack_gdp_inputs_proj_warm_into_ptr(
+                        L_chunk, proj_seg, cw_v, cw_k, cw_q, a_log, dt_bias, o_norm,
+                        S_cur, cv_cur, ck_cur, cq_cur, raw_buf.host_ptr,
+                    )
+                else:
+                    bad_mask = repack.pack_gdp_inputs_proj_into_ptr(
+                        L_chunk, proj_seg, cw_v, cw_k, cw_q, a_log, dt_bias, o_norm,
+                        raw_buf.host_ptr,
+                    )
                 bad_heads = np.array(
                     [h for h in range(24) if (bad_mask & (1 << h))], dtype=np.int32
                 )
-                # Dispatch NPU GDP asynchronously so CPU bad_heads recurrence runs
-                # IN PARALLEL with XDNA2 (eliminates serial stall!).
                 _rb_h = raw_buf.handle if isinstance(raw_buf.handle, int) else int(raw_buf.handle.value)
                 _ys_h = ys_buf.handle if isinstance(ys_buf.handle, int) else int(ys_buf.handle.value)
                 _b_arr = (_vp * 2)(_vp(_rb_h), _vp(_ys_h))
@@ -1491,13 +1578,12 @@ def run_v7_pure_npu_prefill(
 
                 yb_bad = Sb = cvb = ckb = cqb = None
                 if bad_heads.size > 0:
-                    nb = int(bad_heads.size)
-                    Sb = np.zeros((nb, 128, 64), dtype=np.float32)
-                    cvb = np.zeros((nb, 3, 64, 3), dtype=np.float32)
-                    ckb = np.zeros((nb, 3, 128, 3), dtype=np.float32)
-                    cqb = np.zeros((nb, 128, 3), dtype=np.float32)
+                    Sb = np.ascontiguousarray(S_cur[bad_heads], dtype=np.float32)
+                    cvb = np.ascontiguousarray(cv_cur[bad_heads], dtype=np.float32)
+                    ckb = np.ascontiguousarray(ck_cur[bad_heads], dtype=np.float32)
+                    cqb = np.ascontiguousarray(cq_cur[bad_heads], dtype=np.float32)
                     yb_bad, _ = repack.gdp_recurrence_proj_f32(
-                        bad_heads, proj[:L_npu],
+                        bad_heads, proj_seg,
                         cw_v, cw_k, cw_q, a_log, dt_bias, o_norm,
                         Sb, cvb, ckb, cqb, ckpt_after_step=0,
                     )
@@ -1507,68 +1593,43 @@ def run_v7_pure_npu_prefill(
                     raise RuntimeError(f"GDP wait_signal failed rc={_wrc}")
                 _hlib.nc16_xdna_invalidate_buffer(_vp(_ys_h), 0, ys_bytes)
 
-                y_npu, S_cur = repack.unpack_gdp_outputs_from_ptr(L_npu, ys_buf.host_ptr)
-                cv_cur = np.zeros((24, 3, 64, 3), dtype=np.float32)
-                ck_cur = np.zeros((24, 3, 128, 3), dtype=np.float32)
-                cq_cur = np.zeros((24, 128, 3), dtype=np.float32)
+                y_npu, S_next = repack.unpack_gdp_outputs_from_ptr(L_chunk, ys_buf.host_ptr)
+                cv_next = np.zeros((24, 3, 64, 3), dtype=np.float32)
+                ck_next = np.zeros((24, 3, 128, 3), dtype=np.float32)
+                cq_next = np.zeros((24, 128, 3), dtype=np.float32)
                 for k_i in range(3):
-                    src_t = L_npu - 3 + k_i
-                    cv_cur[:, :, :, k_i] = _bf16_round_f32(
+                    src_t = pos + L_chunk - 3 + k_i
+                    cv_next[:, :, :, k_i] = _bf16_round_f32(
                         proj[src_t, 1536 : 1536 + 4608].reshape(24, 3, 64)
                     )
-                    ck_cur[:, :, :, k_i] = _bf16_round_f32(
+                    ck_next[:, :, :, k_i] = _bf16_round_f32(
                         proj[src_t, 6144 : 6144 + 9216].reshape(24, 3, 128)
                     )
-                    cq_cur[:, :, k_i] = _bf16_round_f32(
+                    cq_next[:, :, k_i] = _bf16_round_f32(
                         proj[src_t, 15360 : 15360 + 3072].reshape(24, 128)
                     )
 
                 if bad_heads.size > 0:
                     y_npu[:, bad_heads, :] = yb_bad
-                    S_cur[bad_heads] = Sb
-                    cv_cur[bad_heads] = cvb
-                    ck_cur[bad_heads] = ckb
-                    cq_cur[bad_heads] = cqb
+                    S_next[bad_heads] = Sb
+                    cv_next[bad_heads] = cvb
+                    ck_next[bad_heads] = ckb
+                    cq_next[bad_heads] = cqb
 
-                if want_ckpt and ckpt_rel == L_npu:
+                S_cur, cv_cur, ck_cur, cq_cur = S_next, cv_next, ck_next, cq_next
+                y_parts.append(y_npu)
+                pos += L_chunk
+                if want_ckpt and ckpt_rel == pos:
                     ckpt_S[gdp_idx] = S_cur
                     ckpt_cv[gdp_idx] = cv_cur
                     ckpt_ck[gdp_idx] = ck_cur
                     ckpt_cq[gdp_idx] = cq_cur
 
-                if L_npu < L:
-                    tail_ckpt = (ckpt_rel - L_npu) if (want_ckpt and ckpt_rel > L_npu) else 0
-                    y_tail, c_res = repack.gdp_recurrence_proj_f32(
-                        all_heads_i32, proj[L_npu:],
-                        cw_v, cw_k, cw_q, a_log, dt_bias, o_norm,
-                        S_cur, cv_cur, ck_cur, cq_cur, ckpt_after_step=tail_ckpt,
-                    )
-                    if c_res is not None:
-                        ckpt_S[gdp_idx], ckpt_cv[gdp_idx], ckpt_ck[gdp_idx], ckpt_cq[gdp_idx] = c_res
-                    y_gdp = np.concatenate([y_npu, y_tail], axis=0)
-                else:
-                    y_gdp = y_npu
-                gdp_S[gdp_idx] = S_cur
-                gdp_cv[gdp_idx] = cv_cur
-                gdp_ck[gdp_idx] = ck_cur
-                gdp_cq[gdp_idx] = cq_cur
-            else:
-                S_cur = np.ascontiguousarray(gdp_S[gdp_idx], dtype=np.float32)
-                cv_cur = np.ascontiguousarray(gdp_cv[gdp_idx], dtype=np.float32)
-                ck_cur = np.ascontiguousarray(gdp_ck[gdp_idx], dtype=np.float32)
-                cq_cur = np.ascontiguousarray(gdp_cq[gdp_idx], dtype=np.float32)
-                y_gdp, c_res = repack.gdp_recurrence_proj_f32(
-                    all_heads_i32, proj,
-                    cw_v, cw_k, cw_q, a_log, dt_bias, o_norm,
-                    S_cur, cv_cur, ck_cur, cq_cur,
-                    ckpt_after_step=(ckpt_rel if want_ckpt else 0),
-                )
-                gdp_S[gdp_idx] = S_cur
-                gdp_cv[gdp_idx] = cv_cur
-                gdp_ck[gdp_idx] = ck_cur
-                gdp_cq[gdp_idx] = cq_cur
-                if c_res is not None:
-                    ckpt_S[gdp_idx], ckpt_cv[gdp_idx], ckpt_ck[gdp_idx], ckpt_cq[gdp_idx] = c_res
+            y_gdp = y_parts[0] if len(y_parts) == 1 else np.concatenate(y_parts, axis=0)
+            gdp_S[gdp_idx] = S_cur
+            gdp_cv[gdp_idx] = cv_cur
+            gdp_ck[gdp_idx] = ck_cur
+            gdp_cq[gdp_idx] = cq_cur
 
             del proj
             upd = repack.run_dense_linear_npu(
@@ -1610,40 +1671,55 @@ def run_v7_pure_npu_prefill(
                 q_buf = hal.get_scratch_buffer("dsa_q", q_bytes)
                 kv_buf = hal.get_scratch_buffer("dsa_kv", kv_bytes)
                 o_buf = hal.get_scratch_buffer("dsa_o", o_bytes)
-                if elf_4k_dsa.is_file() and os.environ.get("NC16_V7_4K_DSA", "1") != "0":
-                    kh = hal.load_kernel(elf_4k_dsa, "nc16_dsa_attn_fast_32core")
-                    repack.pack_dsa_q_into_ptr(
-                        Q[:n_npu_tok], n_npu_tok, L_pad, 0.0625 * 1.4426950408889634, q_buf.host_ptr
-                    )
-                    repack.pack_dsa_kv_causal_into_ptr(
-                        K_new[:n_npu_tok], V_new[:n_npu_tok], n_npu_tok, L_pad, kv_buf.host_ptr
-                    )
-                    hal.dispatch_sync(
-                        kh, [q_buf, kv_buf, o_buf],
-                        access_flags=[XDNA_ACCESS_READ, XDNA_ACCESS_READ, XDNA_ACCESS_WRITE],
-                        lengths=[q_bytes, kv_bytes, o_bytes],
-                    )
-                    O_npu = repack.unpack_fast_dsa_o_from_ptr(o_buf.host_ptr, L_pad, n_npu_tok)
-                else:
-                    elf = drv.kernel_cache.get_dsa_elf(attn_seq_len=L_pad, causal=True)
-                    kh = hal.load_kernel(elf, "nc16_dsa_attn_32core")
-                    repack.pack_dsa_q_into_ptr(
-                        Q[:n_npu_tok], n_npu_tok, L_pad, 0.0625, q_buf.host_ptr
-                    )
-                    repack.pack_dsa_kv_causal_into_ptr(
-                        K_new[:n_npu_tok], V_new[:n_npu_tok], n_npu_tok, L_pad, kv_buf.host_ptr
-                    )
-                    hal.dispatch_sync(
-                        kh, [q_buf, kv_buf, o_buf],
-                        access_flags=[XDNA_ACCESS_READ, XDNA_ACCESS_READ, XDNA_ACCESS_WRITE],
-                        lengths=[q_bytes, kv_bytes, o_bytes],
-                    )
-                    O_npu = gd.unpack_dsa_o(o_buf.u8(0, o_bytes), L_pad)[:n_npu_tok]
+                if not elf_4k_dsa.is_file():
+                    raise RuntimeError(f"missing required 4k DSA kernel: {elf_4k_dsa}")
+                kh = hal.load_kernel(elf_4k_dsa, "nc16_dsa_attn_fast_32core")
+                repack.pack_dsa_q_into_ptr(
+                    Q[:n_npu_tok], n_npu_tok, L_pad, 0.0625 * 1.4426950408889634, q_buf.host_ptr
+                )
+                repack.pack_dsa_kv_causal_into_ptr(
+                    K_new[:n_npu_tok], V_new[:n_npu_tok], n_npu_tok, L_pad, kv_buf.host_ptr
+                )
+                hal.dispatch_sync(
+                    kh, [q_buf, kv_buf, o_buf],
+                    access_flags=[XDNA_ACCESS_READ, XDNA_ACCESS_READ, XDNA_ACCESS_WRITE],
+                    lengths=[q_bytes, kv_bytes, o_bytes],
+                )
+                O_npu = repack.unpack_fast_dsa_o_from_ptr(o_buf.host_ptr, L_pad, n_npu_tok)
                 if L > n_npu_tok:
-                    O_tail = repack.dsa_causal_f32(
-                        Q[n_npu_tok:], K_new, V_new, n_past=n_npu_tok, max_window=2048
-                    )
-                    O_attn = np.concatenate([O_npu, O_tail], axis=0)
+                    # Run ALL tokens >= 2048 on NPU using sliding-2048 causal kernels
+                    # (nc16_4k_dsa_{2048,512}_win.xdna) -> ZERO CPU DSA fallback!
+                    o_parts = [O_npu]
+                    q_pos = n_npu_tok
+                    while q_pos < L:
+                        rem = L - q_pos
+                        w_pad = 512 if rem <= 512 else 2048
+                        n_chunk = min(rem, w_pad)
+                        elf_win = REPO_ROOT / "runtime" / "build" / "npu_kernels" / f"nc16_4k_dsa_{w_pad}_win.xdna"
+                        if not elf_win.is_file():
+                            raise RuntimeError(f"missing required sliding-window DSA kernel: {elf_win}")
+                        kh_w = hal.load_kernel(elf_win, "nc16_dsa_attn_fast_32core")
+                        wq_bytes = (w_pad // 64) * 32 * 9216
+                        wkv_bytes = (w_pad // 64) * 66 * 18432
+                        wo_bytes = w_pad * gd.O_TILE_BYTES
+                        wq_buf = hal.get_scratch_buffer("dsa_q", wq_bytes)
+                        wkv_buf = hal.get_scratch_buffer("dsa_kv", wkv_bytes)
+                        wo_buf = hal.get_scratch_buffer("dsa_o", wo_bytes)
+                        repack.pack_dsa_q_into_ptr(
+                            Q[q_pos : q_pos + n_chunk], n_chunk, w_pad,
+                            0.0625 * 1.4426950408889634, wq_buf.host_ptr,
+                        )
+                        repack.pack_dsa_kv_window_into_ptr(
+                            K_new, V_new, L, q_pos, w_pad, wkv_buf.host_ptr
+                        )
+                        hal.dispatch_sync(
+                            kh_w, [wq_buf, wkv_buf, wo_buf],
+                            access_flags=[XDNA_ACCESS_READ, XDNA_ACCESS_READ, XDNA_ACCESS_WRITE],
+                            lengths=[wq_bytes, wkv_bytes, wo_bytes],
+                        )
+                        o_parts.append(repack.unpack_fast_dsa_o_from_ptr(wo_buf.host_ptr, w_pad, n_chunk))
+                        q_pos += n_chunk
+                    O_attn = np.concatenate(o_parts, axis=0)
                 else:
                     O_attn = O_npu
             else:
@@ -1660,8 +1736,74 @@ def run_v7_pure_npu_prefill(
             )
             return upd
 
+        # Helper to prefetch all dense weights for a block via POSIX_FADV_WILLNEED
+        def _block_dense_names(sp) -> List[str]:
+            bp = f"layers.{sp.sub_idx}."
+            if sp.ltype == "mlp":
+                return [
+                    bp + "ffn_connection.reader.read_logit",
+                    bp + "ffn_connection.writer.write_logit",
+                    bp + "ffn_connection.writer.discount.retention_logit",
+                    bp + "ffn_norm.weight",
+                    bp + "ffn.ffn.w1.weight",
+                    bp + "ffn.ffn.w2.weight",
+                ]
+            elif sp.ltype == "linear_attention":
+                ap = bp + "attention."
+                return [
+                    bp + "attention_connection.reader.read_logit",
+                    bp + "attention_connection.writer.write_logit",
+                    bp + "attention_connection.writer.discount.retention_logit",
+                    bp + "attention_norm.weight",
+                    ap + "wo_gate.weight", ap + "wv.weight", ap + "wk.weight",
+                    ap + "wq.weight", ap + "w_beta.weight", ap + "w_decay.weight",
+                    ap + "v_conv1d.weight", ap + "k_conv1d.weight", ap + "q_conv1d.weight",
+                    ap + "decay.A_log", ap + "decay.dt_bias", ap + "o_norm.weight",
+                    ap + "wo.weight",
+                ]
+            else:
+                ap = bp + "attention."
+                out = [
+                    bp + "shortcut_moe_reader.read_logit",
+                    bp + "shortcut_moe_pre_norm.weight",
+                    bp + "router_biases",
+                    bp + "gate.weight",
+                    bp + "routed_expert_down_proj.weight",
+                    bp + "attention_connection.reader.read_logit",
+                    bp + "attention_connection.writer.write_logit",
+                    bp + "attention_connection.writer.discount.retention_logit",
+                    bp + "attention_norm.weight",
+                    bp + "ffn_connection.reader.read_logit",
+                    bp + "ffn_connection.writer.write_logit",
+                    bp + "ffn_connection.writer.discount.retention_logit",
+                    bp + "ffn_norm.weight",
+                    bp + "shared_experts.w1.weight",
+                    bp + "shared_experts.w2.weight",
+                    bp + "routed_expert_norm.weight",
+                    bp + "routed_expert_up_proj.weight",
+                ]
+                if sp.ltype == "shortcut_moe_gdp":
+                    out.extend([
+                        ap + "wo_gate.weight", ap + "wv.weight", ap + "wk.weight",
+                        ap + "wq.weight", ap + "w_beta.weight", ap + "w_decay.weight",
+                        ap + "v_conv1d.weight", ap + "k_conv1d.weight", ap + "q_conv1d.weight",
+                        ap + "decay.A_log", ap + "decay.dt_bias", ap + "o_norm.weight",
+                        ap + "wo.weight",
+                    ])
+                else:
+                    out.extend([
+                        ap + "wq.weight", ap + "wk.weight", ap + "wv.weight",
+                        ap + "wo.weight",
+                    ])
+                return out
+
+        for _pf_i in range(min(3, len(schedule))):
+            repack.prefetch_dense(_block_dense_names(schedule[_pf_i]))
+
         # Stream all 44 blocks (72 sublayers) 1 block at a time!
-        for spec in schedule:
+        for _sched_i, spec in enumerate(schedule):
+            if _sched_i + 3 < len(schedule):
+                repack.prefetch_dense(_block_dense_names(schedule[_sched_i + 3]))
             p = f"layers.{spec.sub_idx}."
             if spec.ltype == "mlp":
                 read_l = repack.dense_f32(p + "ffn_connection.reader.read_logit")
@@ -1690,9 +1832,9 @@ def run_v7_pure_npu_prefill(
                 sc_norm = repack.dense_f32(p + "shortcut_moe_pre_norm.weight")
                 routed_in = repack.hc_read_rmsnorm(streams, sc_read, sc_norm, cfg.rms_eps)
 
-                # Run gate + routed_expert_down_proj together on NPU (or exact FP32 gate if disabled)
+                # Run gate + routed_expert_down_proj together on NPU (always-on for M>=1024)
                 r_biases = repack.dense_f32(p + "router_biases")
-                if os.environ.get("NC16_V7_NPU_GATE", "1") != "0" and computed >= 1024:
+                if computed >= 1024:
                     gd_out = repack.run_dense_linear_npu(
                         drv, xdna_ctx_ptr, routed_in,
                         [p + "gate.weight", p + "routed_expert_down_proj.weight"],

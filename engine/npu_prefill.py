@@ -998,15 +998,14 @@ class XdnaNpuHal:
     def get_scratch_buffer(self, tag: str, min_bytes: int, unified: bool = False) -> XdnaBuffer:
         """Returns a reusable HAL buffer of at least `min_bytes` (zero per-dispatch alloc churn)."""
         need = max(64, _align_up(int(min_bytes), 4096))
-        key = (tag, need)
-        buf = self._buf_cache.get(key)
-        if buf is not None and not buf._freed:
-            return buf
+        for old_k, buf in list(self._buf_cache.items()):
+            if old_k[0] == tag and old_k[1] >= need and not buf._freed:
+                return buf
         # Drop any smaller buffer with the same tag to stay lean on RAM.
         for old_k in [k for k in self._buf_cache if k[0] == tag]:
             self._buf_cache.pop(old_k).free()
         buf = self.alloc_buffer(need, min_alignment=4096, unified=unified)
-        self._buf_cache[key] = buf
+        self._buf_cache[(tag, need)] = buf
         return buf
 
     def load_kernel(self, elf_path: Path, export_name: str) -> int:
