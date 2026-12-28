@@ -667,7 +667,7 @@ class NemoChonkServer:
     def _events(self, prep: dict, slot: _GenSlot) -> Iterator[Dict[str, Any]]:
         """generate completion events; releases the decode slot on every exit path.
 
-        event types: role, content, tool_calls, final. raises ApiError for
+        event types: role, content, reasoning, tool_calls, final. raises ApiError for
         engine/rss failures. generator close (client disconnect) unwinds
         through the finally block: the engine stream is closed and the decode
         lock is released, so the single-gpu decode lock can never wedge.
@@ -702,9 +702,19 @@ class NemoChonkServer:
                 gen_tokens.append(tid)
                 accum_raw += self._decode_piece(tid, skip_special=False)
                 delta = self._decode_piece(tid, skip_special=True)
-                # suppress content deltas once a tool-call region has started
-                if delta and "[TOOL_CALLS]" not in accum_raw:
-                    yield {"type": "content", "text": delta}
+                # Route deltas into reasoning_content while inside a [THINK] block.
+                # The [THINK]/[/THINK] markers are special tokens, so skip_special=True
+                # strips them from `delta` while the reasoning text between them is
+                # ordinary tokens and survives. Without this split the chain-of-thought
+                # streams out as visible `content` with its delimiters removed.
+                # accum_raw balances the markers; both absent -> -1 > -1 is False.
+                in_think = accum_raw.rfind("[THINK]") > accum_raw.rfind("[/THINK]")
+                if delta:
+                    if in_think and kind == "chat":
+                        yield {"type": "reasoning", "text": delta}
+                    # suppress content deltas once a tool-call region has started
+                    elif "[TOOL_CALLS]" not in accum_raw:
+                        yield {"type": "content", "text": delta}
                 if any(s in accum_raw for s in prep["stop_strings"]):
                     finish = "stop"
                     break
@@ -893,6 +903,13 @@ class NemoChonkServer:
             if kind == "chat":
                 chunk = {**base, "object": "chat.completion.chunk", "choices": [
                     {"index": 0, "delta": {"content": ev["text"]}, "finish_reason": None}]}
+            else:
+                chunk = {**base, "object": "text_completion", "choices": [
+                    {"index": 0, "text": ev["text"], "finish_reason": None}]}
+        elif etype == "reasoning":
+            if kind == "chat":
+                chunk = {**base, "object": "chat.completion.chunk", "choices": [
+                    {"index": 0, "delta": {"reasoning_content": ev["text"]}, "finish_reason": None}]}
             else:
                 chunk = {**base, "object": "text_completion", "choices": [
                     {"index": 0, "text": ev["text"], "finish_reason": None}]}

@@ -406,6 +406,74 @@ class TestStreamingSSE(FixtureTestCase):
         self.assertIn("x_nemochonk", final)
 
 
+REASON_EMISSION = "[THINK]secret thoughts[/THINK]visible answer"
+
+
+class TestReasoningSplit(FixtureTestCase):
+    """A [THINK] block must be reported as reasoning_content, never as content.
+
+    Regression: streaming used to decode deltas with skip_special_tokens=True,
+    which stripped the [THINK]/[/THINK] markers while the reasoning text between
+    them survived as ordinary tokens. The chain-of-thought therefore streamed
+    out as visible content with its delimiters removed, and reasoning_content
+    was never populated on the streaming path at all.
+    """
+
+    mock_cfg = MockEngineConfig(script={"REASON-NOW": REASON_EMISSION})
+
+    def test_nonstreaming_splits_reasoning_from_content(self):
+        status, _, body = self.fx.post(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "REASON-NOW"}], "max_tokens": 32},
+        )
+        self.assertEqual(status, 200)
+        msg = body["choices"][0]["message"]
+        self.assertEqual(msg.get("reasoning_content"), "secret thoughts")
+        self.assertEqual(msg.get("content"), "visible answer")
+
+    def test_streaming_splits_reasoning_from_content(self):
+        status, _, payloads, _ = self.fx.post_stream(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "REASON-NOW"}],
+             "max_tokens": 32, "stream": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payloads[-1], "[DONE]")
+        reasoning = ""
+        content = ""
+        for p in payloads[:-1]:
+            delta = json.loads(p)["choices"][0].get("delta") or {}
+            if delta.get("reasoning_content"):
+                reasoning += delta["reasoning_content"]
+            if delta.get("content"):
+                content += delta["content"]
+        self.assertEqual(reasoning, "secret thoughts")
+        self.assertEqual(content, "visible answer")
+        # the markers themselves must never leak into either channel
+        self.assertNotIn("[THINK]", reasoning + content)
+        self.assertNotIn("[/THINK]", reasoning + content)
+
+    def test_streaming_reasoning_matches_nonstreaming(self):
+        _, _, body = self.fx.post(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "REASON-NOW"}], "max_tokens": 32},
+        )
+        _, _, payloads, _ = self.fx.post_stream(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "REASON-NOW"}],
+             "max_tokens": 32, "stream": True},
+        )
+        msg = body["choices"][0]["message"]
+        reasoning = ""
+        content = ""
+        for p in payloads[:-1]:
+            delta = json.loads(p)["choices"][0].get("delta") or {}
+            reasoning += delta.get("reasoning_content") or ""
+            content += delta.get("content") or ""
+        self.assertEqual(reasoning, msg.get("reasoning_content") or "")
+        self.assertEqual(content, msg.get("content") or "")
+
+
 # ---------------------------------------------------------------------------
 # tool calls + output parsing
 # ---------------------------------------------------------------------------
