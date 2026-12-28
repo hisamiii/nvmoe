@@ -82,6 +82,7 @@ struct Nc16ProfileSink {
   uint64_t dropped = 0;
   std::map<std::pair<uint64_t, uint32_t>, std::string> fn_names;
   std::vector<iree_hal_profile_dispatch_event_t> events;
+  std::vector<iree_hal_profile_queue_event_t> queue_events;
 };
 
 // NC16_DISPATCH_TALLY: host-side dispatch count keyed by the export name the
@@ -211,6 +212,13 @@ static iree_status_t Nc16ProfileSinkWrite(
     const auto* recs =
         reinterpret_cast<const iree_hal_profile_dispatch_event_t*>(data);
     s->events.insert(s->events.end(), recs, recs + n);
+  } else if (iree_string_view_equal(
+                 metadata->content_type,
+                 IREE_HAL_PROFILE_CONTENT_TYPE_QUEUE_EVENTS)) {
+    const size_t n = len / sizeof(iree_hal_profile_queue_event_t);
+    const auto* recs =
+        reinterpret_cast<const iree_hal_profile_queue_event_t*>(data);
+    s->queue_events.insert(s->queue_events.end(), recs, recs + n);
   }
   return iree_ok_status();
 }
@@ -238,8 +246,400 @@ struct HalContext {
   uint64_t total_imported_bytes = 0;
   bool profile_enabled = false;
   bool profile_all_subs = false;  // NC16_HAL_PROFILE=2: whole-run aggregate
+  std::string profile_json_path;  // NC16_HAL_PROFILE_JSON=<path>
   Nc16ProfileSink* profile_sink = nullptr;
 };
+
+struct SubTimelineStats {
+  uint64_t submission_id = 0;
+  uint64_t min_start = 0;
+  uint64_t max_end = 0;
+  uint64_t union_busy_ticks = 0;
+  uint64_t sum_ticks = 0;
+  uint64_t intra_bubble_ticks = 0;
+  uint64_t overlap_ticks = 0;
+  uint64_t gap_before_ticks = 0;
+  uint32_t dispatch_count = 0;
+};
+
+struct GapRecord {
+  const char* kind = "intra_cb";
+  uint64_t submission_id = 0;
+  std::string prev_kernel;
+  std::string next_kernel;
+  uint64_t start_tick = 0;
+  uint64_t end_tick = 0;
+  double gap_us = 0.0;
+};
+
+std::string JsonEscape(const std::string& in) {
+  std::string out;
+  out.reserve(in.size() + 8);
+  for (char ch : in) {
+    switch (ch) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (static_cast<unsigned char>(ch) < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x",
+                        static_cast<unsigned int>(static_cast<unsigned char>(ch)));
+          out += buf;
+        } else {
+          out.push_back(ch);
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+void ComputeTimelineStatsFromRecords(
+    const nc16_hal_dispatch_record_t* records, uint32_t count,
+    uint64_t ts_freq_hz, nc16_hal_profile_summary_t* out_summary,
+    std::vector<SubTimelineStats>* out_subs) {
+  std::memset(out_summary, 0, sizeof(*out_summary));
+  out_summary->ts_freq_hz = ts_freq_hz;
+  if (out_subs) out_subs->clear();
+  if (!records || count == 0 || ts_freq_hz == 0) return;
+
+  std::map<uint64_t, std::vector<uint32_t>> by_sub;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (records[i].end_tick < records[i].start_tick) continue;
+    by_sub[records[i].submission_id].push_back(i);
+  }
+  if (by_sub.empty()) return;
+
+  const double tick_to_ms = 1000.0 / static_cast<double>(ts_freq_hz);
+  uint64_t global_min_start = UINT64_MAX;
+  uint64_t global_max_end = 0;
+  uint64_t total_busy_ticks = 0;
+  uint64_t total_sum_ticks = 0;
+  uint64_t total_intra_bubble_ticks = 0;
+  uint64_t total_overlap_ticks = 0;
+  uint64_t total_valid_dispatches = 0;
+
+  std::vector<SubTimelineStats> subs;
+  subs.reserve(by_sub.size());
+
+  for (const auto& kv : by_sub) {
+    std::vector<std::pair<uint64_t, uint64_t>> intervals;
+    intervals.reserve(kv.second.size());
+    uint64_t sub_sum = 0;
+    for (uint32_t idx : kv.second) {
+      const auto& r = records[idx];
+      intervals.emplace_back(r.start_tick, r.end_tick);
+      sub_sum += (r.end_tick - r.start_tick);
+    }
+    std::sort(intervals.begin(), intervals.end());
+
+    uint64_t cur_s = intervals[0].first;
+    uint64_t cur_e = intervals[0].second;
+    uint64_t sub_union = 0;
+    for (size_t i = 1; i < intervals.size(); ++i) {
+      if (intervals[i].first <= cur_e) {
+        if (intervals[i].second > cur_e) cur_e = intervals[i].second;
+      } else {
+        sub_union += (cur_e - cur_s);
+        cur_s = intervals[i].first;
+        cur_e = intervals[i].second;
+      }
+    }
+    sub_union += (cur_e - cur_s);
+
+    const uint64_t sub_min = intervals.front().first;
+    const uint64_t sub_max = cur_e;
+    const uint64_t sub_span = sub_max - sub_min;
+    const uint64_t sub_bubble = sub_span > sub_union ? (sub_span - sub_union) : 0;
+    const uint64_t sub_overlap = sub_sum > sub_union ? (sub_sum - sub_union) : 0;
+
+    if (sub_min < global_min_start) global_min_start = sub_min;
+    if (sub_max > global_max_end) global_max_end = sub_max;
+    total_busy_ticks += sub_union;
+    total_sum_ticks += sub_sum;
+    total_intra_bubble_ticks += sub_bubble;
+    total_overlap_ticks += sub_overlap;
+    total_valid_dispatches += static_cast<uint64_t>(intervals.size());
+
+    SubTimelineStats st;
+    st.submission_id = kv.first;
+    st.min_start = sub_min;
+    st.max_end = sub_max;
+    st.union_busy_ticks = sub_union;
+    st.sum_ticks = sub_sum;
+    st.intra_bubble_ticks = sub_bubble;
+    st.overlap_ticks = sub_overlap;
+    st.dispatch_count = static_cast<uint32_t>(intervals.size());
+    subs.push_back(st);
+  }
+
+  // Sort submissions by start tick to measure exact inter-CB GPU queue bubbles.
+  std::sort(subs.begin(), subs.end(),
+            [](const SubTimelineStats& a, const SubTimelineStats& b) {
+              if (a.min_start != b.min_start) return a.min_start < b.min_start;
+              return a.submission_id < b.submission_id;
+            });
+
+  uint64_t inter_cb_ticks = 0;
+  uint64_t frontier_end = subs[0].max_end;
+  for (size_t i = 1; i < subs.size(); ++i) {
+    if (subs[i].min_start > frontier_end) {
+      subs[i].gap_before_ticks = subs[i].min_start - frontier_end;
+      inter_cb_ticks += subs[i].gap_before_ticks;
+    }
+    if (subs[i].max_end > frontier_end) {
+      frontier_end = subs[i].max_end;
+    }
+  }
+
+  out_summary->total_submissions = static_cast<uint64_t>(subs.size());
+  out_summary->total_dispatches = total_valid_dispatches;
+  out_summary->gpu_span_ms =
+      global_max_end >= global_min_start
+          ? static_cast<double>(global_max_end - global_min_start) * tick_to_ms
+          : 0.0;
+  out_summary->gpu_busy_ms = static_cast<double>(total_busy_ticks) * tick_to_ms;
+  out_summary->sum_dispatches_ms =
+      static_cast<double>(total_sum_ticks) * tick_to_ms;
+  out_summary->intra_cb_bubble_ms =
+      static_cast<double>(total_intra_bubble_ticks) * tick_to_ms;
+  out_summary->inter_cb_bubble_ms =
+      static_cast<double>(inter_cb_ticks) * tick_to_ms;
+  out_summary->overlap_ms =
+      static_cast<double>(total_overlap_ticks) * tick_to_ms;
+
+  if (out_subs) *out_subs = std::move(subs);
+}
+
+int WriteProfileJson(const Nc16ProfileSink* s, const char* json_path) {
+  if (!s || !json_path || !json_path[0]) return -1;
+  std::vector<nc16_hal_dispatch_record_t> recs;
+  recs.reserve(s->events.size());
+  for (const auto& ev : s->events) {
+    nc16_hal_dispatch_record_t r = {};
+    r.submission_id = ev.submission_id;
+    r.executable_id = ev.executable_id;
+    r.function_ordinal = ev.function_ordinal;
+    r.command_index = ev.command_index;
+    r.workgroup_count[0] = ev.workgroup_count[0];
+    r.workgroup_count[1] = ev.workgroup_count[1];
+    r.workgroup_count[2] = ev.workgroup_count[2];
+    r.start_tick = ev.start_tick;
+    r.end_tick = ev.end_tick;
+    recs.push_back(r);
+  }
+  nc16_hal_profile_summary_t sum = {};
+  std::vector<SubTimelineStats> subs;
+  ComputeTimelineStatsFromRecords(
+      recs.data(), static_cast<uint32_t>(recs.size()), s->ts_freq_hz, &sum,
+      &subs);
+  sum.dropped_events = s->dropped;
+  sum.host_submit_ms = static_cast<double>(g_io.submit_us) / 1000.0;
+  sum.host_wait_ms = static_cast<double>(g_io.wait_us) / 1000.0;
+  sum.host_submits = g_io.submits;
+  sum.host_waits = g_io.waits;
+
+  const double tick_to_ms =
+      s->ts_freq_hz > 0 ? (1000.0 / static_cast<double>(s->ts_freq_hz)) : 0.0;
+  const double tick_to_us = tick_to_ms * 1000.0;
+
+  // Per-kernel (name + grid) aggregation and intra-CB gap collection.
+  struct KernKey {
+    std::string name;
+    uint32_t gx = 0, gy = 0, gz = 0;
+    bool operator<(const KernKey& o) const {
+      if (name != o.name) return name < o.name;
+      if (gx != o.gx) return gx < o.gx;
+      if (gy != o.gy) return gy < o.gy;
+      return gz < o.gz;
+    }
+  };
+  struct KernAgg {
+    uint64_t count = 0;
+    double total_ms = 0.0;
+    double min_us = 1e30;
+    double max_us = 0.0;
+  };
+  std::map<KernKey, KernAgg> kagg;
+  std::map<uint64_t, std::vector<size_t>> by_sub;
+  for (size_t i = 0; i < s->events.size(); ++i) {
+    const auto& ev = s->events[i];
+    if (ev.end_tick < ev.start_tick) continue;
+    by_sub[ev.submission_id].push_back(i);
+    const auto it = s->fn_names.find({ev.executable_id, ev.function_ordinal});
+    const std::string nm = (it != s->fn_names.end()) ? it->second : "unknown";
+    const double dms = static_cast<double>(ev.end_tick - ev.start_tick) * tick_to_ms;
+    const double dus = dms * 1000.0;
+    KernKey kk{nm, ev.workgroup_count[0], ev.workgroup_count[1],
+               ev.workgroup_count[2]};
+    auto& a = kagg[kk];
+    a.count++;
+    a.total_ms += dms;
+    if (dus < a.min_us) a.min_us = dus;
+    if (dus > a.max_us) a.max_us = dus;
+  }
+
+  std::vector<std::pair<KernKey, KernAgg>> krows(kagg.begin(), kagg.end());
+  std::sort(krows.begin(), krows.end(), [](const auto& a, const auto& b) {
+    return a.second.total_ms > b.second.total_ms;
+  });
+
+  // Collect intra-CB and inter-CB bubbles.
+  std::vector<GapRecord> gaps;
+  std::map<uint64_t, std::pair<std::string, std::string>> sub_endpoints;
+  for (auto& kv : by_sub) {
+    auto& idxs = kv.second;
+    std::sort(idxs.begin(), idxs.end(), [&](size_t a, size_t b) {
+      if (s->events[a].start_tick != s->events[b].start_tick)
+        return s->events[a].start_tick < s->events[b].start_tick;
+      return s->events[a].end_tick < s->events[b].end_tick;
+    });
+    auto name_of = [&](size_t idx) -> std::string {
+      const auto& ev = s->events[idx];
+      auto it = s->fn_names.find({ev.executable_id, ev.function_ordinal});
+      return (it != s->fn_names.end()) ? it->second : "unknown";
+    };
+    if (!idxs.empty()) {
+      sub_endpoints[kv.first] = {name_of(idxs.front()), name_of(idxs.back())};
+    }
+    uint64_t frontier = s->events[idxs[0]].end_tick;
+    std::string frontier_nm = name_of(idxs[0]);
+    for (size_t k = 1; k < idxs.size(); ++k) {
+      const auto& ev = s->events[idxs[k]];
+      const std::string cur_nm = name_of(idxs[k]);
+      if (ev.start_tick > frontier) {
+        GapRecord g;
+        g.kind = "intra_cb";
+        g.submission_id = kv.first;
+        g.prev_kernel = frontier_nm;
+        g.next_kernel = cur_nm;
+        g.start_tick = frontier;
+        g.end_tick = ev.start_tick;
+        g.gap_us = static_cast<double>(ev.start_tick - frontier) * tick_to_us;
+        gaps.push_back(std::move(g));
+      }
+      if (ev.end_tick >= frontier) {
+        frontier = ev.end_tick;
+        frontier_nm = cur_nm;
+      }
+    }
+  }
+  for (size_t i = 1; i < subs.size(); ++i) {
+    if (subs[i].gap_before_ticks > 0) {
+      GapRecord g;
+      g.kind = "inter_cb";
+      g.submission_id = subs[i].submission_id;
+      g.prev_kernel = sub_endpoints[subs[i - 1].submission_id].second;
+      g.next_kernel = sub_endpoints[subs[i].submission_id].first;
+      g.start_tick = subs[i - 1].max_end;
+      g.end_tick = subs[i].min_start;
+      g.gap_us = static_cast<double>(subs[i].gap_before_ticks) * tick_to_us;
+      gaps.push_back(std::move(g));
+    }
+  }
+  std::sort(gaps.begin(), gaps.end(), [](const GapRecord& a, const GapRecord& b) {
+    return a.gap_us > b.gap_us;
+  });
+  if (gaps.size() > 32) gaps.resize(32);
+
+  std::FILE* fp = std::fopen(json_path, "wb");
+  if (!fp) {
+    SetError(std::string("failed to open profile json for write: ") + json_path);
+    return -1;
+  }
+  std::fprintf(fp, "{\n");
+  std::fprintf(fp, "  \"schema\": \"nc16.hal.profile.v1\",\n");
+  std::fprintf(fp, "  \"ts_freq_hz\": %llu,\n",
+               static_cast<unsigned long long>(sum.ts_freq_hz));
+  std::fprintf(fp, "  \"dropped_events\": %llu,\n",
+               static_cast<unsigned long long>(sum.dropped_events));
+  std::fprintf(fp, "  \"queue_events_captured\": %zu,\n",
+               s->queue_events.size());
+  std::fprintf(fp, "  \"summary\": {\n");
+  std::fprintf(fp, "    \"total_submissions\": %llu,\n",
+               static_cast<unsigned long long>(sum.total_submissions));
+  std::fprintf(fp, "    \"total_dispatches\": %llu,\n",
+               static_cast<unsigned long long>(sum.total_dispatches));
+  std::fprintf(fp, "    \"gpu_span_ms\": %.6f,\n", sum.gpu_span_ms);
+  std::fprintf(fp, "    \"gpu_busy_ms\": %.6f,\n", sum.gpu_busy_ms);
+  std::fprintf(fp, "    \"sum_dispatches_ms\": %.6f,\n", sum.sum_dispatches_ms);
+  std::fprintf(fp, "    \"intra_cb_bubble_ms\": %.6f,\n", sum.intra_cb_bubble_ms);
+  std::fprintf(fp, "    \"inter_cb_bubble_ms\": %.6f,\n", sum.inter_cb_bubble_ms);
+  std::fprintf(fp, "    \"overlap_ms\": %.6f,\n", sum.overlap_ms);
+  std::fprintf(fp, "    \"host_submit_ms\": %.6f,\n", sum.host_submit_ms);
+  std::fprintf(fp, "    \"host_wait_ms\": %.6f,\n", sum.host_wait_ms);
+  std::fprintf(fp, "    \"host_submits\": %llu,\n",
+               static_cast<unsigned long long>(sum.host_submits));
+  std::fprintf(fp, "    \"host_waits\": %llu\n",
+               static_cast<unsigned long long>(sum.host_waits));
+  std::fprintf(fp, "  },\n");
+
+  std::fprintf(fp, "  \"submissions\": [\n");
+  for (size_t i = 0; i < subs.size(); ++i) {
+    const auto& sb = subs[i];
+    std::fprintf(
+        fp,
+        "    {\"submission_id\": %llu, \"dispatches\": %u, \"span_ms\": %.6f, "
+        "\"busy_ms\": %.6f, \"sum_ms\": %.6f, \"bubble_ms\": %.6f, "
+        "\"overlap_ms\": %.6f, \"gap_before_ms\": %.6f, "
+        "\"start_tick\": %llu, \"end_tick\": %llu}%s\n",
+        static_cast<unsigned long long>(sb.submission_id), sb.dispatch_count,
+        static_cast<double>(sb.max_end - sb.min_start) * tick_to_ms,
+        static_cast<double>(sb.union_busy_ticks) * tick_to_ms,
+        static_cast<double>(sb.sum_ticks) * tick_to_ms,
+        static_cast<double>(sb.intra_bubble_ticks) * tick_to_ms,
+        static_cast<double>(sb.overlap_ticks) * tick_to_ms,
+        static_cast<double>(sb.gap_before_ticks) * tick_to_ms,
+        static_cast<unsigned long long>(sb.min_start),
+        static_cast<unsigned long long>(sb.max_end),
+        (i + 1 < subs.size()) ? "," : "");
+  }
+  std::fprintf(fp, "  ],\n");
+
+  std::fprintf(fp, "  \"kernels\": [\n");
+  for (size_t i = 0; i < krows.size(); ++i) {
+    const auto& kk = krows[i].first;
+    const auto& ka = krows[i].second;
+    const double avg_us =
+        ka.count > 0 ? (ka.total_ms * 1000.0 / static_cast<double>(ka.count))
+                     : 0.0;
+    const double pct = sum.sum_dispatches_ms > 0.0
+                           ? (100.0 * ka.total_ms / sum.sum_dispatches_ms)
+                           : 0.0;
+    std::fprintf(
+        fp,
+        "    {\"kernel\": \"%s\", \"grid\": [%u, %u, %u], \"dispatches\": %llu, "
+        "\"total_ms\": %.6f, \"pct_dispatches\": %.2f, \"avg_us\": %.3f, "
+        "\"min_us\": %.3f, \"max_us\": %.3f}%s\n",
+        JsonEscape(kk.name).c_str(), kk.gx, kk.gy, kk.gz,
+        static_cast<unsigned long long>(ka.count), ka.total_ms, pct, avg_us,
+        ka.count > 0 ? ka.min_us : 0.0, ka.max_us,
+        (i + 1 < krows.size()) ? "," : "");
+  }
+  std::fprintf(fp, "  ],\n");
+
+  std::fprintf(fp, "  \"top_gaps\": [\n");
+  for (size_t i = 0; i < gaps.size(); ++i) {
+    const auto& g = gaps[i];
+    std::fprintf(
+        fp,
+        "    {\"kind\": \"%s\", \"submission_id\": %llu, "
+        "\"prev_kernel\": \"%s\", \"next_kernel\": \"%s\", "
+        "\"gap_us\": %.3f, \"start_tick\": %llu, \"end_tick\": %llu}%s\n",
+        g.kind, static_cast<unsigned long long>(g.submission_id),
+        JsonEscape(g.prev_kernel).c_str(), JsonEscape(g.next_kernel).c_str(),
+        g.gap_us, static_cast<unsigned long long>(g.start_tick),
+        static_cast<unsigned long long>(g.end_tick),
+        (i + 1 < gaps.size()) ? "," : "");
+  }
+  std::fprintf(fp, "  ]\n");
+  std::fprintf(fp, "}\n");
+  std::fclose(fp);
+  return 0;
+}
 
 void EnsureDriversRegistered() {
   static bool registered = false;
@@ -363,27 +763,21 @@ void* nc16_hal_open(const char* device_uri) {
     }
   }
 
+  if (const char* pjson = std::getenv("NC16_HAL_PROFILE_JSON")) {
+    if (pjson[0] != '\0') {
+      ctx->profile_json_path = pjson;
+    }
+  }
   if (const char* hp = std::getenv("NC16_HAL_PROFILE")) {
     if (hp[0] == '1' || hp[0] == '2') {
-      auto* sink = new Nc16ProfileSink();
-      iree_hal_resource_initialize(&kNc16ProfileSinkVtable, &sink->resource);
-      iree_hal_device_profiling_options_t popts = {};
-      popts.data_families =
-          IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS |
-          IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA;
-      popts.sink = reinterpret_cast<iree_hal_profile_sink_t*>(sink);
-      iree_status_t pst =
-          iree_hal_device_profiling_begin(ctx->rt.device, &popts);
-      if (iree_status_is_ok(pst)) {
-        ctx->profile_enabled = true;
-        ctx->profile_all_subs = (hp[0] == '2');
-        ctx->profile_sink = sink;
-      } else {
-        iree_status_ignore(pst);
-        iree_hal_profile_sink_release(
-            reinterpret_cast<iree_hal_profile_sink_t*>(sink));
-      }
+      uint32_t pflags = NC16_HAL_PROFILE_FLAG_QUEUE_EVENTS;
+      if (hp[0] == '2') pflags |= NC16_HAL_PROFILE_FLAG_ALL_SUBS;
+      (void)nc16_hal_profile_begin(ctx.get(), pflags);
     }
+  } else if (!ctx->profile_json_path.empty()) {
+    (void)nc16_hal_profile_begin(
+        ctx.get(),
+        NC16_HAL_PROFILE_FLAG_ALL_SUBS | NC16_HAL_PROFILE_FLAG_QUEUE_EVENTS);
   }
 
   return ctx.release();
@@ -401,8 +795,11 @@ void nc16_hal_close(void* handle) {
   if (c->profile_enabled && c->profile_sink) {
     iree_status_t pst = iree_hal_device_profiling_end(c->rt.device);
     iree_status_ignore(pst);
-    // Summarize the LAST big submission (>= 400 dispatches -> 1-CB decode token!)
     auto* s = c->profile_sink;
+    if (!c->profile_json_path.empty()) {
+      (void)WriteProfileJson(s, c->profile_json_path.c_str());
+    }
+    // Summarize the LAST big submission (>= 300 dispatches -> 1-CB decode token!)
     std::map<uint64_t, std::vector<size_t>> by_sub;
     for (size_t i = 0; i < s->events.size(); ++i) {
       by_sub[s->events[i].submission_id].push_back(i);
@@ -451,11 +848,15 @@ void nc16_hal_close(void* handle) {
       std::sort(trows.begin(), trows.end(), [](const auto& a, const auto& b) {
         return a.second.sum_ms > b.second.sum_ms;
       });
+      nc16_hal_profile_summary_t full_sum = {};
+      (void)nc16_hal_profile_get_summary(c, &full_sum);
       std::fprintf(stderr,
                    "\n=== NC16_HAL_PROFILE=2 whole-run (all submissions after "
-                   "load): %zu subs, %llu dispatches, %.3f ms GPU total ===\n",
+                   "load): %zu subs, %llu dispatches, %.3f ms GPU total "
+                   "(intra_bubble=%.3f ms, inter_bubble=%.3f ms) ===\n",
                    all_subs.size() - first,
-                   static_cast<unsigned long long>(tot_disp), tot_ms);
+                   static_cast<unsigned long long>(tot_disp), tot_ms,
+                   full_sum.intra_cb_bubble_ms, full_sum.inter_cb_bubble_ms);
       size_t shown = 0;
       for (const auto& r : trows) {
         if (shown++ >= 36) break;
@@ -469,13 +870,6 @@ void nc16_hal_close(void* handle) {
     if (best_sub != 0 && s->ts_freq_hz > 0) {
       // Average across last up to 8 steady 1-CB submissions!
       size_t start_si = big_subs.size() > 8 ? (big_subs.size() - 8) : 0;
-      // The FIRST big submission of the process is model load, not decode:
-      // InitV5Ksplit uploads one k-split coefficient build per dense tensor
-      // (372 dispatches at 48.25 MiB on the 72L v5 model) in a single blocking
-      // batch, and warm-up repack/upload batches look the same. Folding that
-      // batch into a 4-5 token average invents ~20 ms/tok of work that only
-      // happens once, and blames it on whichever kernel the load batch runs.
-      // Drop it whenever a real steady submission exists to compare against.
       size_t load_subs_skipped = 0;
       if (big_subs.size() >= 2 && start_si == 0) {
         start_si = 1;
@@ -515,59 +909,6 @@ void nc16_hal_close(void* handle) {
         }
         if (max_t >= min_t) {
           tot_span_ms += static_cast<double>(max_t - min_t) * tick_to_ms;
-        }
-      }
-      if (c->profile_all_subs) {
-        // NC16_HAL_PROFILE=2: every submission after the model-load batch, summed.
-        // A host-driven loop (16-token verify_k submits once per MoE layer) has
-        // dozens of batches, so the per-batch average above only shows the one
-        // batch big enough to clear the dispatch filter.
-        struct TotAgg {
-          uint64_t count = 0;
-          double sum_ms = 0.0;
-        };
-        std::map<std::string, TotAgg> tot;
-        double tot_ms = 0.0;
-        uint64_t tot_disp = 0;
-        std::vector<uint64_t> all_subs;
-        for (const auto& kv : by_sub) all_subs.push_back(kv.first);
-        // by_sub is ordered by submission id, so front() is the model-load batch.
-        const size_t first = all_subs.size() >= 2 ? 1 : 0;
-        for (size_t si = first; si < all_subs.size(); ++si) {
-          for (size_t idx : by_sub[all_subs[si]]) {
-            const auto& ev = s->events[idx];
-            if (ev.end_tick < ev.start_tick) continue;
-            const double dms = static_cast<double>(ev.end_tick - ev.start_tick) *
-                               tick_to_ms;
-            const auto it = s->fn_names.find({ev.executable_id, ev.function_ordinal});
-            const std::string nm = (it != s->fn_names.end()) ? it->second : "unknown";
-            char key[160];
-            std::snprintf(key, sizeof(key), "%s [%ux%u]", nm.c_str(),
-                          ev.workgroup_count[0], ev.workgroup_count[1]);
-            auto& a = tot[key];
-            a.count++;
-            a.sum_ms += dms;
-            tot_ms += dms;
-            tot_disp++;
-          }
-        }
-        std::vector<std::pair<std::string, TotAgg>> trows(tot.begin(), tot.end());
-        std::sort(trows.begin(), trows.end(), [](const auto& a, const auto& b) {
-          return a.second.sum_ms > b.second.sum_ms;
-        });
-        std::fprintf(stderr,
-                     "\n=== NC16_HAL_PROFILE=2 whole-run (all submissions after "
-                     "load): %zu subs, %llu dispatches, %.3f ms GPU total ===\n",
-                     all_subs.size() - first,
-                     static_cast<unsigned long long>(tot_disp), tot_ms);
-        size_t shown = 0;
-        for (const auto& r : trows) {
-          if (shown++ >= 24) break;
-          std::fprintf(stderr, "  %-52s n=%5llu %8.3f ms %5.1f%%\n",
-                       r.first.c_str(),
-                       static_cast<unsigned long long>(r.second.count),
-                       r.second.sum_ms,
-                       tot_ms > 0.0 ? 100.0 * r.second.sum_ms / tot_ms : 0.0);
         }
       }
       std::vector<std::pair<std::string, Agg>> rows(agg.begin(), agg.end());
@@ -1358,6 +1699,196 @@ void nc16_hal_reusable_release(void* ctx, void* cb_handle) {
   }
   iree_hal_command_buffer_release(
       static_cast<iree_hal_command_buffer_t*>(cb_handle));
+}
+
+// ---------------------------------------------------------------------------
+// Native AQL / KFD profiling API + pure-CPU timeline/probe analyzers
+// ---------------------------------------------------------------------------
+
+int nc16_hal_profile_begin(void* ctx, uint32_t flags) {
+  if (!ctx) {
+    SetError("nc16_hal_profile_begin: null ctx");
+    return -1;
+  }
+  auto* c = static_cast<HalContext*>(ctx);
+  if (c->profile_enabled) return 0;
+
+  auto* sink = new Nc16ProfileSink();
+  iree_hal_resource_initialize(&kNc16ProfileSinkVtable, &sink->resource);
+  iree_hal_device_profiling_options_t popts = {};
+  popts.data_families = IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS |
+                        IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA;
+  if (flags & NC16_HAL_PROFILE_FLAG_QUEUE_EVENTS) {
+    popts.data_families |= IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS;
+  }
+  popts.sink = reinterpret_cast<iree_hal_profile_sink_t*>(sink);
+  iree_status_t pst = iree_hal_device_profiling_begin(c->rt.device, &popts);
+  if (!iree_status_is_ok(pst)) {
+    SetStatusError("iree_hal_device_profiling_begin", pst);
+    iree_hal_profile_sink_release(
+        reinterpret_cast<iree_hal_profile_sink_t*>(sink));
+    return -1;
+  }
+  c->profile_enabled = true;
+  c->profile_all_subs = (flags & NC16_HAL_PROFILE_FLAG_ALL_SUBS) != 0;
+  c->profile_sink = sink;
+  return 0;
+}
+
+int nc16_hal_profile_end(void* ctx) {
+  if (!ctx) return -1;
+  auto* c = static_cast<HalContext*>(ctx);
+  if (!c->profile_enabled || !c->profile_sink) return 0;
+  iree_status_t pst = iree_hal_device_profiling_end(c->rt.device);
+  iree_status_ignore(pst);
+  if (!c->profile_json_path.empty()) {
+    (void)WriteProfileJson(c->profile_sink, c->profile_json_path.c_str());
+  }
+  iree_hal_profile_sink_release(
+      reinterpret_cast<iree_hal_profile_sink_t*>(c->profile_sink));
+  c->profile_sink = nullptr;
+  c->profile_enabled = false;
+  return 0;
+}
+
+int nc16_hal_profile_is_enabled(void* ctx) {
+  if (!ctx) return 0;
+  return static_cast<HalContext*>(ctx)->profile_enabled ? 1 : 0;
+}
+
+int nc16_hal_profile_get_summary(void* ctx,
+                                 nc16_hal_profile_summary_t* out_summary) {
+  if (!ctx || !out_summary) return -1;
+  std::memset(out_summary, 0, sizeof(*out_summary));
+  auto* c = static_cast<HalContext*>(ctx);
+  if (!c->profile_sink) return -1;
+  if (c->profile_enabled) {
+    iree_status_t fst = iree_hal_device_profiling_flush(c->rt.device);
+    iree_status_ignore(fst);
+  }
+  const auto* s = c->profile_sink;
+  std::vector<nc16_hal_dispatch_record_t> recs;
+  recs.reserve(s->events.size());
+  for (const auto& ev : s->events) {
+    nc16_hal_dispatch_record_t r = {};
+    r.submission_id = ev.submission_id;
+    r.executable_id = ev.executable_id;
+    r.function_ordinal = ev.function_ordinal;
+    r.command_index = ev.command_index;
+    r.workgroup_count[0] = ev.workgroup_count[0];
+    r.workgroup_count[1] = ev.workgroup_count[1];
+    r.workgroup_count[2] = ev.workgroup_count[2];
+    r.start_tick = ev.start_tick;
+    r.end_tick = ev.end_tick;
+    recs.push_back(r);
+  }
+  ComputeTimelineStatsFromRecords(
+      recs.data(), static_cast<uint32_t>(recs.size()), s->ts_freq_hz,
+      out_summary, nullptr);
+  out_summary->dropped_events = s->dropped;
+  out_summary->host_submit_ms = static_cast<double>(g_io.submit_us) / 1000.0;
+  out_summary->host_wait_ms = static_cast<double>(g_io.wait_us) / 1000.0;
+  out_summary->host_submits = g_io.submits;
+  out_summary->host_waits = g_io.waits;
+  return 0;
+}
+
+int nc16_hal_profile_dump_json(void* ctx, const char* json_path) {
+  if (!ctx || !json_path || !json_path[0]) return -1;
+  auto* c = static_cast<HalContext*>(ctx);
+  if (!c->profile_sink) {
+    SetError("nc16_hal_profile_dump_json: profiling not enabled");
+    return -1;
+  }
+  if (c->profile_enabled) {
+    iree_status_t fst = iree_hal_device_profiling_flush(c->rt.device);
+    iree_status_ignore(fst);
+  }
+  return WriteProfileJson(c->profile_sink, json_path);
+}
+
+void* nc16_hal_probe_alloc(void* ctx, uint32_t num_regions, uint32_t clock_mode,
+                           uint64_t clock_freq_hz) {
+  if (!ctx || num_regions == 0 || num_regions > 250u) {
+    SetError("nc16_hal_probe_alloc: invalid args");
+    return nullptr;
+  }
+  // 8192 bytes covers up to 254 regions (matching view<1024xi64> in probe IR).
+  const uint64_t min_bytes =
+      (NC16_HAL_PROBE_HEADER_U64S +
+       static_cast<uint64_t>(num_regions) * NC16_HAL_PROBE_SLOT_U64S) *
+      sizeof(uint64_t);
+  const uint64_t alloc_bytes = min_bytes < 8192u ? 8192u : min_bytes;
+  void* host_ptr = nullptr;
+  void* buf = nc16_hal_alloc_buffer(ctx, alloc_bytes, 4096u, &host_ptr);
+  if (!buf) return nullptr;
+  if (nc16_hal_probe_reset(buf, num_regions, clock_mode, clock_freq_hz) != 0) {
+    nc16_hal_free_buffer(ctx, buf);
+    return nullptr;
+  }
+  return buf;
+}
+
+int nc16_hal_probe_reset(void* buf_handle, uint32_t num_regions,
+                         uint32_t clock_mode, uint64_t clock_freq_hz) {
+  if (!buf_handle) return -1;
+  auto* hb = static_cast<HalBuffer*>(buf_handle);
+  const uint64_t need =
+      (NC16_HAL_PROBE_HEADER_U64S +
+       static_cast<uint64_t>(num_regions) * NC16_HAL_PROBE_SLOT_U64S) *
+      sizeof(uint64_t);
+  if (!hb->host_ptr || hb->byte_length < need) return -1;
+  std::memset(hb->host_ptr, 0, static_cast<size_t>(hb->byte_length));
+  auto* hdr = static_cast<nc16_hal_probe_header_t*>(hb->host_ptr);
+  hdr->magic = NC16_HAL_PROBE_MAGIC;
+  hdr->version = NC16_HAL_PROBE_VERSION;
+  hdr->clock_mode = clock_mode;
+  hdr->clock_freq_hz = clock_freq_hz;
+  hdr->num_regions = num_regions;
+  return 0;
+}
+
+int nc16_hal_probe_read(void* buf_handle, uint32_t max_regions,
+                        nc16_hal_probe_header_t* out_header,
+                        nc16_hal_probe_slot_t* out_slots) {
+  if (!buf_handle) return -1;
+  auto* hb = static_cast<HalBuffer*>(buf_handle);
+  return nc16_hal_probe_parse_buffer(hb->host_ptr, hb->byte_length, out_header,
+                                     out_slots, max_regions);
+}
+
+int nc16_hal_analyze_dispatches(const nc16_hal_dispatch_record_t* records,
+                                uint32_t count, uint64_t ts_freq_hz,
+                                nc16_hal_profile_summary_t* out_summary) {
+  if (!out_summary || ts_freq_hz == 0) return -1;
+  ComputeTimelineStatsFromRecords(records, count, ts_freq_hz, out_summary,
+                                  nullptr);
+  return 0;
+}
+
+int nc16_hal_probe_parse_buffer(const void* data, uint64_t byte_length,
+                                nc16_hal_probe_header_t* out_header,
+                                nc16_hal_probe_slot_t* out_slots,
+                                uint32_t max_slots) {
+  if (!data || byte_length < sizeof(nc16_hal_probe_header_t)) return -1;
+  nc16_hal_probe_header_t hdr = {};
+  std::memcpy(&hdr, data, sizeof(hdr));
+  if (hdr.magic != NC16_HAL_PROBE_MAGIC ||
+      hdr.version != NC16_HAL_PROBE_VERSION) {
+    return -2;
+  }
+  const uint64_t avail_slots =
+      (byte_length - sizeof(nc16_hal_probe_header_t)) /
+      sizeof(nc16_hal_probe_slot_t);
+  const uint32_t n = static_cast<uint32_t>(
+      std::min<uint64_t>({hdr.num_regions, avail_slots, max_slots}));
+  if (out_header) *out_header = hdr;
+  if (out_slots && n > 0) {
+    const auto* base = static_cast<const uint8_t*>(data) +
+                       sizeof(nc16_hal_probe_header_t);
+    std::memcpy(out_slots, base, n * sizeof(nc16_hal_probe_slot_t));
+  }
+  return static_cast<int>(n);
 }
 
 }  // extern "C"
