@@ -1016,8 +1016,15 @@ class NumpyCrystalBallTrainer:
         neg_weight: float = 1.0,
         ranking_weight: float = 0.25,
         fake_quant_input: bool = False,
+        resident_mask: Optional[np.ndarray] = None,
+        ttnu: Optional[np.ndarray] = None,
+        cold_tail_item: Optional[np.ndarray] = None,
+        cold_tail_weight: float = 0.0,
+        evict_rank_weight: float = 0.0,
+        evict_horizon: int = 64,
+        evict_temperature: float = 4.0,
     ) -> Tuple[float, List[np.ndarray]]:
-        """Weighted asymmetric/focal BCE + per-layer multi-positive top-k ranking loss."""
+        """Weighted asymmetric/focal BCE + ranking + cold-tail miss + Belady eviction losses."""
         B = int(x.shape[0])
         logits, (x_in, u_hat, rms, v, sig_v, z) = self.forward_and_cache(
             x, fake_quant_input=fake_quant_input
@@ -1050,11 +1057,13 @@ class NumpyCrystalBallTrainer:
         logq = -np.logaddexp(0.0, z_clip)
         loss_pos = np.float32(pos_weight) * y_flat * (q ** gp) * (-logp)
         loss_neg = np.float32(neg_weight) * (1.0 - y_flat) * (p ** gn) * (-logq)
-        bce_loss = float(np.mean((loss_pos + loss_neg) * lw[None, :]))
+        bce_item = (loss_pos + loss_neg) * lw[None, :]
+        bce_loss = float(np.mean(bce_item))
         dpos = np.float32(pos_weight) * (q ** gp) * (gp * p * logp - q)
         dneg = np.float32(neg_weight) * (p ** gn) * (p - gn * q * logq)
         inv_n = np.float32(1.0 / max(1, B * self.out_dim))
-        dlogits = ((y_flat * dpos + (1.0 - y_flat) * dneg) * lw[None, :] * inv_n).astype(np.float32)
+        dbce_item = (y_flat * dpos + (1.0 - y_flat) * dneg) * lw[None, :]
+        dlogits = (dbce_item * inv_n).astype(np.float32)
 
         rank_loss = 0.0
         if ranking_weight > 0.0:
@@ -1080,7 +1089,81 @@ class NumpyCrystalBallTrainer:
                 np.float32(ranking_weight / (rank_denom * float(self.n_experts))) * d_rank
             ).reshape(B, self.out_dim)
 
-        loss = bce_loss + float(ranking_weight) * rank_loss
+        # Miss-only cold-tail prefetch masking: auxiliary BCE restricted to
+        # cold-tail experts that are not resident in the simulated cache.
+        cold_loss = 0.0
+        if (
+            cold_tail_weight > 0.0
+            and resident_mask is not None
+            and cold_tail_item is not None
+        ):
+            res = np.asarray(resident_mask, dtype=np.float32).reshape(
+                B, self.n_moe_layers, self.n_experts
+            )
+            ct = np.asarray(cold_tail_item, dtype=np.float32).reshape(
+                self.n_moe_layers, self.n_experts
+            )
+            cold_mask = ((1.0 - res) * ct[None, :, :]).reshape(B, self.out_dim)
+            denom = float(max(1.0, float(cold_mask.sum())))
+            cold_loss = float(np.sum(cold_mask * bce_item) / denom)
+            dlogits += (
+                np.float32(cold_tail_weight)
+                * (cold_mask * dbce_item / np.float32(denom))
+            ).astype(np.float32)
+
+        # Resident Belady time-to-next-use eviction ranking loss: listwise
+        # cross-entropy over resident experts with target softmax(-ttnu/T).
+        evict_loss = 0.0
+        if (
+            evict_rank_weight > 0.0
+            and resident_mask is not None
+            and ttnu is not None
+        ):
+            res = np.asarray(resident_mask, dtype=np.float32).reshape(
+                B, self.n_moe_layers, self.n_experts
+            )
+            tt = np.asarray(ttnu, dtype=np.float32).reshape(
+                B, self.n_moe_layers, self.n_experts
+            )
+            tt = np.minimum(tt, np.float32(evict_horizon + 1))
+            res_bool = res > 0.5
+            valid = np.any(res_bool, axis=-1)
+            n_valid = int(valid.sum())
+            if n_valid > 0:
+                z3 = logits.reshape(B, self.n_moe_layers, self.n_experts)
+                neg_inf = np.float32(-1e30)
+                masked_logits = np.where(res_bool, z3, neg_inf)
+                lse = np.logaddexp.reduce(masked_logits, axis=-1)
+                model_logp = masked_logits - lse[:, :, None]
+                model_soft = np.where(
+                    res_bool, np.exp(model_logp), 0.0
+                ).astype(np.float32)
+                target_logits = np.where(
+                    res_bool, -tt / np.float32(max(1e-6, evict_temperature)), neg_inf
+                )
+                lse_t = np.logaddexp.reduce(target_logits, axis=-1)
+                target = np.where(
+                    res_bool, np.exp(target_logits - lse_t[:, :, None]), 0.0
+                ).astype(np.float32)
+                valid_f = valid.astype(np.float32)
+                evict_loss = float(
+                    -np.sum(target * model_logp * valid_f[:, :, None]) / float(n_valid)
+                )
+                d_evict = (
+                    (model_soft - target)
+                    * valid_f[:, :, None]
+                    / np.float32(n_valid)
+                ).reshape(B, self.out_dim)
+                dlogits += (
+                    np.float32(evict_rank_weight) * d_evict
+                ).astype(np.float32)
+
+        loss = (
+            bce_loss
+            + float(ranking_weight) * rank_loss
+            + float(cold_tail_weight) * cold_loss
+            + float(evict_rank_weight) * evict_loss
+        )
         db_route = dlogits.sum(axis=0)
         dW_route = dlogits.T @ z
         dz = dlogits @ self.w_route
@@ -1806,6 +1889,79 @@ def sample_calibration_x(
 # ---------------------------------------------------------------------------
 
 
+def _simulate_lru_resident_snapshots(
+    expert_ids: np.ndarray, cache_slots: int
+) -> List[List[int]]:
+    """Causal LRU cache simulation over one shard's token-major request stream.
+
+    Returns one snapshot per token: a list of 28 Python int bitsets (512 bits
+    each) marking which experts are resident *before* that token's requests.
+    """
+    n_tok = int(expert_ids.shape[0])
+    snapshots: List[List[int]] = []
+    od: "collections.OrderedDict[int, None]" = collections.OrderedDict()
+    layer_bits = [0] * N_MOE_LAYERS
+    for t in range(n_tok):
+        snapshots.append(layer_bits.copy())
+        tok = expert_ids[t].tolist()
+        for l in range(N_MOE_LAYERS):
+            base = l * N_EXPERTS
+            for e in tok[l]:
+                iid = base + int(e)
+                if iid in od:
+                    od.move_to_end(iid)
+                else:
+                    if len(od) >= cache_slots:
+                        old, _ = od.popitem(last=False)
+                        old_l = old // N_EXPERTS
+                        old_e = old % N_EXPERTS
+                        layer_bits[old_l] &= ~(1 << old_e)
+                    od[iid] = None
+                    layer_bits[l] |= 1 << int(e)
+    return snapshots
+
+
+def _snapshots_to_mask(
+    snapshots: Sequence[Sequence[int]], token_rows: np.ndarray
+) -> np.ndarray:
+    """Unpacks per-token bitset snapshots into a float32 [B,28,512] mask."""
+    rows = np.asarray(token_rows, dtype=np.int64)
+    out = np.empty((rows.size, N_MOE_LAYERS, N_EXPERTS), dtype=np.float32)
+    for bi, r in enumerate(rows.tolist()):
+        snap = snapshots[int(r)]
+        raw = b"".join(int(v).to_bytes(64, "little") for v in snap)
+        bits = np.unpackbits(
+            np.frombuffer(raw, dtype=np.uint8).reshape(N_MOE_LAYERS, 64), axis=1
+        )
+        out[bi] = bits
+    return out
+
+
+def _compute_ttnu_for_rows(
+    expert_ids: np.ndarray, anchors: np.ndarray, horizon: int
+) -> np.ndarray:
+    """Exact time-to-next-use (tokens, 1..horizon, else horizon+1) per expert."""
+    n_tok = int(expert_ids.shape[0])
+    a = np.asarray(anchors, dtype=np.int64)
+    B = int(a.size)
+    h = max(1, int(horizon))
+    ttnu = np.full((B, N_MOE_LAYERS, N_EXPERTS), float(h + 1), dtype=np.float32)
+    row_idx = np.arange(B, dtype=np.int64)[:, None, None]
+    layer_idx = np.arange(N_MOE_LAYERS, dtype=np.int64)[None, :, None]
+    for k in range(1, h + 1):
+        tok_idx = a + k
+        valid = tok_idx < n_tok
+        if not np.any(valid):
+            break
+        safe_idx = np.clip(tok_idx, 0, n_tok - 1)
+        ids = expert_ids[safe_idx].astype(np.int64)
+        cur = ttnu[row_idx, layer_idx, ids]
+        need = (cur > float(h)) & valid[:, None, None]
+        if np.any(need):
+            ttnu[row_idx, layer_idx, ids] = np.where(need, float(k), cur)
+    return ttnu
+
+
 def iter_training_batches(
     train_shards: Sequence[Path],
     *,
@@ -1818,7 +1974,10 @@ def iter_training_batches(
     window_rows: int = 1024,
     verify_checksum: bool = True,
     verified_paths: Optional[set[str]] = None,
-) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+    cache_slots: int = 0,
+    evict_horizon: int = 64,
+    return_cache_targets: bool = False,
+) -> Iterator[Tuple]:
     """Yields `(x_raw[B,3072], y_mix[B,28,512])` batches streamed from shards.
 
     Rows are globally shuffled across each shard (old trainer parity) and
@@ -1835,6 +1994,11 @@ def iter_training_batches(
         if verified_paths is not None:
             verified_paths.add(key)
         try:
+            snapshots = None
+            if return_cache_targets and cache_slots > 0:
+                snapshots = _simulate_lru_resident_snapshots(
+                    reader.expert_ids, cache_slots
+                )
             h_stride = int(reader.hdr.h_stride)
             h_rows_all = np.arange(reader.n_h_rows, dtype=np.int64)
             tok_anchor_all = h_rows_all * h_stride
@@ -1863,7 +2027,18 @@ def iter_training_batches(
                 keep = row_w > 0
                 if not np.any(keep):
                     continue
-                yield bx[keep], y_mix[keep]
+                if return_cache_targets and snapshots is not None:
+                    token_rows = batch_rows * h_stride
+                    resident_mask = _snapshots_to_mask(snapshots, token_rows)
+                    ttnu = _compute_ttnu_for_rows(
+                        reader.expert_ids, anchors, evict_horizon
+                    )
+                    yield bx[keep], y_mix[keep], {
+                        "resident_mask": resident_mask[keep],
+                        "ttnu": ttnu[keep],
+                    }
+                else:
+                    yield bx[keep], y_mix[keep]
         finally:
             reader.close()
 
@@ -1896,6 +2071,12 @@ def _train_rocm_eager_bf16(
     seed: int,
     max_rss_gib: float,
     verify_checksum: bool = True,
+    cold_tail_weight: float = 0.0,
+    evict_rank_weight: float = 0.0,
+    evict_horizon: int = 64,
+    evict_temperature: float = 4.0,
+    cold_tail_item: Optional[np.ndarray] = None,
+    cache_slots: int = 3392,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[Dict[str, float]], str, Dict[str, object]]:
     """Trains in eager ROCm BF16 (`gfx1151`, no torch.compile, bounded RSS)."""
     import torch
@@ -1961,6 +2142,11 @@ def _train_rocm_eager_bf16(
     layer_w = torch.ones((N_MOE_LAYERS, N_EXPERTS), device=device, dtype=torch.float32)
     layer_w[:6, :] = float(early_layer_weight)
     layer_w = layer_w / layer_w.mean()
+    cold_tail_t = (
+        torch.from_numpy(np.asarray(cold_tail_item, dtype=np.float32)).to(device)
+        if cold_tail_item is not None
+        else None
+    )
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
     # Estimate update count for warmup+cosine.
@@ -2003,7 +2189,11 @@ def _train_rocm_eager_bf16(
         use_qat = ep >= max(0, epochs - int(qat_final_epochs))
         ep_loss = 0.0
         ep_steps = 0
-        for bx_np, by_np in iter_training_batches(
+        use_cache_targets = (
+            (cold_tail_weight > 0.0 or evict_rank_weight > 0.0)
+            and cache_slots > 0
+        )
+        for batch in iter_training_batches(
             train_shards,
             batch_size=batch_size,
             target_offset=target_offset,
@@ -2013,7 +2203,15 @@ def _train_rocm_eager_bf16(
             epoch=ep,
             verify_checksum=verify_checksum,
             verified_paths=verified_paths,
+            cache_slots=cache_slots,
+            evict_horizon=evict_horizon,
+            return_cache_targets=use_cache_targets,
         ):
+            if use_cache_targets:
+                bx_np, by_np, cache_targets = batch
+            else:
+                bx_np, by_np = batch
+                cache_targets = None
             bx = torch.from_numpy(np.ascontiguousarray(bx_np, dtype=np.float32)).to(device)
             by = torch.from_numpy(np.ascontiguousarray(by_np, dtype=np.float32)).to(device)
             optimizer.zero_grad(set_to_none=True)
@@ -2040,7 +2238,59 @@ def _train_rocm_eager_bf16(
                 loss_rank = (rank_map * lw_l.unsqueeze(0)).sum() / float(
                     max(1, bx.shape[0] * N_MOE_LAYERS * N_EXPERTS)
                 )
-            loss = loss_bce + float(ranking_weight) * loss_rank
+            loss_cold = torch.zeros((), device=device)
+            if (
+                cold_tail_weight > 0.0
+                and cache_targets is not None
+                and cold_tail_t is not None
+            ):
+                res = torch.from_numpy(
+                    np.ascontiguousarray(cache_targets["resident_mask"], dtype=np.float32)
+                ).to(device)
+                cold_mask = (1.0 - res) * cold_tail_t.unsqueeze(0)
+                denom = cold_mask.sum().clamp_min(1.0)
+                loss_cold = (cold_mask * loss_bce_map).sum() / denom
+            loss_evict = torch.zeros((), device=device)
+            if (
+                evict_rank_weight > 0.0
+                and cache_targets is not None
+            ):
+                res = torch.from_numpy(
+                    np.ascontiguousarray(cache_targets["resident_mask"], dtype=np.float32)
+                ).to(device)
+                tt = torch.from_numpy(
+                    np.ascontiguousarray(cache_targets["ttnu"], dtype=np.float32)
+                ).to(device)
+                tt = torch.clamp(tt, max=float(evict_horizon + 1))
+                res_bool = res > 0.5
+                valid = res_bool.any(dim=-1)
+                n_valid = valid.sum().clamp_min(1)
+                z3 = lg.reshape(bx.shape[0], N_MOE_LAYERS, N_EXPERTS)
+                masked_logits = z3.masked_fill(~res_bool, -1e30)
+                lse = torch.logsumexp(masked_logits, dim=-1)
+                model_logp = masked_logits - lse.unsqueeze(-1)
+                model_soft = torch.where(
+                    res_bool, torch.exp(model_logp), torch.zeros_like(model_logp)
+                )
+                target_logits = torch.where(
+                    res_bool,
+                    -tt / float(max(1e-6, evict_temperature)),
+                    torch.full_like(tt, -1e30),
+                )
+                lse_t = torch.logsumexp(target_logits, dim=-1)
+                target = torch.where(
+                    res_bool,
+                    torch.exp(target_logits - lse_t.unsqueeze(-1)),
+                    torch.zeros_like(target_logits),
+                )
+                valid_f = valid.float().unsqueeze(-1)
+                loss_evict = -(target * model_logp * valid_f).sum() / n_valid.float()
+            loss = (
+                loss_bce
+                + float(ranking_weight) * loss_rank
+                + float(cold_tail_weight) * loss_cold
+                + float(evict_rank_weight) * loss_evict
+            )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
             cur_lr = _cur_lr(step_idx)
@@ -2157,6 +2407,12 @@ def train_and_export(
     max_test_rows: int = 0,
     verify_checksum: bool = True,
     block_union_ks: Sequence[int] = (4, 8, 16),
+    cold_tail_weight: float = 0.25,
+    evict_rank_weight: float = 0.10,
+    evict_horizon: int = 64,
+    evict_temperature: float = 4.0,
+    cold_tail_quantile: float = 0.5,
+    cache_slots: int = 3392,
 ) -> Dict[str, object]:
     """Trains upgraded Crystal-Ball head, exports compatible CB1018V1 INT8 bin, evaluates OOS."""
     t0 = time.perf_counter()
@@ -2189,6 +2445,15 @@ def train_and_export(
         emp_rates = compute_empirical_rates(shards_by_split["train"], verify_checksum=verify_checksum)
         lookahead, stride_tbl, think_tbl = None, None, None
         aux_diag = {"total_train_tokens": None, "aux_tables": False}
+
+    # Cold-tail item mask for miss-only prefetch loss: bottom-quantile experts
+    # per layer by empirical routing rate.
+    if cold_tail_weight > 0.0:
+        q = float(max(0.0, min(1.0, cold_tail_quantile)))
+        thresh = np.quantile(emp_rates, q, axis=1, keepdims=True)
+        cold_tail_item = (emp_rates <= thresh).astype(np.float32)
+    else:
+        cold_tail_item = None
 
     # 2. Input channel normalization stats (per-channel RMS, folded into export W_shared).
     if input_norm:
@@ -2259,7 +2524,11 @@ def train_and_export(
             use_qat = ep >= max(0, epochs - int(qat_final_epochs))
             ep_loss = 0.0
             ep_batches = 0
-            for bx_np, by_np in iter_training_batches(
+            use_cache_targets = (
+                (cold_tail_weight > 0.0 or evict_rank_weight > 0.0)
+                and cache_slots > 0
+            )
+            for batch in iter_training_batches(
                 shards_by_split["train"],
                 batch_size=batch_size,
                 target_offset=target_offset,
@@ -2269,7 +2538,15 @@ def train_and_export(
                 epoch=ep,
                 verify_checksum=verify_checksum,
                 verified_paths=verified_paths,
+                cache_slots=cache_slots,
+                evict_horizon=evict_horizon,
+                return_cache_targets=use_cache_targets,
             ):
+                if use_cache_targets:
+                    bx_np, by_np, cache_targets = batch
+                else:
+                    bx_np, by_np = batch
+                    cache_targets = None
                 cur_lr = _cur_lr(step_idx)
                 loss, grads = trainer.loss_and_grads(
                     bx_np,
@@ -2282,6 +2559,15 @@ def train_and_export(
                     neg_weight=neg_weight,
                     ranking_weight=ranking_weight,
                     fake_quant_input=use_qat,
+                    resident_mask=(
+                        cache_targets["resident_mask"] if cache_targets else None
+                    ),
+                    ttnu=cache_targets["ttnu"] if cache_targets else None,
+                    cold_tail_item=cold_tail_item,
+                    cold_tail_weight=cold_tail_weight,
+                    evict_rank_weight=evict_rank_weight,
+                    evict_horizon=evict_horizon,
+                    evict_temperature=evict_temperature,
                 )
                 trainer.step_adamw(
                     grads,
@@ -2376,6 +2662,12 @@ def train_and_export(
                 seed=seed,
                 max_rss_gib=max_rss_gib,
                 verify_checksum=verify_checksum,
+                cold_tail_weight=cold_tail_weight,
+                evict_rank_weight=evict_rank_weight,
+                evict_horizon=evict_horizon,
+                evict_temperature=evict_temperature,
+                cold_tail_item=cold_tail_item,
+                cache_slots=cache_slots,
             )
         )
         wr_norm = wr_norm_flat.reshape(N_MOE_LAYERS, N_EXPERTS, rank).copy()
@@ -2641,6 +2933,12 @@ def train_and_export(
             "pos_weight": float(pos_weight),
             "neg_weight": float(neg_weight),
             "ranking_weight": float(ranking_weight),
+            "cold_tail_weight": float(cold_tail_weight),
+            "cold_tail_quantile": float(cold_tail_quantile),
+            "evict_rank_weight": float(evict_rank_weight),
+            "evict_horizon": int(evict_horizon),
+            "evict_temperature": float(evict_temperature),
+            "cache_slots": int(cache_slots),
         },
         "lr_schedule": {
             "lr": float(lr),
@@ -2722,6 +3020,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-test-rows", type=int, default=0)
     ap.add_argument("--no-verify-checksums", action="store_true")
     ap.add_argument("--block-union-ks", type=int, nargs="+", default=[4, 8, 16])
+    ap.add_argument("--cold-tail-weight", type=float, default=0.25)
+    ap.add_argument("--cold-tail-quantile", type=float, default=0.5)
+    ap.add_argument("--evict-rank-weight", type=float, default=0.10)
+    ap.add_argument("--evict-horizon", type=int, default=64)
+    ap.add_argument("--evict-temperature", type=float, default=4.0)
+    ap.add_argument("--cache-slots", type=int, default=3392)
     args = ap.parse_args(argv)
     rep = train_and_export(
         trace_dir=args.trace_dir,
@@ -2767,6 +3071,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_test_rows=args.max_test_rows,
         verify_checksum=not args.no_verify_checksums,
         block_union_ks=args.block_union_ks,
+        cold_tail_weight=args.cold_tail_weight,
+        cold_tail_quantile=args.cold_tail_quantile,
+        evict_rank_weight=args.evict_rank_weight,
+        evict_horizon=args.evict_horizon,
+        evict_temperature=args.evict_temperature,
+        cache_slots=args.cache_slots,
     )
     i8 = rep["int8_test"]
     bs = rep["baseline_empirical_test"]

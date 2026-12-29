@@ -436,6 +436,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_belady_hacks.cc")
   target_link_libraries(test_belady_hacks PRIVATE nc16_runtime)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_eviction_guidance.cc")
+  add_executable(test_eviction_guidance
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_eviction_guidance.cc
+  )
+  target_compile_options(test_eviction_guidance PRIVATE -O3 -march=native -Wall -Wextra -UNDEBUG)
+  target_link_libraries(test_eviction_guidance PRIVATE nc16_runtime)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_topic_horizon.cc")
   add_executable(test_topic_horizon
     ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_topic_horizon.cc

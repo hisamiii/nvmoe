@@ -1,0 +1,139 @@
+{
+  "schema": "nc16.sim_belady_v7.v1",
+  "trace_dir": "/home/q/Development/Scratch/trace_v7_scaled",
+  "split": "test",
+  "n_tokens": 50000,
+  "n_requests": 14000000,
+  "slots": 3392,
+  "capacity_gib": 10.055,
+  "capacity_bytes": 10796474040.32,
+  "slot_bytes": 3182922.7713207547,
+  "mean_slab_bytes": 2958966.0,
+  "policies": {
+    "lru": {
+      "n_requests": 14000000,
+      "misses": 2425159,
+      "miss_rate": 0.17322564285714287,
+      "hit_rate": 0.8267743571428572,
+      "miss_per_tok": 48.50318,
+      "mib_per_tok": 136.87063265979768,
+      "per_domain": {
+        "0": {
+          "tokens": 15000,
+          "misses": 626380,
+          "miss_rate": 0.14913809523809524,
+          "hit_rate": 0.8508619047619048,
+          "miss_per_tok": 41.75866666666667
+        },
+        "1": {
+          "tokens": 12500,
+          "misses": 532913,
+          "miss_rate": 0.15226085714285714,
+          "hit_rate": 0.8477391428571428,
+          "miss_per_tok": 42.63304
+        },
+        "2": {
+          "tokens": 12500,
+          "misses": 721044,
+          "miss_rate": 0.20601257142857143,
+          "hit_rate": 0.7939874285714286,
+          "miss_per_tok": 57.68352
+        },
+        "3": {
+          "tokens": 10000,
+          "misses": 544822,
+          "miss_rate": 0.1945792857142857,
+          "hit_rate": 0.8054207142857143,
+          "miss_per_tok": 54.4822
+        }
+      },
+      "elapsed_sec": 1.5388525999987905
+    },
+    "belady": {
+      "n_requests": 14000000,
+      "misses": 1086753,
+      "miss_rate": 0.07762521428571428,
+      "hit_rate": 0.9223747857142857,
+      "miss_per_tok": 21.73506,
+      "mib_per_tok": 61.33394579692841,
+      "per_domain": {
+        "0": {
+          "tokens": 15000,
+          "misses": 279662,
+          "miss_rate": 0.06658619047619048,
+          "hit_rate": 0.9334138095238095,
+          "miss_per_tok": 18.644133333333333
+        },
+        "1": {
+          "tokens": 12500,
+          "misses": 228086,
+          "miss_rate": 0.06516742857142857,
+          "hit_rate": 0.9348325714285715,
+          "miss_per_tok": 18.24688
+        },
+        "2": {
+          "tokens": 12500,
+          "misses": 334710,
+          "miss_rate": 0.09563142857142858,
+          "hit_rate": 0.9043685714285714,
+          "miss_per_tok": 26.7768
+        },
+        "3": {
+          "tokens": 10000,
+          "misses": 244295,
+          "miss_rate": 0.08724821428571429,
+          "hit_rate": 0.9127517857142857,
+          "miss_per_tok": 24.4295
+        }
+      },
+      "elapsed_sec": 3.921415390999755,
+      "next_use_sec": 1.0998883909996948
+    },
+    "dual_ema": {
+      "n_requests": 14000000,
+      "misses": 2236689,
+      "miss_rate": 0.1597635,
+      "hit_rate": 0.8402365,
+      "miss_per_tok": 44.73378,
+      "mib_per_tok": 126.23380095623017,
+      "per_domain": {
+        "0": {
+          "tokens": 15000,
+          "misses": 579626,
+          "miss_rate": 0.13800619047619048,
+          "hit_rate": 0.8619938095238096,
+          "miss_per_tok": 38.641733333333335
+        },
+        "1": {
+          "tokens": 12500,
+          "misses": 481574,
+          "miss_rate": 0.13759257142857143,
+          "hit_rate": 0.8624074285714286,
+          "miss_per_tok": 38.52592
+        },
+        "2": {
+          "tokens": 12500,
+          "misses": 679707,
+          "miss_rate": 0.194202,
+          "hit_rate": 0.805798,
+          "miss_per_tok": 54.37656
+        },
+        "3": {
+          "tokens": 10000,
+          "misses": 495782,
+          "miss_rate": 0.177065,
+          "hit_rate": 0.822935,
+          "miss_per_tok": 49.5782
+        }
+      },
+      "elapsed_sec": 66.76472243800163,
+      "burst_guard_reqs": 1120,
+      "rls_hazard_term": "disabled (p=0)"
+    }
+  },
+  "gap_lru_minus_belady_pp": 9.560042857142859,
+  "gap_lru_minus_belady_mib_per_tok": 75.53668686286926,
+  "gap_dual_ema_minus_belady_pp": 8.213828571428571,
+  "gap_dual_ema_minus_belady_mib_per_tok": 64.89985515930175,
+  "elapsed_sec": 73.39896062600019
+}
