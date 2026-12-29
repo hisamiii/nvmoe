@@ -1982,6 +1982,20 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
             ctypes.c_uint32,
         ]
         lib.nc16_decode_stage_crystalball_prefetch.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_pump_crystalball_prefetch"):
+        lib.nc16_decode_pump_crystalball_prefetch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        lib.nc16_decode_pump_crystalball_prefetch.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_get_resident_bitmap"):
+        lib.nc16_decode_get_resident_bitmap.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_uint32,
+        ]
+        lib.nc16_decode_get_resident_bitmap.restype = ctypes.c_int
     if hasattr(lib, "nc16_decode_cancel_crystalball_epoch"):
         lib.nc16_decode_cancel_crystalball_epoch.argtypes = [
             ctypes.c_void_p,
@@ -2443,6 +2457,38 @@ class DecodeStepBridge:
                 f"nc16_decode_stage_crystalball_prefetch failed: {self.last_error()}"
             )
         return int(rc)
+
+    def pump_crystalball_prefetch(self, max_layer: int = 3, max_submit: int = 4) -> int:
+        if not hasattr(self._lib, "nc16_decode_pump_crystalball_prefetch"):
+            return 0
+        rc = int(
+            self._lib.nc16_decode_pump_crystalball_prefetch(
+                self._handle, int(max_layer), int(max_submit)
+            )
+        )
+        if rc < 0:
+            raise RuntimeError(
+                f"nc16_decode_pump_crystalball_prefetch failed: {self.last_error()}"
+            )
+        return int(rc)
+
+    def get_resident_bitmap(
+        self, n_moe_layers: int = 28, n_experts: int = 512
+    ) -> Optional[np.ndarray]:
+        if not hasattr(self._lib, "nc16_decode_get_resident_bitmap"):
+            return None
+        n_words = (int(n_moe_layers) * int(n_experts) + 63) // 64
+        out = np.empty(n_words, dtype=np.uint64)
+        rc = int(
+            self._lib.nc16_decode_get_resident_bitmap(
+                self._handle,
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                int(n_words),
+            )
+        )
+        if rc < 0:
+            return None
+        return out
 
     def cancel_crystalball_epoch(self, min_epoch: int) -> int:
         rc = int(self._lib.nc16_decode_cancel_crystalball_epoch(self._handle, int(min_epoch)))

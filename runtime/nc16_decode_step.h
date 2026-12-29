@@ -724,6 +724,10 @@ int nc16_decode_stage_crystalball_prefetch(void* ctx, const int32_t* layers,
                                            const float* probs,
                                            const int32_t* modes, uint32_t n,
                                            uint32_t epoch);
+int nc16_decode_pump_crystalball_prefetch(void* ctx, uint32_t max_layer,
+                                          uint32_t max_submit);
+int nc16_decode_get_resident_bitmap(void* ctx, uint64_t* out_words,
+                                    uint32_t n_words);
 int nc16_decode_cancel_crystalball_epoch(void* ctx, uint32_t min_epoch);
 int nc16_decode_commit_crystalball_epoch(void* ctx, uint32_t valid_epoch);
 int nc16_decode_set_horizon_tokens(void* ctx, const int32_t* tokens,

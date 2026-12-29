@@ -3956,14 +3956,15 @@ int DecodeContext::VkRunMoeBodyAndChainTail(uint32_t b_idx, uint32_t* io_k_cur,
       static_cast<uint32_t>(uring_reqs_scratch.size());
   const bool defer_spec = (n_miss > 0 && spec_defer_on_miss && !spec_backfill_qd);
   const uint32_t step5_qd = (n_miss > 0u) ? vk_backfill_qd : vk_refill_qd;
+  const bool allow_cb_step5 = (n_miss == 0u);
   if (enable_spec_prefetch && slab_direct_io_safe && !BisectActive()) {
     if (spec_cand_count > 0u) {
       VkIssueRouterLookaheadPrefetches(
           k_cur, uring_reqs_scratch, pending_dem_new, /*stage_only=*/defer_spec,
-          step5_qd, vk_max_ready, vk_min_res);
+          step5_qd, vk_max_ready, vk_min_res, allow_cb_step5);
     } else if (!defer_spec) {
       PumpStagedPrefetches(uring_reqs_scratch, pending_dem_new, step5_qd,
-                           vk_max_ready, vk_min_res);
+                           vk_max_ready, vk_min_res, allow_cb_step5);
     }
   }
   if (!uring_reqs_scratch.empty()) {
@@ -6218,7 +6219,7 @@ int nc16_decode_verify_k_ex(void* ctx, const int32_t* token_ids,
   }
   const uint64_t t_start = NowUs();
   c->WaitAsyncRlsReplay();
-  c->DrainAllPrefetches();
+  c->DrainNonEpochPrefetches(c->cb_active_epoch);
   c->ActivatePendingCrystalBall();
   c->global_cache_tok++;
   const bool h1c_win_open =
@@ -6813,6 +6814,20 @@ int nc16_decode_stage_crystalball_prefetch(void* ctx, const int32_t* layers,
   if (!ctx) return -1;
   auto* c = static_cast<DecodeContext*>(ctx);
   return c->StageCrystalBallPrefetch(layers, experts, probs, modes, n, epoch);
+}
+
+int nc16_decode_pump_crystalball_prefetch(void* ctx, uint32_t max_layer,
+                                          uint32_t max_submit) {
+  if (!ctx) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  return c->PumpCrystalBallPrologue(max_layer, max_submit);
+}
+
+int nc16_decode_get_resident_bitmap(void* ctx, uint64_t* out_words,
+                                    uint32_t n_words) {
+  if (!ctx) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  return c->GetResidentBitmap(out_words, n_words);
 }
 
 int nc16_decode_cancel_crystalball_epoch(void* ctx, uint32_t min_epoch) {

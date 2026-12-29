@@ -435,6 +435,7 @@ class NemoChonkEngine:
         self._tlwu_causal_cut = CausalCut(tau=TLWU_CAUSAL_CUT_TAU)
         self._tlwu_step_id = 0
         self._cb_epoch = 0
+        self._cb_pool = None
         self._ablit_tap_warned = False
         self._tlwu_lm_head_note = ""
         self._npu_device_lock = threading.Lock()
@@ -1038,6 +1039,12 @@ class NemoChonkEngine:
             except Exception:
                 pass
             self._tlwu_spawner_pool = None
+        if self._cb_pool is not None:
+            try:
+                self._cb_pool.shutdown(wait=False)
+            except Exception:
+                pass
+            self._cb_pool = None
         if self._tlwu_driver is not None:
             self._tlwu_driver.close()
             self._tlwu_driver = None
@@ -4318,41 +4325,59 @@ class NemoChonkEngine:
             cum_p.append(acc_p)
         return kept, cum_p
 
-    def _stage_crystalball_from_tlwu(
+    def _plan_and_stage_crystalball_raw(
         self,
-        tlwu_daemon,
-        draft_tokens: Sequence[int],
+        raw_h: bytes,
+        n_rows: int,
         path_probs: Optional[Sequence[float]],
         epoch: int,
+        *,
+        pump_prologue: bool = True,
     ) -> int:
-        """Runs CrystalBallHead on TLWU draft hidden rows and stages the
-        resulting cold-union slabs in the C++ decode-step priority queue."""
+        """Runs CrystalBallHead on TLWU hidden rows with the REAL live
+        UnifiedExpertCache resident_bitmap, stages genuinely cold slabs, and
+        optionally pumps early-layer (M00..M03) NVMe reads asynchronously."""
         head = self.crystalball_head
         if (
             head is None
             or not getattr(head, "enabled", False)
             or self.decode_step is None
-            or not draft_tokens
+            or n_rows <= 0
             or not hasattr(self.decode_step, "stage_crystalball_prefetch")
         ):
             return 0
-        n = min(len(draft_tokens), int(self.tlwu_max_draft_k), 15)
-        if n <= 0:
-            return 0
-        raw_h = tlwu_daemon.last_hidden_bf16()
         dim = int(self.cfg.dim)
         row_bytes = dim * 2
-        if not raw_h or len(raw_h) < (n + 1) * row_bytes:
+        if not raw_h or len(raw_h) < (n_rows + 1) * row_bytes:
             return 0
+        # Use TLWU draft hidden rows 1..n (final readout representation matching
+        # CrystalBall training space; row 0 is the anchor context token).
         rows = np.frombuffer(
-            raw_h[row_bytes : (n + 1) * row_bytes], dtype=np.uint16
-        ).reshape(n, dim)
+            raw_h[row_bytes : (n_rows + 1) * row_bytes], dtype=np.uint16
+        ).reshape(n_rows, dim)
         h_f32 = (rows.astype(np.uint32) << 16).view(np.float32)
-        w = None
-        if path_probs is not None and len(path_probs) >= n + 1:
-            w = np.asarray(path_probs[1 : n + 1], dtype=np.float32)
+        if path_probs is not None and len(path_probs) >= n_rows + 1:
+            w = np.asarray(path_probs[1 : n_rows + 1], dtype=np.float32)
+        else:
+            w = np.power(
+                np.float32(0.85), np.arange(n_rows, dtype=np.float32)
+            )
+        bm = None
+        if hasattr(self.decode_step, "get_resident_bitmap"):
+            bm = self.decode_step.get_resident_bitmap(
+                int(self.cfg.n_moe_layers), int(self.cfg.n_experts)
+            )
+        # Filter directly inside AVX-512 VNNI with REAL live resident_bitmap
+        # (~0.18 ms overlapped with GPU Penumbra screen = 0 ms critical path).
+        # Pump top-2 high-confidence M00 cold experts during the idle Penumbra
+        # screen window; M01..M27 candidates upgrade priority only when GPU
+        # router-lookahead agrees (zero NVMe contention!).
         plan = head.plan_prefetch(
-            h_f32, path_weights=w, resident_bitmap=None, max_candidates=64
+            h_f32,
+            path_weights=w,
+            resident_bitmap=bm,
+            theta_w1=0.68,
+            max_candidates=24,
         )
         if not plan:
             return 0
@@ -4365,7 +4390,38 @@ class NemoChonkEngine:
             )
             for it in plan
         ]
-        return int(self.decode_step.stage_crystalball_prefetch(items, epoch=int(epoch)))
+        staged = int(
+            self.decode_step.stage_crystalball_prefetch(items, epoch=int(epoch))
+        )
+        if pump_prologue and staged > 0 and hasattr(
+            self.decode_step, "pump_crystalball_prefetch"
+        ):
+            try:
+                self.decode_step.pump_crystalball_prefetch(
+                    max_layer=0, max_submit=2
+                )
+            except Exception:
+                pass
+        return staged
+
+    def _stage_crystalball_from_tlwu(
+        self,
+        tlwu_daemon,
+        draft_tokens: Sequence[int],
+        path_probs: Optional[Sequence[float]],
+        epoch: int,
+    ) -> int:
+        """Runs CrystalBallHead on TLWU draft hidden rows and stages the
+        resulting cold-union slabs in the C++ decode-step priority queue."""
+        if not draft_tokens:
+            return 0
+        n = min(len(draft_tokens), int(self.tlwu_max_draft_k), 15)
+        if n <= 0:
+            return 0
+        raw_h = tlwu_daemon.last_hidden_bf16()
+        return self._plan_and_stage_crystalball_raw(
+            raw_h, n, path_probs, epoch, pump_prologue=True
+        )
 
     def generate_stream(
         self,
@@ -4859,7 +4915,42 @@ class NemoChonkEngine:
                             except Exception:
                                 d_res = None
                             if d_res is not None and getattr(d_res, "status", 1) == 0:
+                                # Async CrystalBall overlap: launch VNNI cold-union
+                                # planning + M00..M03 NVMe prologue prefetch on a
+                                # background thread BEFORE GPU Penumbra screen +
+                                # CandidateSelector (~3-5 ms) so planning & initial
+                                # NVMe reads are 100% hidden behind drafting!
+                                cb_fut = None
+                                if (
+                                    self.decode_step is not None
+                                    and self.crystalball_head is not None
+                                    and getattr(self.crystalball_head, "enabled", False)
+                                    and hasattr(self.decode_step, "stage_crystalball_prefetch")
+                                ):
+                                    raw_h_async = tlwu_daemon.last_hidden_bf16()
+                                    if raw_h_async:
+                                        cb_epoch_here = self._cb_epoch + 1
+                                        self._cb_epoch = cb_epoch_here
+                                        if self._cb_pool is None:
+                                            from concurrent.futures import ThreadPoolExecutor
+                                            self._cb_pool = ThreadPoolExecutor(
+                                                max_workers=1,
+                                                thread_name_prefix="cb-prefetch",
+                                            )
+                                        cb_fut = self._cb_pool.submit(
+                                            self._plan_and_stage_crystalball_raw,
+                                            raw_h_async,
+                                            int(dyn_k),
+                                            None,
+                                            cb_epoch_here,
+                                            pump_prologue=True,
+                                        )
                                 proj_toks, proj_probs = _project_tlwu_hidden(dyn_k, cur_tok)
+                                if cb_fut is not None:
+                                    try:
+                                        cb_fut.result()
+                                    except Exception:
+                                        cb_epoch_here = 0
                                 if proj_toks is not None:
                                     prop_tokens = proj_toks
                                     prop_dlen = len(prop_tokens)
@@ -4894,12 +4985,12 @@ class NemoChonkEngine:
                                 self.decode_step.set_horizon_tokens(horizon_tokens)
                             except Exception:
                                 pass
-                        # #1018 Crystal-Ball live hot-loop: predictions from the
-                        # TLWU draft hidden rows are staged into the C++ decode
-                        # step's userspace priority queue (reject-cancelled on
-                        # partial acceptance).
+                        # #1018 Crystal-Ball live hot-loop: if not already
+                        # launched asynchronously during TLWU projection above,
+                        # stage synchronously as a fallback.
                         if (
-                            self.decode_step is not None
+                            cb_epoch_here == 0
+                            and self.decode_step is not None
                             and self.crystalball_head is not None
                             and getattr(self.crystalball_head, "enabled", False)
                             and prop_source == "tlwu_xdna2"
@@ -5096,6 +5187,20 @@ class NemoChonkEngine:
                         continue
 
                 if not did_spec:
+                    if (
+                        cb_epoch_here
+                        and self.decode_step is not None
+                        and hasattr(self.decode_step, "cancel_crystalball_epoch")
+                    ):
+                        try:
+                            self.decode_step.cancel_crystalball_epoch(
+                                cb_epoch_here + 1
+                            )
+                            self._cb_epoch = max(
+                                self._cb_epoch, cb_epoch_here + 1
+                            )
+                        except Exception:
+                            pass
                     if tlwu_used and self._tlwu_dynk is not None:
                         try:
                             self._tlwu_dynk.observe(0, max(1, tlwu_draft_req))

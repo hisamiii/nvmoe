@@ -726,6 +726,7 @@ struct DecodeContext {
 
   // #1018 Crystal-Ball live hot-loop staging (UringPriorityQueue draft tier).
   std::unique_ptr<nc16::UringPriorityQueue> cb_queue;
+  uint32_t cb_active_epoch = 0;
   std::vector<int32_t> horizon_tokens;
 
   // Cross-layer async SpecPrefetch state (zero cache pollution!)
@@ -993,7 +994,10 @@ struct DecodeContext {
   int StageCrystalBallPrefetch(const int32_t* layers, const int32_t* experts,
                                const float* probs, const int32_t* modes,
                                uint32_t n, uint32_t epoch);
+  int PumpCrystalBallPrologue(uint32_t max_layer, uint32_t max_submit);
+  int GetResidentBitmap(uint64_t* out_words, uint32_t n_words) const;
   void ActivatePendingCrystalBall();
+  void DrainNonEpochPrefetches(uint32_t keep_epoch);
   uint32_t CancelCrystalBallEpoch(uint32_t min_epoch);
   uint32_t CommitCrystalBallEpoch(uint32_t valid_epoch);
   void IssueHorizonPrefetches(uint32_t cur_moe_idx);
@@ -1009,7 +1013,8 @@ struct DecodeContext {
                             uint32_t pending_demand_reads,
                             uint32_t hw_qd_override = 0u,
                             uint32_t max_ready_override = 0u,
-                            uint32_t min_res_override = 0u);
+                            uint32_t min_res_override = 0u,
+                            bool allow_draft_tier = true);
 
   // Reclaim up to `need` completed-but-unadopted prefetch slots for `cls`
   // so demand misses can never starve on slab pool pressure.
@@ -1045,7 +1050,7 @@ struct DecodeContext {
       uint32_t k_cur, std::vector<nc16::SlabReadRequest>& out_reqs,
       uint32_t pending_demand_reads = 0u, bool stage_only = false,
       uint32_t hw_qd_override = 0u, uint32_t max_ready_override = 0u,
-      uint32_t min_res_override = 0u);
+      uint32_t min_res_override = 0u, bool allow_draft_tier = true);
 
   void IssueSpecPrefetches(uint32_t start_moe_layer, uint32_t lookahead,
                            std::vector<nc16::SlabReadRequest>& out_reqs,

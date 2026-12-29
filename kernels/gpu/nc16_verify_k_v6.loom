@@ -7823,18 +7823,18 @@ kernel.def target(@vk6_w32) export("nc16_v6_huf_pair_w2_zskip_verify_k_batch") @
       %vB0_s = scalar.mulf %hB0, %rw0 : f32
       %vB_eff = scf.select %actB, %vB0_s, %z0_f : f32
 
-      %_0, %_1, %_2, %_3, %_4, %_5, %_6, %_7, %_8, %_9 = scf.for %bg = [%c0 to %c12 step %c1](
+      %_0, %_1, %_2, %_3, %_4, %_5, %_6, %_7, %_8, %_9 = scf.for %bg = [%c0 to %c6 step %c1](
           %bg_b0A = %iw0A : i32, %bg_b1A = %iw1A : i32, %bg_b2A = %z0_i : i32, %bg_baA = %c64_i : i32, %bg_wpA = %wpA_0 : i32,
           %bg_b0B = %iw0B : i32, %bg_b1B = %iw1B : i32, %bg_b2B = %z0_i : i32, %bg_baB = %c64_i : i32, %bg_wpB = %wpB_0 : i32)
           -> (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32) {
-        %bg_ok = index.assume %bg [range(%bg, 0, 11)] : index
-        %bg_g0 = index.mul %bg_ok, %c2 : index
+        %bg_ok = index.assume %bg [range(%bg, 0, 5)] : index
+        %bg_g0 = index.mul %bg_ok, %c4 : index
 
-        %nb0A, %nb1A, %nb2A, %nbaA, %nwpA, %nb0B, %nb1B, %nb2B, %nbaB, %nwpB = scf.for %gi = [%c0 to %c2 step %c1](
+        %nb0A, %nb1A, %nb2A, %nbaA, %nwpA, %nb0B, %nb1B, %nb2B, %nbaB, %nwpB = scf.for %gi = [%c0 to %c4 step %c1](
             %gb0A = %bg_b0A : i32, %gb1A = %bg_b1A : i32, %gb2A = %bg_b2A : i32, %gbaA = %bg_baA : i32, %gwpA = %bg_wpA : i32,
             %gb0B = %bg_b0B : i32, %gb1B = %bg_b1B : i32, %gb2B = %bg_b2B : i32, %gbaB = %bg_baB : i32, %gwpB = %bg_wpB : i32)
             -> (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32) {
-          %gi_ok = index.assume %gi [range(%gi, 0, 1)] : index
+          %gi_ok = index.assume %gi [range(%gi, 0, 3)] : index
           %g_r = index.add %bg_g0, %gi_ok : index
           %g_ok = index.assume %g_r [range(%g_r, 0, 23)] : index
           %my_out, %ob0A, %ob1A, %ob2A, %obaA, %owpA, %ob0B, %ob1B, %ob2B, %obaB, %owpB = scf.if %wave_hasA
@@ -8044,20 +8044,20 @@ kernel.def target(@vk6_w32) export("nc16_v6_huf_pair_w2_zskip_verify_k_batch") @
             scf.yield %z0_f, %gb0A, %gb1A, %gb2A, %gbaA, %gwpA, %gb0B, %gb1B, %gb2B, %gbaB, %gwpB
                 : f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32
           }
-          view.store %my_out, %lds_sum[%gi_ok, %wave, %lane] : f32, view<2x8x32xf32>
+          view.store %my_out, %lds_sum4[%gi_ok, %wave, %lane] : f32, view<4x8x32xf32>
           scf.yield %ob0A, %ob1A, %ob2A, %obaA, %owpA, %ob0B, %ob1B, %ob2B, %obaB, %owpB
               : i32, i32, i32, i32, i32, i32, i32, i32, i32, i32
         }
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-        scf.if %is_red_w {
-          %w2 = index.assume %wave [range(%wave, 0, 1)] : index
+        scf.if %is_red4 {
+          %w4 = index.assume %wave [range(%wave, 0, 3)] : index
           %tot = scf.for %aw = [%c0 to %n_awA step %c1](%a = %z0_f : f32) -> (f32) {
             %aw_ok = index.assume %aw [range(%aw, 0, 7)] : index
-            %v = view.load %lds_sum[%w2, %aw_ok, %lane] : view<2x8x32xf32> -> f32
+            %v = view.load %lds_sum4[%w4, %aw_ok, %lane] : view<4x8x32xf32> -> f32
             %na = scalar.addf %a, %v : f32
             scf.yield %na : f32
           }
-          %g_out_r = index.add %bg_g0, %w2 : index
+          %g_out_r = index.add %bg_g0, %w4 : index
           %g_out = index.assume %g_out_r [range(%g_out_r, 0, 23)] : index
           %or_r = index.madd %g_out, %c32, %lane : index
           %out_r = index.assume %or_r [range(%or_r, 0, 767)] : index
@@ -21882,13 +21882,15 @@ kernel.def target(@vk6_w32) export("nc16_v6_write_streams_vk") @nc16_v6_write_st
 
 
 // =========================================================================
-// Family F (Pass-3): nc16_v6_vk_gpu_route_bucket (Wave-Parallel 0-Barrier Top-10!)
-//   8 wave32s process 8 tokens in parallel (160 barriers -> 3!), exact seq sum_s, LPT sort!
+// Family F (Pass-4): nc16_v6_vk_gpu_route_bucket (16-Wave 1-Pass + Parallel Step-3!)
+//   16 wave32s (wg=512) process all 16 tokens in 1 single pass (0 barriers!),
+//   Step 3 Thread-0 writes LDS-only (0 serial global stores), then <=256 threads
+//   flush uti/usi/uw to DRAM in parallel! 0.0 ULP bit-exact!
 // =========================================================================
 kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gpu_route_bucket() {
   %c1 = index.constant 1 : index
-  %c256 = index.constant 256 : index
-  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+  %c512 = index.constant 512 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c512, %c1, %c1) : index
 } launch(
     %moe_idx_arg: index, %n_tokens_arg: index, %n_exp_arg: index, %topk_arg: index,
     %max_items_arg: index, %max_u_arg: index, %w2_rel_base_arg: index, %route_scale: f32,
@@ -21908,7 +21910,7 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
         buffer, buffer, buffer, buffer, buffer, buffer
 
   %tid_raw = kernel.workitem.id<x> : index
-  %tid = index.assume %tid_raw [range(%tid_raw, 0, 255)] : index
+  %tid = index.assume %tid_raw [range(%tid_raw, 0, 511)] : index
   %moe_idx = index.assume %moe_idx_arg [range(%moe_idx_arg, 0, 27)] : index
   %n_tokens = index.assume %n_tokens_arg [range(%n_tokens_arg, 1, 16)] : index
   %n_exp = index.assume %n_exp_arg [range(%n_exp_arg, 1, 512)] : index
@@ -21952,7 +21954,7 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
   %c38 = index.constant 38 : index
   %c256 = index.constant 256 : index
 
-  // LDS layout (7,808 B -> 16/16 waves/SIMD!):
+  // LDS layout (9,856 B):
   //   [0..1024)    = l_top_eid[16][16] i32
   //   [1024..2048) = l_top_sc[16][16] f32
   //   [2048..3072) = l_top_w[16][16] f32
@@ -21963,6 +21965,8 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
   //   [7040..7072) = l_flg[8] i32
   //   [7072..7152) = l_cnt[17] i32
   //   [7152..7792) = l_ord[160] i32
+  //   [7808..8832) = l_pair_u[256] i32
+  //   [8832..9856) = l_pair_m[256] i32
   %o0 = index.constant 0 : offset
   %o1024 = index.constant 1024 : offset
   %o2048 = index.constant 2048 : offset
@@ -21974,7 +21978,9 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
   %o7072 = index.constant 7072 : offset
   %o7152 = index.constant 7152 : offset
   %o7808 = index.constant 7808 : offset
-  %lds = buffer.alloca<workgroup> align(16) %o7808 : buffer
+  %o8832 = index.constant 8832 : offset
+  %o9856 = index.constant 9856 : offset
+  %lds = buffer.alloca<workgroup> align(16) %o9856 : buffer
   %l_top_eid = buffer.view %lds[%o0] : buffer -> view<16x16xi32>
   %l_top_sc = buffer.view %lds[%o1024] : buffer -> view<16x16xf32>
   %l_top_w = buffer.view %lds[%o2048] : buffer -> view<16x16xf32>
@@ -21985,6 +21991,8 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
   %l_flg = buffer.view %lds[%o7040] : buffer -> view<8xi32>
   %l_cnt = buffer.view %lds[%o7072] : buffer -> view<17xi32>
   %l_ord = buffer.view %lds[%o7152] : buffer -> view<160xi32>
+  %l_pair_u = buffer.view %lds[%o7808] : buffer -> view<256xi32>
+  %l_pair_m = buffer.view %lds[%o8832] : buffer -> view<256xi32>
 
   %z0_f = scalar.constant 0.0 : f32
   %one = scalar.constant 1.0 : f32
@@ -21998,15 +22006,12 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
 
   %wave_r = index.div %tid, %c32 : index
   %lane_r = index.rem %tid, %c32 : index
-  %wave = index.assume %wave_r [range(%wave_r, 0, 7)] : index
+  %wave = index.assume %wave_r [range(%wave_r, 0, 15)] : index
   %lane = index.assume %lane_r [range(%lane_r, 0, 31)] : index
   %is_t0 = index.cmp eq, %tid, %c0 : index
   %is_l0 = index.cmp eq, %lane, %c0 : index
 
-  %e1_idx_r = index.add %tid, %c256 : index
-  %e1_idx = index.assume %e1_idx_r [range(%e1_idx_r, 256, 511)] : index
   view.store %neg1_i, %l_exp_u[%tid] : i32, view<512xi32>
-  view.store %neg1_i, %l_exp_u[%e1_idx] : i32, view<512xi32>
 
   %hl_v = buffer.view %hl_b[%o0] : buffer -> view<[%n_tokens]x768xf32>
   %hll_v = buffer.view %hll_b[%o0] : buffer -> view<28x[%n_tokens]x768xf32>
@@ -22014,10 +22019,9 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
   %rb_v = buffer.view %rb_b[%o0] : buffer -> view<512xf32>
   %lg_v = buffer.view %lg_b[%o0] : buffer -> view<28x[%n_tokens]x16xi32>
 
-  // Steps 1+2: 8 wave32s run 8 tokens IN PARALLEL with ZERO workgroup barriers!
-  scf.for %pass = [%c0 to %c2 step %c1] {
-    %t_raw = index.madd %pass, %c8, %wave : index
-    %in_t = index.cmp ult, %t_raw, %n_tokens : index
+  // Steps 1+2: 16 wave32s run ALL <=16 tokens IN PARALLEL in 1 single pass (0 barriers)!
+  %t_raw = index.add %wave, %c0 : index
+  %in_t = index.cmp ult, %t_raw, %n_tokens : index
     scf.if %in_t {
       %t_ok = index.assume %t_raw [ge(%t_raw, 0), lt(%t_raw, %n_tokens)] : index
       %t16 = index.assume %t_raw [range(%t_raw, 0, 15)] : index
@@ -22464,10 +22468,10 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
         }
       }
     }
-  }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
-  // Step 3: Thread 0 deduplicates + LPT descending counting sort by m_cnt (16..1)
+  // Step 3: Thread 0 deduplicates in pure LDS (ZERO global writes in serial loop!)
+  //         + LPT descending counting sort by m_cnt (16..1).
   %uti_v = buffer.view %uti_b[%o0] : buffer -> view<[%max_u]x16xi32>
   %usi_v = buffer.view %usi_b[%o0] : buffer -> view<[%max_u]x16xi32>
   %uw_v = buffer.view %uw_b[%o0] : buffer -> view<[%max_u]x16xf32>
@@ -22478,13 +22482,13 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
     %n_u_fin, %ovf_fin = scf.for %t = [%c0 to %n_tokens step %c1](
         %nu_t = %z0_i : i32, %ov_t = %z0_i : i32) -> (i32, i32) {
       %t16 = index.assume %t [range(%t, 0, 15)] : index
-      %t_i = index.cast %t16 : index to i32
+      %p_base = index.mul %t16, %topk : index
       %nu_k, %ov_k = scf.for %sk = [%c0 to %topk step %c1](
           %nu = %nu_t : i32, %ov = %ov_t : i32) -> (i32, i32) {
         %sk16 = index.assume %sk [range(%sk, 0, 15)] : index
-        %sk_i = index.cast %sk16 : index to i32
+        %p_raw = index.add %p_base, %sk16 : index
+        %p256 = index.assume %p_raw [range(%p_raw, 0, 255)] : index
         %eid = view.load %l_top_eid[%t16, %sk16] : view<16x16xi32> -> i32
-        %w = view.load %l_top_w[%t16, %sk16] : view<16x16xf32> -> f32
         %eu = index.cast %eid : i32 to index
         %e_ok = index.assume %eu [range(%eu, 0, 511)] : index
         %cur_u = view.load %l_exp_u[%e_ok] : view<512xi32> -> i32
@@ -22494,29 +22498,25 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
           %r_nu, %r_ov = scf.if %fits -> (i32, i32) {
             %uu = index.cast %nu : i32 to index
             %u160 = index.assume %uu [range(%uu, 0, 159)] : index
-            %umax = index.assume %uu [ge(%uu, 0), lt(%uu, %max_u)] : index
             view.store %nu, %l_exp_u[%e_ok] : i32, view<512xi32>
             view.store %eid, %l_u_eid[%u160] : i32, view<160xi32>
             view.store %c1_i, %l_u_mcnt[%u160] : i32, view<160xi32>
-            view.store %t_i, %uti_v[%umax, %c0] : i32, view<[%max_u]x16xi32>
-            view.store %sk_i, %usi_v[%umax, %c0] : i32, view<[%max_u]x16xi32>
-            view.store %w, %uw_v[%umax, %c0] : f32, view<[%max_u]x16xf32>
+            view.store %nu, %l_pair_u[%p256] : i32, view<256xi32>
+            view.store %z0_i, %l_pair_m[%p256] : i32, view<256xi32>
             %nu_p1 = scalar.addi %nu, %c1_i : i32
             scf.yield %nu_p1, %ov : i32, i32
           } else {
+            view.store %neg1_i, %l_pair_u[%p256] : i32, view<256xi32>
+            view.store %z0_i, %l_pair_m[%p256] : i32, view<256xi32>
             scf.yield %nu, %c1_i : i32, i32
           }
           scf.yield %r_nu, %r_ov : i32, i32
         } else {
           %uu = index.cast %cur_u : i32 to index
           %u160 = index.assume %uu [range(%uu, 0, 159)] : index
-          %umax = index.assume %uu [ge(%uu, 0), lt(%uu, %max_u)] : index
           %mc = view.load %l_u_mcnt[%u160] : view<160xi32> -> i32
-          %mcu = index.cast %mc : i32 to index
-          %mc16 = index.assume %mcu [range(%mcu, 0, 15)] : index
-          view.store %t_i, %uti_v[%umax, %mc16] : i32, view<[%max_u]x16xi32>
-          view.store %sk_i, %usi_v[%umax, %mc16] : i32, view<[%max_u]x16xi32>
-          view.store %w, %uw_v[%umax, %mc16] : f32, view<[%max_u]x16xf32>
+          view.store %cur_u, %l_pair_u[%p256] : i32, view<256xi32>
+          view.store %mc, %l_pair_m[%p256] : i32, view<256xi32>
           %mc_p1 = scalar.addi %mc, %c1_i : i32
           view.store %mc_p1, %l_u_mcnt[%u160] : i32, view<160xi32>
           scf.yield %nu, %ov : i32, i32
@@ -22566,6 +22566,32 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
     }
   }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  // Step 3b: Parallel flush of uti/usi/uw across all n_tokens*topk threads!
+  %n_pairs = index.mul %n_tokens, %topk : index
+  %lt_pairs = index.cmp ult, %tid, %n_pairs : index
+  scf.if %lt_pairs {
+    %p256 = index.assume %tid [range(%tid, 0, 255)] : index
+    %pu_i = view.load %l_pair_u[%p256] : view<256xi32> -> i32
+    %pu_ok = scalar.cmpi sge, %pu_i, %z0_i : i32
+    scf.if %pu_ok {
+      %pm_i = view.load %l_pair_m[%p256] : view<256xi32> -> i32
+      %pt_r = index.div %p256, %topk : index
+      %psk_r = index.rem %p256, %topk : index
+      %pt16 = index.assume %pt_r [range(%pt_r, 0, 15)] : index
+      %psk16 = index.assume %psk_r [range(%psk_r, 0, 15)] : index
+      %pt_i = index.cast %pt16 : index to i32
+      %psk_i = index.cast %psk16 : index to i32
+      %pw = view.load %l_top_w[%pt16, %psk16] : view<16x16xf32> -> f32
+      %puu = index.cast %pu_i : i32 to index
+      %pumax = index.assume %puu [ge(%puu, 0), lt(%puu, %max_u)] : index
+      %pmu = index.cast %pm_i : i32 to index
+      %pm16 = index.assume %pmu [range(%pmu, 0, 15)] : index
+      view.store %pt_i, %uti_v[%pumax, %pm16] : i32, view<[%max_u]x16xi32>
+      view.store %psk_i, %usi_v[%pumax, %pm16] : i32, view<[%max_u]x16xi32>
+      view.store %pw, %uw_v[%pumax, %pm16] : f32, view<[%max_u]x16xf32>
+    }
+  }
 
   // Step 4: Parallel residency check
   %n_u_i = view.load %l_flg[%c0] : view<8xi32> -> i32

@@ -402,6 +402,104 @@ int DecodeContext::StageCrystalBallPrefetch(const int32_t* layers,
   return static_cast<int>(staged);
 }
 
+int DecodeContext::GetResidentBitmap(uint64_t* out_words,
+                                     uint32_t n_words) const {
+  if (!out_words || !cache || n_moe_layers == 0u || n_experts == 0u) return -1;
+  const uint32_t total = n_moe_layers * n_experts;
+  const uint32_t need_words = (total + 63u) / 64u;
+  if (n_words < need_words || expert_map.size() < total) return -1;
+  std::memset(out_words, 0,
+              static_cast<size_t>(need_words) * sizeof(uint64_t));
+  for (uint32_t idx = 0; idx < total; ++idx) {
+    const int32_t iid = expert_map[idx];
+    if (iid < 0 || static_cast<size_t>(iid) >= item_to_slot.size() ||
+        cache->IsResident(iid) ||
+        item_to_slot[static_cast<size_t>(iid)] >= 0 ||
+        (static_cast<size_t>(iid) < prefetch_item_mask.size() &&
+         prefetch_item_mask[static_cast<size_t>(iid)] != 0u)) {
+      out_words[idx >> 6] |= (1ULL << (idx & 63u));
+    }
+  }
+  return static_cast<int>(need_words);
+}
+
+int DecodeContext::PumpCrystalBallPrologue(uint32_t max_layer,
+                                           uint32_t max_submit) {
+  ActivatePendingCrystalBall();
+  if (!enable_spec_prefetch || !slab_direct_io_safe || !uring ||
+      consec_zero_miss_layers >= 28u || max_submit == 0u) {
+    return 0;
+  }
+  uring_comps_scratch.clear();
+  if (uring->InFlight() > 0) {
+    (void)uring->ReapReadyCompletions(&uring_comps_scratch);
+    ProcessCqeCompletions(uring_comps_scratch);
+  }
+  const uint32_t eff_qd = std::min<uint32_t>(max_submit, spec_hw_qd);
+  const uint32_t cur_inf = uring->InFlight();
+  if (cur_inf >= eff_qd) return 0;
+  uint32_t budget = eff_qd - cur_inf;
+  const uint32_t ready_and_inf = InFlightPrefetchCount() + ReadyPrefetchCount();
+  if (ready_and_inf >= spec_max_ready + spec_hw_qd) return 0;
+  budget = std::min<uint32_t>(budget, (spec_max_ready + spec_hw_qd) - ready_and_inf);
+
+  uring_reqs_scratch.clear();
+  while (budget > 0u) {
+    int32_t best_i = -1;
+    for (size_t i = 0; i < active_prefetches.size(); ++i) {
+      const auto& pf = active_prefetches[i];
+      if (pf.submitted || pf.abandoned || !pf.draft_tier) continue;
+      if (pf.moe_layer < 0 || static_cast<uint32_t>(pf.moe_layer) > max_layer) {
+        continue;
+      }
+      if (best_i < 0) {
+        best_i = static_cast<int32_t>(i);
+      } else {
+        const auto& bp = active_prefetches[static_cast<size_t>(best_i)];
+        if (pf.moe_layer < bp.moe_layer ||
+            (pf.moe_layer == bp.moe_layer && pf.score > bp.score)) {
+          best_i = static_cast<int32_t>(i);
+        }
+      }
+    }
+    if (best_i < 0) break;
+    auto& pf = active_prefetches[static_cast<size_t>(best_i)];
+    const uint8_t cls = pf.cls;
+    const uint32_t min_res = (use_multiclass_slabs && cls == 2u) ? 4u : 16u;
+    if (FreeSlotCount(cls) <= min_res) break;
+    const auto& ed = expert_toc[static_cast<size_t>(pf.item_id)];
+    const int32_t ss = AllocFreeSlot(cls, ed.slab_bytes);
+    if (ss < 0) break;
+    const uint64_t tag = next_io_tag++;
+    pf.slab_slot = ss;
+    pf.tag = tag;
+    pf.submitted = true;
+    pf.ready = false;
+
+    nc16::SlabReadRequest req;
+    req.file_offset = ed.file_offset;
+    req.length = ed.slab_bytes;
+    req.dst = static_cast<void*>(slab_pool_host + SlotBaseOff(ss));
+    req.user_tag = tag;
+    req.is_prefetch = true;
+    uring_reqs_scratch.push_back(req);
+    perf.spec_prefetch_issued++;
+    budget--;
+  }
+  if (uring_reqs_scratch.empty()) return 0;
+  if (uring_reqs_scratch.size() > 1u) {
+    std::sort(uring_reqs_scratch.begin(), uring_reqs_scratch.end(),
+              [](const nc16::SlabReadRequest& a,
+                 const nc16::SlabReadRequest& b) {
+                return a.file_offset < b.file_offset;
+              });
+  }
+  uring_comps_scratch.clear();
+  const int rc = uring->SubmitAsync(uring_reqs_scratch, &uring_comps_scratch);
+  ProcessCqeCompletions(uring_comps_scratch);
+  return (rc == 0) ? static_cast<int>(uring_reqs_scratch.size()) : rc;
+}
+
 void DecodeContext::ActivatePendingCrystalBall() {
   if (!cb_queue) return;
   auto items = cb_queue->TakeStaged();
@@ -417,6 +515,9 @@ void DecodeContext::ActivatePendingCrystalBall() {
             });
   for (const auto& item : items) {
     if (item.priority != nc16::IoPriority::kPrefetchDraft) continue;
+    if (item.draft_epoch > cb_active_epoch) {
+      cb_active_epoch = item.draft_epoch;
+    }
     const int32_t l = item.moe_layer;
     const int32_t e = item.expert_id;
     if (l < 0 || static_cast<uint32_t>(l) >= n_moe_layers || e < 0 ||
@@ -447,6 +548,54 @@ void DecodeContext::ActivatePendingCrystalBall() {
     pe.draft_tier = true;
     active_prefetches.push_back(pe);
     prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+  }
+}
+
+void DecodeContext::DrainNonEpochPrefetches(uint32_t keep_epoch) {
+  if (keep_epoch == 0u) {
+    DrainAllPrefetches();
+    return;
+  }
+  bool has_keep = false;
+  for (const auto& pf : active_prefetches) {
+    if (pf.draft_tier && pf.draft_epoch == keep_epoch && !pf.abandoned) {
+      has_keep = true;
+      break;
+    }
+  }
+  if (!has_keep) {
+    DrainAllPrefetches();
+    return;
+  }
+  if (uring && uring->InFlight() > 0) {
+    uring_comps_scratch.clear();
+    (void)uring->ReapReadyCompletions(&uring_comps_scratch);
+    ProcessCqeCompletions(uring_comps_scratch);
+  }
+  size_t i = 0;
+  while (i < active_prefetches.size()) {
+    auto& pf = active_prefetches[i];
+    if (pf.draft_tier && pf.draft_epoch == keep_epoch && !pf.abandoned) {
+      ++i;
+      continue;
+    }
+    if (!pf.abandoned && pf.item_id >= 0 &&
+        static_cast<size_t>(pf.item_id) < prefetch_item_mask.size()) {
+      prefetch_item_mask[static_cast<size_t>(pf.item_id)] = 0u;
+    }
+    if (!pf.submitted) {
+      active_prefetches[i] = active_prefetches.back();
+      active_prefetches.pop_back();
+      continue;
+    }
+    if (pf.ready || pf.abandoned) {
+      if (pf.slab_slot >= 0) ReturnFreeSlot(pf.slab_slot);
+      active_prefetches[i] = active_prefetches.back();
+      active_prefetches.pop_back();
+      continue;
+    }
+    pf.abandoned = true;
+    ++i;
   }
 }
 
@@ -569,7 +718,8 @@ uint32_t DecodeContext::ReadyPrefetchCount() const {
 void DecodeContext::PumpStagedPrefetches(
     std::vector<nc16::SlabReadRequest>& out_reqs,
     uint32_t pending_demand_reads, uint32_t hw_qd_override,
-    uint32_t max_ready_override, uint32_t min_res_override) {
+    uint32_t max_ready_override, uint32_t min_res_override,
+    bool allow_draft_tier) {
   if (!enable_spec_prefetch || !slab_direct_io_safe) return;
   const uint32_t eff_hw_qd = (hw_qd_override > 0u) ? hw_qd_override : spec_hw_qd;
   const uint32_t eff_max_ready =
@@ -589,6 +739,10 @@ void DecodeContext::PumpStagedPrefetches(
     for (size_t i = 0; i < active_prefetches.size(); ++i) {
       const auto& pf = active_prefetches[i];
       if (pf.submitted || pf.abandoned) continue;
+      if (pf.draft_tier && pf.priority >= 4u) {
+        (void)allow_draft_tier;
+        continue;
+      }
       if (best_i < 0) {
         best_i = static_cast<int32_t>(i);
       } else {
@@ -858,7 +1012,8 @@ void DecodeContext::IssueRouterLookaheadPrefetches(
                           : 1u);
     uint32_t already_L = 0;
     for (const auto& pf : active_prefetches) {
-      if (!pf.abandoned && pf.moe_layer == static_cast<int32_t>(next_moe)) {
+      if (!pf.abandoned && (!pf.draft_tier || pf.submitted) &&
+          pf.moe_layer == static_cast<int32_t>(next_moe)) {
         already_L++;
       }
     }
@@ -971,7 +1126,8 @@ void DecodeContext::IssueRouterLookaheadPrefetches(
 void DecodeContext::VkIssueRouterLookaheadPrefetches(
     uint32_t k_cur, std::vector<nc16::SlabReadRequest>& out_reqs,
     uint32_t pending_demand_reads, bool stage_only, uint32_t hw_qd_override,
-    uint32_t max_ready_override, uint32_t min_res_override) {
+    uint32_t max_ready_override, uint32_t min_res_override,
+    bool allow_draft_tier) {
   if (!enable_spec_prefetch || !slab_direct_io_safe ||
       consec_zero_miss_layers >= 28u ||
       spec_prefetch_max_per_layer == 0 || spec_cand_count == 0 ||
@@ -1007,7 +1163,8 @@ void DecodeContext::VkIssueRouterLookaheadPrefetches(
                   : std::max<uint32_t>(2u, base_cap / (1u + d));
     uint32_t already_L = 0;
     for (const auto& pf : active_prefetches) {
-      if (!pf.abandoned && pf.moe_layer == static_cast<int32_t>(next_moe)) {
+      if (!pf.abandoned && (!pf.draft_tier || pf.submitted) &&
+          pf.moe_layer == static_cast<int32_t>(next_moe)) {
         already_L++;
       }
     }
@@ -1102,9 +1259,21 @@ void DecodeContext::VkIssueRouterLookaheadPrefetches(
         const int32_t iid =
             expert_map[static_cast<size_t>(next_moe) * n_experts +
                        static_cast<size_t>(eid)];
-        if (iid < 0 || cache->IsResident(iid) ||
-            prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+        if (iid < 0 || cache->IsResident(iid)) {
           continue;
+        }
+        // If already staged as unsubmitted CrystalBall draft_tier, allow
+        // router lookahead to upgrade its priority + boost its score below.
+        if (prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+          bool is_staged_draft = false;
+          for (const auto& pf : active_prefetches) {
+            if (!pf.abandoned && !pf.submitted && pf.draft_tier &&
+                pf.item_id == iid) {
+              is_staged_draft = true;
+              break;
+            }
+          }
+          if (!is_staged_draft) continue;
         }
         const float margin_s = std::max(0.01f, fused_key - kth_key);
         if (!cand_seen[eid]) {
@@ -1127,8 +1296,21 @@ void DecodeContext::VkIssueRouterLookaheadPrefetches(
       const int32_t iid =
           expert_map[static_cast<size_t>(next_moe) * n_experts +
                      static_cast<size_t>(eid)];
-      if (iid < 0 || cache->IsResident(iid) ||
-          prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+      if (iid < 0 || cache->IsResident(iid)) {
+        continue;
+      }
+      if (prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+        const uint8_t target_pri =
+            static_cast<uint8_t>(std::min<uint32_t>(3u, 1u + d));
+        for (auto& pf : active_prefetches) {
+          if (!pf.abandoned && !pf.submitted && pf.draft_tier &&
+              pf.item_id == iid) {
+            if (target_pri < pf.priority) pf.priority = target_pri;
+            pf.score += cand_score[eid];
+            queued++;
+            break;
+          }
+        }
         continue;
       }
       PrefetchEntry pe;
@@ -1150,7 +1332,8 @@ void DecodeContext::VkIssueRouterLookaheadPrefetches(
   }
   if (!stage_only) {
     PumpStagedPrefetches(out_reqs, pending_demand_reads, hw_qd_override,
-                         max_ready_override, min_res_override);
+                         max_ready_override, min_res_override,
+                         allow_draft_tier);
   }
 }
 
@@ -1164,23 +1347,27 @@ void DecodeContext::IssueSpecPrefetches(uint32_t start_moe_layer, uint32_t looka
     return;
   }
   const uint32_t max_active = std::min<uint32_t>(spec_max_active, 24u);
-  if (active_prefetches.size() >= max_active) return;
+  uint32_t non_draft_active = 0u;
+  for (const auto& pf : active_prefetches) {
+    if (!pf.abandoned && (!pf.draft_tier || pf.submitted)) non_draft_active++;
+  }
+  if (non_draft_active >= max_active) return;
 
   const uint32_t cap_l = std::min(per_layer_cap, spec_prefetch_max_per_layer);
   const uint32_t end_layer =
       std::min<uint32_t>(n_moe_layers, start_moe_layer + lookahead);
   for (uint32_t L = start_moe_layer;
-       L < end_layer && active_prefetches.size() < max_active; ++L) {
+       L < end_layer && non_draft_active < max_active; ++L) {
     uint32_t already_L = 0;
     for (const auto& pf : active_prefetches) {
-      if (!pf.abandoned && pf.moe_layer == static_cast<int32_t>(L)) {
+      if (!pf.abandoned && (!pf.draft_tier || pf.submitted) &&
+          pf.moe_layer == static_cast<int32_t>(L)) {
         already_L++;
       }
     }
     if (already_L >= cap_l) continue;
     const uint32_t want = std::min<uint32_t>(
-        cap_l - already_L,
-        max_active - static_cast<uint32_t>(active_prefetches.size()));
+        cap_l - already_L, max_active - non_draft_active);
     int32_t cands[16];
     float cscores[16];
     const uint32_t nc = cache->TopColdPrefetchCandidates(
@@ -1206,6 +1393,7 @@ void DecodeContext::IssueSpecPrefetches(uint32_t start_moe_layer, uint32_t looka
       pe.abandoned = false;
       active_prefetches.push_back(pe);
       prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+      non_draft_active++;
 
       nc16::SlabReadRequest req;
       req.file_offset = ed.file_offset;
