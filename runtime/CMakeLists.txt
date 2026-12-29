@@ -392,6 +392,24 @@ if(NC16_BUILD_XDNA_HAL AND EXISTS "${LOOM_MAIN_BUILD_DIR}/libamdf/libamdf_static
   )
 endif()
 
+# Zero-CPU Activation/Aux/GDP/DSA/MoE-Act real v7.nc16 forward graph executor
+# (0 device FDs opened offline; dynamically loads libnc16_xdna_hal.so only in
+# live FD-isolated NPU child; 0 getenv flags, 0 silent CPU fallbacks).
+add_library(nc16_zero_cpu_fwd SHARED
+  npu_zero_cpu_fwd.cc
+)
+target_include_directories(nc16_zero_cpu_fwd PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+)
+target_compile_options(nc16_zero_cpu_fwd PRIVATE
+  -O3 -march=native -Wall -Wextra -Werror
+)
+target_link_libraries(nc16_zero_cpu_fwd PRIVATE
+  dl
+  Threads::Threads
+)
+
 # C++ unit + O_DIRECT throughput + RSS test binaries
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_uring_rls.cc")
   add_executable(test_uring_rls

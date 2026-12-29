@@ -1,0 +1,19 @@
+CXX ?= clang++
+BUILD_DIR ?= runtime/build
+TARGET := $(BUILD_DIR)/libnc16_zero_cpu_fwd.so
+
+CXXFLAGS := -std=c++20 -O3 -march=native -fPIC -Wall -Wextra -Werror -Iruntime -Iinclude
+LDFLAGS := -shared -ldl -lpthread
+
+all: $(TARGET)
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(TARGET): runtime/npu_zero_cpu_fwd.cc runtime/npu_zero_cpu_fwd.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) runtime/npu_zero_cpu_fwd.cc $(LDFLAGS) -o $@
+
+clean:
+	rm -f $(TARGET)
+
+.PHONY: all clean

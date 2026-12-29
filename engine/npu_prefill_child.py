@@ -55,6 +55,7 @@ from .npu_prefill_bridge import (
 )
 
 V7_REPACK_SO = REPO_ROOT / "runtime" / "build" / "libnc16_v7_npu_repack.so"
+ZERO_CPU_FWD_SO = REPO_ROOT / "runtime" / "build" / "libnc16_zero_cpu_fwd.so"
 
 # #1094 always-on 32-core AIE2P v7.nc16 decode & Strike 6 megakernel inventory (ZERO opt-in flags, ZERO fallbacks)
 V7_NPU_DECODE_KERNELS: Tuple[str, ...] = (
@@ -69,6 +70,55 @@ STRIKE6_MEGA_KERNELS: Tuple[str, ...] = (
     "nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256",
     "nc16_4k_w1_relu2_mega_m49152_n1024_k3072",
 )
+ZERO_CPU_FWD_KERNELS: Tuple[str, ...] = (
+    "nc16_zcpu_hcwr_bfp8_512",
+    "nc16_zcpu_hcwr_bfp8_2048",
+    "nc16_zcpu_dense_c_untile_512",
+    "nc16_zcpu_dense_c_untile_2048",
+    "nc16_zcpu_relu2_dense_a_512",
+    "nc16_zcpu_relu2_dense_a_2048",
+    "nc16_zcpu_gdp_in_adapt_512",
+    "nc16_zcpu_gdp_in_adapt_2048",
+    "nc16_zcpu_gdp_out_to_a_512",
+    "nc16_zcpu_gdp_out_to_a_2048",
+    "nc16_zcpu_dsa_q_adapt_512",
+    "nc16_zcpu_dsa_q_adapt_2048",
+    "nc16_zcpu_dsa_kv_adapt_512",
+    "nc16_zcpu_dsa_kv_adapt_2048",
+    "nc16_zcpu_dsa_o_to_a_512",
+    "nc16_zcpu_dsa_o_to_a_2048",
+    "nc16_zcpu_rmsnorm_768_a_512",
+    "nc16_zcpu_rmsnorm_768_a_2048",
+    "nc16_zcpu_router_bf16_adapt_512",
+    "nc16_zcpu_router_bf16_adapt_2048",
+    "nc16_zcpu_moe_w1_relu2_w2a_64",
+    "nc16_zcpu_moe_w1_relu2_w2a_256",
+    "nc16_zcpu_moe_gather_w1a_64",
+    "nc16_zcpu_moe_gather_w1a_256",
+    "nc16_zcpu_moe_scatter_w2c_64",
+    "nc16_zcpu_moe_scatter_w2c_256",
+    "nc16_4k_dense_m512_n1024_k3072",
+    "nc16_4k_dense_m512_n512_k3072",
+    "nc16_4k_dense_m512_n1024_k1536",
+)
+
+
+def resolve_zero_cpu_fwd_kernels(
+    kdir: Path | None = None,
+) -> Dict[str, Path]:
+    """Resolves all required zero-CPU forward BO-to-BO .xdna binaries (hard-fails if any missing)."""
+    base = kdir if kdir is not None else (REPO_ROOT / "runtime" / "build" / "npu_kernels")
+    out: Dict[str, Path] = {}
+    missing: List[str] = []
+    for name in ZERO_CPU_FWD_KERNELS:
+        p = base / f"{name}.xdna"
+        if not p.is_file():
+            missing.append(str(p))
+        else:
+            out[name] = p
+    if missing:
+        raise RuntimeError(f"missing required zero-CPU forward .xdna kernel(s): {missing}")
+    return out
 
 
 def resolve_v7_npu_decode_kernels(
@@ -2621,6 +2671,211 @@ def harvest_v7_npu_block_streams(
         fds = scan_device_fds()
         assert len(fds["kfd"]) == 0, f"FORBIDDEN /dev/kfd leaked in NPU harvest: {fds}"
         assert len(fds["accel"]) == 0, f"/dev/accel leaked in NPU harvest after close: {fds}"
+
+
+# ---------------------------------------------------------------------------
+# Zero-CPU Forward Graph Executor Binding (`libnc16_zero_cpu_fwd.so`)
+# Plug-in point for sibling `nemochonk-npu-codec-vliw` weight-decode ELFs.
+# ---------------------------------------------------------------------------
+
+class ZeroCpuBoDesc(ctypes.Structure):
+    _fields_ = [
+        ("bo_id", ctypes.c_uint32),
+        ("alignment", ctypes.c_uint32),
+        ("arena_offset", ctypes.c_uint64),
+        ("byte_size", ctypes.c_uint64),
+        ("is_pinned_nvme", ctypes.c_uint32),
+        ("first_use_node", ctypes.c_uint32),
+        ("last_use_node", ctypes.c_uint32),
+        ("name", ctypes.c_char * 48),
+    ]
+
+
+class ZeroCpuDispatchNode(ctypes.Structure):
+    _fields_ = [
+        ("node_id", ctypes.c_uint32),
+        ("block_idx", ctypes.c_uint32),
+        ("op_kind", ctypes.c_uint32),
+        ("n_bindings", ctypes.c_uint32),
+        ("bo_ids", ctypes.c_uint32 * 8),
+        ("bo_offs", ctypes.c_uint64 * 8),
+        ("bo_lens", ctypes.c_uint64 * 8),
+        ("bo_access", ctypes.c_uint32 * 8),
+        ("kernel_name", ctypes.c_char * 64),
+    ]
+
+
+class ZeroCpuFwdLedger(ctypes.Structure):
+    _fields_ = [
+        ("n_tokens_real", ctypes.c_uint32),
+        ("n_tokens_pad", ctypes.c_uint32),
+        ("chunk_size", ctypes.c_uint32),
+        ("n_chunks", ctypes.c_uint32),
+        ("start_pos", ctypes.c_uint32),
+        ("baseline_cpu_aux_bytes", ctypes.c_uint64),
+        ("baseline_cpu_dense_pack_unpack_bytes", ctypes.c_uint64),
+        ("baseline_cpu_gdp_bounce_bytes", ctypes.c_uint64),
+        ("baseline_cpu_dsa_bounce_bytes", ctypes.c_uint64),
+        ("baseline_cpu_moe_act_bytes", ctypes.c_uint64),
+        ("baseline_cpu_total_compute_bytes", ctypes.c_uint64),
+        ("cpu_aux_bytes", ctypes.c_uint64),
+        ("cpu_dense_pack_unpack_bytes", ctypes.c_uint64),
+        ("cpu_gdp_bounce_bytes", ctypes.c_uint64),
+        ("cpu_dsa_bounce_bytes", ctypes.c_uint64),
+        ("cpu_moe_act_bytes", ctypes.c_uint64),
+        ("cpu_compute_bytes", ctypes.c_uint64),
+        ("npu_dispatches_planned", ctypes.c_uint64),
+        ("npu_dispatches_executed", ctypes.c_uint64),
+        ("bo_to_bo_edges", ctypes.c_uint64),
+        ("total_bo_arena_bytes", ctypes.c_uint64),
+        ("nvme_ring_pinned_bytes", ctypes.c_uint64),
+        ("alias_violations", ctypes.c_uint32),
+        ("alignment_violations", ctypes.c_uint32),
+        ("lifetime_violations", ctypes.c_uint32),
+        ("silent_cpu_fallbacks", ctypes.c_uint32),
+    ]
+
+    def to_dict(self) -> Dict[str, int]:
+        return {name: int(getattr(self, name)) for name, _ in self._fields_}
+
+
+class ZeroCpuWeightCodecHooks(ctypes.Structure):
+    """Exact C ABI merge point for sibling `nemochonk-npu-codec-vliw` ELFs."""
+
+    _fields_ = [
+        ("user_ctx", ctypes.c_void_p),
+        ("shk2_elf_path", ctypes.c_char_p),
+        ("dwz48_elf_path", ctypes.c_char_p),
+        ("huf_w1_elf_path", ctypes.c_char_p),
+        ("huf_w2_elf_path", ctypes.c_char_p),
+        ("decode_dense_shk2", ctypes.c_void_p),
+        ("decode_dense_dwz48", ctypes.c_void_p),
+        ("decode_moe_huf_pair", ctypes.c_void_p),
+    ]
+
+
+class ZeroCpuFwdExecutor:
+    """Thin ctypes binding to `runtime/build/libnc16_zero_cpu_fwd.so`.
+
+    Strictly device-free for plan/verify/kernel-dir checks; live execution only
+    runs inside an already-isolated NPU child process holding xdna_ctx.
+    """
+
+    def __init__(self, so_path: Path | None = None):
+        p = so_path if so_path is not None else ZERO_CPU_FWD_SO
+        if not p.is_file():
+            raise RuntimeError(f"missing zero-CPU forward library: {p}")
+        lib = ctypes.CDLL(str(p))
+        lib.nc16_zcpu_fwd_last_error.argtypes = []
+        lib.nc16_zcpu_fwd_last_error.restype = ctypes.c_char_p
+        lib.nc16_zcpu_fwd_plan_create.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32
+        ]
+        lib.nc16_zcpu_fwd_plan_create.restype = ctypes.c_void_p
+        lib.nc16_zcpu_fwd_plan_destroy.argtypes = [ctypes.c_void_p]
+        lib.nc16_zcpu_fwd_plan_destroy.restype = None
+        lib.nc16_zcpu_fwd_plan_verify.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ZeroCpuFwdLedger)
+        ]
+        lib.nc16_zcpu_fwd_plan_verify.restype = ctypes.c_int
+        lib.nc16_zcpu_fwd_plan_bo_count.argtypes = [ctypes.c_void_p]
+        lib.nc16_zcpu_fwd_plan_bo_count.restype = ctypes.c_uint32
+        lib.nc16_zcpu_fwd_plan_get_bo.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ZeroCpuBoDesc)
+        ]
+        lib.nc16_zcpu_fwd_plan_get_bo.restype = ctypes.c_int
+        lib.nc16_zcpu_fwd_plan_node_count.argtypes = [ctypes.c_void_p]
+        lib.nc16_zcpu_fwd_plan_node_count.restype = ctypes.c_uint32
+        lib.nc16_zcpu_fwd_plan_get_node.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ZeroCpuDispatchNode)
+        ]
+        lib.nc16_zcpu_fwd_plan_get_node.restype = ctypes.c_int
+        lib.nc16_zcpu_fwd_verify_kernel_dir.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.nc16_zcpu_fwd_verify_kernel_dir.restype = ctypes.c_int
+        lib.nc16_zcpu_fwd_execute_live.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
+            ctypes.POINTER(ZeroCpuWeightCodecHooks),
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.POINTER(ZeroCpuFwdLedger),
+        ]
+        lib.nc16_zcpu_fwd_execute_live.restype = ctypes.c_int
+        self.lib = lib
+
+    def last_error(self) -> str:
+        raw = self.lib.nc16_zcpu_fwd_last_error()
+        return raw.decode("utf-8", errors="replace") if raw else ""
+
+    def plan_and_verify(
+        self,
+        n_tokens_real: int,
+        start_pos: int = 0,
+        preferred_chunk_size: int = 0,
+        kernel_dir: Path | None = None,
+    ) -> Dict[str, object]:
+        plan = self.lib.nc16_zcpu_fwd_plan_create(
+            int(n_tokens_real), int(start_pos), int(preferred_chunk_size)
+        )
+        if not plan:
+            raise RuntimeError(f"plan_create failed: {self.last_error()}")
+        try:
+            led = ZeroCpuFwdLedger()
+            rc = self.lib.nc16_zcpu_fwd_plan_verify(plan, ctypes.byref(led))
+            if rc != 0:
+                raise RuntimeError(f"plan_verify failed (rc={rc}): {self.last_error()}")
+            n_bos = int(self.lib.nc16_zcpu_fwd_plan_bo_count(plan))
+            bos = []
+            for i in range(n_bos):
+                b = ZeroCpuBoDesc()
+                assert self.lib.nc16_zcpu_fwd_plan_get_bo(plan, i, ctypes.byref(b)) == 0
+                bos.append({
+                    "bo_id": int(b.bo_id),
+                    "name": b.name.decode("utf-8"),
+                    "alignment": int(b.alignment),
+                    "arena_offset": int(b.arena_offset),
+                    "byte_size": int(b.byte_size),
+                    "is_pinned_nvme": bool(b.is_pinned_nvme),
+                    "first_use_node": int(b.first_use_node),
+                    "last_use_node": int(b.last_use_node),
+                })
+            n_nodes = int(self.lib.nc16_zcpu_fwd_plan_node_count(plan))
+            nodes = []
+            for i in range(n_nodes):
+                nd = ZeroCpuDispatchNode()
+                assert self.lib.nc16_zcpu_fwd_plan_get_node(plan, i, ctypes.byref(nd)) == 0
+                nodes.append({
+                    "node_id": int(nd.node_id),
+                    "block_idx": int(nd.block_idx),
+                    "op_kind": int(nd.op_kind),
+                    "kernel_name": nd.kernel_name.decode("utf-8"),
+                    "n_bindings": int(nd.n_bindings),
+                    "bo_ids": [int(nd.bo_ids[j]) for j in range(nd.n_bindings)],
+                    "bo_access": [int(nd.bo_access[j]) for j in range(nd.n_bindings)],
+                })
+            kdir_check = None
+            if kernel_dir is not None:
+                uniq = ctypes.c_uint32(0)
+                miss = ctypes.c_uint32(0)
+                krc = self.lib.nc16_zcpu_fwd_verify_kernel_dir(
+                    plan, str(kernel_dir).encode("utf-8"),
+                    ctypes.byref(uniq), ctypes.byref(miss),
+                )
+                kdir_check = {
+                    "rc": int(krc),
+                    "unique_kernels": int(uniq.value),
+                    "missing_kernels": int(miss.value),
+                    "error": "" if krc == 0 else self.last_error(),
+                }
+            return {
+                "ledger": led.to_dict(),
+                "bos": bos,
+                "nodes": nodes,
+                "kernel_dir_check": kdir_check,
+            }
+        finally:
+            self.lib.nc16_zcpu_fwd_plan_destroy(plan)
 
 
 def pack_v7_npu_prefill(handoff_fd: int) -> None:
