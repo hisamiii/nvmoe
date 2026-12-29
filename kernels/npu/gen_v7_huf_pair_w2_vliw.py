@@ -26,10 +26,13 @@ Key VLIW breakthroughs:
      exact per `step8`!).
 
 Core L1 SRAM budget (<= 64 KiB):
-  - ev core: 32,768 (LUT) + 12,288 (in cap=2) + 13,824 (out cap=2) + 3,072 (lo_tmp)
-             + 256 (hi_tmp) + 64 (bp) = 62,272 B (60.8 KiB <= 64 KiB!)
-  - od core: 32,768 (LUT) + 6,912 (out cap=1) + 3,072 (lo_tmp) + 256 (hi_tmp)
-             + 64 (bp) = 43,072 B (42.1 KiB <= 64 KiB!)
+  - ev core: 32,768 (LUT) + 12,288 (in 2-step8 slot) + 13,824 (out 2-output slot)
+             + 3,072 (lo_tmp) + 256 (hi_tmp) + 64 (bp) = 62,336 B (60.9 KiB <= 64 KiB!)
+  - od core: 32,768 (LUT) + 4,608 (out 1-output slot) + 3,072 (lo_tmp) + 256 (hi_tmp)
+             + 64 (bp) = 37,984 B (37.1 KiB <= 64 KiB!)
+  - MemTile: 32,768 (LUT) + 2 x 32 x 6,144 (input) + 2 x 2 x 6,912 (output) = 453,632 B.
+  - Batched DMA: 2-step8 input slots (16 async copies/pair) and 2-output egress slots
+    (16 async copies/pair) cut per-column async copies 129 -> 65.
 """
 
 from __future__ import annotations
@@ -412,10 +415,14 @@ def _emit_copy_6912_uk(lines: list[str], core_sym: str, fn_name: str) -> None:
 def generate_w2_vliw_loom(kernel_name: str = "nc16_v7_huf_pair_w2_vliw") -> str:
     lut_i32 = W2_LUT_BYTES // 4         # 8,192
     in_i32 = W2_STEP8_IN_BYTES // 4     # 1,536
+    in2_i32 = 2 * in_i32                # 3,072
     out_i32 = W2_STEP8_OUT_BYTES // 4   # 1,728
+    out2_i32 = 2 * out_i32              # 3,456
     tlut = f"tile<{lut_i32}xi32>"
     tin = f"tile<{in_i32}xi32>"
+    tin2 = f"tile<{in2_i32}xi32>"
     tout = f"tile<{out_i32}xi32>"
+    tout2 = f"tile<{out2_i32}xi32>"
     pair_pkts = 2 * W2_STEP8_PER_CORE   # 32
 
     lines: list[str] = []
@@ -460,75 +467,75 @@ def generate_w2_vliw_loom(kernel_name: str = "nc16_v7_huf_pair_w2_vliw") -> str:
     e("}")
     e("")
 
-    e(f"func.def inline @w2_in_ing_1(%src: buffer, %base: offset, %dst: channel<{tin}>) {{")
+    e(f"func.def inline @w2_in_ing_1(%src: buffer, %base: offset, %dst: channel<{tin2}>) {{")
     e("  %c0 = index.constant 0 : index")
     e("  %c1 = index.constant 1 : index")
-    e(f"  %cn = index.constant {pair_pkts} : index")
-    e(f"  %step = index.constant {W2_STEP8_IN_BYTES} : offset")
+    e(f"  %cn = index.constant {pair_pkts // 2} : index")
+    e(f"  %step = index.constant {2 * W2_STEP8_IN_BYTES} : offset")
     e("  scf.for %i = [%c0 to %cn step %c1] {")
     e("    %rel = index.scale %i, %step : index, offset -> offset")
     e("    %off = index.add %base, %rel : offset")
-    e(f"    %ext = buffer.view %src[%off] : buffer -> view<{in_i32}xi32>")
-    e(f"    %w, %v = channel.reserve %dst : channel<{tin}> -> (write<{tin}>, view<{in_i32}xi32>)")
-    e(f"    %t = kernel.async.copy %ext to %v {{cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup}} : view<{in_i32}xi32> to view<{in_i32}xi32> -> kernel.async.token")
+    e(f"    %ext = buffer.view %src[%off] : buffer -> view<{in2_i32}xi32>")
+    e(f"    %w, %v = channel.reserve %dst : channel<{tin2}> -> (write<{tin2}>, view<{in2_i32}xi32>)")
+    e(f"    %t = kernel.async.copy %ext to %v {{cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup}} : view<{in2_i32}xi32> to view<{in2_i32}xi32> -> kernel.async.token")
     e("    %g = kernel.async.group %t : kernel.async.token -> kernel.async.group")
     e("    kernel.async.wait %g {newer_groups = 0} : kernel.async.group")
-    e(f"    channel.publish %w : write<{tin}>")
+    e(f"    channel.publish %w : write<{tin2}>")
     e("  }")
     e("  func.return")
     e("}")
     e("")
 
     e(
-        f"func.def inline @w2_in_ing_seq2(%s0: buffer, %b0: offset, %d0: channel<{tin}>, "
-        f"%s1: buffer, %b1: offset, %d1: channel<{tin}>) {{"
+        f"func.def inline @w2_in_ing_seq2(%s0: buffer, %b0: offset, %d0: channel<{tin2}>, "
+        f"%s1: buffer, %b1: offset, %d1: channel<{tin2}>) {{"
     )
-    e(f"  func.call @w2_in_ing_1(%s0, %b0, %d0) : (buffer, offset, channel<{tin}>)")
-    e(f"  func.call @w2_in_ing_1(%s1, %b1, %d1) : (buffer, offset, channel<{tin}>)")
+    e(f"  func.call @w2_in_ing_1(%s0, %b0, %d0) : (buffer, offset, channel<{tin2}>)")
+    e(f"  func.call @w2_in_ing_1(%s1, %b1, %d1) : (buffer, offset, channel<{tin2}>)")
     e("  func.return")
     e("}")
     e("")
 
-    e(f"func.def inline @w2_in_fwd(%src: channel<{tin}>, %dst: channel<{tin}>) {{")
+    e(f"func.def inline @w2_in_fwd(%src: channel<{tin2}>, %dst: channel<{tin2}>) {{")
     e("  %c0 = index.constant 0 : index")
     e("  %c1 = index.constant 1 : index")
-    e(f"  %cn = index.constant {pair_pkts} : index")
+    e(f"  %cn = index.constant {pair_pkts // 2} : index")
     e("  scf.for %i = [%c0 to %cn step %c1] {")
-    e(f"    %r, %sv = channel.acquire %src : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
-    e(f"    %w, %dv = channel.reserve %dst : channel<{tin}> -> (write<{tin}>, view<{in_i32}xi32>)")
-    e(f"    channel.copy %r -> %w : read<{tin}>, write<{tin}>")
+    e(f"    %r, %sv = channel.acquire %src : channel<{tin2}> -> (read<{tin2}>, view<{in2_i32}xi32>)")
+    e(f"    %w, %dv = channel.reserve %dst : channel<{tin2}> -> (write<{tin2}>, view<{in2_i32}xi32>)")
+    e(f"    channel.copy %r -> %w : read<{tin2}>, write<{tin2}>")
     e("  }")
     e("  func.return")
     e("}")
     e("")
 
-    e(f"func.def inline @w2_out_fwd(%src: channel<{tout}>, %dst: channel<{tout}>) {{")
+    e(f"func.def inline @w2_out_fwd(%src: channel<{tout2}>, %dst: channel<{tout2}>) {{")
     e("  %c0 = index.constant 0 : index")
     e("  %c1 = index.constant 1 : index")
-    e(f"  %cn = index.constant {pair_pkts} : index")
+    e(f"  %cn = index.constant {pair_pkts // 2} : index")
     e("  scf.for %i = [%c0 to %cn step %c1] {")
-    e(f"    %r, %sv = channel.acquire %src : channel<{tout}> -> (read<{tout}>, view<{out_i32}xi32>)")
-    e(f"    %w, %dv = channel.reserve %dst : channel<{tout}> -> (write<{tout}>, view<{out_i32}xi32>)")
-    e(f"    channel.copy %r -> %w : read<{tout}>, write<{tout}>")
+    e(f"    %r, %sv = channel.acquire %src : channel<{tout2}> -> (read<{tout2}>, view<{out2_i32}xi32>)")
+    e(f"    %w, %dv = channel.reserve %dst : channel<{tout2}> -> (write<{tout2}>, view<{out2_i32}xi32>)")
+    e(f"    channel.copy %r -> %w : read<{tout2}>, write<{tout2}>")
     e("  }")
     e("  func.return")
     e("}")
     e("")
 
-    e(f"func.def inline @w2_out_egr_pair(%src: channel<{tout}>, %dst: buffer, %base: offset) {{")
+    e(f"func.def inline @w2_out_egr_pair(%src: channel<{tout2}>, %dst: buffer, %base: offset) {{")
     e("  %c0 = index.constant 0 : index")
     e("  %c1 = index.constant 1 : index")
-    e(f"  %cn = index.constant {pair_pkts} : index")
-    e(f"  %step = index.constant {W2_STEP8_OUT_BYTES} : offset")
+    e(f"  %cn = index.constant {pair_pkts // 2} : index")
+    e(f"  %step = index.constant {2 * W2_STEP8_OUT_BYTES} : offset")
     e("  scf.for %i = [%c0 to %cn step %c1] {")
     e("    %rel = index.scale %i, %step : index, offset -> offset")
     e("    %off = index.add %base, %rel : offset")
-    e(f"    %ext = buffer.view %dst[%off] : buffer -> view<{out_i32}xi32>")
-    e(f"    %r, %v = channel.acquire %src : channel<{tout}> -> (read<{tout}>, view<{out_i32}xi32>)")
-    e(f"    %t = kernel.async.copy %v to %ext {{cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global}} : view<{out_i32}xi32> to view<{out_i32}xi32> -> kernel.async.token")
+    e(f"    %ext = buffer.view %dst[%off] : buffer -> view<{out2_i32}xi32>")
+    e(f"    %r, %v = channel.acquire %src : channel<{tout2}> -> (read<{tout2}>, view<{out2_i32}xi32>)")
+    e(f"    %t = kernel.async.copy %v to %ext {{cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global}} : view<{out2_i32}xi32> to view<{out2_i32}xi32> -> kernel.async.token")
     e("    %g = kernel.async.group %t : kernel.async.token -> kernel.async.group")
     e("    kernel.async.wait %g {newer_groups = 0} : kernel.async.group")
-    e(f"    channel.release %r : read<{tout}>")
+    e(f"    channel.release %r : read<{tout2}>")
     e("  }")
     e("  func.return")
     e("}")
@@ -544,6 +551,7 @@ def generate_w2_vliw_loom(kernel_name: str = "nc16_v7_huf_pair_w2_vliw") -> str:
     e("  %cap1 = index.constant 1 : index")
     e("  %cap2 = index.constant 2 : index")
     e(f"  %cap32 = index.constant {pair_pkts} : index")
+    e(f"  %cap16 = index.constant {pair_pkts // 2} : index")
     e(f"  %sz_lut = index.constant {W2_LUT_BYTES} : offset")
     e(f"  %sz_in32 = index.constant {pair_pkts * W2_STEP8_IN_BYTES} : offset")
     e(f"  %sz_in2 = index.constant {2 * W2_STEP8_IN_BYTES} : offset")
@@ -562,11 +570,11 @@ def generate_w2_vliw_loom(kernel_name: str = "nc16_v7_huf_pair_w2_vliw") -> str:
         for p in range(2):
             pid = col * 2 + p
             e(f"  %mt_i_{pid} = buffer.alloca<workgroup> pool(%mtp_{col}) align(64) %sz_in32 : buffer")
-            e(f"  %mt_iv_{pid} = buffer.view %mt_i_{pid}[%o] : buffer -> view<{pair_pkts}x{in_i32}xi32>")
-            e(f"  %mt_ich_{pid} = channel.bind<fifo> %mt_iv_{pid}, %cap32 : view<{pair_pkts}x{in_i32}xi32>, index -> channel<{tin}>")
-            e(f"  %mt_o_{pid} = buffer.alloca<workgroup> pool(%mtp_{col}) align(64) %sz_out1 : buffer")
-            e(f"  %mt_ov_{pid} = buffer.view %mt_o_{pid}[%o] : buffer -> view<1x{out_i32}xi32>")
-            e(f"  %mt_och_{pid} = channel.bind<fifo> %mt_ov_{pid}, %cap1 : view<1x{out_i32}xi32>, index -> channel<{tout}>")
+            e(f"  %mt_iv_{pid} = buffer.view %mt_i_{pid}[%o] : buffer -> view<{pair_pkts // 2}x{in2_i32}xi32>")
+            e(f"  %mt_ich_{pid} = channel.bind<fifo> %mt_iv_{pid}, %cap16 : view<{pair_pkts // 2}x{in2_i32}xi32>, index -> channel<{tin2}>")
+            e(f"  %mt_o_{pid} = buffer.alloca<workgroup> pool(%mtp_{col}) align(64) %sz_out2 : buffer")
+            e(f"  %mt_ov_{pid} = buffer.view %mt_o_{pid}[%o] : buffer -> view<1x{out2_i32}xi32>")
+            e(f"  %mt_och_{pid} = channel.bind<fifo> %mt_ov_{pid}, %cap1 : view<1x{out2_i32}xi32>, index -> channel<{tout2}>")
         for r in range(4):
             cid = col * 4 + r
             is_ev = (r & 1) == 0
@@ -579,13 +587,15 @@ def generate_w2_vliw_loom(kernel_name: str = "nc16_v7_huf_pair_w2_vliw") -> str:
             e(f"  %bp_{cid} = buffer.alloca<workgroup> pool(%pool_{cid}) align(64) %sz_bp : buffer")
             if is_ev:
                 e(f"  %il_{cid} = buffer.alloca<workgroup> pool(%pool_{cid}) align(64) %sz_in2 : buffer")
-                e(f"  %iv_{cid} = buffer.view %il_{cid}[%o] : buffer -> view<2x{in_i32}xi32>")
-                e(f"  %ich_{cid} = channel.bind<fifo> %iv_{cid}, %cap2 : view<2x{in_i32}xi32>, index -> channel<{tin}>")
+                e(f"  %iv_{cid} = buffer.view %il_{cid}[%o] : buffer -> view<1x{in2_i32}xi32>")
+                e(f"  %ich_{cid} = channel.bind<fifo> %iv_{cid}, %cap1 : view<1x{in2_i32}xi32>, index -> channel<{tin2}>")
                 e(f"  %ol_{cid} = buffer.alloca<workgroup> pool(%pool_{cid}) align(64) %sz_out2 : buffer")
-                e(f"  %ov_{cid} = buffer.view %ol_{cid}[%o] : buffer -> view<2x{out_i32}xi32>")
-                e(f"  %och_{cid} = channel.bind<fifo> %ov_{cid}, %cap2 : view<2x{out_i32}xi32>, index -> channel<{tout}>")
+                e(f"  %ov_{cid} = buffer.view %ol_{cid}[%o] : buffer -> view<1x{out2_i32}xi32>")
+                e(f"  %och_{cid} = channel.bind<fifo> %ov_{cid}, %cap1 : view<1x{out2_i32}xi32>, index -> channel<{tout2}>")
             else:
                 e(f"  %ol_{cid} = buffer.alloca<workgroup> pool(%pool_{cid}) align(64) %sz_out1 : buffer")
+                e(f"  %ov_{cid} = buffer.view %ol_{cid}[%o] : buffer -> view<1x{out_i32}xi32>")
+                e(f"  %och_{cid} = channel.bind<fifo> %ov_{cid}, %cap1 : view<1x{out_i32}xi32>, index -> channel<{tout}>")
                 for sn in ("ir", "id", "or", "od"):
                     e(f"  %{sn}_{cid} = buffer.alloca<workgroup> pool(%pool_{cid}) align(4) %sz8 : buffer")
                     e(f"  %{sn}v_{cid} = buffer.view %{sn}_{cid}[%o] : buffer -> view<2x1xi32>")
@@ -601,13 +611,13 @@ def generate_w2_vliw_loom(kernel_name: str = "nc16_v7_huf_pair_w2_vliw") -> str:
         e(f"  %outoff_{p1} = index.constant {p1 * pair_out_bytes} : offset")
         e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_lut_ing(%lg, %mt_lutch_{col}) : (buffer, channel<{tlut}>) }}")
         e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_lut_dist4(%mt_lutch_{col}, %lch_{c0}, %lch_{c1}, %lch_{c2}, %lch_{c3}) : (channel<{tlut}>, channel<{tlut}>, channel<{tlut}>, channel<{tlut}>, channel<{tlut}>) }}")
-        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_in_ing_seq2(%s0g, %inoff_{col}, %mt_ich_{p0}, %s1g, %inoff_{col}, %mt_ich_{p1}) : (buffer, offset, channel<{tin}>, buffer, offset, channel<{tin}>) }}")
-        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_in_fwd(%mt_ich_{p0}, %ich_{c0}) : (channel<{tin}>, channel<{tin}>) }}")
-        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_in_fwd(%mt_ich_{p1}, %ich_{c2}) : (channel<{tin}>, channel<{tin}>) }}")
-        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_out_fwd(%och_{c0}, %mt_och_{p0}) : (channel<{tout}>, channel<{tout}>) }}")
-        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_out_fwd(%och_{c2}, %mt_och_{p1}) : (channel<{tout}>, channel<{tout}>) }}")
-        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_out_egr_pair(%mt_och_{p0}, %og, %outoff_{p0}) : (channel<{tout}>, buffer, offset) }}")
-        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_out_egr_pair(%mt_och_{p1}, %og, %outoff_{p1}) : (channel<{tout}>, buffer, offset) }}")
+        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_in_ing_seq2(%s0g, %inoff_{col}, %mt_ich_{p0}, %s1g, %inoff_{col}, %mt_ich_{p1}) : (buffer, offset, channel<{tin2}>, buffer, offset, channel<{tin2}>) }}")
+        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_in_fwd(%mt_ich_{p0}, %ich_{c0}) : (channel<{tin2}>, channel<{tin2}>) }}")
+        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_in_fwd(%mt_ich_{p1}, %ich_{c2}) : (channel<{tin2}>, channel<{tin2}>) }}")
+        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_out_fwd(%och_{c0}, %mt_och_{p0}) : (channel<{tout2}>, channel<{tout2}>) }}")
+        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_out_fwd(%och_{c2}, %mt_och_{p1}) : (channel<{tout2}>, channel<{tout2}>) }}")
+        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_out_egr_pair(%mt_och_{p0}, %og, %outoff_{p0}) : (channel<{tout2}>, buffer, offset) }}")
+        e(f"  pipeline.strand workers([{col}, 2], [1, 1], [1, 1]) {{ func.call @w2_out_egr_pair(%mt_och_{p1}, %og, %outoff_{p1}) : (channel<{tout2}>, buffer, offset) }}")
 
     for col in range(8):
         for r in range(4):
@@ -632,11 +642,10 @@ def generate_w2_vliw_loom(kernel_name: str = "nc16_v7_huf_pair_w2_vliw") -> str:
             e("    scf.for %s = [%c0 to %c16 step %c1] {")
             e(f"      low.invoke @zero_bp32(%bp_{cid}) : (buffer)")
             if is_ev:
-                e(f"      %ire, %ive = channel.acquire %ich_{cid} : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
-                e(f"      %iro, %ivo = channel.acquire %ich_{cid} : channel<{tin}> -> (read<{tin}>, view<{in_i32}xi32>)")
+                e(f"      %ire, %ive = channel.acquire %ich_{cid} : channel<{tin2}> -> (read<{tin2}>, view<{in2_i32}xi32>)")
                 e(f"      %irw, %irv = channel.reserve %irch_{od_cid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
                 e("      channel.publish %irw : write<tile<1xi32>>")
-                e(f"      %owe, %ove = channel.reserve %och_{cid} : channel<{tout}> -> (write<{tout}>, view<{out_i32}xi32>)")
+                e(f"      %owe, %ove = channel.reserve %och_{cid} : channel<{tout2}> -> (write<{tout2}>, view<{out2_i32}xi32>)")
             else:
                 e(f"      %irr, %irv = channel.acquire %irch_{cid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
                 e("      channel.release %irr : read<tile<1xi32>>")
@@ -657,18 +666,15 @@ def generate_w2_vliw_loom(kernel_name: str = "nc16_v7_huf_pair_w2_vliw") -> str:
             e("      }")
 
             if is_ev:
-                e(f"      channel.publish %owe : write<{tout}>")
                 e(f"      %orr, %orv = channel.acquire %orch_{od_cid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
-                e(f"      %owo, %ovo = channel.reserve %och_{cid} : channel<{tout}> -> (write<{tout}>, view<{out_i32}xi32>)")
                 e(f"      low.invoke @copy_6912(%ol_{od_cid}, %ol_{cid}, %i_op1) : (buffer, buffer, i32)")
-                e(f"      channel.publish %owo : write<{tout}>")
                 e("      channel.release %orr : read<tile<1xi32>>")
+                e(f"      channel.publish %owe : write<{tout2}>")
                 e(f"      %odw, %odv = channel.reserve %odch_{od_cid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
                 e("      channel.publish %odw : write<tile<1xi32>>")
                 e(f"      %idr, %idv = channel.acquire %idch_{od_cid} : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)")
                 e("      channel.release %idr : read<tile<1xi32>>")
-                e(f"      channel.release %iro : read<{tin}>")
-                e(f"      channel.release %ire : read<{tin}>")
+                e(f"      channel.release %ire : read<{tin2}>")
             else:
                 e(f"      %orw, %orv = channel.reserve %orch_{cid} : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)")
                 e("      channel.publish %orw : write<tile<1xi32>>")
@@ -731,6 +737,10 @@ def main() -> None:
     ms_exp = cyc_core / 1.80e6
     cyc_per_b_175 = (32 * cyc_core) / 1.75e6
     cyc_per_b_out = (32 * cyc_core) / 3538944.0
+    # Batched DMA: 1 LUT + 32 x 2-step8 input + 32 x 2-output egress = 65 async copies/column
+    # (was 129: 1 LUT + 64 input + 64 output). Live per-copy wait ~1.47 us from #1145 profile.
+    dma_copies = 1 + 32 + 32
+    est_wait_ms = dma_copies * 1.47e-3
     print(
         f"[OK] nc16_v7_huf_pair_w2_vliw: haz={sched.get('hazard_gap_count')} "
         f"spill={alloc.get('spill_count')} ({alloc.get('materialized_spill_storage_bytes')} B) "
@@ -739,7 +749,8 @@ def main() -> None:
         f"p1={p1_pkts} p2={p2_pkts} emit={emit_pkts} "
         f"max_code={p0['maximum_worker_code_byte_count']}B max_sram={p0['maximum_tile_local_memory_byte_count']}B "
         f"| modeled: {cyc_core:,} cyc/core = {ms_exp:.3f} ms/expert "
-        f"({cyc_per_b_175:.2f} cyc/B @1.75MB, {cyc_per_b_out:.2f} cyc/B @3.54MB @ 1.80 GHz)"
+        f"({cyc_per_b_175:.2f} cyc/B @1.75MB, {cyc_per_b_out:.2f} cyc/B @3.54MB @ 1.80 GHz) "
+        f"| dma_copies={dma_copies} (was 129) est_wait={est_wait_ms:.3f} ms est_live={ms_exp + est_wait_ms:.3f} ms"
     )
 
 

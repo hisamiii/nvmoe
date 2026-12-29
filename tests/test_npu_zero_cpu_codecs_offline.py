@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Offline bit-exact verification suite for all 7 VLIW XDNA2 zero-CPU codec kernels.
+"""Offline bit-exact verification suite for all 7 VLIW XDNA2 zero-CPU codec kernels
+plus the 3-codec-column + 5-GEMM-column column-split ELF.
 
 ZERO LIVE GPU/NPU TOUCH (`HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES=""`, never opens
 `/dev/kfd` or `/dev/accel/accel0`). Verifies:
@@ -15,6 +16,9 @@ ZERO LIVE GPU/NPU TOUCH (`HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES=""`, never
      including real worst-case `ml=816` & `ml=987` tensors and real bit-31 escapes!
   6. Bit-exact simulation of `@dwz_dec_cl` + K8-lockstep BFP16EBS8 on real `v7.nc16`
      `shared_experts.w2.weight` (3072x4096) and `ffn.ffn.w2.weight` (3072x12288) with real escapes!
+  7. Column-split ELF (`nc16_v7_huf_pair_colsplit`) compile gate: 0 hazards, 0 spills,
+     <=64 KiB core L1, and both codec (`w1_dec_qblk`/`w1_emit_blk`) and GEMM
+     (`gemm_uk_mmul`/`gemm_uk_mma`) functions placed on the 3+5 column partition.
 """
 
 from __future__ import annotations
@@ -43,6 +47,7 @@ KERNEL_DIR = REPO_ROOT / "runtime" / "build" / "npu_kernels"
 EXPECTED_ELFS = [
     "nc16_v7_huf_pair_w1_vliw",
     "nc16_v7_huf_pair_w2_vliw",
+    "nc16_v7_huf_pair_colsplit",
     "nc16_v7_shk2_dense_vliw_k768",
     "nc16_v7_shk2_dense_vliw_k1536",
     "nc16_v7_shk2_dense_vliw_k3072",
@@ -126,6 +131,11 @@ def verify_compiled_elfs() -> None:
                 core_max_sram = max(core_max_sram, used)
         assert core_max_sram <= 65536, f"{name}: Core L1 overflow {core_max_sram} > 65536"
         assert mt_max_sram <= 524288, f"{name}: MemTile overflow {mt_max_sram} > 524288"
+        if name == "nc16_v7_huf_pair_colsplit":
+            placed = {f["function"].split("_spec")[0] for f in p0["placed_functions"]}
+            for req in ("w1_dec_qblk", "w1_emit_blk", "gemm_uk_mmul", "gemm_uk_mma"):
+                assert req in placed, f"{name}: missing placed function {req}"
+            assert p0["workers"]["count"] == 22, f"{name}: expected 22 workers (12 codec + 10 GEMM), got {p0['workers']['count']}"
         coiss_pct = 100.0 * em["coissued_instruction_count"] / max(1, em["instruction_count"])
         print(
             f"  [PASS] {name:32s}: elf={xdna.stat().st_size:7d}B haz=0 spill=0({spill_b:3d}B) "
