@@ -1545,6 +1545,7 @@ class Nc16DecodeKernels(ctypes.Structure):
         ("vk_gdp_step_xt", ctypes.c_void_p),
         ("vk_dsa_kv_append", ctypes.c_void_p),
         ("vk_dsa_decode_causal", ctypes.c_void_p),
+        ("k1_hc_read_norm_dual", ctypes.c_void_p),
     ]
 
 

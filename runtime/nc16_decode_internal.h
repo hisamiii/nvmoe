@@ -1224,6 +1224,11 @@ struct DecodeContext {
                                  const nc16_buf_slice_t& norm_w,
                                  const nc16_buf_slice_t& out_ws,
                                  int barrier_after);
+  int DispatchReadStreamsRmsNormDual(
+      const nc16_buf_slice_t& rl0, const nc16_buf_slice_t& nw0,
+      const nc16_buf_slice_t& out0, const nc16_buf_slice_t& rl1,
+      const nc16_buf_slice_t& nw1, const nc16_buf_slice_t& out1,
+      int barrier_after);
 
   // 0-FLOP tap capture (NC16_TAP_CAPTURE=1): bit-exact f32 copy of ws.x_norm
   // into the persistent capture slot for this sublayer. tap_slot: 0..3 for

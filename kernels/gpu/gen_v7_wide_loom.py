@@ -6531,7 +6531,7 @@ kernel.def target(@v7_w32) export("nc16_v7_huf_pair_w2_zskip_g16_b128") @nc16_v7
   %o12288 = index.constant 12288 : offset
   %o13312 = index.constant 13312 : offset
   %o14336 = index.constant 14336 : offset
-  %o14400 = index.constant 14400 : offset
+  %o16384 = index.constant 16384 : offset
 
   %wave_r = index.div %tid, %c32 : index
   %lane_r = index.rem %tid, %c32 : index
@@ -6574,12 +6574,12 @@ kernel.def target(@v7_w32) export("nc16_v7_huf_pair_w2_zskip_g16_b128") @nc16_v7
     %cl_base = func.call @v7_make_base_sh64(%slab_b, %cl_64) : (buffer, i32) -> (i64)
     %st_base = func.call @v7_make_base_sh64(%slab_b, %st_64) : (buffer, i32) -> (i64)
 
-    // Disjoint LDS layout (14400 B <= 16384 B -> stays 16/16 waves/SIMD!):
-    //   [0..8192)=lds_lut, [8192..12288)=lds_sum, [12288..13312)=lds_val,
-    //   [13312..14336)=lds_osb, [14336..14400)=lds_wscan -> overlaps LUT expand with Phase 1 & cuts 4->2 barriers!
-    %lds_buf = buffer.alloca<workgroup> align(16) %o14400 : buffer
+    // Disjoint LDS layout (16384 B -> stays 16/16 waves/SIMD!):
+    //   [0..8192)=lds_lut, [8192..12288)=lds_sum[0], [12288..16384)=lds_sum[1] ping-pong
+    //   (lds_val/lds_osb/lds_wscan live in [12288..14400) only before the bg loop, dead after compaction)
+    %lds_buf = buffer.alloca<workgroup> align(16) %o16384 : buffer
     %lds_lut = buffer.view %lds_buf[%o0] : buffer -> view<2048xi32>
-    %lds_sum = buffer.view %lds_buf[%o8192] : buffer -> view<4x8x32xf32>
+    %lds_sum = buffer.view %lds_buf[%o8192] : buffer -> view<2x4x8x32xf32>
     %lds_val = buffer.view %lds_buf[%o12288] : buffer -> view<256xf32>
     %lds_osb = buffer.view %lds_buf[%o13312] : buffer -> view<256xi32>
     %lds_wscan = buffer.view %lds_buf[%o14336] : buffer -> view<8x2xi32>
@@ -6741,6 +6741,7 @@ kernel.def target(@v7_w32) export("nc16_v7_huf_pair_w2_zskip_g16_b128") @nc16_v7
               %bg_cr = %icr : i32, %bg_off = %ioff : i32)
               -> (i32, i32, i32, i32, i32, i32, i32, i32, i32) {
         %bg_ok = index.assume %bg [range(%bg, 0, 5)] : index
+        %buf_bg = index.rem %bg_ok, %c2 : index
         %bg_g0 = index.mul %bg_ok, %c4 : index
 
         %nb0, %nb1, %nba, %nc0, %nc1, %nc2, %nc3, %ncr, %noff =
@@ -6884,7 +6885,7 @@ kernel.def target(@v7_w32) export("nc16_v7_huf_pair_w2_zskip_g16_b128") @nc16_v7
             scf.yield %z0_f, %gb0, %gb1, %gba, %gc0, %gc1, %gc2, %gc3, %gcr, %goff
                 : f32, i32, i32, i32, i32, i32, i32, i32, i32, i32
           }
-          view.store %my_out, %lds_sum[%gi_ok, %wave, %lane] : f32, view<4x8x32xf32>
+          view.store %my_out, %lds_sum[%buf_bg, %gi_ok, %wave, %lane] : f32, view<2x4x8x32xf32>
           scf.yield %ob0, %ob1, %oba, %oc0, %oc1, %oc2, %oc3, %ocr, %ooff
               : i32, i32, i32, i32, i32, i32, i32, i32, i32
         }
@@ -6893,7 +6894,7 @@ kernel.def target(@v7_w32) export("nc16_v7_huf_pair_w2_zskip_g16_b128") @nc16_v7
           %w4 = index.assume %wave [range(%wave, 0, 3)] : index
           %tot = scf.for %aw = [%c0 to %n_awA step %c1](%a = %z0_f : f32) -> (f32) {
             %aw_ok = index.assume %aw [range(%aw, 0, 7)] : index
-            %v = view.load %lds_sum[%w4, %aw_ok, %lane] : view<4x8x32xf32> -> f32
+            %v = view.load %lds_sum[%buf_bg, %w4, %aw_ok, %lane] : view<2x4x8x32xf32> -> f32
             %na = scalar.addf %a, %v : f32
             scf.yield %na : f32
           }
@@ -6903,7 +6904,6 @@ kernel.def target(@v7_w32) export("nc16_v7_huf_pair_w2_zskip_g16_b128") @nc16_v7
           %out_r = index.assume %or_r [range(%or_r, 0, 767)] : index
           view.store %tot, %out_v[%out_slot, %out_r] : f32, view<[%n_slots16]x768xf32>
         }
-        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.yield %nb0, %nb1, %nba, %nc0, %nc1, %nc2, %nc3, %ncr, %noff
             : i32, i32, i32, i32, i32, i32, i32, i32, i32
       }

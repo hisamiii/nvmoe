@@ -318,7 +318,7 @@ def test_v7_kernel_wiring() -> None:
     from engine import runtime_bridge as RB
 
     k = RB.Nc16DecodeKernels
-    check("sizeof(Nc16DecodeKernels)==1184", ctypes.sizeof(k) == 1184,
+    check("sizeof(Nc16DecodeKernels)==1192", ctypes.sizeof(k) == 1192,
           f"got {ctypes.sizeof(k)}")
     exp_off = {
         "v7_shk2_multi_b128": 768, "v7_shk2_ksplit_b128": 776,
@@ -341,6 +341,7 @@ def test_v7_kernel_wiring() -> None:
         "vk_gdp_step_xt": 1160,
         "vk_dsa_kv_append": 1168,
         "vk_dsa_decode_causal": 1176,
+        "k1_hc_read_norm_dual": 1184,
     }
     for f, off in exp_off.items():
         check(f"kernels.{f} offset=={off}", getattr(k, f).offset == off,

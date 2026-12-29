@@ -15,7 +15,7 @@
 //        Token-bucketed unique-expert HUF_PAIR MoE (1x weight decode across K
 //        tokens, hoisted 64-bit SGPR slab_pool bases -> 0 wrap on 10 GiB pool
 //        and 0 in-loop readfirstlane; w1=16 KiB LDS 16/16 waves/SIMD,
-//        w2=18 KiB LDS 14/16 waves/SIMD, wave32 DPP16 quad-reduce).
+//        w2=16 KiB LDS 16/16 waves/SIMD, compact 8 KiB b32 LUT, wave32 DPP16 quad-reduce).
 // =========================================================================
 
 amdgpu.target<gfx1151> @vk6_w32 {subgroup_size = 32}
@@ -62,6 +62,12 @@ low.func.def inline target<amdgpu.rdna3_5.core>(@vk6_w32) @vk6_alignbit_raw(
 low.func.def inline target<amdgpu.rdna3_5.core>(@vk6_w32) @vk6_perm_raw(
     %hi: reg<amdgpu.vgpr>, %lo: reg<amdgpu.vgpr>, %sel: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>) asm {
   %r = v_perm_b32 %hi, %lo, %sel
+  return %r
+}
+
+low.func.def inline target<amdgpu.rdna3_5.core>(@vk6_w32) @vk6_ds_bpermute_raw(
+    %addr: reg<amdgpu.vgpr>, %val: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>) asm {
+  %r = ds_bpermute_b32 %addr, %val {offset = 0}
   return %r
 }
 
@@ -259,6 +265,91 @@ func.def inline @vk6_alignbit(%hi: i32, %lo: i32, %sh: i32) -> (i32) {
   %c0 = index.constant 0 : index
   %r = vector.extract %vr[%c0] : vector<1xi32> -> i32
   func.return %r : i32
+}
+
+func.def inline @vk6_ds_bpermute(%addr: i32, %val: i32) -> (i32) {
+  %va = vector.from_elements %addr : vector<1xi32>
+  %vv = vector.from_elements %val : vector<1xi32>
+  %vr = low.invoke @vk6_ds_bpermute_raw(%va, %vv)
+      : (vector<1xi32>, vector<1xi32>) -> (vector<1xi32>)
+  %c0 = index.constant 0 : index
+  %r = vector.extract %vr[%c0] : vector<1xi32> -> i32
+  func.return %r : i32
+}
+
+func.def inline @vk6_reduce_max_f32_step(%val: f32, %lane: i32, %off: i32) -> (f32) {
+  %c2 = scalar.constant 2 : i32
+  %x = scalar.xori %lane, %off : i32
+  %addr = scalar.shli %x, %c2 : i32
+  %bits = scalar.bitcast %val : f32 to i32
+  %ob = func.call @vk6_ds_bpermute(%addr, %bits) : (i32, i32) -> (i32)
+  %of = scalar.bitcast %ob : i32 to f32
+  %gt = scalar.cmpf ogt, %of, %val : f32
+  %r = scf.select %gt, %of, %val : f32
+  func.return %r : f32
+}
+
+func.def inline @vk6_reduce_max_f32_w32(%val: f32, %lane: i32) -> (f32) {
+  %c16 = scalar.constant 16 : i32
+  %c8 = scalar.constant 8 : i32
+  %c4 = scalar.constant 4 : i32
+  %c2 = scalar.constant 2 : i32
+  %c1 = scalar.constant 1 : i32
+  %v1 = func.call @vk6_reduce_max_f32_step(%val, %lane, %c16) : (f32, i32, i32) -> (f32)
+  %v2 = func.call @vk6_reduce_max_f32_step(%v1, %lane, %c8) : (f32, i32, i32) -> (f32)
+  %v3 = func.call @vk6_reduce_max_f32_step(%v2, %lane, %c4) : (f32, i32, i32) -> (f32)
+  %v4 = func.call @vk6_reduce_max_f32_step(%v3, %lane, %c2) : (f32, i32, i32) -> (f32)
+  %v5 = func.call @vk6_reduce_max_f32_step(%v4, %lane, %c1) : (f32, i32, i32) -> (f32)
+  func.return %v5 : f32
+}
+
+func.def inline @vk6_reduce_min_i32_step(%val: i32, %lane: i32, %off: i32) -> (i32) {
+  %c2 = scalar.constant 2 : i32
+  %x = scalar.xori %lane, %off : i32
+  %addr = scalar.shli %x, %c2 : i32
+  %ob = func.call @vk6_ds_bpermute(%addr, %val) : (i32, i32) -> (i32)
+  %lt = scalar.cmpi slt, %ob, %val : i32
+  %r = scf.select %lt, %ob, %val : i32
+  func.return %r : i32
+}
+
+func.def inline @vk6_reduce_min_i32_w32(%val: i32, %lane: i32) -> (i32) {
+  %c16 = scalar.constant 16 : i32
+  %c8 = scalar.constant 8 : i32
+  %c4 = scalar.constant 4 : i32
+  %c2 = scalar.constant 2 : i32
+  %c1 = scalar.constant 1 : i32
+  %v1 = func.call @vk6_reduce_min_i32_step(%val, %lane, %c16) : (i32, i32, i32) -> (i32)
+  %v2 = func.call @vk6_reduce_min_i32_step(%v1, %lane, %c8) : (i32, i32, i32) -> (i32)
+  %v3 = func.call @vk6_reduce_min_i32_step(%v2, %lane, %c4) : (i32, i32, i32) -> (i32)
+  %v4 = func.call @vk6_reduce_min_i32_step(%v3, %lane, %c2) : (i32, i32, i32) -> (i32)
+  %v5 = func.call @vk6_reduce_min_i32_step(%v4, %lane, %c1) : (i32, i32, i32) -> (i32)
+  func.return %v5 : i32
+}
+
+func.def inline @vk6_reduce_add_f32_step(%val: f32, %lane: i32, %off: i32) -> (f32) {
+  %c2 = scalar.constant 2 : i32
+  %x = scalar.xori %lane, %off : i32
+  %addr = scalar.shli %x, %c2 : i32
+  %bits = scalar.bitcast %val : f32 to i32
+  %ob = func.call @vk6_ds_bpermute(%addr, %bits) : (i32, i32) -> (i32)
+  %of = scalar.bitcast %ob : i32 to f32
+  %r = scalar.addf %val, %of : f32
+  func.return %r : f32
+}
+
+func.def inline @vk6_reduce_add_f32_w32(%val: f32, %lane: i32) -> (f32) {
+  %c16 = scalar.constant 16 : i32
+  %c8 = scalar.constant 8 : i32
+  %c4 = scalar.constant 4 : i32
+  %c2 = scalar.constant 2 : i32
+  %c1 = scalar.constant 1 : i32
+  %v1 = func.call @vk6_reduce_add_f32_step(%val, %lane, %c16) : (f32, i32, i32) -> (f32)
+  %v2 = func.call @vk6_reduce_add_f32_step(%v1, %lane, %c8) : (f32, i32, i32) -> (f32)
+  %v3 = func.call @vk6_reduce_add_f32_step(%v2, %lane, %c4) : (f32, i32, i32) -> (f32)
+  %v4 = func.call @vk6_reduce_add_f32_step(%v3, %lane, %c2) : (f32, i32, i32) -> (f32)
+  %v5 = func.call @vk6_reduce_add_f32_step(%v4, %lane, %c1) : (f32, i32, i32) -> (f32)
+  func.return %v5 : f32
 }
 
 func.def inline @vk6_lshl_add_21(%val: i32, %addend: i32) -> (i32) {
@@ -22010,6 +22101,7 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
   %lane = index.assume %lane_r [range(%lane_r, 0, 31)] : index
   %is_t0 = index.cmp eq, %tid, %c0 : index
   %is_l0 = index.cmp eq, %lane, %c0 : index
+  %lane_i = index.cast %lane : index to i32
 
   view.store %neg1_i, %l_exp_u[%tid] : i32, view<512xi32>
 
@@ -22388,10 +22480,10 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
         %gt_15 = scalar.cmpf ogt, %rk_15, %mk_14 : f32
         %mk_15 = scf.select %gt_15, %rk_15, %mk_14 : f32
         %mi_15 = scf.select %gt_15, %ei_15, %mi_14 : i32
-        %g_max = kernel.subgroup.reduce<maxnumf> %mk_15 : f32
+        %g_max = func.call @vk6_reduce_max_f32_w32(%mk_15, %lane_i) : (f32, i32) -> (f32)
         %is_gm = scalar.cmpf oeq, %mk_15, %g_max : f32
         %gc_id = scf.select %is_gm, %mi_15, %big_id : i32
-        %g_id = kernel.subgroup.reduce<minsi> %gc_id : i32
+        %g_id = func.call @vk6_reduce_min_i32_w32(%gc_id, %lane_i) : (i32, i32) -> (i32)
         %m_0 = scalar.cmpi eq, %ei_0, %g_id : i32
         %wsc_0 = scf.select %m_0, %s_0, %z0_f : f32
         %nk_0 = scf.select %m_0, %neginf, %rk_0 : f32
@@ -22440,7 +22532,7 @@ kernel.def target(@vk6_w32) export("nc16_v6_vk_gpu_route_bucket") @nc16_v6_vk_gp
         %m_15 = scalar.cmpi eq, %ei_15, %g_id : i32
         %wsc_15 = scf.select %m_15, %s_15, %wsc_14 : f32
         %nk_15 = scf.select %m_15, %neginf, %rk_15 : f32
-        %g_sc = kernel.subgroup.reduce<addf> %wsc_15 : f32
+        %g_sc = func.call @vk6_reduce_add_f32_w32(%wsc_15, %lane_i) : (f32, i32) -> (f32)
         scf.if %is_l0 {
           view.store %g_id, %l_top_eid[%t16, %sk_ok] : i32, view<16x16xi32>
           view.store %g_id, %lg_v[%moe_idx, %t_ok, %sk_ok] : i32, view<28x[%n_tokens]x16xi32>

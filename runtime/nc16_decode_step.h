@@ -321,6 +321,8 @@ typedef struct nc16_decode_kernels {
   void* vk_gdp_step_xt;
   void* vk_dsa_kv_append;
   void* vk_dsa_decode_causal;
+  // K=1 dual independent read-streams+RMSNorm (moe_pre_norm || attn_norm).
+  void* k1_hc_read_norm_dual;
 } nc16_decode_kernels_t;
 
 typedef struct nc16_ws_layout {

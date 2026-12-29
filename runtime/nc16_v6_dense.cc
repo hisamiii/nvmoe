@@ -646,6 +646,26 @@ int DecodeContext::DispatchReadStreamsRmsNorm(const nc16_buf_slice_t& read_logit
   return Dispatch(k, 1, 1, 1, sc, 2, bufs, offs, lens, 4, barrier_after);
 }
 
+int DecodeContext::DispatchReadStreamsRmsNormDual(
+    const nc16_buf_slice_t& rl0, const nc16_buf_slice_t& nw0,
+    const nc16_buf_slice_t& out0, const nc16_buf_slice_t& rl1,
+    const nc16_buf_slice_t& nw1, const nc16_buf_slice_t& out1,
+    int barrier_after) {
+  if (!enable_k1_megakernels || !kernels.k1_hc_read_norm_dual) {
+    if (DispatchReadStreamsRmsNorm(rl0, nw0, out0, 0) != 0) return -1;
+    return DispatchReadStreamsRmsNorm(rl1, nw1, out1, barrier_after);
+  }
+  const uint64_t sc[2] = {dim, F32ToU64(rms_eps)};
+  void* const bufs[7] = {ws_buf,       param_f32_buf, dense_buf, ws_buf,
+                         param_f32_buf, dense_buf,     ws_buf};
+  const uint64_t offs[7] = {ws.streams.off, rl0.off, nw0.off, out0.off,
+                            rl1.off,          nw1.off, out1.off};
+  const uint64_t lens[7] = {ws.streams.len, rl0.len, nw0.len, out0.len,
+                            rl1.len,        nw1.len, out1.len};
+  return Dispatch(kernels.k1_hc_read_norm_dual, 1, 1, 1, sc, 2, bufs, offs,
+                  lens, 7, barrier_after);
+}
+
 int DecodeContext::MaybeCaptureTap(int32_t tap_slot, int barrier_after) {
   if (!tap_capture_enabled || tap_slot < 0 || tap_slot > 4) return 0;
   if (!kernels.tap_copy || gpu_tap_xnorm_off == 0) return 0;

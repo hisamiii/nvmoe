@@ -5224,12 +5224,10 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
         const auto& k1b = c->k1_blocks[bi];
 
         // Wave-Fused Zero-Bubble Shortcut-MoE Schedule (100% conflict-free & abort-safe!):
-        // Wave 1: moe_pre_norm (1 WG) || attn_norm (1 WG)
-        if (c->DispatchReadStreamsRmsNorm(b.moe_read_logit, b.moe_pre_norm_w,
-                                          c->ws.routed_in, 0) != 0)
-          return -1;
-        if (c->DispatchReadStreamsRmsNorm(b.attn_read_logit, b.attn_norm_w,
-                                          c->ws.x_norm, 1) != 0)
+        // Wave 1: fused moe_pre_norm || attn_norm (2 WGs, 1 AQL packet)
+        if (c->DispatchReadStreamsRmsNormDual(
+                b.moe_read_logit, b.moe_pre_norm_w, c->ws.routed_in,
+                b.attn_read_logit, b.attn_norm_w, c->ws.x_norm, 1) != 0)
           return -1;
         if (c->MaybeCaptureTap(DecodeContext::TapSlotForSubIdx(b.sub_idx), 1) != 0)
           return -1;
