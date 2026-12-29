@@ -77,7 +77,7 @@ def test_compile_report_gates() -> None:
     resolved = resolve_zero_cpu_fwd_kernels(kdir)
     assert len(resolved) == len(ZERO_CPU_FWD_KERNELS) == 29
     resolved_new = resolve_zero_cpu_full72_adapter_kernels(kdir)
-    assert len(resolved_new) == len(ZERO_CPU_FULL72_ADAPTER_KERNELS) == 33
+    assert len(resolved_new) == len(ZERO_CPU_FULL72_ADAPTER_KERNELS) == 34
 
     est_sram_map = {name: est for name, _, est in gzf.build_kernel_specs()}
     for name in ZERO_CPU_FWD_KERNELS:
@@ -109,7 +109,7 @@ def test_compile_report_gates() -> None:
             assert st["max_sram_bytes"] <= 524288, f"{name}: MemTile {st['max_sram_bytes']} > 524288"
         else:
             assert st["max_sram_bytes"] <= 49152, f"{name}: Core L1 SRAM {st['max_sram_bytes']} > 49152"
-    print(f"[PASS] compile-report gates: 29/29 + 33/33 ELFs OK, 0 hazards, 0 spills, <=16 KiB code, <=48 KiB Core L1 SRAM (new adapters)")
+    print(f"[PASS] compile-report gates: 29/29 + 34/34 ELFs OK, 0 hazards, 0 spills, <=16 KiB code, <=48 KiB Core L1 SRAM (new adapters)")
 
 
 def test_release_binary_hygiene_and_zero_env_flags() -> None:
@@ -327,7 +327,7 @@ def test_gap1_weight_repack_bshare_parity() -> None:
     import gen_npu_prefill_bridge as gb
     rng = np.random.default_rng(123)
     for K, N_half, k_blk in [
-        (3072, 512, 512), (3072, 256, 512), (1536, 512, 512),
+        (3072, 512, 512), (3072, 384, 512), (3072, 256, 512), (1536, 512, 512),
         (4096, 384, 512), (768, 512, 256),
     ]:
         N_tile = 2 * N_half
@@ -354,7 +354,7 @@ def test_gap1_weight_repack_bshare_parity() -> None:
 
         assert np.array_equal(emulate(ev_src), bev), f"EV mismatch K={K} N_half={N_half}"
         assert np.array_equal(emulate(od_src), bod), f"OD mismatch K={K} N_half={N_half}"
-    print("[PASS] gap1 weight repack B-Share parity: 5 shapes bit-exact vs pack_vshare_dense_b")
+    print("[PASS] gap1 weight repack B-Share parity: 6 shapes bit-exact vs pack_vshare_dense_b")
 
 
 def test_gap1_huf_packet_repack_parity() -> None:
@@ -498,9 +498,9 @@ def test_gap2_dense_multitile_graph_parity() -> None:
     res = ex.plan_and_verify(2048, start_pos=0, preferred_chunk_size=2048)
     nodes = res["nodes"]
     kinds = Counter(nd["op_kind"] for nd in nodes)
-    assert kinds[1] == 1264, f"expected 1264 dense GEMM tiles, got {kinds[1]}"
-    assert kinds[20] == 1264, f"expected 1264 weight repack nodes, got {kinds[20]}"
-    assert kinds[24] == 1264, f"expected 1264 A-Share untile nodes, got {kinds[24]}"
+    assert kinds[1] == 1236, f"expected 1236 dense GEMM tiles, got {kinds[1]}"
+    assert kinds[20] == 1236, f"expected 1236 weight repack nodes, got {kinds[20]}"
+    assert kinds[24] == 1236, f"expected 1236 A-Share untile nodes, got {kinds[24]}"
     assert kinds[27] == 28, f"expected 28 MoE expert loop nodes, got {kinds[27]}"
     assert kinds[26] == 32, f"expected 32 GDP in_adapt_bfp8 nodes, got {kinds[26]}"
     assert kinds[30] == 32, f"expected 32 GDP proj gather nodes, got {kinds[30]}"
@@ -508,7 +508,8 @@ def test_gap2_dense_multitile_graph_parity() -> None:
     assert kinds[29] == 28, f"expected 28 router split nodes, got {kinds[29]}"
     gemm_names = Counter(nd["kernel_name"] for nd in nodes if nd["op_kind"] == 1)
     assert gemm_names["nc16_4k_dense_m2048_n1024_k3072"] == 19 * 32 + 12 * 4 + 5 * 8 + 4 * 28
-    assert gemm_names["nc16_4k_dense_m2048_n512_k3072"] == 3 * 28
+    assert gemm_names["nc16_4k_dense_m2048_n512_k3072"] == 28
+    assert gemm_names["nc16_4k_dense_m2048_n768_k3072_l1_48k"] == 28
     assert gemm_names["nc16_4k_dense_m2048_n768_k4096"] == 4 * 3 * 4 + 4 * 8 + 4 * 28
     assert gemm_names["nc16_4k_dense_m2048_n1024_k1536"] == 3 * 32
     assert gemm_names["nc16_4k_dense_m2048_n1024_k768"] == 3 * 28
@@ -838,6 +839,88 @@ def test_fused_aux_dram_and_cycle_deltas() -> None:
     )
 
 
+def test_strike5_l1_48k_kernels_and_plan_wiring() -> None:
+    from engine.npu_prefill_child import (
+        STRIKE5_ZCPU_KERNELS,
+        resolve_strike5_zcpu_kernels,
+    )
+
+    kdir = REPO_ROOT / "runtime" / "build" / "npu_kernels"
+    resolved = resolve_strike5_zcpu_kernels(kdir)
+    assert len(resolved) == len(STRIKE5_ZCPU_KERNELS) == 16
+    for name in STRIKE5_ZCPU_KERNELS:
+        rep_p = kdir / f"{name}.report.json"
+        assert rep_p.is_file(), f"missing report {rep_p}"
+        rep = json.loads(rep_p.read_text())
+        st = rep.get("status", {})
+        assert st.get("code") == 0 and st.get("name") == "OK", f"{name}: {st}"
+        haz = int(rep.get("schedule", {}).get("hazard_gap_count", 0))
+        alloc = rep.get("allocation", {})
+        spills = int(alloc.get("spill_count", 0))
+        p0 = (rep.get("pipeline_plans") or [{}])[0]
+        code = int(p0.get("maximum_worker_code_byte_count", 0))
+        l1 = 0
+        for m in p0.get("memories", {}).get("rows", []):
+            if int(m.get("placement", {}).get("y", 0)) >= 2:
+                l1 = max(l1, int(m.get("occupied_byte_count", 0)))
+        assert haz == 0, f"{name}: hazards={haz}"
+        assert spills == 0, f"{name}: spills={spills}"
+        assert code <= 16384, f"{name}: code={code}"
+        assert l1 <= 49152, f"{name}: L1={l1} > 49152"
+
+    ex = ZeroCpuFwdExecutor(ZERO_CPU_FWD_SO)
+    res = ex.plan_and_verify(2048, start_pos=0, preferred_chunk_size=2048, kernel_dir=kdir)
+    assert res["kernel_dir_check"]["rc"] == 0, res["kernel_dir_check"]
+    strike5_nodes = [nd for nd in res["nodes"] if "l1_48k" in nd["kernel_name"]]
+    assert len(strike5_nodes) == 28, (
+        f"expected 28 Strike 5 latent down_proj nodes, got {len(strike5_nodes)}"
+    )
+    print(
+        f"[PASS] Strike 5 <=48 KiB L1 kernels: {len(resolved)}/16 OK, 0 hazards, "
+        f"0 spills, L1<=49152; plan wires 28 latent down_proj nodes"
+    )
+
+
+def test_router_output_coalesce_layout_mapping() -> None:
+    from gen_4k_aux_fused import unpack_fast_router_out
+
+    rng = np.random.default_rng(123)
+    L = 2048
+    n_groups = L // 256
+    raw = np.zeros((8, 2, n_groups, 2, 8, 128), dtype=np.uint8)
+    for t in range(L):
+        g = t // 256
+        rem = t % 256
+        tid = rem // 8
+        u = rem % 8
+        col = tid // 4
+        r = tid % 4
+        pair = r // 2
+        eo = r % 2
+        ids = rng.integers(0, 512, size=10, dtype=np.int32)
+        wts = rng.random(10).astype(np.float32)
+        rec = raw[col, pair, g, eo, u]
+        rec[:40] = ids.view(np.uint8)
+        rec[64:104] = wts.view(np.uint8)
+    idx_ref, w_ref = unpack_fast_router_out(raw.reshape(-1), L)
+    flat = raw.reshape(-1)
+    for t in range(L):
+        g = t // 256
+        rem = t % 256
+        tid = rem // 8
+        u = rem % 8
+        col = tid // 4
+        r = tid % 4
+        pair = r // 2
+        eo = r % 2
+        byte_off = ((((col * 2 + pair) * n_groups + g) * 2 + eo) * 8 + u) * 128
+        ids = np.frombuffer(flat[byte_off : byte_off + 40].tobytes(), dtype=np.int32)
+        wts = np.frombuffer(flat[byte_off + 64 : byte_off + 104].tobytes(), dtype=np.float32)
+        assert np.array_equal(ids, idx_ref[t])
+        assert np.array_equal(wts, w_ref[t])
+    print("[PASS] router top10 pair-coalesced layout mapping matches C++ coalescer formula")
+
+
 def main() -> None:
     _assert_zero_device_fds("pre")
     test_compile_report_gates()
@@ -856,6 +939,8 @@ def main() -> None:
     test_gap3_dynamic_moe_expert_loop()
     test_gap4_hcwr_to_dense_a_parity()
     test_gap4_gdp_in_adapt_bfp8_parity()
+    test_strike5_l1_48k_kernels_and_plan_wiring()
+    test_router_output_coalesce_layout_mapping()
     _assert_zero_device_fds("post")
     print("\nALL OFFLINE ZERO-CPU FORWARD TESTS PASSED (0 device FDs opened)")
 

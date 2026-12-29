@@ -52,6 +52,7 @@ from engine.npu_prefill_child import (
     ZeroCpuWeightCodecHooks,
     assert_v7_nc16_archive,
     resolve_zero_cpu_fwd_kernels,
+    resolve_strike5_zcpu_kernels,
     resolve_zero_cpu_vliw_codec_kernels,
 )
 
@@ -71,6 +72,7 @@ def run_offline_ledger(
     assert not fds0["kfd"] and not fds0["accel"], f"device FD leaked before offline check: {fds0}"
 
     resolved = resolve_zero_cpu_fwd_kernels(kernel_dir)
+    strike5_resolved = resolve_strike5_zcpu_kernels(kernel_dir)
     ex = ZeroCpuFwdExecutor(ZERO_CPU_FWD_SO)
 
     print("=== BEFORE / AFTER CPU-TOUCH LEDGER (REAL 72-SUBLAYER v7.nc16 PREFILL) ===")
@@ -84,6 +86,7 @@ def run_offline_ledger(
     per_len: Dict[str, Dict[str, object]] = {}
     for L in lengths:
         res = ex.plan_and_verify(L, start_pos=0, preferred_chunk_size=2048, kernel_dir=kernel_dir)
+        assert res["kernel_dir_check"]["rc"] == 0, res["kernel_dir_check"]
         led = res["ledger"]
         assert led["cpu_compute_bytes"] == 0, f"L={L}: cpu_compute_bytes != 0"
         assert led["alias_violations"] == 0 and led["alignment_violations"] == 0 and led["lifetime_violations"] == 0
@@ -108,6 +111,7 @@ def run_offline_ledger(
     return {
         "mode": "offline_dry_run",
         "zero_cpu_fwd_kernels_verified": len(resolved),
+        "strike5_zcpu_kernels_verified": len(strike5_resolved),
         "lengths": per_len,
     }
 

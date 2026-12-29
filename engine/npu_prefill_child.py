@@ -110,10 +110,29 @@ ZERO_CPU_FWD_KERNELS: Tuple[str, ...] = (
     "nc16_4k_dense_m512_n512_k3072",
     "nc16_4k_dense_m512_n1024_k1536",
 )
+STRIKE5_ZCPU_KERNELS: Tuple[str, ...] = (
+    "nc16_4k_dense_m512_n768_k3072_l1_48k",
+    "nc16_4k_dense_m2048_n768_k3072_l1_48k",
+    "nc16_4k_dense_m1920_n768_k3072_l1_48k",
+    "nc16_4k_dense_m3840_n768_k3072_l1_48k",
+    "nc16_4k_dense_m15360_n768_k3072_l1_48k",
+    "nc16_4k_dense_m30720_n768_k3072_l1_48k",
+    "nc16_4k_dense_m49152_n768_k3072_l1_48k",
+    "nc16_4k_w2_2pass_m1920_n768_k3584_p256_l1_48k",
+    "nc16_4k_w2_2pass_m3840_n768_k3584_p256_l1_48k",
+    "nc16_4k_w2_2pass_m15360_n768_k3584_p256_l1_48k",
+    "nc16_4k_w2_2pass_m30720_n768_k3584_p256_l1_48k",
+    "nc16_4k_w2_2pass_m61440_n768_k3584_p256_l1_48k",
+    "nc16_4k_w2_2pass_sub6_m3840_n768_k3584_p256_l1_48k",
+    "nc16_4k_w2_2pass_sub6_m15360_n768_k3584_p256_l1_48k",
+    "nc16_4k_w2_2pass_sub6_m30720_n768_k3584_p256_l1_48k",
+    "nc16_4k_w2_2pass_sub6_m61440_n768_k3584_p256_l1_48k",
+)
 
 
 ZERO_CPU_FULL72_ADAPTER_KERNELS: Tuple[str, ...] = (
     "nc16_zcpu_wrepack_bshare_k3072_n512",
+    "nc16_zcpu_wrepack_bshare_k3072_n384",
     "nc16_zcpu_wrepack_bshare_k3072_n256",
     "nc16_zcpu_wrepack_bshare_k1536_n512",
     "nc16_zcpu_wrepack_bshare_k4096_n384",
@@ -152,7 +171,7 @@ ZERO_CPU_FULL72_ADAPTER_KERNELS: Tuple[str, ...] = (
 def resolve_zero_cpu_full72_adapter_kernels(
     kdir: Path | None = None,
 ) -> Dict[str, Path]:
-    """Resolves all 33 full-72-sublayer parity adapter .xdna binaries."""
+    """Resolves all 34 full-72-sublayer parity adapter .xdna binaries."""
     base = kdir if kdir is not None else (REPO_ROOT / "runtime" / "build" / "npu_kernels")
     out: Dict[str, Path] = {}
     missing: List[str] = []
@@ -200,6 +219,24 @@ def resolve_zero_cpu_fwd_kernels(
             out[name] = p
     if missing:
         raise RuntimeError(f"missing required zero-CPU forward .xdna kernel(s): {missing}")
+    return out
+
+
+def resolve_strike5_zcpu_kernels(
+    kdir: Path | None = None,
+) -> Dict[str, Path]:
+    """Resolves the Strike 5 <=48 KiB L1 zero-CPU GEMM .xdna binaries."""
+    base = kdir if kdir is not None else (REPO_ROOT / "runtime" / "build" / "npu_kernels")
+    out: Dict[str, Path] = {}
+    missing: List[str] = []
+    for name in STRIKE5_ZCPU_KERNELS:
+        p = base / f"{name}.xdna"
+        if not p.is_file():
+            missing.append(str(p))
+        else:
+            out[name] = p
+    if missing:
+        raise RuntimeError(f"missing required Strike 5 zero-CPU .xdna kernel(s): {missing}")
     return out
 
 
@@ -2936,10 +2973,14 @@ class ZeroCpuFwdExecutor:
             ctypes.c_void_p, ctypes.POINTER(ZeroCpuLiveTiming)
         ]
         lib.nc16_zcpu_vliw_codec_get_timing.restype = ctypes.c_int
-        lib.nc16_zcpu_fwd_active_experts.argtypes = [
-            ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32
+        lib.nc16_zcpu_vliw_codec_get_coalesce_stats.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
         ]
-        lib.nc16_zcpu_fwd_active_experts.restype = ctypes.c_uint32
+        lib.nc16_zcpu_vliw_codec_get_coalesce_stats.restype = ctypes.c_int
         self.lib = lib
 
     def last_error(self) -> str:

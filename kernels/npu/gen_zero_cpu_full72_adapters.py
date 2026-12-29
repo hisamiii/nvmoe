@@ -1276,6 +1276,7 @@ def build_adapter_specs() -> List[Tuple[str, str, int]]:
     specs: List[Tuple[str, str, int]] = []
     for K, N_half, k_blk in [
         (3072, 512, 512),
+        (3072, 384, 512),
         (3072, 256, 512),
         (1536, 512, 512),
         (4096, 384, 512),

@@ -10,6 +10,7 @@
 #include "nc16_format.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <liburing.h>
 #include <sys/stat.h>
@@ -412,6 +413,8 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
   const std::string k_lin1536 = "nc16_zcpu_linear_to_ashare_m" + cstr + "_k1536_mb2";
   const std::string k_lin768 = "nc16_zcpu_linear_to_ashare_m" + cstr + "_k768_mb2";
   const std::string k_h2a = "nc16_zcpu_hcwr_to_dense_a_m" + cstr + "_mb2";
+  const std::string k_d768_strike5 =
+      "nc16_4k_dense_m" + cstr + "_n768_k3072_l1_48k";
 
   // Emits all N-tiles and K-chunks for one dense projection.
   auto emit_dense_tiles = [&](uint32_t blk, uint32_t N_total, uint32_t K_total,
@@ -429,9 +432,11 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
     const uint64_t c_tile_bytes = c64 * static_cast<uint64_t>(n_tile) * 2ULL;
     const uint64_t a_tile_bytes = c64 * static_cast<uint64_t>(ks) * 9ULL;
     const std::string k_gemm =
-        (chunk == 512U && n_tile == 512U && k_chunk == 3072U)
-            ? "nc16_4k_dense_m512_n512_k3072_mb2"
-            : ("nc16_4k_dense_m" + cstr + "_n" + std::to_string(n_tile) + "_k" + std::to_string(k_chunk));
+        (n_tile == 768U && k_chunk == 3072U)
+            ? k_d768_strike5
+            : ((chunk == 512U && n_tile == 512U && k_chunk == 3072U)
+                   ? "nc16_4k_dense_m512_n512_k3072_mb2"
+                   : ("nc16_4k_dense_m" + cstr + "_n" + std::to_string(n_tile) + "_k" + std::to_string(k_chunk)));
     const std::string k_untile = "nc16_zcpu_dense_c_untile_ashare_m" + cstr + "_n" + std::to_string(n_tile);
     const std::string k_wrepack = "nc16_zcpu_wrepack_bshare_k" + std::to_string(k_chunk) + "_n" + std::to_string(n_tile / 2U);
     for (uint32_t ni = 0; ni < n_tiles; ++ni) {
@@ -470,7 +475,6 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
       }
     }
   };
-
   const auto sched = BuildExact44BlockSchedule();
   int stream_cur = 0;
 
@@ -608,9 +612,13 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
       stream_cur ^= 1;
     } else {
       emit_hcwr_read(blk.block_idx, s_in);
-      // Router gate + latent down_proj [1280, 3072] -> DENSE_OUT [L, 1280] (3 N-tiles of 512)
-      emit_dense_tiles(blk.block_idx, 1280U, 3072U, 512U, 3072U, 2U, NC16_ZCPU_BO_DENSE_OUT,
+      // Router gate [512, 3072] -> DENSE_OUT [L, 1280] cols 0..512
+      emit_dense_tiles(blk.block_idx, 512U, 3072U, 512U, 3072U, 2U, NC16_ZCPU_BO_DENSE_OUT,
                        1280ULL * 2ULL, 0ULL, 0ULL, 0U, false,
+                       NC16_ZCPU_BO_DENSE_A, 0ULL, 0ULL);
+      // Latent down_proj [768, 3072] via Strike 5 <=48 KiB L1 N=768 GEMM -> cols 512..1280
+      emit_dense_tiles(blk.block_idx, 768U, 3072U, 768U, 3072U, 2U, NC16_ZCPU_BO_DENSE_OUT,
+                       1280ULL * 2ULL, 512ULL * 2ULL, 0ULL, 0U, false,
                        NC16_ZCPU_BO_DENSE_A, 0ULL, 0ULL);
       // Split gate [L, 512] + down [L, 768]
       add_node_ex(blk.block_idx, NC16_ZCPU_OP_ROUTER_SPLIT, k_rt_split, {
@@ -853,6 +861,7 @@ int nc16_zcpu_fwd_verify_kernel_dir(const nc16_zcpu_fwd_plan_t* plan,
   }
   std::unordered_set<std::string> uniq;
   for (const auto& nd : plan->nodes) {
+    if (nd.op_kind == NC16_ZCPU_OP_MOE_EXPERT_LOOP) continue;
     uniq.insert(nd.kernel_name);
   }
   uint32_t missing = 0U;
@@ -884,9 +893,9 @@ struct V7RangeEnt {
   uint64_t read_bytes = 0ULL;
   uint32_t shape0 = 0U;
   uint32_t shape1 = 0U;
-  uint8_t codec = 0U;
   uint16_t moe_idx = 0U;
   uint16_t expert_idx = 0U;
+  uint8_t codec = 0U;
 };
 
 struct LoadedCodecKernel {
@@ -1048,10 +1057,11 @@ static int BuildHufSlabRepackMeta(const uint8_t* slab, uint64_t slab_bytes,
         }
       }
       put_u32(blk + 0, n_blocks);
-      put_u32(desc_out + 16U + s * 4U, static_cast<uint32_t>(block_off));
+      const uint32_t out_idx = pair * 128U + col * 16U + strip * 2U + eo;
+      put_u32(desc_out + 16U + out_idx * 4U, static_cast<uint32_t>(block_off));
       desc_cursor = AlignUp64(block_off + 4ULL + static_cast<uint64_t>(n_blocks) * 24ULL, 64ULL);
       if (desc_cursor > desc_cap) return -9;
-      uint8_t* sh = hdr_out + static_cast<size_t>(s) * w1_hdr;
+      uint8_t* sh = hdr_out + static_cast<size_t>(out_idx) * w1_hdr;
       for (uint32_t r = 0; r < 16U; ++r) {
         const uint32_t row = row_base + r;
         if (row < n_alive) {
@@ -1136,10 +1146,11 @@ static int BuildHufSlabRepackMeta(const uint8_t* slab, uint64_t slab_bytes,
       ++n_blocks;
     }
     put_u32(blk + 0, n_blocks);
-    put_u32(desc_out + 16U + s * 4U, static_cast<uint32_t>(block_off));
+    const uint32_t out_idx = pair * 256U + col * 32U + step8 * 2U + eo;
+    put_u32(desc_out + 16U + out_idx * 4U, static_cast<uint32_t>(block_off));
     desc_cursor = AlignUp64(block_off + 4ULL + static_cast<uint64_t>(n_blocks) * 24ULL, 64ULL);
     if (desc_cursor > desc_cap) return -12;
-    uint8_t* sh = hdr_out + static_cast<size_t>(s) * w2_hdr;
+    uint8_t* sh = hdr_out + static_cast<size_t>(out_idx) * w2_hdr;
     for (uint32_t r = 0; r < 768U; ++r) {
       sh[r] = w2_scales[static_cast<size_t>(r) * 128ULL + sb];
     }
@@ -1190,6 +1201,47 @@ struct nc16_zcpu_vliw_codec_ctx {
   void* bo_stage[2] = {nullptr, nullptr};
   void* ptr_stage[2] = {nullptr, nullptr};
   uint64_t stage_bytes = 2ULL * 1024ULL * 1024ULL;
+  // Non-pinned 2 MiB zero buffer for codec in_p1 (avoids extra pinned BOs).
+  void* bo_zero = nullptr;
+  void* ptr_zero = nullptr;
+
+  // Async QD=3+ NVMe ring bound to the plan's NVME_RING_0..2 BOs.
+  void* ring_bo[3] = {nullptr, nullptr, nullptr};
+  void* ring_ptr[3] = {nullptr, nullptr, nullptr};
+  uint64_t ring_slot_bytes = 2ULL * 1024ULL * 1024ULL;
+  bool ring_bound = false;
+  struct RingSlotState {
+    bool in_flight = false;
+    bool ready = false;
+    uint64_t file_off = 0ULL;
+    uint64_t req_len = 0ULL;
+    uint64_t read_len = 0ULL;
+    uint64_t off_a = 0ULL;
+    uint32_t pad_head = 0U;
+    uint64_t tag = 0ULL;
+    uint64_t npu_sig = 0ULL;
+  };
+  RingSlotState slots[3];
+  struct CodecReq {
+    uint8_t kind = 0U;  // 0=SHK2, 1=DWZ48, 2=MOE_HUF
+    uint8_t kb = 2U;
+    uint32_t idx = 0U;
+    uint64_t file_off = 0ULL;
+    uint64_t read_bytes = 0ULL;
+    int slot = -1;
+  };
+  std::vector<CodecReq> dense_reqs;
+  size_t dense_next_submit = 0U;
+  size_t dense_next_consume = 0U;
+  std::vector<CodecReq> moe_reqs;
+  size_t moe_next_submit = 0U;
+  size_t moe_next_consume = 0U;
+  uint64_t nvme_prefetch_submitted = 0ULL;
+  uint64_t nvme_prefetch_hidden = 0ULL;
+  uint64_t coalesce_active_experts = 0ULL;
+  uint64_t coalesce_total_pairs = 0ULL;
+  uint64_t coalesce_unique_experts = 0ULL;
+  uint64_t coalesce_reads_saved = 0ULL;
 
   // Real v7.nc16 TOC entries by codec & K
   std::vector<V7RangeEnt> shk2_768;
@@ -1198,6 +1250,7 @@ struct nc16_zcpu_vliw_codec_ctx {
   std::vector<V7RangeEnt> shk2_4096;
   std::vector<V7RangeEnt> dwz48;
   std::vector<V7RangeEnt> experts;
+  std::unordered_map<uint32_t, size_t> expert_map;
   uint32_t cur_shk2[4] = {0U, 0U, 0U, 0U};
   uint32_t cur_dwz = 0U;
   uint32_t cur_exp = 0U;
@@ -1263,7 +1316,442 @@ struct nc16_zcpu_vliw_codec_ctx {
     timing.nvme_reads += 1ULL;
     return 0;
   }
+  int BindNvmeRing(void* bo0, void* ptr0, void* bo1, void* ptr1, void* bo2,
+                   void* ptr2, uint64_t slot_bytes) {
+    if (!bo0 || !ptr0 || !bo1 || !ptr1 || !bo2 || !ptr2 || slot_bytes < 4096ULL) {
+      return -1;
+    }
+    ring_bo[0] = bo0;
+    ring_ptr[0] = ptr0;
+    ring_bo[1] = bo1;
+    ring_ptr[1] = ptr1;
+    ring_bo[2] = bo2;
+    ring_ptr[2] = ptr2;
+    ring_slot_bytes = slot_bytes;
+    ring_bound = true;
+    for (int i = 0; i < 3; ++i) slots[i] = RingSlotState{};
+    return 0;
+  }
+
+  void UnbindNvmeRing() {
+    ring_bound = false;
+    for (int i = 0; i < 3; ++i) {
+      ring_bo[i] = nullptr;
+      ring_ptr[i] = nullptr;
+      slots[i] = RingSlotState{};
+    }
+  }
+
+  int SubmitReadSlot(uint32_t slot, uint64_t file_off, uint64_t req_len,
+                     uint64_t tag) {
+    if (!ring_bound || slot >= 3U || !ring_ptr[slot]) return -1;
+    if (slots[slot].in_flight || slots[slot].ready) return -2;
+    if (slots[slot].npu_sig != 0ULL) {
+      if (hal.wait_signal(xdna_ctx, slots[slot].npu_sig) != 0) return -3;
+      slots[slot].npu_sig = 0ULL;
+    }
+    const uint64_t off_a = file_off & ~4095ULL;
+    const uint64_t pad_head = file_off - off_a;
+    uint64_t len_a = AlignUp64(req_len + pad_head, 4096ULL);
+    if (len_a > ring_slot_bytes) len_a = ring_slot_bytes;
+    if (off_a >= file_size) return -4;
+    if (off_a + len_a > file_size) {
+      len_a = (file_size - off_a) & ~4095ULL;
+      if (len_a == 0ULL) return -5;
+    }
+    struct io_uring_sqe* sqe = ::io_uring_get_sqe(&ring);
+    if (!sqe) {
+      int sub = ::io_uring_submit(&ring);
+      if (sub < 0) return -6;
+      sqe = ::io_uring_get_sqe(&ring);
+      if (!sqe) return -7;
+    }
+    ::io_uring_prep_read(sqe, nvme_fd, ring_ptr[slot],
+                         static_cast<unsigned>(len_a), off_a);
+    ::io_uring_sqe_set_data64(sqe, (tag << 8) | static_cast<uint64_t>(slot));
+    int sub = ::io_uring_submit(&ring);
+    if (sub < 0) return -8;
+    slots[slot].in_flight = true;
+    slots[slot].ready = false;
+    slots[slot].file_off = file_off;
+    slots[slot].req_len = req_len;
+    slots[slot].read_len = len_a;
+    slots[slot].off_a = off_a;
+    slots[slot].pad_head = static_cast<uint32_t>(pad_head);
+    slots[slot].tag = tag;
+    nvme_prefetch_submitted += 1ULL;
+    return 0;
+  }
+
+  int ReapCqes(bool block, uint32_t wait_slot) {
+    for (;;) {
+      struct io_uring_cqe* cqe = nullptr;
+      int rc = 0;
+      if (block) {
+        rc = ::io_uring_wait_cqe(&ring, &cqe);
+      } else {
+        rc = ::io_uring_peek_cqe(&ring, &cqe);
+        if (rc == -EAGAIN) return 0;
+      }
+      if (rc < 0 || !cqe) return -1;
+      const uint64_t data = ::io_uring_cqe_get_data64(cqe);
+      const uint32_t slot = static_cast<uint32_t>(data & 0xFFULL);
+      const int res = cqe->res;
+      ::io_uring_cqe_seen(&ring, cqe);
+      if (slot < 3U) {
+        slots[slot].in_flight = false;
+        if (res <= 0) return -2;
+        slots[slot].ready = true;
+        timing.nvme_bytes_read += static_cast<uint64_t>(res);
+        timing.nvme_reads += 1ULL;
+      }
+      if (block && wait_slot < 3U && slots[wait_slot].ready) return 0;
+      if (!block) continue;
+    }
+  }
+
+  int WaitSlotReady(uint32_t slot) {
+    if (slot >= 3U) return -1;
+    if (slots[slot].ready) {
+      nvme_prefetch_hidden += 1ULL;
+      return 0;
+    }
+    if (!slots[slot].in_flight) return -2;
+    const uint64_t t0 = NowNs();
+    while (!slots[slot].ready) {
+      if (ReapCqes(true, slot) != 0) return -3;
+    }
+    timing.nvme_iouring_ns += (NowNs() - t0);
+    return 0;
+  }
+
+  int FindFreeSlot() {
+    for (int i = 0; i < 3; ++i) {
+      if (!slots[i].in_flight && !slots[i].ready && slots[i].npu_sig == 0ULL) {
+        return i;
+      }
+    }
+    for (int i = 0; i < 3; ++i) {
+      if (!slots[i].in_flight && !slots[i].ready && slots[i].npu_sig != 0ULL) {
+        if (hal.wait_signal(xdna_ctx, slots[i].npu_sig) != 0) return -1;
+        slots[i].npu_sig = 0ULL;
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  int PrefetchDenseAhead() {
+    if (!ring_bound) return 0;
+    while (dense_next_submit < dense_reqs.size()) {
+      const int slot = FindFreeSlot();
+      if (slot < 0) break;
+      auto& req = dense_reqs[dense_next_submit];
+      if (SubmitReadSlot(static_cast<uint32_t>(slot), req.file_off,
+                         req.read_bytes, dense_next_submit) != 0) {
+        return -1;
+      }
+      req.slot = slot;
+      dense_next_submit += 1U;
+    }
+    return 0;
+  }
+
+  int PrefetchMoeAhead() {
+    if (!ring_bound) return 0;
+    while (moe_next_submit < moe_reqs.size()) {
+      const int slot = FindFreeSlot();
+      if (slot < 0) break;
+      auto& req = moe_reqs[moe_next_submit];
+      if (SubmitReadSlot(static_cast<uint32_t>(slot), req.file_off,
+                         req.read_bytes, moe_next_submit) != 0) {
+        return -1;
+      }
+      req.slot = slot;
+      moe_next_submit += 1U;
+    }
+    return 0;
+  }
+
+  int DrainRing() {
+    for (int i = 0; i < 3; ++i) {
+      if (slots[i].in_flight) {
+        if (WaitSlotReady(static_cast<uint32_t>(i)) != 0) return -1;
+      }
+      if (slots[i].npu_sig != 0ULL) {
+        if (hal.wait_signal(xdna_ctx, slots[i].npu_sig) != 0) return -2;
+        slots[i].npu_sig = 0ULL;
+      }
+      slots[i] = RingSlotState{};
+    }
+    return 0;
+  }
+
+  int ConsumeDenseRequest(uint8_t kind, uint8_t kb, void* dst_bo_ev,
+                          uint64_t* out_signal) {
+    if (!ring_bound) return -100;
+    if (dense_next_consume >= dense_reqs.size()) return -1;
+    auto& req = dense_reqs[dense_next_consume];
+    if (req.slot < 0) {
+      const int slot = FindFreeSlot();
+      if (slot < 0) return -2;
+      if (SubmitReadSlot(static_cast<uint32_t>(slot), req.file_off,
+                         req.read_bytes, dense_next_consume) != 0) {
+        return -3;
+      }
+      req.slot = slot;
+      if (dense_next_submit == dense_next_consume) dense_next_submit += 1U;
+    }
+    const uint32_t slot = static_cast<uint32_t>(req.slot);
+    if (WaitSlotReady(slot) != 0) return -4;
+    const uint64_t t0 = NowNs();
+    static constexpr uint64_t kInBytes[4] = {327680ULL, 638976ULL, 1474560ULL,
+                                             1851392ULL};
+    static constexpr uint64_t kOutBytes[4] = {458752ULL, 884736ULL, 1769472ULL,
+                                              2359296ULL};
+    void* bufs[4] = {nullptr, ring_bo[slot], bo_zero, dst_bo_ev};
+    uint64_t lens[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    const uint32_t accs[4] = {1U, 1U, 1U, 2U};
+    void* kh = nullptr;
+    if (kind == 1U) {
+      bufs[0] = bo_dwz48_lut;
+      lens[0] = 4096ULL;
+      lens[1] = 1220608ULL;
+      lens[2] = 1220608ULL;
+      lens[3] = 884736ULL;
+      kh = k_dwz48.kh;
+    } else {
+      bufs[0] = bo_shk2_meta;
+      lens[0] = 12288ULL;
+      lens[1] = kInBytes[kb & 3U];
+      lens[2] = kInBytes[kb & 3U];
+      lens[3] = kOutBytes[kb & 3U];
+      kh = (kb == 0U) ? k_shk2_768.kh
+           : (kb == 1U) ? k_shk2_1536.kh
+           : (kb == 3U) ? k_shk2_4096.kh
+                        : k_shk2_3072.kh;
+    }
+    const uint64_t offs[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    uint64_t sig = 0ULL;
+    int rc = hal.dispatch_async(xdna_ctx, kh, bufs, offs, lens, accs, 4U,
+                                /*auto_flush_inputs=*/0, &sig);
+    if (rc != 0) return -5;
+    slots[slot].ready = false;
+    slots[slot].npu_sig = sig;
+    dense_next_consume += 1U;
+    if (profile_sync) {
+      if (hal.wait_signal(xdna_ctx, sig) != 0) return -6;
+      slots[slot].npu_sig = 0ULL;
+      const uint64_t dt = NowNs() - t0;
+      if (kind == 1U) timing.codec_dwz48_ns += dt;
+      else timing.codec_shk2_ns += dt;
+    }
+    timing.codec_dispatches += 1ULL;
+    if (out_signal) *out_signal = sig;
+    if (PrefetchDenseAhead() != 0) return -7;
+    return 0;
+  }
+
+  int ConsumeMoeRequest(uint32_t moe_idx, uint32_t expert_idx, void* dst_w1_bo,
+                        void* dst_w2_bo, uint64_t* out_signal) {
+    (void)moe_idx;
+    (void)expert_idx;
+    if (!ring_bound) return -100;
+    if (moe_next_consume >= moe_reqs.size()) return -1;
+    auto& req = moe_reqs[moe_next_consume];
+    if (req.slot < 0) {
+      const int slot = FindFreeSlot();
+      if (slot < 0) return -2;
+      if (SubmitReadSlot(static_cast<uint32_t>(slot), req.file_off,
+                         req.read_bytes, moe_next_consume) != 0) {
+        return -3;
+      }
+      req.slot = slot;
+      if (moe_next_submit == moe_next_consume) moe_next_submit += 1U;
+    }
+    const uint32_t slot = static_cast<uint32_t>(req.slot);
+    if (WaitSlotReady(slot) != 0) return -4;
+    const uint64_t t0 = NowNs();
+    void* b1[4] = {bo_huf_w1_lut, ring_bo[slot], bo_zero, dst_w1_bo};
+    const uint64_t o1[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    const uint64_t l1[4] = {32768ULL, 1376256ULL, 1376256ULL, 3538944ULL};
+    const uint32_t a1[4] = {1U, 1U, 1U, 2U};
+    uint64_t sig1 = 0ULL;
+    int rc1 = hal.dispatch_async(xdna_ctx, k_huf_w1.kh, b1, o1, l1, a1, 4U,
+                                 /*auto_flush_inputs=*/0, &sig1);
+    if (rc1 != 0) return -5;
+    if (profile_sync) {
+      if (hal.wait_signal(xdna_ctx, sig1) != 0) return -6;
+      timing.codec_huf_w1_ns += (NowNs() - t0);
+    }
+    timing.codec_dispatches += 1ULL;
+    const uint64_t t1 = NowNs();
+    void* b2[4] = {bo_huf_w2_lut, ring_bo[slot], bo_zero, dst_w2_bo};
+    const uint64_t l2[4] = {32768ULL, 1572864ULL, 1572864ULL, 3538944ULL};
+    uint64_t sig2 = 0ULL;
+    int rc2 = hal.dispatch_async(xdna_ctx, k_huf_w2.kh, b2, o1, l2, a1, 4U,
+                                 /*auto_flush_inputs=*/0, &sig2);
+    if (rc2 != 0) return -7;
+    if (profile_sync) {
+      if (hal.wait_signal(xdna_ctx, sig2) != 0) return -8;
+      timing.codec_huf_w2_ns += (NowNs() - t1);
+    }
+    timing.codec_dispatches += 1ULL;
+    slots[slot].ready = false;
+    slots[slot].npu_sig = sig2;
+    moe_next_consume += 1U;
+    if (out_signal) *out_signal = sig2;
+    if (PrefetchMoeAhead() != 0) return -9;
+    return 0;
+  }
+
+  int BeginChunk(const nc16_zcpu_fwd_plan_t* plan) {
+    dense_reqs.clear();
+    dense_next_submit = 0U;
+    dense_next_consume = 0U;
+    moe_reqs.clear();
+    moe_next_submit = 0U;
+    moe_next_consume = 0U;
+    for (int i = 0; i < 3; ++i) slots[i] = RingSlotState{};
+    uint32_t cur_shk2_local[4] = {0U, 0U, 0U, 0U};
+    uint32_t cur_dwz_local = 0U;
+    for (const auto& nd : plan->nodes) {
+      if (nd.op_kind != NC16_ZCPU_OP_WREPACK_B_SHARE) continue;
+      bool is_dwz = false;
+      if (std::strstr(nd.kernel_name, "k4096") != nullptr) {
+        for (const auto& bs : BuildExact44BlockSchedule()) {
+          if (bs.block_idx == nd.block_idx) {
+            is_dwz = (bs.kind == BLK_MLP || bs.kind == BLK_MOE_GDP ||
+                      bs.kind == BLK_MOE_DSA);
+            break;
+          }
+        }
+      }
+      CodecReq req{};
+      if (is_dwz) {
+        req.kind = 1U;
+        req.kb = 3U;
+        if (!dwz48.empty()) {
+          req.idx = cur_dwz_local++ % static_cast<uint32_t>(dwz48.size());
+          req.file_off = dwz48[req.idx].file_offset;
+          req.read_bytes = dwz48[req.idx].read_bytes;
+        }
+      } else {
+        req.kind = 0U;
+        int kb = 2;
+        if (std::strstr(nd.kernel_name, "k768")) kb = 0;
+        else if (std::strstr(nd.kernel_name, "k1536")) kb = 1;
+        else if (std::strstr(nd.kernel_name, "k4096")) kb = 3;
+        req.kb = static_cast<uint8_t>(kb);
+        const auto& vec = (kb == 0) ? shk2_768
+                          : (kb == 1) ? shk2_1536
+                          : (kb == 3) ? shk2_4096
+                                      : shk2_3072;
+        if (!vec.empty()) {
+          req.idx = cur_shk2_local[kb]++ % static_cast<uint32_t>(vec.size());
+          req.file_off = vec[req.idx].file_offset;
+          req.read_bytes = vec[req.idx].read_bytes;
+        }
+      }
+      dense_reqs.push_back(req);
+    }
+    return PrefetchDenseAhead();
+  }
+
+  void SetMoeRequests(const std::vector<CodecReq>& reqs) {
+    moe_reqs = reqs;
+    moe_next_submit = 0U;
+    moe_next_consume = 0U;
+    (void)PrefetchMoeAhead();
+  }
 };
+
+struct MoeTokRef {
+  uint32_t tok = 0U;
+  float weight = 0.0f;
+};
+
+struct MoeExpertJob {
+  uint32_t expert_id = 0U;
+  uint32_t toc_idx = 0U;
+  uint64_t file_offset = 0ULL;
+  uint64_t read_bytes = 0ULL;
+  std::vector<MoeTokRef> refs;
+};
+
+// Token-by-expert coalesced sorting for L=4k..32k: reads the router top-10
+// output for the current chunk, buckets every (token, slot) pair by expert,
+// resolves each active expert to its exact v7.nc16 slab, and sorts active
+// experts by ascending file offset so every routed expert is read ONCE per
+// chunk (instead of once per token-expert pair).
+static std::vector<MoeExpertJob> BuildCoalescedMoeSchedule(
+    nc16_zcpu_vliw_codec_ctx* c, uint32_t moe_idx, uint32_t l_chunk_real,
+    const uint8_t* router_out, uint64_t router_out_bytes) {
+  std::vector<MoeExpertJob> jobs;
+  if (!c || !router_out || l_chunk_real == 0U) return jobs;
+  const uint32_t n_groups = (l_chunk_real + 255U) / 256U;
+  const uint64_t need_bytes = static_cast<uint64_t>(n_groups) * 32768ULL;
+  if (router_out_bytes < need_bytes) return jobs;
+  std::vector<std::vector<MoeTokRef>> buckets(NC16_ZCPU_N_EXPERTS);
+  uint64_t total_pairs = 0ULL;
+  for (uint32_t t = 0; t < l_chunk_real; ++t) {
+    const uint32_t g = t / 256U;
+    const uint32_t rem = t % 256U;
+    const uint32_t tid = rem / 8U;
+    const uint32_t u = rem % 8U;
+    const uint32_t col = tid / 4U;
+    const uint32_t r = tid % 4U;
+    const uint32_t pair = r / 2U;
+    const uint32_t eo = r % 2U;
+    const uint64_t byte_off =
+        ((((static_cast<uint64_t>(col) * 2ULL + pair) * n_groups + g) * 2ULL +
+          eo) *
+             8ULL +
+         u) *
+        128ULL;
+    if (byte_off + 128ULL > router_out_bytes) continue;
+    const int32_t* ids =
+        reinterpret_cast<const int32_t*>(router_out + byte_off);
+    const float* wts =
+        reinterpret_cast<const float*>(router_out + byte_off + 64ULL);
+    for (uint32_t k = 0; k < NC16_ZCPU_TOPK; ++k) {
+      const int32_t eid = ids[k];
+      if (eid < 0 || static_cast<uint32_t>(eid) >= NC16_ZCPU_N_EXPERTS) continue;
+      buckets[static_cast<uint32_t>(eid)].push_back({t, wts[k]});
+      total_pairs += 1ULL;
+    }
+  }
+  jobs.reserve(NC16_ZCPU_N_EXPERTS);
+  for (uint32_t eid = 0; eid < NC16_ZCPU_N_EXPERTS; ++eid) {
+    if (buckets[eid].empty()) continue;
+    const uint32_t key = (moe_idx << 16) | eid;
+    auto it = c->expert_map.find(key);
+    if (it == c->expert_map.end()) continue;
+    const auto& ent = c->experts[it->second];
+    MoeExpertJob job;
+    job.expert_id = eid;
+    job.toc_idx = static_cast<uint32_t>(it->second);
+    job.file_offset = ent.file_offset;
+    job.read_bytes = ent.read_bytes;
+    job.refs = std::move(buckets[eid]);
+    jobs.push_back(std::move(job));
+  }
+  std::sort(jobs.begin(), jobs.end(),
+            [](const MoeExpertJob& a, const MoeExpertJob& b) {
+              if (a.file_offset != b.file_offset) {
+                return a.file_offset < b.file_offset;
+              }
+              return a.expert_id < b.expert_id;
+            });
+  c->coalesce_active_experts += static_cast<uint64_t>(jobs.size());
+  c->coalesce_total_pairs += total_pairs;
+  c->coalesce_unique_experts += static_cast<uint64_t>(jobs.size());
+  if (total_pairs > static_cast<uint64_t>(jobs.size())) {
+    c->coalesce_reads_saved +=
+        total_pairs - static_cast<uint64_t>(jobs.size());
+  }
+  return jobs;
+}
 
 static int ZcpuHookDecodeShk2(void* user_ctx, void* xdna_ctx,
                               const char* tensor_name, uint32_t n_tile_idx,
@@ -1282,6 +1770,10 @@ static int ZcpuHookDecodeShk2(void* user_ctx, void* xdna_ctx,
     else if (std::strstr(tensor_name, "k1536")) kb = 1;
     else if (std::strstr(tensor_name, "k4096")) kb = 3;
     else kb = 2;
+  }
+  if (c->ring_bound) {
+    return c->ConsumeDenseRequest(0U, static_cast<uint8_t>(kb), dst_bo_ev,
+                                  out_signal);
   }
   const auto& vec = (kb == 0) ? c->shk2_768
                   : (kb == 1) ? c->shk2_1536
@@ -1330,6 +1822,9 @@ static int ZcpuHookDecodeDwz48(void* user_ctx, void* xdna_ctx,
   auto* c = static_cast<nc16_zcpu_vliw_codec_ctx*>(user_ctx);
   if (!c || !xdna_ctx || !dst_bo_ev) return -1;
 
+  if (c->ring_bound) {
+    return c->ConsumeDenseRequest(1U, 3U, dst_bo_ev, out_signal);
+  }
   if (!c->dwz48.empty()) {
     const auto& ent = c->dwz48[c->cur_dwz++ % c->dwz48.size()];
     if (c->IoUringReadDirect(ent.file_offset, ent.read_bytes, 0U) != 0) {
@@ -1368,6 +1863,10 @@ static int ZcpuHookDecodeMoeHufPair(void* user_ctx, void* xdna_ctx,
   auto* c = static_cast<nc16_zcpu_vliw_codec_ctx*>(user_ctx);
   if (!c || !xdna_ctx || !dst_w1_bo || !dst_w2_bo) return -1;
 
+  if (c->ring_bound) {
+    return c->ConsumeMoeRequest(moe_idx, expert_idx, dst_w1_bo, dst_w2_bo,
+                                out_signal);
+  }
   if (!c->experts.empty()) {
     const auto& ent = c->experts[c->cur_exp++ % c->experts.size()];
     if (c->IoUringReadDirect(ent.file_offset, ent.read_bytes, 0U) != 0) {
@@ -1535,11 +2034,14 @@ nc16_zcpu_vliw_codec_ctx_t* nc16_zcpu_vliw_codec_open(
     }
   }
 
-  // Parse expert TOC (first 1024 real slabs)
-  const uint32_t et_n = std::min<uint32_t>(et_cnt, 1024U);
+  // Parse the full expert TOC (14,336 slabs across all 28 MoE layers) so
+  // token-by-expert coalesced scheduling can resolve every (moe_idx, expert_idx)
+  // to its exact file offset and read each active expert slab ONCE per chunk.
+  const uint32_t et_n = et_cnt;
   std::vector<uint8_t> et_buf(static_cast<size_t>(et_n) * 64U);
   if (ReadPreadExact(meta_fd, et_buf.data(), et_buf.size(), et_off)) {
     c->experts.reserve(et_n);
+    c->expert_map.reserve(et_n);
     for (uint32_t i = 0; i < et_n; ++i) {
       const uint8_t* ent = et_buf.data() + static_cast<size_t>(i) * 64U;
       V7RangeEnt r{};
@@ -1551,6 +2053,8 @@ nc16_zcpu_vliw_codec_ctx_t* nc16_zcpu_vliw_codec_open(
       r.read_bytes = sbytes;
       r.codec = 2U;
       c->experts.push_back(r);
+      c->expert_map[(static_cast<uint32_t>(r.moe_idx) << 16) |
+                    static_cast<uint32_t>(r.expert_idx)] = i;
     }
   }
   ::close(meta_fd);
@@ -1600,13 +2104,14 @@ nc16_zcpu_vliw_codec_ctx_t* nc16_zcpu_vliw_codec_open(
   c->bo_dwz48_lut = c->hal.alloc_buffer(xdna_ctx, 4096ULL, 64ULL, &p_dwz);
   c->bo_huf_w1_lut = c->hal.alloc_buffer(xdna_ctx, 32768ULL, 64ULL, &p_hw1);
   c->bo_huf_w2_lut = c->hal.alloc_buffer(xdna_ctx, 32768ULL, 64ULL, &p_hw2);
+  c->bo_zero = c->hal.alloc_buffer(xdna_ctx, c->stage_bytes, 4096ULL, &c->ptr_zero);
   for (int i = 0; i < 2; ++i) {
     int is_zc = 0;
     c->bo_stage[i] = c->hal.alloc_unified_buffer(xdna_ctx, c->stage_bytes,
                                                  4096ULL, &c->ptr_stage[i], &is_zc);
   }
   if (!c->bo_shk2_meta || !c->bo_dwz48_lut || !c->bo_huf_w1_lut ||
-      !c->bo_huf_w2_lut || !c->bo_stage[0] || !c->bo_stage[1]) {
+      !c->bo_huf_w2_lut || !c->bo_zero || !c->bo_stage[0] || !c->bo_stage[1]) {
     SetErr("vliw codec BO allocation failed");
     nc16_zcpu_vliw_codec_close(c);
     return nullptr;
@@ -1621,6 +2126,8 @@ nc16_zcpu_vliw_codec_ctx_t* nc16_zcpu_vliw_codec_open(
   c->hal.flush_buffer(c->bo_dwz48_lut, 0, 4096ULL);
   c->hal.flush_buffer(c->bo_huf_w1_lut, 0, 32768ULL);
   c->hal.flush_buffer(c->bo_huf_w2_lut, 0, 32768ULL);
+  std::memset(c->ptr_zero, 0, c->stage_bytes);
+  c->hal.flush_buffer(c->bo_zero, 0, c->stage_bytes);
   for (int i = 0; i < 2; ++i) {
     std::memset(c->ptr_stage[i], 0, c->stage_bytes);
     c->hal.flush_buffer(c->bo_stage[i], 0, c->stage_bytes);
@@ -1640,6 +2147,7 @@ void nc16_zcpu_vliw_codec_close(nc16_zcpu_vliw_codec_ctx_t* c) {
   free_bo(c->bo_dwz48_lut);
   free_bo(c->bo_huf_w1_lut);
   free_bo(c->bo_huf_w2_lut);
+  free_bo(c->bo_zero);
   free_bo(c->bo_stage[0]);
   free_bo(c->bo_stage[1]);
 
@@ -1694,6 +2202,18 @@ int nc16_zcpu_vliw_codec_get_timing(const nc16_zcpu_vliw_codec_ctx_t* c,
   return 0;
 }
 
+int nc16_zcpu_vliw_codec_get_coalesce_stats(
+    const nc16_zcpu_vliw_codec_ctx_t* c, uint64_t* out_active_experts,
+    uint64_t* out_total_pairs, uint64_t* out_unique_experts,
+    uint64_t* out_reads_saved) {
+  if (!c) return -1;
+  if (out_active_experts) *out_active_experts = c->coalesce_active_experts;
+  if (out_total_pairs) *out_total_pairs = c->coalesce_total_pairs;
+  if (out_unique_experts) *out_unique_experts = c->coalesce_unique_experts;
+  if (out_reads_saved) *out_reads_saved = c->coalesce_reads_saved;
+  return 0;
+}
+
 int nc16_zcpu_fwd_execute_live_profiled(
     const nc16_zcpu_fwd_plan_t* plan, const char* kernel_dir,
     const char* hal_so_path, void* xdna_ctx,
@@ -1735,11 +2255,18 @@ int nc16_zcpu_fwd_execute_live_profiled(
     vliw_c->timing.codec_huf_w1_ns = 0ULL;
     vliw_c->timing.codec_huf_w2_ns = 0ULL;
     vliw_c->timing.codec_dispatches = 0ULL;
+    vliw_c->nvme_prefetch_submitted = 0ULL;
+    vliw_c->nvme_prefetch_hidden = 0ULL;
+    vliw_c->coalesce_active_experts = 0ULL;
+    vliw_c->coalesce_total_pairs = 0ULL;
+    vliw_c->coalesce_unique_experts = 0ULL;
+    vliw_c->coalesce_reads_saved = 0ULL;
   }
 
   std::vector<void*> bo_handles(plan->bos.size(), nullptr);
   std::vector<void*> bo_ptrs(plan->bos.size(), nullptr);
   auto cleanup = [&]() {
+    if (vliw_c) vliw_c->UnbindNvmeRing();
     for (void* b : bo_handles) {
       if (b) hal.free_buffer(xdna_ctx, b);
     }
@@ -1764,6 +2291,20 @@ int nc16_zcpu_fwd_execute_live_profiled(
     std::memset(bo_ptrs[i], 0, bd.byte_size);
     hal.flush_buffer(bo_handles[i], 0, bd.byte_size);
   }
+  if (vliw_c) {
+    if (vliw_c->BindNvmeRing(
+            bo_handles[NC16_ZCPU_BO_NVME_RING_0],
+            bo_ptrs[NC16_ZCPU_BO_NVME_RING_0],
+            bo_handles[NC16_ZCPU_BO_NVME_RING_1],
+            bo_ptrs[NC16_ZCPU_BO_NVME_RING_1],
+            bo_handles[NC16_ZCPU_BO_NVME_RING_2],
+            bo_ptrs[NC16_ZCPU_BO_NVME_RING_2],
+            plan->bos[NC16_ZCPU_BO_NVME_RING_0].byte_size) != 0) {
+      SetErr("failed to bind NVME_RING_0..2 to async codec ring");
+      cleanup();
+      return -5;
+    }
+  }
 
   // Fill per-untile-node meta (dst_row_stride, dst_col_offset, acc_enable, 0).
   if (!plan->dense_meta.empty()) {
@@ -1785,6 +2326,7 @@ int nc16_zcpu_fwd_execute_live_profiled(
 
   const std::string kbase(kernel_dir);
   for (const auto& nd : plan->nodes) {
+    if (nd.op_kind == NC16_ZCPU_OP_MOE_EXPERT_LOOP) continue;
     if (loaded_kernels.count(nd.kernel_name)) continue;
     const std::string path = kbase + "/" + nd.kernel_name + ".xdna";
     void* ex = hal.load_elf(xdna_ctx, path.c_str());
@@ -1850,6 +2392,10 @@ int nc16_zcpu_fwd_execute_live_profiled(
   uint64_t last_sig = 0ULL;
   uint64_t exec_count = 0ULL;
   const uint64_t t_exec0 = NowNs();
+  std::vector<int32_t> block_to_moe(NC16_ZCPU_N_BLOCKS, -1);
+  for (const auto& blk : BuildExact44BlockSchedule()) {
+    if (blk.moe_idx >= 0) block_to_moe[blk.block_idx] = blk.moe_idx;
+  }
 
   for (uint32_t ci = 0; ci < plan->n_chunks; ++ci) {
     const uint32_t tok0 = ci * plan->chunk_size;
@@ -1857,6 +2403,14 @@ int nc16_zcpu_fwd_execute_live_profiled(
         (tok0 < plan->n_tokens_real)
             ? std::min<uint32_t>(plan->chunk_size, plan->n_tokens_real - tok0)
             : 0U;
+    if (vliw_c) {
+      if (vliw_c->BeginChunk(plan) != 0) {
+        SetErr("async codec BeginChunk failed");
+        unload_all();
+        cleanup();
+        return -8;
+      }
+    }
 
     auto* meta_i32 = static_cast<int32_t*>(bo_ptrs[NC16_ZCPU_BO_GDP_META]);
     std::memset(meta_i32, 0, 64);
@@ -1875,7 +2429,208 @@ int nc16_zcpu_fwd_execute_live_profiled(
     hal.flush_buffer(bo_handles[NC16_ZCPU_BO_STREAMS_0], 0,
                      plan->bos[NC16_ZCPU_BO_STREAMS_0].byte_size);
 
+    std::vector<MoeExpertJob> current_moe_jobs;
+    bool skip_static_moe = false;
+    uint64_t last_moe_gemm_sig = 0ULL;
+    uint64_t last_moe_scatter_sig = 0ULL;
+
+    auto run_dynamic_moe = [&](uint32_t moe_idx) -> int {
+      if (!vliw_c || current_moe_jobs.empty()) return 0;
+      auto dispatch = [&](const char* kname, void** bufs, const uint64_t* offs,
+                          const uint64_t* lens, const uint32_t* accs,
+                          uint32_t nb, uint64_t* out_sig) -> int {
+        auto it = loaded_kernels.find(kname);
+        if (it == loaded_kernels.end()) {
+          SetErr(std::string("dynamic MoE missing kernel ") + kname);
+          return -1;
+        }
+        return hal.dispatch_async(xdna_ctx, it->second.second, bufs, offs, lens,
+                                  accs, nb, /*auto_flush_inputs=*/0, out_sig);
+      };
+      for (const auto& job : current_moe_jobs) {
+        const uint32_t n_refs = static_cast<uint32_t>(job.refs.size());
+        bool decoded = false;
+        for (uint32_t b0 = 0; b0 < n_refs; b0 += 256U) {
+          if (last_moe_scatter_sig != 0ULL) {
+            if (hal.wait_signal(xdna_ctx, last_moe_scatter_sig) != 0) return -2;
+            last_moe_scatter_sig = 0ULL;
+          }
+          const uint32_t n_real = std::min<uint32_t>(256U, n_refs - b0);
+          auto* tok_ids =
+              static_cast<int32_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_TOK_IDS]);
+          auto* ids_wts =
+              static_cast<int32_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_IDS_WTS]);
+          auto* wts_f32 = reinterpret_cast<float*>(ids_wts + 256);
+          for (uint32_t i = 0; i < 256U; ++i) {
+            if (i < n_real) {
+              const uint32_t t = job.refs[b0 + i].tok;
+              tok_ids[i] = static_cast<int32_t>(t % 256U);
+              ids_wts[i] = static_cast<int32_t>(t % 128U);
+              wts_f32[i] = job.refs[b0 + i].weight;
+            } else {
+              tok_ids[i] = -1;
+              ids_wts[i] = -1;
+              wts_f32[i] = 0.0f;
+            }
+          }
+          hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_TOK_IDS], 0,
+                           plan->bos[NC16_ZCPU_BO_MOE_TOK_IDS].byte_size);
+          hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_IDS_WTS], 0,
+                           plan->bos[NC16_ZCPU_BO_MOE_IDS_WTS].byte_size);
+          uint64_t offs[3] = {0ULL, 0ULL, 0ULL};
+          uint64_t sig = 0ULL;
+          void* g_bufs[3] = {bo_handles[NC16_ZCPU_BO_MOE_HLAT_BF16],
+                             bo_handles[NC16_ZCPU_BO_MOE_TOK_IDS],
+                             bo_handles[NC16_ZCPU_BO_MOE_W1_A]};
+          uint64_t g_lens[3] = {
+              plan->bos[NC16_ZCPU_BO_MOE_HLAT_BF16].byte_size,
+              plan->bos[NC16_ZCPU_BO_MOE_TOK_IDS].byte_size,
+              plan->bos[NC16_ZCPU_BO_MOE_W1_A].byte_size};
+          uint32_t g_accs[3] = {1U, 1U, 2U};
+          const uint64_t tg0 = profile_sync ? NowNs() : 0ULL;
+          if (dispatch("nc16_zcpu_moe_gather_w1a_256", g_bufs, offs, g_lens,
+                       g_accs, 3U, &sig) != 0) {
+            return -3;
+          }
+          if (profile_sync) {
+            if (hal.wait_signal(xdna_ctx, sig) != 0) return -4;
+            tim.aux_ns += (NowNs() - tg0);
+          }
+          ++exec_count;
+          if (!decoded) {
+            if (last_moe_gemm_sig != 0ULL) {
+              if (hal.wait_signal(xdna_ctx, last_moe_gemm_sig) != 0) return -5;
+              last_moe_gemm_sig = 0ULL;
+            }
+            if (codec_hooks && codec_hooks->decode_moe_huf_pair) {
+              uint64_t w_sig = 0ULL;
+              int wrc = codec_hooks->decode_moe_huf_pair(
+                  codec_hooks->user_ctx, xdna_ctx, moe_idx, job.expert_id,
+                  bo_handles[NC16_ZCPU_BO_NVME_RING_0], 0ULL,
+                  plan->bos[NC16_ZCPU_BO_NVME_RING_0].byte_size,
+                  bo_handles[NC16_ZCPU_BO_MOE_W1_WEIGHT],
+                  bo_handles[NC16_ZCPU_BO_MOE_W2_WEIGHT], &w_sig);
+              if (wrc != 0) {
+                SetErr(std::string("dynamic MoE codec hook failed (rc=") +
+                       std::to_string(wrc) + ")");
+                return -6;
+              }
+              if (w_sig != 0ULL) {
+                if (hal.wait_signal(xdna_ctx, w_sig) != 0) return -7;
+              }
+            }
+            decoded = true;
+          }
+          void* w1_bufs[3] = {bo_handles[NC16_ZCPU_BO_MOE_W1_A],
+                              bo_handles[NC16_ZCPU_BO_MOE_W1_WEIGHT],
+                              bo_handles[NC16_ZCPU_BO_MOE_W1_C]};
+          uint64_t w1_lens[3] = {
+              plan->bos[NC16_ZCPU_BO_MOE_W1_A].byte_size,
+              plan->bos[NC16_ZCPU_BO_MOE_W1_WEIGHT].byte_size,
+              plan->bos[NC16_ZCPU_BO_MOE_W1_C].byte_size};
+          uint32_t w1_accs[3] = {1U, 1U, 2U};
+          const uint64_t tw10 = profile_sync ? NowNs() : 0ULL;
+          if (dispatch("nc16_gemm_ws_m256_nt1024_k768_nb4_kb256", w1_bufs,
+                       offs, w1_lens, w1_accs, 3U, &sig) != 0) {
+            return -8;
+          }
+          if (profile_sync) {
+            if (hal.wait_signal(xdna_ctx, sig) != 0) return -9;
+            tim.moe_gemm_ns += (NowNs() - tw10);
+          }
+          ++exec_count;
+          void* r_bufs[2] = {bo_handles[NC16_ZCPU_BO_MOE_W1_C],
+                             bo_handles[NC16_ZCPU_BO_MOE_W2_A]};
+          uint64_t r_lens[2] = {plan->bos[NC16_ZCPU_BO_MOE_W1_C].byte_size,
+                                plan->bos[NC16_ZCPU_BO_MOE_W2_A].byte_size};
+          uint32_t r_accs[2] = {1U, 2U};
+          const uint64_t tr0 = profile_sync ? NowNs() : 0ULL;
+          if (dispatch("nc16_zcpu_moe_w1_relu2_w2a_256", r_bufs, offs, r_lens,
+                       r_accs, 2U, &sig) != 0) {
+            return -10;
+          }
+          if (profile_sync) {
+            if (hal.wait_signal(xdna_ctx, sig) != 0) return -11;
+            tim.aux_ns += (NowNs() - tr0);
+          }
+          ++exec_count;
+          void* w2_bufs[3] = {bo_handles[NC16_ZCPU_BO_MOE_W2_A],
+                              bo_handles[NC16_ZCPU_BO_MOE_W2_WEIGHT],
+                              bo_handles[NC16_ZCPU_BO_MOE_W2_C]};
+          uint64_t w2_lens[3] = {
+              plan->bos[NC16_ZCPU_BO_MOE_W2_A].byte_size,
+              plan->bos[NC16_ZCPU_BO_MOE_W2_WEIGHT].byte_size,
+              plan->bos[NC16_ZCPU_BO_MOE_W2_C].byte_size};
+          uint32_t w2_accs[3] = {1U, 1U, 2U};
+          const uint64_t tw20 = profile_sync ? NowNs() : 0ULL;
+          if (dispatch("nc16_gemm_ws_m256_nt1024_k4096_nb1_kb256", w2_bufs,
+                       offs, w2_lens, w2_accs, 3U, &sig) != 0) {
+            return -12;
+          }
+          if (profile_sync) {
+            if (hal.wait_signal(xdna_ctx, sig) != 0) return -13;
+            tim.moe_gemm_ns += (NowNs() - tw20);
+          }
+          last_moe_gemm_sig = sig;
+          ++exec_count;
+          void* s_bufs[3] = {bo_handles[NC16_ZCPU_BO_MOE_SCAT_DATA],
+                             bo_handles[NC16_ZCPU_BO_MOE_IDS_WTS],
+                             bo_handles[NC16_ZCPU_BO_MOE_ROUTED_1]};
+          uint64_t s_lens[3] = {
+              plan->bos[NC16_ZCPU_BO_MOE_SCAT_DATA].byte_size,
+              plan->bos[NC16_ZCPU_BO_MOE_IDS_WTS].byte_size,
+              plan->bos[NC16_ZCPU_BO_MOE_ROUTED_1].byte_size};
+          uint32_t s_accs[3] = {1U, 1U, 2U};
+          const uint64_t ts0 = profile_sync ? NowNs() : 0ULL;
+          if (dispatch("nc16_zcpu_moe_scatter_w2c_256", s_bufs, offs, s_lens,
+                       s_accs, 3U, &sig) != 0) {
+            return -14;
+          }
+          if (profile_sync) {
+            if (hal.wait_signal(xdna_ctx, sig) != 0) return -15;
+            tim.aux_ns += (NowNs() - ts0);
+          }
+          last_moe_scatter_sig = sig;
+          ++exec_count;
+        }
+      }
+      if (last_moe_gemm_sig != 0ULL) {
+        if (hal.wait_signal(xdna_ctx, last_moe_gemm_sig) != 0) return -16;
+        last_moe_gemm_sig = 0ULL;
+      }
+      if (last_moe_scatter_sig != 0ULL) {
+        if (hal.wait_signal(xdna_ctx, last_moe_scatter_sig) != 0) return -17;
+        last_moe_scatter_sig = 0ULL;
+      }
+      if (vliw_c->DrainRing() != 0) return -18;
+      return 0;
+    };
+
     for (const auto& nd : plan->nodes) {
+      if (skip_static_moe) {
+        if (nd.op_kind == NC16_ZCPU_OP_MOE_SCATTER_W2C) {
+          skip_static_moe = false;
+          current_moe_jobs.clear();
+        }
+        continue;
+      }
+      if (nd.op_kind == NC16_ZCPU_OP_MOE_GATHER_W1A && vliw_c &&
+          !current_moe_jobs.empty()) {
+        const int32_t moe_idx = block_to_moe[nd.block_idx];
+        if (moe_idx >= 0) {
+          const int drc = run_dynamic_moe(static_cast<uint32_t>(moe_idx));
+          if (drc != 0) {
+            SetErr(std::string("dynamic coalesced MoE failed (rc=") +
+                   std::to_string(drc) + ")");
+            unload_all();
+            cleanup();
+            return -11;
+          }
+          last_sig = 0ULL;
+          skip_static_moe = true;
+          continue;
+        }
+      }
       // Wire the C-ABI codec hooks: SHK2_4W / DWZ48 decode into the linear-row
       // weight BOs before the on-NPU B-Share repack node (gap 1).
       if (codec_hooks && nd.op_kind == NC16_ZCPU_OP_WREPACK_B_SHARE) {
@@ -1923,15 +2678,26 @@ int nc16_zcpu_fwd_execute_live_profiled(
           }
           last_sig = 0ULL;
         }
-        hal.invalidate_buffer(bo_handles[NC16_ZCPU_BO_ROUTER_OUT], 0,
-                              plan->bos[NC16_ZCPU_BO_ROUTER_OUT].byte_size);
-        const uint8_t* router = static_cast<const uint8_t*>(bo_ptrs[NC16_ZCPU_BO_ROUTER_OUT]);
-        uint32_t active[NC16_ZCPU_N_EXPERTS];
-        const uint32_t n_active = nc16_zcpu_fwd_active_experts(
-            router, l_chunk_real, active, NC16_ZCPU_N_EXPERTS);
         int32_t moe_idx = -1;
         for (const auto& bs : BuildExact44BlockSchedule()) {
           if (bs.block_idx == nd.block_idx) { moe_idx = bs.moe_idx; break; }
+        }
+        if (!vliw_c || moe_idx < 0 || current_moe_jobs.empty()) {
+          continue;
+        }
+        // Prepare async QD=3 ring prefetch for the coalesced expert slabs.
+        if (vliw_c->ring_bound) {
+          std::vector<nc16_zcpu_vliw_codec_ctx::CodecReq> reqs;
+          reqs.reserve(current_moe_jobs.size());
+          for (const auto& job : current_moe_jobs) {
+            nc16_zcpu_vliw_codec_ctx::CodecReq req{};
+            req.kind = 2U;
+            req.idx = job.toc_idx;
+            req.file_off = job.file_offset;
+            req.read_bytes = job.read_bytes;
+            reqs.push_back(req);
+          }
+          vliw_c->SetMoeRequests(reqs);
         }
         auto dispatch_k = [&](const char* kname, void* const* bufs, const uint64_t* offs,
                               const uint64_t* lens, const uint32_t* accs, uint32_t n) -> int {
@@ -1944,48 +2710,79 @@ int nc16_zcpu_fwd_execute_live_profiled(
           ++exec_count;
           return 0;
         };
-        for (uint32_t ai = 0; ai < n_active; ++ai) {
-          const uint32_t eid = active[ai];
-          const V7RangeEnt* slab_ent = nullptr;
-          if (vliw_c) {
-            for (const auto& e : vliw_c->experts) {
-              if (e.moe_idx == static_cast<uint16_t>(moe_idx) &&
-                  e.expert_idx == static_cast<uint16_t>(eid)) {
-                slab_ent = &e;
-                break;
+        for (const auto& job : current_moe_jobs) {
+          if (last_moe_scatter_sig != 0ULL) {
+            if (hal.wait_signal(xdna_ctx, last_moe_scatter_sig) != 0) {
+              SetErr("MoE previous scatter wait failed");
+              unload_all(); cleanup(); return -11;
+            }
+            last_moe_scatter_sig = 0ULL;
+          }
+          if (last_moe_gemm_sig != 0ULL) {
+            if (hal.wait_signal(xdna_ctx, last_moe_gemm_sig) != 0) {
+              SetErr("MoE previous W2 GEMM wait failed");
+              unload_all(); cleanup(); return -11;
+            }
+            last_moe_gemm_sig = 0ULL;
+          }
+          // Raw slab source: async ring prefetch when bound, else direct O_DIRECT.
+          int ring_slot = -1;
+          void* slab_handle = bo_handles[NC16_ZCPU_BO_MOE_SLAB_RAW];
+          const uint8_t* slab_ptr = nullptr;
+          if (vliw_c->ring_bound && vliw_c->moe_next_consume < vliw_c->moe_reqs.size()) {
+            auto& req = vliw_c->moe_reqs[vliw_c->moe_next_consume];
+            if (req.slot < 0) {
+              const int s = vliw_c->FindFreeSlot();
+              if (s < 0) {
+                SetErr("MoE ring FindFreeSlot failed");
+                unload_all(); cleanup(); return -11;
+              }
+              if (vliw_c->SubmitReadSlot(static_cast<uint32_t>(s), req.file_off,
+                                         req.read_bytes, vliw_c->moe_next_consume) != 0) {
+                SetErr("MoE ring SubmitReadSlot failed");
+                unload_all(); cleanup(); return -11;
+              }
+              req.slot = s;
+              if (vliw_c->moe_next_submit == vliw_c->moe_next_consume) {
+                vliw_c->moe_next_submit += 1U;
               }
             }
+            ring_slot = req.slot;
+            if (vliw_c->WaitSlotReady(static_cast<uint32_t>(ring_slot)) != 0) {
+              SetErr("MoE ring WaitSlotReady failed");
+              unload_all(); cleanup(); return -11;
+            }
+            slab_handle = vliw_c->ring_bo[ring_slot];
+            slab_ptr = static_cast<const uint8_t*>(vliw_c->ring_ptr[ring_slot]);
+            vliw_c->moe_next_consume += 1U;
           }
-          if (!slab_ent || !vliw_c) continue;
-          if (vliw_c->IoUringReadToPtr(slab_ent->file_offset, slab_ent->read_bytes,
-                                       bo_ptrs[NC16_ZCPU_BO_MOE_SLAB_RAW],
-                                       plan->bos[NC16_ZCPU_BO_MOE_SLAB_RAW].byte_size) != 0) {
-            SetErr("MoE slab NVMe read failed");
-            unload_all();
-            cleanup();
-            return -11;
+          if (!slab_ptr) {
+            if (vliw_c->IoUringReadToPtr(job.file_offset, job.read_bytes,
+                                         bo_ptrs[NC16_ZCPU_BO_MOE_SLAB_RAW],
+                                         plan->bos[NC16_ZCPU_BO_MOE_SLAB_RAW].byte_size) != 0) {
+              SetErr("MoE slab NVMe read failed");
+              unload_all(); cleanup(); return -11;
+            }
+            hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_SLAB_RAW], 0,
+                             plan->bos[NC16_ZCPU_BO_MOE_SLAB_RAW].byte_size);
+            slab_ptr = static_cast<const uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_SLAB_RAW]);
           }
-          hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_SLAB_RAW], 0,
-                           plan->bos[NC16_ZCPU_BO_MOE_SLAB_RAW].byte_size);
           // W1 slab repack
           HufSlabRepackMeta m1{};
-          if (BuildHufSlabRepackMeta(static_cast<const uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_SLAB_RAW]),
-                                     slab_ent->read_bytes,
+          if (BuildHufSlabRepackMeta(slab_ptr, job.read_bytes,
                                      static_cast<uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_HUF_DESC]),
                                      plan->bos[NC16_ZCPU_BO_MOE_HUF_DESC].byte_size,
                                      static_cast<uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_HUF_HDR]),
                                      plan->bos[NC16_ZCPU_BO_MOE_HUF_HDR].byte_size, &m1, false) != 0) {
             SetErr("HUF W1 slab repack meta build failed");
-            unload_all();
-            cleanup();
-            return -12;
+            unload_all(); cleanup(); return -12;
           }
           hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_HUF_DESC], 0,
                            plan->bos[NC16_ZCPU_BO_MOE_HUF_DESC].byte_size);
           hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_HUF_HDR], 0,
                            plan->bos[NC16_ZCPU_BO_MOE_HUF_HDR].byte_size);
           {
-            void* b[4] = {bo_handles[NC16_ZCPU_BO_MOE_SLAB_RAW], bo_handles[NC16_ZCPU_BO_MOE_HUF_DESC],
+            void* b[4] = {slab_handle, bo_handles[NC16_ZCPU_BO_MOE_HUF_DESC],
                           bo_handles[NC16_ZCPU_BO_MOE_HUF_HDR], bo_handles[NC16_ZCPU_BO_MOE_HUF_IN]};
             const uint64_t o[4] = {0, 0, 0, 0};
             const uint64_t l[4] = {plan->bos[NC16_ZCPU_BO_MOE_SLAB_RAW].byte_size,
@@ -2000,8 +2797,7 @@ int nc16_zcpu_fwd_execute_live_profiled(
           }
           // W2 slab repack
           HufSlabRepackMeta m2{};
-          if (BuildHufSlabRepackMeta(static_cast<const uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_SLAB_RAW]),
-                                     slab_ent->read_bytes,
+          if (BuildHufSlabRepackMeta(slab_ptr, job.read_bytes,
                                      static_cast<uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_HUF_DESC]),
                                      plan->bos[NC16_ZCPU_BO_MOE_HUF_DESC].byte_size,
                                      static_cast<uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_HUF_HDR]),
@@ -2014,7 +2810,7 @@ int nc16_zcpu_fwd_execute_live_profiled(
           hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_HUF_HDR], 0,
                            plan->bos[NC16_ZCPU_BO_MOE_HUF_HDR].byte_size);
           {
-            void* b[4] = {bo_handles[NC16_ZCPU_BO_MOE_SLAB_RAW], bo_handles[NC16_ZCPU_BO_MOE_HUF_DESC],
+            void* b[4] = {slab_handle, bo_handles[NC16_ZCPU_BO_MOE_HUF_DESC],
                           bo_handles[NC16_ZCPU_BO_MOE_HUF_HDR], bo_handles[NC16_ZCPU_BO_MOE_HUF_IN]};
             const uint64_t o[4] = {0, 0, 0, 0};
             const uint64_t l[4] = {plan->bos[NC16_ZCPU_BO_MOE_SLAB_RAW].byte_size,
@@ -2027,11 +2823,21 @@ int nc16_zcpu_fwd_execute_live_profiled(
               unload_all(); cleanup(); return -15;
             }
           }
+          // Release the ring slot once the slab repack kernels (in-order) finish.
+          if (ring_slot >= 0) {
+            vliw_c->slots[ring_slot].ready = false;
+            vliw_c->slots[ring_slot].npu_sig = last_sig;
+            if (vliw_c->PrefetchMoeAhead() != 0) {
+              SetErr("MoE ring PrefetchMoeAhead failed");
+              unload_all(); cleanup(); return -11;
+            }
+          }
           // HUF_PAIR W1/W2 codecs -> linear outputs
           {
-            void* b1[4] = {vliw_c->bo_huf_w1_lut, vliw_c->bo_stage[0], vliw_c->bo_stage[1],
+            void* b1[4] = {vliw_c->bo_huf_w1_lut, bo_handles[NC16_ZCPU_BO_MOE_HUF_IN],
+                           bo_handles[NC16_ZCPU_BO_MOE_HUF_IN],
                            bo_handles[NC16_ZCPU_BO_MOE_W1_LIN]};
-            const uint64_t o1[4] = {0, 0, 0, 0};
+            const uint64_t o1[4] = {0, 0, 1376256ULL, 0};
             const uint64_t l1[4] = {32768ULL, 1376256ULL, 1376256ULL, 3538944ULL};
             const uint32_t a1[4] = {1, 1, 1, 2};
             uint64_t sig1 = 0ULL;
@@ -2039,11 +2845,13 @@ int nc16_zcpu_fwd_execute_live_profiled(
               SetErr("HUF W1 codec dispatch failed"); unload_all(); cleanup(); return -16;
             }
             last_sig = sig1; ++exec_count;
-            void* b2[4] = {vliw_c->bo_huf_w2_lut, vliw_c->bo_stage[0], vliw_c->bo_stage[1],
+            void* b2[4] = {vliw_c->bo_huf_w2_lut, bo_handles[NC16_ZCPU_BO_MOE_HUF_IN],
+                           bo_handles[NC16_ZCPU_BO_MOE_HUF_IN],
                            bo_handles[NC16_ZCPU_BO_MOE_W2_LIN]};
+            const uint64_t o2[4] = {0, 0, 1572864ULL, 0};
             const uint64_t l2[4] = {32768ULL, 1572864ULL, 1572864ULL, 3538944ULL};
             uint64_t sig2 = 0ULL;
-            if (hal.dispatch_async(xdna_ctx, vliw_c->k_huf_w2.kh, b2, o1, l2, a1, 4, 0, &sig2) != 0) {
+            if (hal.dispatch_async(xdna_ctx, vliw_c->k_huf_w2.kh, b2, o2, l2, a1, 4, 0, &sig2) != 0) {
               SetErr("HUF W2 codec dispatch failed"); unload_all(); cleanup(); return -17;
             }
             last_sig = sig2; ++exec_count;
@@ -2063,76 +2871,102 @@ int nc16_zcpu_fwd_execute_live_profiled(
               SetErr("HUF W2 packet repack dispatch failed"); unload_all(); cleanup(); return -19;
             }
           }
-          // Build token IDs/weights for this expert from the router output.
-          auto* tok_ids = static_cast<int32_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_TOK_IDS]);
-          auto* ids_wts = static_cast<int32_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_IDS_WTS]);
-          auto* wts_f32 = reinterpret_cast<float*>(ids_wts + 256);
-          for (uint32_t i = 0; i < 256U; ++i) { tok_ids[i] = -1; ids_wts[i] = -1; wts_f32[i] = 0.0f; }
-          uint32_t n_assign = 0U;
-          for (uint32_t t = 0; t < l_chunk_real && n_assign < 256U; ++t) {
-            const uint8_t* row = router + static_cast<size_t>(t) * 128ULL;
-            for (uint32_t k = 0; k < NC16_ZCPU_TOPK && n_assign < 256U; ++k) {
-              int32_t rid = 0;
-              float rw = 0.0f;
-              std::memcpy(&rid, row + k * 8U, 4U);
-              std::memcpy(&rw, row + k * 8U + 4U, 4U);
-              if (rid == static_cast<int32_t>(eid)) {
-                tok_ids[n_assign] = static_cast<int32_t>(t & 255U);
-                ids_wts[n_assign] = static_cast<int32_t>(t & 127U);
-                wts_f32[n_assign] = rw;
-                ++n_assign;
+          // Batched token assignments + Gather -> W1 GEMM -> ReLU2 -> W2 GEMM -> Scatter
+          const uint32_t n_refs = static_cast<uint32_t>(job.refs.size());
+          for (uint32_t b0 = 0; b0 < n_refs; b0 += 256U) {
+            if (last_moe_scatter_sig != 0ULL) {
+              if (hal.wait_signal(xdna_ctx, last_moe_scatter_sig) != 0) {
+                SetErr("MoE scatter wait failed");
+                unload_all(); cleanup(); return -11;
+              }
+              last_moe_scatter_sig = 0ULL;
+            }
+            const uint32_t n_real = std::min<uint32_t>(256U, n_refs - b0);
+            auto* tok_ids = static_cast<int32_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_TOK_IDS]);
+            auto* ids_wts = static_cast<int32_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_IDS_WTS]);
+            auto* wts_f32 = reinterpret_cast<float*>(ids_wts + 256);
+            for (uint32_t i = 0; i < 256U; ++i) {
+              if (i < n_real) {
+                const uint32_t t = job.refs[b0 + i].tok;
+                tok_ids[i] = static_cast<int32_t>(t & 255U);
+                ids_wts[i] = static_cast<int32_t>(t & 127U);
+                wts_f32[i] = job.refs[b0 + i].weight;
+              } else {
+                tok_ids[i] = -1;
+                ids_wts[i] = -1;
+                wts_f32[i] = 0.0f;
               }
             }
-          }
-          hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_TOK_IDS], 0,
-                           plan->bos[NC16_ZCPU_BO_MOE_TOK_IDS].byte_size);
-          hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_IDS_WTS], 0,
-                           plan->bos[NC16_ZCPU_BO_MOE_IDS_WTS].byte_size);
-          // Gather -> W1 GEMM -> ReLU2 -> W2 GEMM -> Scatter
-          {
-            void* b[3] = {bo_handles[NC16_ZCPU_BO_MOE_HLAT_BF16], bo_handles[NC16_ZCPU_BO_MOE_TOK_IDS],
-                          bo_handles[NC16_ZCPU_BO_MOE_W1_A]};
-            const uint64_t o[3] = {0, 0, 0};
-            const uint64_t l[3] = {plan->bos[NC16_ZCPU_BO_MOE_HLAT_BF16].byte_size,
-                                   plan->bos[NC16_ZCPU_BO_MOE_TOK_IDS].byte_size,
-                                   plan->bos[NC16_ZCPU_BO_MOE_W1_A].byte_size};
-            const uint32_t a[3] = {1, 1, 2};
-            if (dispatch_k("nc16_zcpu_moe_gather_w1a_256", b, o, l, a, 3) != 0) {
-              SetErr("MoE gather dispatch failed"); unload_all(); cleanup(); return -20;
-            }
-            void* b1[3] = {bo_handles[NC16_ZCPU_BO_MOE_W1_A], bo_handles[NC16_ZCPU_BO_MOE_W1_WEIGHT],
-                           bo_handles[NC16_ZCPU_BO_MOE_W1_C]};
-            const uint64_t l1[3] = {plan->bos[NC16_ZCPU_BO_MOE_W1_A].byte_size,
-                                    plan->bos[NC16_ZCPU_BO_MOE_W1_WEIGHT].byte_size,
-                                    plan->bos[NC16_ZCPU_BO_MOE_W1_C].byte_size};
-            if (dispatch_k("nc16_gemm_ws_m256_nt1024_k768_nb4_kb256", b1, o, l1, a, 3) != 0) {
-              SetErr("MoE W1 GEMM dispatch failed"); unload_all(); cleanup(); return -21;
-            }
-            void* b2[2] = {bo_handles[NC16_ZCPU_BO_MOE_W1_C], bo_handles[NC16_ZCPU_BO_MOE_W2_A]};
-            const uint64_t l2[2] = {plan->bos[NC16_ZCPU_BO_MOE_W1_C].byte_size,
-                                    plan->bos[NC16_ZCPU_BO_MOE_W2_A].byte_size};
-            const uint32_t a2[2] = {1, 2};
-            if (dispatch_k("nc16_zcpu_moe_w1_relu2_w2a_256", b2, o, l2, a2, 2) != 0) {
-              SetErr("MoE W1 ReLU2 dispatch failed"); unload_all(); cleanup(); return -22;
-            }
-            void* b3[3] = {bo_handles[NC16_ZCPU_BO_MOE_W2_A], bo_handles[NC16_ZCPU_BO_MOE_W2_WEIGHT],
-                           bo_handles[NC16_ZCPU_BO_MOE_W2_C]};
-            const uint64_t l3[3] = {plan->bos[NC16_ZCPU_BO_MOE_W2_A].byte_size,
-                                    plan->bos[NC16_ZCPU_BO_MOE_W2_WEIGHT].byte_size,
-                                    plan->bos[NC16_ZCPU_BO_MOE_W2_C].byte_size};
-            if (dispatch_k("nc16_gemm_ws_m256_nt1024_k4096_nb1_kb256", b3, o, l3, a, 3) != 0) {
-              SetErr("MoE W2 GEMM dispatch failed"); unload_all(); cleanup(); return -23;
-            }
-            void* b4[3] = {bo_handles[NC16_ZCPU_BO_MOE_SCAT_DATA], bo_handles[NC16_ZCPU_BO_MOE_IDS_WTS],
-                           bo_handles[NC16_ZCPU_BO_MOE_ROUTED_1]};
-            const uint64_t l4[3] = {plan->bos[NC16_ZCPU_BO_MOE_SCAT_DATA].byte_size,
-                                    plan->bos[NC16_ZCPU_BO_MOE_IDS_WTS].byte_size,
-                                    plan->bos[NC16_ZCPU_BO_MOE_ROUTED_1].byte_size};
-            if (dispatch_k("nc16_zcpu_moe_scatter_w2c_256", b4, o, l4, a, 3) != 0) {
-              SetErr("MoE scatter dispatch failed"); unload_all(); cleanup(); return -24;
+            hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_TOK_IDS], 0,
+                             plan->bos[NC16_ZCPU_BO_MOE_TOK_IDS].byte_size);
+            hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_IDS_WTS], 0,
+                             plan->bos[NC16_ZCPU_BO_MOE_IDS_WTS].byte_size);
+            {
+              void* b[3] = {bo_handles[NC16_ZCPU_BO_MOE_HLAT_BF16], bo_handles[NC16_ZCPU_BO_MOE_TOK_IDS],
+                            bo_handles[NC16_ZCPU_BO_MOE_W1_A]};
+              const uint64_t o[3] = {0, 0, 0};
+              const uint64_t l[3] = {plan->bos[NC16_ZCPU_BO_MOE_HLAT_BF16].byte_size,
+                                     plan->bos[NC16_ZCPU_BO_MOE_TOK_IDS].byte_size,
+                                     plan->bos[NC16_ZCPU_BO_MOE_W1_A].byte_size};
+              const uint32_t a[3] = {1, 1, 2};
+              if (dispatch_k("nc16_zcpu_moe_gather_w1a_256", b, o, l, a, 3) != 0) {
+                SetErr("MoE gather dispatch failed"); unload_all(); cleanup(); return -20;
+              }
+              void* b1[3] = {bo_handles[NC16_ZCPU_BO_MOE_W1_A], bo_handles[NC16_ZCPU_BO_MOE_W1_WEIGHT],
+                             bo_handles[NC16_ZCPU_BO_MOE_W1_C]};
+              const uint64_t l1[3] = {plan->bos[NC16_ZCPU_BO_MOE_W1_A].byte_size,
+                                      plan->bos[NC16_ZCPU_BO_MOE_W1_WEIGHT].byte_size,
+                                      plan->bos[NC16_ZCPU_BO_MOE_W1_C].byte_size};
+              if (dispatch_k("nc16_gemm_ws_m256_nt1024_k768_nb4_kb256", b1, o, l1, a, 3) != 0) {
+                SetErr("MoE W1 GEMM dispatch failed"); unload_all(); cleanup(); return -21;
+              }
+              void* b2[2] = {bo_handles[NC16_ZCPU_BO_MOE_W1_C], bo_handles[NC16_ZCPU_BO_MOE_W2_A]};
+              const uint64_t l2[2] = {plan->bos[NC16_ZCPU_BO_MOE_W1_C].byte_size,
+                                      plan->bos[NC16_ZCPU_BO_MOE_W2_A].byte_size};
+              const uint32_t a2[2] = {1, 2};
+              if (dispatch_k("nc16_zcpu_moe_w1_relu2_w2a_256", b2, o, l2, a2, 2) != 0) {
+                SetErr("MoE W1 ReLU2 dispatch failed"); unload_all(); cleanup(); return -22;
+              }
+              void* b3[3] = {bo_handles[NC16_ZCPU_BO_MOE_W2_A], bo_handles[NC16_ZCPU_BO_MOE_W2_WEIGHT],
+                             bo_handles[NC16_ZCPU_BO_MOE_W2_C]};
+              const uint64_t l3[3] = {plan->bos[NC16_ZCPU_BO_MOE_W2_A].byte_size,
+                                      plan->bos[NC16_ZCPU_BO_MOE_W2_WEIGHT].byte_size,
+                                      plan->bos[NC16_ZCPU_BO_MOE_W2_C].byte_size};
+              if (dispatch_k("nc16_gemm_ws_m256_nt1024_k4096_nb1_kb256", b3, o, l3, a, 3) != 0) {
+                SetErr("MoE W2 GEMM dispatch failed"); unload_all(); cleanup(); return -23;
+              }
+              last_moe_gemm_sig = last_sig;
+              void* b4[3] = {bo_handles[NC16_ZCPU_BO_MOE_SCAT_DATA], bo_handles[NC16_ZCPU_BO_MOE_IDS_WTS],
+                             bo_handles[NC16_ZCPU_BO_MOE_ROUTED_1]};
+              const uint64_t l4[3] = {plan->bos[NC16_ZCPU_BO_MOE_SCAT_DATA].byte_size,
+                                      plan->bos[NC16_ZCPU_BO_MOE_IDS_WTS].byte_size,
+                                      plan->bos[NC16_ZCPU_BO_MOE_ROUTED_1].byte_size};
+              if (dispatch_k("nc16_zcpu_moe_scatter_w2c_256", b4, o, l4, a, 3) != 0) {
+                SetErr("MoE scatter dispatch failed"); unload_all(); cleanup(); return -24;
+              }
+              last_moe_scatter_sig = last_sig;
             }
           }
         }
+        if (last_moe_gemm_sig != 0ULL) {
+          if (hal.wait_signal(xdna_ctx, last_moe_gemm_sig) != 0) {
+            SetErr("MoE final W2 GEMM wait failed");
+            unload_all(); cleanup(); return -11;
+          }
+          last_moe_gemm_sig = 0ULL;
+        }
+        if (last_moe_scatter_sig != 0ULL) {
+          if (hal.wait_signal(xdna_ctx, last_moe_scatter_sig) != 0) {
+            SetErr("MoE final scatter wait failed");
+            unload_all(); cleanup(); return -11;
+          }
+          last_moe_scatter_sig = 0ULL;
+        }
+        if (vliw_c->DrainRing() != 0) {
+          SetErr("MoE DrainRing failed");
+          unload_all(); cleanup(); return -11;
+        }
+        last_sig = 0ULL;
         continue;
       }
 
@@ -2153,8 +2987,31 @@ int nc16_zcpu_fwd_execute_live_profiled(
         cleanup();
         return -9;
       }
+      bool already_waited = false;
+      if (nd.op_kind == NC16_ZCPU_OP_ROUTER_TOP10 && vliw_c) {
+        if (last_sig != 0ULL) {
+          if (hal.wait_signal(xdna_ctx, last_sig) != 0) {
+            SetErr(std::string("router top10 wait_signal failed: ") +
+                   hal.last_error());
+            unload_all();
+            cleanup();
+            return -10;
+          }
+          last_sig = 0ULL;
+          already_waited = true;
+        }
+        hal.invalidate_buffer(bo_handles[NC16_ZCPU_BO_ROUTER_OUT], 0,
+                              plan->bos[NC16_ZCPU_BO_ROUTER_OUT].byte_size);
+        const int32_t moe_idx = block_to_moe[nd.block_idx];
+        if (moe_idx >= 0) {
+          current_moe_jobs = BuildCoalescedMoeSchedule(
+              vliw_c, static_cast<uint32_t>(moe_idx), l_chunk_real,
+              static_cast<const uint8_t*>(bo_ptrs[NC16_ZCPU_BO_ROUTER_OUT]),
+              plan->bos[NC16_ZCPU_BO_ROUTER_OUT].byte_size);
+        }
+      }
       if (profile_sync) {
-        if (hal.wait_signal(xdna_ctx, last_sig) != 0) {
+        if (!already_waited && hal.wait_signal(xdna_ctx, last_sig) != 0) {
           SetErr(std::string("wait_signal failed at node ") +
                  std::to_string(nd.node_id) + ": " + hal.last_error());
           unload_all();
@@ -2170,6 +3027,14 @@ int nc16_zcpu_fwd_execute_live_profiled(
         else tim.aux_ns += dt;
       }
       ++exec_count;
+    }
+    if (vliw_c) {
+      if (vliw_c->DrainRing() != 0) {
+        SetErr("async codec DrainRing failed at end of chunk");
+        unload_all();
+        cleanup();
+        return -10;
+      }
     }
   }
 

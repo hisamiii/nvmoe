@@ -295,6 +295,10 @@ int nc16_zcpu_vliw_codec_fill_hooks(nc16_zcpu_vliw_codec_ctx_t* cctx,
                                     nc16_zcpu_weight_codec_hooks_t* out_hooks);
 int nc16_zcpu_vliw_codec_get_timing(const nc16_zcpu_vliw_codec_ctx_t* cctx,
                                     nc16_zcpu_live_timing_t* out_timing);
+int nc16_zcpu_vliw_codec_get_coalesce_stats(
+    const nc16_zcpu_vliw_codec_ctx_t* cctx, uint64_t* out_active_experts,
+    uint64_t* out_total_pairs, uint64_t* out_unique_experts,
+    uint64_t* out_reads_saved);
 
 // Live execution entry point with optional per-phase timing breakdown
 // (if profile_sync != 0, checkpoints each op category to record exact ns).

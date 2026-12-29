@@ -421,6 +421,7 @@ def _generate_vshare_gemm_common(
     m_blk: int,
     k_blk: int,
     kernel_name: str,
+    core_cap_limit: int = 64768,
 ) -> str:
     """Unified high-TF vertical-neighbor-shared MemTile-retained GEMM generator for BOTH
     Dense bfp16ebs8 (`mode='dense'`) and 2:4 Sparse EY_QEX (`mode='sparse'`).
@@ -459,7 +460,7 @@ def _generate_vshare_gemm_common(
 
     # Allow up to 64,768 B Core SRAM (AIE2P core data memory = 65,536 B; leaves >= 768 B for stack/sync)
     # so m_blk=3, k_blk=384, N=768 (64,512 B: a=2, b=2, c=1, 100% bank-disjoint bl in Bank 3!) compiles!
-    core_cap_limit = 64768
+    # Callers may pass a tighter cap (e.g. 49152 for <=48 KiB L1 variants).
     a_core_cap = 2 if (2 * a_pkt_bytes + 2 * b_rec_bytes + c_bf16_bytes <= core_cap_limit) else 1
     b_core_cap = 2 if (a_core_cap * a_pkt_bytes + 2 * b_rec_bytes + c_bf16_bytes <= core_cap_limit) else 1
     c_core_cap = 2 if (a_core_cap * a_pkt_bytes + b_core_cap * b_rec_bytes + 2 * c_bf16_bytes <= core_cap_limit) else 1
@@ -840,8 +841,11 @@ def generate_4k_dense_vshare(
     m_blk: int = 4,
     k_blk: int = 256,
     kernel_name: str = "nc16_4k_dense_v3_m8192_n1024_k3072",
+    core_cap_limit: int = 64768,
 ) -> str:
-    return _generate_vshare_gemm_common("dense", M, N, K, m_blk, k_blk, kernel_name)
+    return _generate_vshare_gemm_common(
+        "dense", M, N, K, m_blk, k_blk, kernel_name, core_cap_limit=core_cap_limit
+    )
 
 
 def generate_4k_sparse_w2_vshare(

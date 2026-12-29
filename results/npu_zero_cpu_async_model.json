@@ -1,0 +1,90 @@
+{
+  "schema": "nc16.npu_zero_cpu_async_model.v1",
+  "io_uring_odirect_gbps_measured": 9.77,
+  "assumptions": {
+    "nvme_overlap": "full overlap of QD=3+ NVME_RING[0..2] prefetch with NPU compute",
+    "coalescing": "token-by-expert bucketing reads each active expert slab once per chunk",
+    "unique_experts_all_layers": 10686,
+    "n_moe_layers": 28,
+    "topk": 10
+  },
+  "modeled": {
+    "4096": {
+      "baseline_exec_ms": 1732.964846,
+      "baseline_tok_per_s": 2363.5793936930213,
+      "baseline_nvme_ms": 218.037916,
+      "baseline_nvme_gbps": 3.915001132188403,
+      "npu_compute_ms": 1514.92693,
+      "nvme_async_ms_at_measured_gbps": 87.371411,
+      "modeled_wall_ms": 1514.92693,
+      "modeled_tok_per_s": 2703.7607681843774,
+      "modeled_speedup_vs_baseline": 1.1439263582171586,
+      "coalesce_token_major_expert_reads": 1146880,
+      "coalesce_unique_expert_reads": 10686,
+      "coalesce_reads_saved": 1136194,
+      "coalesce_reads_saved_pct": 99.06825474330357
+    },
+    "8192": {
+      "baseline_exec_ms": 3449.004065,
+      "baseline_tok_per_s": 2375.1784125542918,
+      "baseline_nvme_ms": 420.484738,
+      "baseline_nvme_gbps": 4.071065238044382,
+      "npu_compute_ms": 3028.519327,
+      "nvme_async_ms_at_measured_gbps": 175.211954,
+      "modeled_wall_ms": 3028.519327,
+      "modeled_tok_per_s": 2704.9521946141435,
+      "modeled_speedup_vs_baseline": 1.1388416888250552,
+      "coalesce_token_major_expert_reads": 2293760,
+      "coalesce_unique_expert_reads": 10686,
+      "coalesce_reads_saved": 2283074,
+      "coalesce_reads_saved_pct": 99.53412737165179
+    },
+    "32768": {
+      "baseline_exec_ms": 13714.93172,
+      "baseline_tok_per_s": 2389.220790083525,
+      "baseline_nvme_ms": 1639.198191,
+      "baseline_nvme_gbps": 4.173836602287954,
+      "npu_compute_ms": 12075.733529,
+      "nvme_async_ms_at_measured_gbps": 700.281003,
+      "modeled_wall_ms": 12075.733529,
+      "modeled_tok_per_s": 2713.5411626388827,
+      "modeled_speedup_vs_baseline": 1.1357431568909209,
+      "coalesce_token_major_expert_reads": 9175040,
+      "coalesce_unique_expert_reads": 10686,
+      "coalesce_reads_saved": 9164354,
+      "coalesce_reads_saved_pct": 99.88353184291294
+    }
+  },
+  "elf_gates": {
+    "zero_cpu_fwd_29": {
+      "count": 29,
+      "ok": 29,
+      "missing_or_failed": [],
+      "max_hazards": 0,
+      "max_spills": 0,
+      "max_code_bytes": 10086,
+      "max_core_l1_bytes": 63504,
+      "l1_cap_bytes": null
+    },
+    "vliw_codecs_7": {
+      "count": 7,
+      "ok": 7,
+      "missing_or_failed": [],
+      "max_hazards": 0,
+      "max_spills": 0,
+      "max_code_bytes": 9142,
+      "max_core_l1_bytes": 64064,
+      "l1_cap_bytes": null
+    },
+    "strike5_l1_48k_16": {
+      "count": 16,
+      "ok": 16,
+      "missing_or_failed": [],
+      "max_hazards": 0,
+      "max_spills": 0,
+      "max_code_bytes": 10614,
+      "max_core_l1_bytes": 45568,
+      "l1_cap_bytes": 49152
+    }
+  }
+}
