@@ -114,6 +114,7 @@ struct Spec2026SabaState {
 struct Spec2026TreeBuilderConfig {
   Spec2026TreeStrategy strategy = Spec2026TreeStrategy::kDDTree;
   uint32_t max_nodes = kSpec2026MaxTreeNodes;
+  uint32_t max_leaves = 4;             // W_max: GDP fork-stack budget (<= 4 leaves)
   uint32_t top_m = 4;                  // Top-M marginals consumed per position
   double min_node_prob = 0.05;         // Prune nodes below this path prob
   double saba_budget_scale = 1.0;      // SABA budget multiplier

@@ -115,8 +115,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--drafter-bin", type=Path,
                     default=_DEFAULT_TLWU_BIN if _DEFAULT_TLWU_BIN.is_file() else None,
                     help="drafter bin path (dflash2/tlwu pack) for hybrid_dflash2/tlwu")
-    ap.add_argument("--suffix-max-draft", type=int, default=15,
-                    help="max draft tokens per verify step (default 15 -> full K=1..16 on v7.nc16)")
+    ap.add_argument("--suffix-max-draft", type=int, default=12,
+                    help="max draft tokens per verify step (default 12 -> K=1..13 on v7.nc16; real-trace AL saturates at 12)")
     ap.add_argument("--crystalball-bin", type=Path,
                     default=(Path(os.environ["NC16_CRYSTALBALL_BIN"])
                              if os.environ.get("NC16_CRYSTALBALL_BIN") else None),

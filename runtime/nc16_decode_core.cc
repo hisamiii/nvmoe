@@ -343,6 +343,21 @@ int DecodeContext::ReadyFirstWaitDemand(const uint64_t* demand_tags, uint32_t n_
     if (MaterializeReadyMisses(miss_reqs, n_miss, miss_slots, rf_done) != 0) {
       return -1;
     }
+    // Backfill freed NVMe queue slots with staged router-lookahead prefetches
+    // while demand misses drain, so the drive stays saturated instead of
+    // idling at QD < spec_hw_qd between completions.
+    if (enable_spec_prefetch && slab_direct_io_safe && !BisectActive() &&
+        uring->InFlight() < spec_hw_qd) {
+      uring_reqs_scratch.clear();
+      PumpStagedPrefetches(uring_reqs_scratch, /*pending_demand_reads=*/0u,
+                           spec_hw_qd, spec_max_ready, /*min_res_override=*/0u);
+      if (!uring_reqs_scratch.empty()) {
+        uring_comps_scratch.clear();
+        int prc = uring->SubmitAsync(uring_reqs_scratch, &uring_comps_scratch);
+        if (prc != 0) return prc;
+        ProcessCqeCompletions(uring_comps_scratch);
+      }
+    }
   }
   if (!rf_tracker.AllCompleted()) {
     // Defensive fallback: classic wait-all for untracked stragglers.

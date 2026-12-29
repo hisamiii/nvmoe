@@ -624,6 +624,12 @@ DraftTreeProposal Spec2026TreeBuilder::BuildDDTree(
     bool operator<(const HeapEntry& o) const { return path_prob < o.path_prob; }
   };
   std::priority_queue<HeapEntry> heap;
+  // W_max branching-width guard (matches engine/ddtree.py build_ddtree):
+  // the root starts as the only leaf; adding a 2nd+ child to a parent
+  // increases the leaf count by 1 and is rejected once max_leaves is hit.
+  uint32_t child_count[kSpec2026MaxTreeNodes] = {};
+  uint32_t n_leaves = 1u;
+  const uint32_t max_leaves = std::max<uint32_t>(1u, cfg_.max_leaves);
 
   // Seed heap with position 0 candidates.
   if (num_positions > 0 && marginals[0].count > 0) {
@@ -640,6 +646,14 @@ DraftTreeProposal Spec2026TreeBuilder::BuildDDTree(
     const HeapEntry e = heap.top();
     heap.pop();
 
+    // Enforce branching width cap: adding a 2nd+ child to a parent increases
+    // the leaf count by 1.
+    if (e.parent_node < kSpec2026MaxTreeNodes &&
+        child_count[e.parent_node] > 0u) {
+      if (n_leaves >= max_leaves) continue;
+      n_leaves++;
+    }
+
     // SABA budget check.
     if (cfg_.enable_saba && !SabaAdmit(e.path_prob, 0.0)) break;
 
@@ -650,6 +664,8 @@ DraftTreeProposal Spec2026TreeBuilder::BuildDDTree(
     prop.step_probs[u] = e.step_prob;
     prop.path_probs[u] = static_cast<float>(e.path_prob);
     prop.draft_len++;
+    if (e.parent_node < kSpec2026MaxTreeNodes) child_count[e.parent_node]++;
+    if (u < kSpec2026MaxTreeNodes) child_count[u] = 0u;
     if (prop.depth[u] > prop.spine_len) prop.spine_len = prop.depth[u];
 
     // Expand: push children from next position.

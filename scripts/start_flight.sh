@@ -80,7 +80,7 @@ cd "$REPO_ROOT"
   --prefill-backend npu \
   --drafter tlwu \
   --drafter-bin "$TLWU_BIN" \
-  --suffix-max-draft 15 \
+  --suffix-max-draft 12 \
   --expert-cache-gib "$CACHE_GIB" \
   --device "rdna://0?completion_spin_ns=0" \
   "${EXTRA_ARGS[@]}" \

@@ -1,0 +1,110 @@
+{
+  "schema": "nc16.hc05.nvme_draft_al.v1",
+  "branch": "feat/hc05-nvme-draft-al-r2",
+  "base_commit": "0d47ddb",
+  "guardrails": {
+    "offline_cpu_only": true,
+    "hip_visible_devices": "",
+    "rocr_visible_devices": "",
+    "kfd_or_accel_opens": 0,
+    "nice": 10,
+    "ninja_jobs": 2,
+    "peak_rss_gib": 0.34,
+    "model": "v7.nc16",
+    "opt_in_flags": 0,
+    "prod_san_syms": 0
+  },
+  "ram_reclaim": {
+    "baseline_max_expert_cache_gib": 10.0551,
+    "baseline_serving_footprint_gib": [15.4342, 15.817],
+    "target_reclaim_gib": [1.0, 1.5],
+    "reclaimed_pool_budget_mib": 155.44,
+    "reclaimed_cache_capacity_mib": 242.29,
+    "reclaimed_peak_footprint_mib": 156.94,
+    "new_max_expert_cache_gib": 10.2069,
+    "target_met": false,
+    "breakdown_mib": {
+      "max_hot_kv_tokens_2048_to_1024": 16.0,
+      "warm_prefill_radix_ram_mib_96_to_32": 64.0,
+      "dsa_hot_ram_cap_bytes_24_to_8": 16.0,
+      "suffix_reserve_0.07_to_0.03_gib": 40.96,
+      "vk_ws_k16_to_k13_suffix_max_draft_15_to_12": 18.48,
+      "embed_cache_slots_512_to_256": 1.5,
+      "packed_arena_spare_reserve_160_to_130_slots_cache_capacity": 86.85
+    },
+    "honest_note": "The 1.0-1.5 GiB target was not reached. The 5.585 GiB HAL device BOs are dominated by the 4.2556 GiB dense weights and 1.0578 GiB Penumbra lm_head, both required for bit-exact decode; remaining host/draft buffers are only ~0.3 GiB. Reclaiming 1.0+ GiB requires streaming the 681 MiB Penumbra residual or reducing dense weights, which needs live GPU verification and is out of scope for the offline guardrail."
+  },
+  "io_uring": {
+    "test": "runtime/build/test_uring_rls (NVMe O_DIRECT QD=64, 640 x 2.5 MiB = 1.68 GB)",
+    "baseline_gbps": [6.23, 6.24],
+    "baseline_wait_cqe": 575,
+    "optimized_gbps_runs": [6.31, 6.28, 5.98, 5.87, 6.08],
+    "optimized_gbps_median": 6.08,
+    "optimized_gbps_best": 6.31,
+    "optimized_wait_cqe": 74,
+    "io_errors": 0,
+    "changes": [
+      "ReadBatchBlocking batches CQE reaping (<= qd/8) while more requests remain: wait_cqe syscalls 575 -> 74 (~7.8x fewer)",
+      "ReadyFirstWaitDemand backfills freed NVMe queue slots with staged router-lookahead prefetches while demand misses drain"
+    ]
+  },
+  "draft_al": {
+    "trace": "/home/q/Development/Scratch/trace_v7_scaled",
+    "split": "val",
+    "n_docs": 60,
+    "total_tokens": 11197,
+    "prompt_len": 64,
+    "omni_baseline": {
+      "max_draft_len": 15,
+      "min_sam_match_len": 4,
+      "breakeven_margin": 1.025,
+      "use_repo_curve": false,
+      "use_corpus": false,
+      "al": 1.216
+    },
+    "omni_best_grid": {
+      "max_draft_len": 12,
+      "min_sam_match_len": 1,
+      "breakeven_margin": 1.0,
+      "use_repo_curve": true,
+      "use_corpus": true,
+      "al": 1.780,
+      "lift": 0.563
+    },
+    "omni_shipped_default": {
+      "max_draft_len": 12,
+      "min_sam_match_len": 2,
+      "breakeven_margin": 1.025,
+      "use_repo_curve": true,
+      "use_corpus": true,
+      "al": 1.7496,
+      "lift": 0.5333
+    },
+    "tree_baseline_w1": {"w_max": 1, "max_nodes": 16, "al": 1.1566},
+    "tree_best_w4": {"w_max": 4, "max_nodes": 16, "al": 1.1595, "lift": 0.0029},
+    "tree_w8_w16": {"w_max": 8, "al": 1.1591, "w_max_16_al": 1.1591},
+    "changes": [
+      "OmniSpecConfig.min_sam_match_len default 4 -> 2",
+      "NemoChonkEngine suffix_use_repo_curve default False -> True",
+      "suffix_max_draft_len default 8 -> 12 (serve default 15 -> 12, start_flight.sh 15 -> 12)",
+      "Spec2026TreeBuilderConfig.max_leaves = 4 enforced in BuildDDTree (matches engine/ddtree.py W_max=4)"
+    ]
+  },
+  "verification": {
+    "test_uring_rls": "PASS (5 runs, 0 io errors, peak_rss 0.160 GiB)",
+    "test_ddtree": "PASS 5/5",
+    "test_omni_suffix": "PASS greedy 1000 seqs 0 mismatches + stochastic 1200 seqs chi2=7.425; head-to-head skipped (bench_spec_beyond_suffix removed by purge 80f5088)",
+    "test_draft_minmax": "PASS 5/5",
+    "test_draft_h1c_ram_offline": "PASS 4/4",
+    "spec2026_tree_max_leaves": "PASS nodes=16 leaves=4",
+    "eval_draft_al_trace": "PASS 8.07s rss=55.5 MiB"
+  },
+  "not_exercised": [
+    "live GPU/NPU decode (forbidden by offline guardrail; no /dev/kfd or /dev/accel/accel0 opened)",
+    "live engine init with the new RAM defaults (avail_gib delta computed analytically from the exact BO/reserve formulas, not measured on GPU)",
+    "live verify_k ReadyFirst backfill scheduling (compiled into libnc16_decode.so; only offline test_uring_rls throughput exercised)",
+    "live Spec2026TreeBuilder path (not wired into draft_minmax.cc; tested via C API offline)",
+    "long-context >1024-token hot KV window behavior after max_hot_kv_tokens 2048 -> 1024",
+    "Penumbra residual streaming (not implemented; would need live GPU verification)"
+  ]
+}

@@ -771,8 +771,8 @@ struct DecodeContext {
   uint32_t embed_rows = 0;
   uint32_t embed_cols = 0;
   uint32_t embed_row_stride = 0;
-  // Direct-mapped 512-entry BF16 embedding row cache (3.0 MiB -> ~0.002 ms hit vs 1.0 ms O_DIRECT!)
-  static constexpr uint32_t kEmbedCacheSlots = 512u;
+  // Direct-mapped 256-entry BF16 embedding row cache (1.5 MiB -> ~0.002 ms hit vs 1.0 ms O_DIRECT!)
+  static constexpr uint32_t kEmbedCacheSlots = 256u;
   std::vector<int32_t> embed_cache_tags;
   std::vector<uint16_t> embed_cache_bf16;
   uint32_t dim = 3072;

@@ -125,7 +125,7 @@ def _bind_omni_abi(lib: ctypes.CDLL) -> None:
 @dataclass
 class OmniSpecConfig:
     max_draft_len: int = 16
-    min_sam_match_len: int = 4
+    min_sam_match_len: int = 2
     max_ppm_rollout: int = 4
     adaptive_mult: float = 2.0
     breakeven_margin: float = 1.025

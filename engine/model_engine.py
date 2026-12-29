@@ -367,7 +367,7 @@ class NemoChonkEngine:
         prefill_backend: str = "auto",
         device_uri: str = "rdna://0?completion_spin_ns=0",
         max_rss_gib: float = HARD_RSS_CAP_GIB,
-        max_hot_kv_tokens: int = 2048,
+        max_hot_kv_tokens: int = 1024,
         enable_lm_head_cs: bool = True,
         cs_index_path: Optional[str | Path] = None,
         enable_penumbra_lm_head: bool = True,
@@ -375,13 +375,13 @@ class NemoChonkEngine:
         enable_suffix_spec: bool = False,
         draft_mode: str = "off",
         dflash2_bin_path: Optional[str | Path] = None,
-        suffix_max_draft_len: int = 8,
-        suffix_use_repo_curve: bool = False,
+        suffix_max_draft_len: int = 12,
+        suffix_use_repo_curve: bool = True,
         use_omni_suffix: bool = True,
         enable_warm_prefill: bool = True,
         use_v5_rls_cache: bool = True,
         rls_burst_guard_reqs: int = 1120,
-        warm_prefill_radix_ram_mib: int = 96,
+        warm_prefill_radix_ram_mib: int = 32,
         warm_prefill_staging_mib: int = 64,
         enable_gdp_ring: bool = False,
         gdp_edit_ring_stride: int = 64,
@@ -1625,7 +1625,7 @@ class NemoChonkEngine:
             + (0.40 if (self.enable_lm_head_cs and not self._exclude_output_weight_from_dense) else 0.0)
             + (self.cfg.dsa_hot_ram_cap_bytes / (1024.0**3))
             + (self.warm_prefill_radix_ram_mib / 1024.0 if self.enable_warm_prefill else 0.0)
-            + (0.07 if self.enable_suffix_spec else 0.0)
+            + (0.03 if self.enable_suffix_spec else 0.0)
             + 0.075  # ~76 MiB safety margin for Cholesky scratch, slot_hdrs, RLS/Python decode-time growth
         )
         avail_gib = max(0.0, self.max_rss_gib - live_rss_gib - hal_dev_gib - extra_res_gib)

@@ -523,7 +523,13 @@ int UringWeightProvider::ReadBatchBlocking(
     }
 
     if (in_flight_ > 0) {
-      const uint32_t want = (next_idx >= requests.size()) ? in_flight_ : 1U;
+      // Batch CQE reaping while more requests remain: waiting for a small
+      // group (<= qd/8) cuts wait_cqe syscalls ~8x while keeping the NVMe
+      // queue nearly full; drain everything once the tail is submitted.
+      const uint32_t batch_want = std::max<uint32_t>(1u, qd / 8u);
+      const uint32_t want = (next_idx >= requests.size())
+                                ? in_flight_
+                                : std::min<uint32_t>(batch_want, in_flight_);
       int rc = WaitCompletions(want, out_completions);
       if (rc < 0 && first_err == 0) first_err = rc;
     }
