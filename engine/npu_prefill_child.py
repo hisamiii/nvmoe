@@ -70,6 +70,15 @@ STRIKE6_MEGA_KERNELS: Tuple[str, ...] = (
     "nc16_4k_w2_hcw2r_mega_m7680_n768_k3584_p256",
     "nc16_4k_w1_relu2_mega_m49152_n1024_k3072",
 )
+ZERO_CPU_VLIW_CODEC_KERNELS: Tuple[str, ...] = (
+    "nc16_v7_huf_pair_w1_vliw",
+    "nc16_v7_huf_pair_w2_vliw",
+    "nc16_v7_shk2_dense_vliw_k768",
+    "nc16_v7_shk2_dense_vliw_k1536",
+    "nc16_v7_shk2_dense_vliw_k3072",
+    "nc16_v7_shk2_dense_vliw_k4096",
+    "nc16_v7_dwz48_dense_vliw",
+)
 ZERO_CPU_FWD_KERNELS: Tuple[str, ...] = (
     "nc16_zcpu_hcwr_bfp8_512",
     "nc16_zcpu_hcwr_bfp8_2048",
@@ -101,6 +110,24 @@ ZERO_CPU_FWD_KERNELS: Tuple[str, ...] = (
     "nc16_4k_dense_m512_n512_k3072",
     "nc16_4k_dense_m512_n1024_k1536",
 )
+
+
+def resolve_zero_cpu_vliw_codec_kernels(
+    kdir: Path | None = None,
+) -> Dict[str, Path]:
+    """Resolves all 7 #1127 VLIW zero-CPU codec .xdna binaries (hard-fails if any missing)."""
+    base = kdir if kdir is not None else (REPO_ROOT / "runtime" / "build" / "npu_kernels")
+    out: Dict[str, Path] = {}
+    missing: List[str] = []
+    for name in ZERO_CPU_VLIW_CODEC_KERNELS:
+        p = base / f"{name}.xdna"
+        if not p.is_file():
+            missing.append(str(p))
+        else:
+            out[name] = p
+    if missing:
+        raise RuntimeError(f"missing required VLIW zero-CPU codec .xdna kernel(s): {missing}")
+    return out
 
 
 def resolve_zero_cpu_fwd_kernels(
@@ -2754,6 +2781,36 @@ class ZeroCpuWeightCodecHooks(ctypes.Structure):
     ]
 
 
+class ZeroCpuLiveTiming(ctypes.Structure):
+    """Exact C ABI mirror of nc16_zcpu_live_timing_t."""
+
+    _fields_ = [
+        ("total_wall_ns", ctypes.c_uint64),
+        ("nvme_iouring_ns", ctypes.c_uint64),
+        ("nvme_bytes_read", ctypes.c_uint64),
+        ("nvme_reads", ctypes.c_uint64),
+        ("codec_shk2_ns", ctypes.c_uint64),
+        ("codec_dwz48_ns", ctypes.c_uint64),
+        ("codec_huf_w1_ns", ctypes.c_uint64),
+        ("codec_huf_w2_ns", ctypes.c_uint64),
+        ("codec_dispatches", ctypes.c_uint64),
+        ("dense_gemm_ns", ctypes.c_uint64),
+        ("moe_gemm_ns", ctypes.c_uint64),
+        ("gdp_ns", ctypes.c_uint64),
+        ("dsa_ns", ctypes.c_uint64),
+        ("aux_ns", ctypes.c_uint64),
+        ("sync_overhead_ns", ctypes.c_uint64),
+        ("peak_rss_kib", ctypes.c_uint64),
+        ("swap_kib", ctypes.c_uint64),
+        ("cpu_compute_bytes", ctypes.c_uint64),
+        ("vliw_codecs_loaded", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+    def to_dict(self) -> Dict[str, int]:
+        return {name: int(getattr(self, name)) for name, _ in self._fields_}
+
+
 class ZeroCpuFwdExecutor:
     """Thin ctypes binding to `runtime/build/libnc16_zero_cpu_fwd.so`.
 
@@ -2802,6 +2859,28 @@ class ZeroCpuFwdExecutor:
             ctypes.POINTER(ZeroCpuFwdLedger),
         ]
         lib.nc16_zcpu_fwd_execute_live.restype = ctypes.c_int
+        lib.nc16_zcpu_fwd_execute_live_profiled.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
+            ctypes.POINTER(ZeroCpuWeightCodecHooks),
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.POINTER(ZeroCpuFwdLedger),
+            ctypes.c_int, ctypes.POINTER(ZeroCpuLiveTiming),
+        ]
+        lib.nc16_zcpu_fwd_execute_live_profiled.restype = ctypes.c_int
+        lib.nc16_zcpu_vliw_codec_open.argtypes = [
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p
+        ]
+        lib.nc16_zcpu_vliw_codec_open.restype = ctypes.c_void_p
+        lib.nc16_zcpu_vliw_codec_close.argtypes = [ctypes.c_void_p]
+        lib.nc16_zcpu_vliw_codec_close.restype = None
+        lib.nc16_zcpu_vliw_codec_fill_hooks.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ZeroCpuWeightCodecHooks)
+        ]
+        lib.nc16_zcpu_vliw_codec_fill_hooks.restype = ctypes.c_int
+        lib.nc16_zcpu_vliw_codec_get_timing.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ZeroCpuLiveTiming)
+        ]
+        lib.nc16_zcpu_vliw_codec_get_timing.restype = ctypes.c_int
         self.lib = lib
 
     def last_error(self) -> str:

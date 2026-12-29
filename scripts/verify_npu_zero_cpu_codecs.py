@@ -26,6 +26,10 @@ import struct
 import sys
 import time
 
+os.environ["HIP_VISIBLE_DEVICES"] = ""
+os.environ["ROCR_VISIBLE_DEVICES"] = ""
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
 import numpy as np
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -41,27 +45,38 @@ from test_npu_zero_cpu_codecs_offline import (  # noqa: E402
 )
 
 DEFAULT_MODEL = "/home/q/Development/Projects/nemochonk-16g/models/nemochonk-nano-95b-mxfp4-v7.nc16"
-DEFAULT_HAL = "/home/q/Development/Projects/nemochonk-16g/runtime/build/libxdna_hal.so"
+DEFAULT_HAL = "/home/q/Development/Projects/nemochonk-16g/runtime/build/libnc16_xdna_hal.so"
 DEFAULT_KERNEL_DIR = REPO_ROOT / "runtime" / "build" / "npu_kernels"
 
 
 class XdnaHal:
-    """Thin ctypes wrapper over `libxdna_hal.so` (never opened on `--dry-run`)."""
+    """Thin ctypes wrapper over `libnc16_xdna_hal.so` (never opened on `--dry-run`)."""
 
-    def __init__(self, hal_path: str):
+    def __init__(self, hal_path: str, device_uri: str = "xdna://0?columns=8"):
         self.lib = ctypes.CDLL(hal_path)
-        self.lib.xdna_hal_open.restype = ctypes.c_void_p
-        self.lib.xdna_hal_close.argtypes = [ctypes.c_void_p]
-        self.lib.xdna_hal_load_kernel.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-        self.lib.xdna_hal_load_kernel.restype = ctypes.c_void_p
-        self.lib.xdna_hal_alloc_bo.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32]
-        self.lib.xdna_hal_alloc_bo.restype = ctypes.c_void_p
-        self.lib.xdna_hal_map_bo.argtypes = [ctypes.c_void_p]
-        self.lib.xdna_hal_map_bo.restype = ctypes.c_void_p
-        self.lib.xdna_hal_free_bo.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        self.lib.xdna_hal_flush_bo.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
-        self.lib.xdna_hal_invalidate_bo.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
-        self.lib.xdna_hal_dispatch_sync.argtypes = [
+        self.lib.nc16_xdna_open.argtypes = [ctypes.c_char_p]
+        self.lib.nc16_xdna_open.restype = ctypes.c_void_p
+        self.lib.nc16_xdna_close.argtypes = [ctypes.c_void_p]
+        self.lib.nc16_xdna_close.restype = None
+        self.lib.nc16_xdna_last_error.argtypes = []
+        self.lib.nc16_xdna_last_error.restype = ctypes.c_char_p
+        self.lib.nc16_xdna_load_elf.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self.lib.nc16_xdna_load_elf.restype = ctypes.c_void_p
+        self.lib.nc16_xdna_unload_elf.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.lib.nc16_xdna_unload_elf.restype = None
+        self.lib.nc16_xdna_lookup_kernel.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p]
+        self.lib.nc16_xdna_lookup_kernel.restype = ctypes.c_void_p
+        self.lib.nc16_xdna_alloc_buffer.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(ctypes.c_void_p)
+        ]
+        self.lib.nc16_xdna_alloc_buffer.restype = ctypes.c_void_p
+        self.lib.nc16_xdna_free_buffer.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.lib.nc16_xdna_free_buffer.restype = None
+        self.lib.nc16_xdna_flush_buffer.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64]
+        self.lib.nc16_xdna_flush_buffer.restype = ctypes.c_int
+        self.lib.nc16_xdna_invalidate_buffer.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64]
+        self.lib.nc16_xdna_invalidate_buffer.restype = ctypes.c_int
+        self.lib.nc16_xdna_dispatch_sync.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_void_p),
@@ -69,24 +84,49 @@ class XdnaHal:
             ctypes.POINTER(ctypes.c_uint64),
             ctypes.POINTER(ctypes.c_uint32),
             ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint64),
         ]
-        self.lib.xdna_hal_dispatch_sync.restype = ctypes.c_int
-        self.ctx = self.lib.xdna_hal_open()
+        self.lib.nc16_xdna_dispatch_sync.restype = ctypes.c_int
+        self._execs: list[ctypes.c_void_p] = []
+        self.ctx = self.lib.nc16_xdna_open(device_uri.encode())
         if not self.ctx:
-            raise RuntimeError("xdna_hal_open() failed — check /dev/accel/accel0")
+            err = self.lib.nc16_xdna_last_error()
+            raise RuntimeError(f"nc16_xdna_open({device_uri!r}) failed: {err.decode() if err else 'unknown'}")
+
+    def last_error(self) -> str:
+        err = self.lib.nc16_xdna_last_error()
+        return err.decode("utf-8", errors="replace") if err else ""
+
+    def load_kernel(self, elf_path: pathlib.Path, sym: str | None = None) -> ctypes.c_void_p:
+        ex = self.lib.nc16_xdna_load_elf(self.ctx, str(elf_path).encode())
+        if not ex:
+            raise RuntimeError(f"nc16_xdna_load_elf({elf_path}) failed: {self.last_error()}")
+        self._execs.append(ex)
+        export_name = sym or elf_path.stem
+        kh = self.lib.nc16_xdna_lookup_kernel(self.ctx, ex, export_name.encode())
+        if not kh:
+            raise RuntimeError(f"nc16_xdna_lookup_kernel({export_name}) failed: {self.last_error()}")
+        return kh
 
     def close(self) -> None:
         if self.ctx:
-            self.lib.xdna_hal_close(self.ctx)
+            for ex in self._execs:
+                self.lib.nc16_xdna_unload_elf(self.ctx, ex)
+            self._execs.clear()
+            self.lib.nc16_xdna_close(self.ctx)
             self.ctx = None
 
     def alloc_numpy(self, nbytes: int) -> tuple[ctypes.c_void_p, np.ndarray]:
-        bo = self.lib.xdna_hal_alloc_bo(self.ctx, nbytes, 0)
-        if not bo:
-            raise RuntimeError(f"xdna_hal_alloc_bo({nbytes}) failed")
-        ptr = self.lib.xdna_hal_map_bo(bo)
-        arr = np.ctypeslib.as_array((ctypes.c_uint8 * nbytes).from_address(ptr))
+        host_ptr = ctypes.c_void_p(0)
+        bo = self.lib.nc16_xdna_alloc_buffer(self.ctx, nbytes, 64, ctypes.byref(host_ptr))
+        if not bo or not host_ptr.value:
+            raise RuntimeError(f"nc16_xdna_alloc_buffer({nbytes}) failed: {self.last_error()}")
+        arr = np.ctypeslib.as_array((ctypes.c_uint8 * nbytes).from_address(host_ptr.value))
         return bo, arr
+
+    def free_bo(self, bo: ctypes.c_void_p) -> None:
+        self.lib.nc16_xdna_free_buffer(self.ctx, bo)
 
     def run_4buf(
         self,
@@ -99,30 +139,31 @@ class XdnaHal:
         o_arr = (ctypes.c_uint64 * n)(*([0] * n))
         l_arr = (ctypes.c_uint64 * n)(*[b[1] for b in bos])
         a_arr = (ctypes.c_uint32 * n)(*[b[2] for b in bos])
+        exec_ns = ctypes.c_uint64(0)
+        # Flush ALL BOs before dispatch (including WRITE BOs touched by CPU fill(0)
+        # so subsequent x86 CLFLUSH invalidate cannot write stale dirty zeros over NPU DRAM!).
         for bo, sz, acc in bos:
-            if acc == 1:
-                self.lib.xdna_hal_flush_bo(bo, 0, sz)
-        # Warmup
-        rc = self.lib.xdna_hal_dispatch_sync(self.ctx, kh, b_arr, o_arr, l_arr, a_arr, n)
+            self.lib.nc16_xdna_flush_buffer(bo, 0, sz)
+        # Warmup (auto_cache_sync=0 since inputs already flushed)
+        rc = self.lib.nc16_xdna_dispatch_sync(self.ctx, kh, b_arr, o_arr, l_arr, a_arr, n, 0, ctypes.byref(exec_ns))
         if rc != 0:
-            raise RuntimeError(f"dispatch_sync warmup failed rc={rc}")
+            raise RuntimeError(f"dispatch_sync warmup failed rc={rc}: {self.last_error()}")
         times_ms = []
         for _ in range(iters):
             t0 = time.perf_counter()
-            rc = self.lib.xdna_hal_dispatch_sync(self.ctx, kh, b_arr, o_arr, l_arr, a_arr, n)
+            rc = self.lib.nc16_xdna_dispatch_sync(self.ctx, kh, b_arr, o_arr, l_arr, a_arr, n, 0, ctypes.byref(exec_ns))
             t1 = time.perf_counter()
             if rc != 0:
-                raise RuntimeError(f"dispatch_sync failed rc={rc}")
+                raise RuntimeError(f"dispatch_sync failed rc={rc}: {self.last_error()}")
             times_ms.append((t1 - t0) * 1e3)
         for bo, sz, acc in bos:
             if acc == 2:
-                self.lib.xdna_hal_invalidate_bo(bo, 0, sz)
+                self.lib.nc16_xdna_invalidate_buffer(bo, 0, sz)
         return times_ms
 
 
 def bench_w1_live(hal: XdnaHal, kdir: pathlib.Path, f, tables: dict, experts: list, iters: int) -> None:
-    kh = hal.lib.xdna_hal_load_kernel(hal.ctx, str(kdir / "nc16_v7_huf_pair_w1_vliw.xdna").encode())
-    assert kh, "failed to load nc16_v7_huf_pair_w1_vliw.xdna"
+    kh = hal.load_kernel(kdir / "nc16_v7_huf_pair_w1_vliw.xdna")
     exp = experts[0]
     f.seek(exp["file_offset"])
     slab = f.read(exp["slab_bytes"])
@@ -196,7 +237,7 @@ def bench_w1_live(hal: XdnaHal, kdir: pathlib.Path, f, tables: dict, experts: li
     arr_s1.fill(0)
     arr_o.fill(0)
     # Write packet 0 into arr_s0[0:10752]
-    arr_s0[0:384] = e_val.tobytes()
+    arr_s0[0:384] = e_val.reshape(-1)
     arr_s0[384:448] = np.frombuffer(ctx_bits.tobytes(), dtype=np.uint8)
     arr_s0[512:10752] = strip_bs.reshape(-1)
 
@@ -212,14 +253,14 @@ def bench_w1_live(hal: XdnaHal, kdir: pathlib.Path, f, tables: dict, experts: li
         mism += sum(a != b for a, b in zip(got, ref_kbs[kb]))
     assert mism == 0, f"W1 LIVE PARITY MISMATCH: {mism}/13824 B!"
     med = statistics.median(ms)
-    print(f"[LIVE PASS] nc16_v7_huf_pair_w1_vliw : parity=0/13824B med={med:.3f} ms/expert (min={min(ms):.3f}) | vs #1094 0.694 ms = {0.694/med:.2f}x")
+    gbps = (3538944 / 1e9) / (med * 1e-3)
+    print(f"[LIVE PASS] nc16_v7_huf_pair_w1_vliw : parity=0/13824B med={med:.3f} ms/expert (min={min(ms):.3f}, {gbps:.2f} GB/s out) | vs #1094 0.694 ms = {0.694/med:.2f}x")
     for bo in (bo_l, bo_s0, bo_s1, bo_o):
-        hal.lib.xdna_hal_free_bo(hal.ctx, bo)
+        hal.free_bo(bo)
 
 
 def bench_w2_live(hal: XdnaHal, kdir: pathlib.Path, f, tables: dict, experts: list, iters: int) -> None:
-    kh = hal.lib.xdna_hal_load_kernel(hal.ctx, str(kdir / "nc16_v7_huf_pair_w2_vliw.xdna").encode())
-    assert kh, "failed to load nc16_v7_huf_pair_w2_vliw.xdna"
+    kh = hal.load_kernel(kdir / "nc16_v7_huf_pair_w2_vliw.xdna")
     exp = experts[0]
     f.seek(exp["file_offset"])
     slab = f.read(exp["slab_bytes"])
@@ -289,9 +330,10 @@ def bench_w2_live(hal: XdnaHal, kdir: pathlib.Path, f, tables: dict, experts: li
     mism = sum(a != b for a, b in zip(got, w2_ref))
     assert mism == 0, f"W2 LIVE PARITY MISMATCH: {mism}/6912 B!"
     med = statistics.median(ms)
-    print(f"[LIVE PASS] nc16_v7_huf_pair_w2_vliw : parity=0/6912B  med={med:.3f} ms/expert (min={min(ms):.3f}) | vs #1094 0.756 ms = {0.756/med:.2f}x")
+    gbps = (3538944 / 1e9) / (med * 1e-3)
+    print(f"[LIVE PASS] nc16_v7_huf_pair_w2_vliw : parity=0/6912B  med={med:.3f} ms/expert (min={min(ms):.3f}, {gbps:.2f} GB/s out) | vs #1094 0.756 ms = {0.756/med:.2f}x")
     for bo in (bo_l, bo_s0, bo_s1, bo_o):
-        hal.lib.xdna_hal_free_bo(hal.ctx, bo)
+        hal.free_bo(bo)
 
 
 def bench_shk2_live(hal: XdnaHal, kdir: pathlib.Path, f, tables: dict, dense: dict, iters: int) -> None:
@@ -303,8 +345,7 @@ def bench_shk2_live(hal: XdnaHal, kdir: pathlib.Path, f, tables: dict, dense: di
     ]
     for K, tname in targets:
         cfg = SHK2_K_CONFIGS[K]
-        kh = hal.lib.xdna_hal_load_kernel(hal.ctx, str(kdir / f"nc16_v7_shk2_dense_vliw_k{K}.xdna").encode())
-        assert kh, f"failed to load shk2 k={K}"
+        kh = hal.load_kernel(kdir / f"nc16_v7_shk2_dense_vliw_k{K}.xdna")
         td = dense[tname]
         N = td["shape"][0]
         smode = td["flags"] & 3
@@ -426,14 +467,14 @@ def bench_shk2_live(hal: XdnaHal, kdir: pathlib.Path, f, tables: dict, dense: di
         assert mism == 0, f"SHK2 K={K} LIVE PARITY MISMATCH: {mism}/{cfg['out_bytes']} B!"
         med = statistics.median(ms)
         wts = 512 * K
-        print(f"[LIVE PASS] nc16_v7_shk2_dense_vliw_k{K:4d}: parity=0/{cfg['out_bytes']:4d}B med={med:.3f} ms / 512x{K} ({wts/(med*1e6):.2f} B wts/s)")
+        gbps = ((512 * K * 9 / 8) / 1e9) / (med * 1e-3)
+        print(f"[LIVE PASS] nc16_v7_shk2_dense_vliw_k{K:4d}: parity=0/{cfg['out_bytes']:4d}B med={med:.3f} ms / 512x{K} (min={min(ms):.3f}, {wts/(med*1e6):.2f} B wts/s, {gbps:.2f} GB/s out)")
         for bo in (bo_m, bo_s0, bo_s1, bo_o):
-            hal.lib.xdna_hal_free_bo(hal.ctx, bo)
+            hal.free_bo(bo)
 
 
 def bench_dwz48_live(hal: XdnaHal, kdir: pathlib.Path, f, tables: dict, dense: dict, iters: int) -> None:
-    kh = hal.lib.xdna_hal_load_kernel(hal.ctx, str(kdir / "nc16_v7_dwz48_dense_vliw.xdna").encode())
-    assert kh, "failed to load nc16_v7_dwz48_dense_vliw.xdna"
+    kh = hal.load_kernel(kdir / "nc16_v7_dwz48_dense_vliw.xdna")
     td = dense["layers.5.shared_experts.w2.weight"]
     N, K = td["shape"][0], td["shape"][1]
     _, lut_b = tables[(4, td["table_id"])]
@@ -523,9 +564,10 @@ def bench_dwz48_live(hal: XdnaHal, kdir: pathlib.Path, f, tables: dict, dense: d
     mism = sum(a != b for a, b in zip(got, ref_bfp8))
     assert mism == 0, f"DWZ48 LIVE PARITY MISMATCH: {mism}/3456 B!"
     med = statistics.median(ms)
-    print(f"[LIVE PASS] nc16_v7_dwz48_dense_vliw  : parity=0/3456B  med={med:.3f} ms/disp (786k wts -> 3072x4096={16*med:.2f} ms)")
+    gbps = ((786432 * 9 / 8) / 1e9) / (med * 1e-3)
+    print(f"[LIVE PASS] nc16_v7_dwz48_dense_vliw  : parity=0/3456B  med={med:.3f} ms/disp (min={min(ms):.3f}, {gbps:.2f} GB/s out, 786k wts -> 3072x4096={16*med:.2f} ms)")
     for bo in (bo_l, bo_s0, bo_s1, bo_o):
-        hal.lib.xdna_hal_free_bo(hal.ctx, bo)
+        hal.free_bo(bo)
 
 
 def main() -> None:

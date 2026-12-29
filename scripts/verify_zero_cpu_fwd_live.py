@@ -48,12 +48,15 @@ from engine.npu_prefill_child import (
     ZERO_CPU_FWD_SO,
     ZeroCpuFwdExecutor,
     ZeroCpuFwdLedger,
+    ZeroCpuLiveTiming,
     ZeroCpuWeightCodecHooks,
     assert_v7_nc16_archive,
     resolve_zero_cpu_fwd_kernels,
+    resolve_zero_cpu_vliw_codec_kernels,
 )
 
 DEFAULT_LENGTHS = (2048, 4096, 8192, 32768)
+DEFAULT_V7_NC16_PATH = REPO_ROOT / "models" / "nemochonk-nano-95b-mxfp4-v7.nc16"
 
 
 def _format_gb(n_bytes: int) -> str:
@@ -114,11 +117,13 @@ def run_live_silicon(
     nc16_path: pathlib.Path,
     kernel_dir: pathlib.Path,
     xdna_uri: str,
+    profile_sync: bool = False,
 ) -> Dict[str, object]:
     """Live /dev/accel/accel0 runner (NOT called unless --live is explicitly passed)."""
     assert_fd_isolated()
     assert_v7_nc16_archive(nc16_path)
     resolve_zero_cpu_fwd_kernels(kernel_dir)
+    resolve_zero_cpu_vliw_codec_kernels(kernel_dir)
 
     hal_so = REPO_ROOT / "runtime" / "build" / "libnc16_xdna_hal.so"
     if not hal_so.is_file():
@@ -136,17 +141,23 @@ def run_live_silicon(
     if not xdna_ctx:
         raise RuntimeError(f"nc16_xdna_open({xdna_uri!r}) failed")
 
-    # Merge point for sibling `nemochonk-npu-codec-vliw` weight-decode ELFs:
-    hooks = ZeroCpuWeightCodecHooks(
-        user_ctx=None,
-        shk2_elf_path=str(kernel_dir / "nc16_v7_shk2_dense_fast.xdna").encode("utf-8"),
-        dwz48_elf_path=str(kernel_dir / "nc16_v7_dwz48_dense_fast.xdna").encode("utf-8"),
-        huf_w1_elf_path=str(kernel_dir / "nc16_v7_huf_pair_w1_fast.xdna").encode("utf-8"),
-        huf_w2_elf_path=str(kernel_dir / "nc16_v7_huf_pair_w2_fast.xdna").encode("utf-8"),
-        decode_dense_shk2=None,
-        decode_dense_dwz48=None,
-        decode_moe_huf_pair=None,
+    # Wire ALL 7 #1127 VLIW codec ELFs + strict v7.nc16 O_DIRECT io_uring runtime
+    # directly into #1128's C-ABI ZeroCpuWeightCodecHooks!
+    codec_ctx = ex.lib.nc16_zcpu_vliw_codec_open(
+        str(nc16_path).encode("utf-8"),
+        str(kernel_dir).encode("utf-8"),
+        str(hal_so).encode("utf-8"),
+        xdna_ctx,
     )
+    if not codec_ctx:
+        hal.nc16_xdna_close(xdna_ctx)
+        raise RuntimeError(f"nc16_zcpu_vliw_codec_open failed: {ex.last_error()}")
+
+    hooks = ZeroCpuWeightCodecHooks()
+    if ex.lib.nc16_zcpu_vliw_codec_fill_hooks(codec_ctx, ctypes.byref(hooks)) != 0:
+        ex.lib.nc16_zcpu_vliw_codec_close(codec_ctx)
+        hal.nc16_xdna_close(xdna_ctx)
+        raise RuntimeError(f"nc16_zcpu_vliw_codec_fill_hooks failed: {ex.last_error()}")
 
     out_rows: Dict[str, Dict[str, object]] = {}
     try:
@@ -170,9 +181,10 @@ def run_live_silicon(
                 out_gdp = np.zeros((cfg.n_gdp_layers * GDP_LAYER_ELEMS,), dtype=np.float32)
                 out_kv = np.zeros((cfg.n_dsa_layers, L, DSA_KV_BYTES_PER_TOK_PER_LAYER), dtype=np.uint8)
                 led = ZeroCpuFwdLedger()
+                tim = ZeroCpuLiveTiming()
 
                 t0 = time.perf_counter()
-                rc = ex.lib.nc16_zcpu_fwd_execute_live(
+                rc = ex.lib.nc16_zcpu_fwd_execute_live_profiled(
                     plan,
                     str(kernel_dir).encode("utf-8"),
                     str(hal_so).encode("utf-8"),
@@ -183,10 +195,16 @@ def run_live_silicon(
                     out_gdp.ctypes.data,
                     out_kv.ctypes.data,
                     ctypes.byref(led),
+                    1 if profile_sync else 0,
+                    ctypes.byref(tim),
                 )
                 wall_ms = (time.perf_counter() - t0) * 1e3
                 if rc != 0:
                     raise RuntimeError(f"execute_live L={L} failed (rc={rc}): {ex.last_error()}")
+                assert led.cpu_compute_bytes == 0 and tim.cpu_compute_bytes == 0
+                assert led.silent_cpu_fallbacks == 0
+                assert tim.peak_rss_kib <= 16 * 1024 * 1024, f"RSS > 16 GiB: {tim.peak_rss_kib} KiB"
+                assert tim.swap_kib == 0, f"Swap != 0: {tim.swap_kib} KiB"
 
                 blob = serialize_handoff(
                     streams_f32=out_streams,
@@ -196,38 +214,53 @@ def run_live_silicon(
                     logits_f32=None,
                     npu_dispatches=int(led.npu_dispatches_executed),
                 )
-                tps = (L / (wall_ms / 1e3)) if wall_ms > 0 else 0.0
+                exec_ms = tim.total_wall_ns / 1e6
+                tps = (L / (exec_ms / 1e3)) if exec_ms > 0 else 0.0
+                nvme_mb = tim.nvme_bytes_read / 1e6
+                nvme_gbps = (tim.nvme_bytes_read / 1e9) / (tim.nvme_iouring_ns / 1e9) if tim.nvme_iouring_ns > 0 else 0.0
+                rss_gib = tim.peak_rss_kib / (1024.0 * 1024.0)
                 print(
-                    f"[LIVE] L={L:5d} wall={wall_ms:8.2f} ms ({tps:8.1f} tok/s) "
-                    f"dispatches={led.npu_dispatches_executed} cpu_compute_bytes={led.cpu_compute_bytes} "
+                    f"[LIVE] L={L:5d} exec={exec_ms:8.2f} ms (wall={wall_ms:8.2f} ms) "
+                    f"({tps:8.1f} tok/s) disp={led.npu_dispatches_executed} "
+                    f"(codecs={tim.codec_dispatches}, 7/7={tim.vliw_codecs_loaded}) "
+                    f"nvme={nvme_mb:.1f} MB ({nvme_gbps:.2f} GB/s) "
+                    f"cpu_compute={led.cpu_compute_bytes} B VmHWM={rss_gib:.2f} GiB swap={tim.swap_kib} KiB "
                     f"handoff={len(blob)/1e6:.2f} MB"
                 )
                 out_rows[str(L)] = {
+                    "exec_ms": exec_ms,
                     "wall_ms": wall_ms,
                     "tok_per_s": tps,
+                    "nvme_mb": nvme_mb,
+                    "nvme_gbps": nvme_gbps,
+                    "peak_rss_gib": rss_gib,
+                    "swap_kib": int(tim.swap_kib),
                     "handoff_bytes": len(blob),
                     "ledger": led.to_dict(),
+                    "timing": tim.to_dict(),
                 }
             finally:
                 ex.lib.nc16_zcpu_fwd_plan_destroy(plan)
     finally:
+        ex.lib.nc16_zcpu_vliw_codec_close(codec_ctx)
         hal.nc16_xdna_close(xdna_ctx)
-    return {"mode": "live_silicon", "lengths": out_rows}
+    return {"mode": "live_silicon", "profile_sync": bool(profile_sync), "lengths": out_rows}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--lengths", type=str, default="2048,4096,8192,32768")
     ap.add_argument("--kernel-dir", type=pathlib.Path, default=REPO_ROOT / "runtime" / "build" / "npu_kernels")
-    ap.add_argument("--nc16", type=pathlib.Path, default=DEFAULT_NC16_PATH)
-    ap.add_argument("--xdna-uri", type=str, default="xdna://")
+    ap.add_argument("--nc16", type=pathlib.Path, default=DEFAULT_V7_NC16_PATH)
+    ap.add_argument("--xdna-uri", type=str, default="xdna://0?columns=8")
     ap.add_argument("--live", action="store_true", help="Execute live on /dev/accel/accel0 (ONLY when /dev/kfd is idle!)")
+    ap.add_argument("--profile-sync", action="store_true", help="Checkpoint each op category for exact ns breakdown")
     ap.add_argument("--out-json", type=pathlib.Path, default=None)
     args = ap.parse_args()
 
     lengths = [int(x.strip()) for x in args.lengths.split(",") if x.strip()]
     if args.live:
-        res = run_live_silicon(lengths, args.nc16, args.kernel_dir, args.xdna_uri)
+        res = run_live_silicon(lengths, args.nc16, args.kernel_dir, args.xdna_uri, profile_sync=args.profile_sync)
     else:
         res = run_offline_ledger(lengths, args.kernel_dir)
 

@@ -153,7 +153,14 @@ def _emit_shk2_row_driver_uk(
             if i < 11:
                 e(f"  %bp_{i + 1} = padda.modifier {bp}, %m128")
                 bp = f"%bp_{i + 1}"
-        e(f"  %pff, %ppf, %pposf = vst.flush.512 {fp}, {pp}, {posp}")
+        # 12 pushes = 864 B = 13*64 + 32 B; push 1 extra zero block (72 B -> 936 B)
+        # so the 14th 64B line [832..895] commits cleanly into the 896B padded out buffer!
+        e("  %c_z0 = mova.i32 0")
+        e("  %vz0 = vbcst.32 %c_z0")
+        e("  %az0 = vconv.fp32.bf16 %vz0")
+        e("  %az64 = concat(%az0, %az0) : (reg<aie2p.mbms x2>, reg<aie2p.mbms x2>) -> reg<aie2p.mbms x4>")
+        e(f"  %pf_pad, %pp_pad, %ppos_pad = vst.push.bfp16ebs8.from.fp32 {fp}, %az64, {pp}, {posp}")
+        e("  %pff, %ppf, %pposf = vst.flush.512 %pf_pad, %pp_pad, %ppos_pad")
         e("  return")
     else:
         e("  %m128 = mova.modifier 128")
@@ -453,7 +460,7 @@ def _emit_shk2_dec32_direct_uk(lines: list[str], core_sym: str, fn_name: str, sm
         e(f"  %sc_bcp0_{j} = copy %bcol_real : reg<aie2p.ep> -> reg<aie2p.ep>")
         e(f"  %sc_bcp_{j} = padda.modifier %sc_bcp0_{j}, %sc_m_{j}")
         e(f"  %sc_bc_{j} = lda.u8 %sc_bcp_{j}, 0")
-        e(f"  %sc_bexp_{j} = sel.eqz %sc_bc_{j}, %s_rb, %s_bcol_sel")
+        e(f"  %sc_bexp_{j} = sel.eqz %s_rb, %sc_bc_{j}, %s_bcol_sel")
         e(f"  %sc_eb_{j} = lshl {oj}, %c_n31")
         e(f"  low.cond_br %sc_eb_{j}, ^sl_esc_{j}, ^sl_norm_{j} : reg<aie2p.er>")
 

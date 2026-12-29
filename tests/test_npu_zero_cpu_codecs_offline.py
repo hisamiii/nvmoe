@@ -74,8 +74,15 @@ def quant_bfp16_ebs8_from_bf16(bf16_u16: np.ndarray) -> bytes:
             continue
         out[bi * 9] = max_e
         scale = np.ldexp(1.0, 6 - (max_e - 127))
-        for j in range(8):
-            q = int(np.rint(float(row[j]) * scale))
+        qs = [int(np.rint(float(row[j]) * scale)) for j in range(8)]
+        # AIE2P hardware vst.push.bfp16ebs8.from.fp32 bumps shared exponent by +1
+        # when any positive element rounds to +128 (overflowing signed int8 [-128, 127]).
+        if any(q > 127 for q in qs):
+            max_e = min(255, max_e + 1)
+            out[bi * 9] = max_e
+            scale = np.ldexp(1.0, 6 - (max_e - 127))
+            qs = [int(np.rint(float(row[j]) * scale)) for j in range(8)]
+        for j, q in enumerate(qs):
             if q > 127:
                 q = 127
             elif q < -128:

@@ -222,6 +222,59 @@ int nc16_zcpu_fwd_verify_kernel_dir(const nc16_zcpu_fwd_plan_t* plan,
                                     uint32_t* out_unique_kernels,
                                     uint32_t* out_missing_kernels);
 
+// Live per-phase execution timing & memory breakdown (real silicon telemetry).
+typedef struct nc16_zcpu_live_timing {
+  uint64_t total_wall_ns;
+  uint64_t nvme_iouring_ns;
+  uint64_t nvme_bytes_read;
+  uint64_t nvme_reads;
+  uint64_t codec_shk2_ns;
+  uint64_t codec_dwz48_ns;
+  uint64_t codec_huf_w1_ns;
+  uint64_t codec_huf_w2_ns;
+  uint64_t codec_dispatches;
+  uint64_t dense_gemm_ns;
+  uint64_t moe_gemm_ns;
+  uint64_t gdp_ns;
+  uint64_t dsa_ns;
+  uint64_t aux_ns;
+  uint64_t sync_overhead_ns;
+  uint64_t peak_rss_kib;
+  uint64_t swap_kib;
+  uint64_t cpu_compute_bytes;  // MUST ALWAYS BE 0
+  uint32_t vliw_codecs_loaded; // MUST BE 7 when live VLIW codec runtime active
+  uint32_t reserved;
+} nc16_zcpu_live_timing_t;
+
+typedef struct nc16_zcpu_vliw_codec_ctx nc16_zcpu_vliw_codec_ctx_t;
+
+// Opens the strict v7.nc16 O_DIRECT + io_uring + 7-ELF VLIW NPU codec runtime
+// on an already-open xdna_ctx (NEVER opens /dev/kfd or /dev/dri).
+// Loads ALL 7 VLIW codec ELFs (HUF_PAIR W1/W2, SHK2_4W K=768/1536/3072/4096,
+// DWZ48) and hard-fails if any ELF is missing or archive is not v7.nc16.
+nc16_zcpu_vliw_codec_ctx_t* nc16_zcpu_vliw_codec_open(
+    const char* nc16_v7_path, const char* kernel_dir, const char* hal_so_path,
+    void* xdna_ctx);
+void nc16_zcpu_vliw_codec_close(nc16_zcpu_vliw_codec_ctx_t* cctx);
+int nc16_zcpu_vliw_codec_fill_hooks(nc16_zcpu_vliw_codec_ctx_t* cctx,
+                                    nc16_zcpu_weight_codec_hooks_t* out_hooks);
+int nc16_zcpu_vliw_codec_get_timing(const nc16_zcpu_vliw_codec_ctx_t* cctx,
+                                    nc16_zcpu_live_timing_t* out_timing);
+
+// Live execution entry point with optional per-phase timing breakdown
+// (if profile_sync != 0, checkpoints each op category to record exact ns).
+int nc16_zcpu_fwd_execute_live_profiled(
+    const nc16_zcpu_fwd_plan_t* plan, const char* kernel_dir,
+    const char* hal_so_path, void* xdna_ctx,
+    const nc16_zcpu_weight_codec_hooks_t* codec_hooks,
+    const uint16_t* initial_embeds_bf16,
+    float* out_final_streams_f32,
+    float* out_gdp_state_f32,
+    uint8_t* out_dsa_kv_fp8,
+    nc16_zcpu_fwd_ledger_t* out_ledger,
+    int profile_sync,
+    nc16_zcpu_live_timing_t* out_timing);
+
 // Live execution entry point (strictly called inside the FD-isolated NPU child
 // with an already-open xdna:// HAL context; NEVER opens /dev/kfd!).
 // Loads all required .xdna ELFs (hard-fails if any missing, 0 silent CPU

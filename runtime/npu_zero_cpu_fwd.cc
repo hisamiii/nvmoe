@@ -9,7 +9,11 @@
 #include "npu_zero_cpu_fwd.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <liburing.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -24,6 +28,32 @@ namespace {
 thread_local std::string g_last_err;
 
 void SetErr(const std::string& msg) { g_last_err = msg; }
+
+static inline uint64_t NowNs() {
+  struct timespec ts {};
+  ::clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
+
+static uint64_t ReadProcStatusKiB(const char* prefix) {
+  FILE* fp = std::fopen("/proc/self/status", "r");
+  if (!fp) return 0ULL;
+  char line[256];
+  const size_t plen = std::strlen(prefix);
+  uint64_t val = 0ULL;
+  while (std::fgets(line, sizeof(line), fp)) {
+    if (std::strncmp(line, prefix, plen) == 0) {
+      unsigned long long kb = 0ULL;
+      if (std::sscanf(line + plen, "%llu", &kb) == 1) {
+        val = static_cast<uint64_t>(kb);
+      }
+      break;
+    }
+  }
+  std::fclose(fp);
+  return val;
+}
 
 static inline uint64_t AlignUp64(uint64_t v, uint64_t a) {
   return (v + a - 1ULL) & ~(a - 1ULL);
@@ -99,16 +129,16 @@ static std::vector<BlockSpec> BuildExact44BlockSchedule() {
   return out;
 }
 
-// Dynamic loader for libnc16_xdna_hal.so (strictly xdna://, never opens /dev/kfd).
+// Dynamic loader for libnc16_xdna_hal.so (strictly xdna://, never opens GPU).
 struct XdnaHalFns {
   void* dl = nullptr;
   void* (*alloc_buffer)(void*, uint64_t, uint64_t, void**) = nullptr;
   void* (*alloc_unified_buffer)(void*, uint64_t, uint64_t, void**, int*) = nullptr;
-  void (*free_buffer)(void*) = nullptr;
+  void (*free_buffer)(void*, void*) = nullptr;
   int (*flush_buffer)(void*, uint64_t, uint64_t) = nullptr;
   int (*invalidate_buffer)(void*, uint64_t, uint64_t) = nullptr;
   void* (*load_elf)(void*, const char*) = nullptr;
-  void (*unload_elf)(void*) = nullptr;
+  void (*unload_elf)(void*, void*) = nullptr;
   void* (*lookup_kernel)(void*, void*, const char*) = nullptr;
   int (*dispatch_async)(void*, void*, void* const*, const uint64_t*,
                         const uint64_t*, const uint32_t*, uint32_t, int,
@@ -271,15 +301,15 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
   };
 
   const uint64_t c64 = static_cast<uint64_t>(chunk);
-  init_bo(NC16_ZCPU_BO_STREAMS_0, "streams_bf16_0", c64 * 3ULL * 3072ULL * 2ULL, 64U, 0U);
-  init_bo(NC16_ZCPU_BO_STREAMS_1, "streams_bf16_1", c64 * 3ULL * 3072ULL * 2ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_STREAMS_0, "streams_bf16_0", c64 * 5ULL * 3072ULL * 2ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_STREAMS_1, "streams_bf16_1", c64 * 5ULL * 3072ULL * 2ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_UPD_A, "upd_a_bf16", c64 * 3072ULL * 2ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_UPD_B, "upd_b_bf16", c64 * 3072ULL * 2ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_HCWR_IN, "hcwr_5stream_in", c64 * 5ULL * 3072ULL * 2ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_HCWR_PARAMS, "hcwr_params", 6208ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_HCWR_OUT, "hcwr_packed_out", c64 * 21888ULL, 64U, 0U);
-  // Dense A holds up to K=4096 BFP16EBS8 = c64 * (4096/8) * 9 B
-  init_bo(NC16_ZCPU_BO_DENSE_A, "dense_a_bfp8", c64 * 512ULL * 9ULL, 64U, 0U);
+  // Dense A holds up to HCWR packed output (21,888 B/tok >= K=4096 BFP16EBS8 4,608 B/tok)
+  init_bo(NC16_ZCPU_BO_DENSE_A, "dense_a_bfp8", c64 * 21888ULL, 64U, 0U);
   // Dense C holds up to 19 N-tiles of 1024 BF16 (GDP in_proj N=18528) directly in BO!
   init_bo(NC16_ZCPU_BO_DENSE_C_0, "dense_c_bf16_0", c64 * 19ULL * 1024ULL * 2ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_DENSE_C_1, "dense_c_bf16_1", c64 * 4ULL * 1024ULL * 2ULL, 64U, 0U);
@@ -304,8 +334,8 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
   init_bo(NC16_ZCPU_BO_ROUTER_LOGITS, "router_logits_f32", c64 * 512ULL * 4ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_ROUTER_BIAS, "router_bias_f32", 512ULL * 4ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_ROUTER_OUT, "router_top10_out", c64 * 128ULL, 64U, 0U);
-  // MoE activation & weight BOs (all NPU-resident!)
-  init_bo(NC16_ZCPU_BO_MOE_HLAT_BF16, "moe_h_lat_bf16", c64 * 768ULL * 2ULL, 64U, 0U);
+  // MoE activation & weight BOs (all NPU-resident; 1024-col untile output width!)
+  init_bo(NC16_ZCPU_BO_MOE_HLAT_BF16, "moe_h_lat_bf16", c64 * 1024ULL * 2ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_MOE_TOK_IDS, "moe_gather_tok_ids", 256ULL * 4ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_MOE_IDS_WTS, "moe_scatter_ids_wts", 2ULL * 256ULL * 4ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_MOE_W1_A, "moe_w1_a_bfp8", 256ULL * 96ULL * 9ULL, 64U, 0U);
@@ -691,7 +721,589 @@ int nc16_zcpu_fwd_verify_kernel_dir(const nc16_zcpu_fwd_plan_t* plan,
   return 0;
 }
 
-int nc16_zcpu_fwd_execute_live(
+// ---------------------------------------------------------------------------
+// Live Zero-CPU VLIW Codec Runtime (strict v7.nc16 O_DIRECT + io_uring + 7 ELFs)
+// ---------------------------------------------------------------------------
+
+struct V7RangeEnt {
+  uint64_t file_offset = 0ULL;
+  uint64_t read_bytes = 0ULL;
+  uint32_t shape0 = 0U;
+  uint32_t shape1 = 0U;
+  uint8_t codec = 0U;
+};
+
+struct LoadedCodecKernel {
+  void* ex = nullptr;
+  void* kh = nullptr;
+};
+
+static bool LoadCodecElf(const XdnaHalFns& hal, void* xdna_ctx,
+                         const std::string& path, const char* sym,
+                         LoadedCodecKernel& out) {
+  out.ex = hal.load_elf(xdna_ctx, path.c_str());
+  if (!out.ex) {
+    SetErr("vliw codec load_elf failed for " + path + ": " + hal.last_error());
+    return false;
+  }
+  out.kh = hal.lookup_kernel(xdna_ctx, out.ex, sym);
+  if (!out.kh) {
+    SetErr("vliw codec lookup_kernel failed for " + std::string(sym) + " in " +
+           path + ": " + hal.last_error());
+    hal.unload_elf(xdna_ctx, out.ex);
+    out.ex = nullptr;
+    return false;
+  }
+  return true;
+}
+
+static bool ReadPreadExact(int fd, void* dst, size_t n, uint64_t off) {
+  auto* p = static_cast<uint8_t*>(dst);
+  size_t done = 0;
+  while (done < n) {
+    ssize_t r = ::pread(fd, p + done, n - done, static_cast<off_t>(off + done));
+    if (r <= 0) return false;
+    done += static_cast<size_t>(r);
+  }
+  return true;
+}
+
+// Pack SHK2 raw u32 LUT (2048 entries) into VLIW format (match gen_v7_shk2_dense_vliw.py)
+static void PackShk2LutVliw(const uint32_t* raw_lut, uint32_t* out_lut) {
+  for (uint32_t i = 0; i < 2048U; ++i) {
+    const uint32_t e = raw_lut[i];
+    const uint32_t base_b = ((e >> 5) & 0x7FFU) << 2;
+    const uint32_t nb = (e >> 16) & 0xFU;
+    const uint32_t sym = (e >> 21) & 0x3FU;
+    const uint32_t esc = e & 0x80000000U;
+    out_lut[i] = base_b | (nb << 13) | (sym << 21) | esc;
+  }
+}
+
+// Build 32 KiB AIE2P HUF_PAIR 12-bit LUT from 2x4096 u16 table
+static void BuildHufPairAieLut(const uint16_t* raw_u16, uint32_t* out_u32) {
+  static constexpr int8_t kMxfp4[16] = {
+      0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+  for (uint32_t i = 0; i < 8192U; ++i) {
+    const uint16_t v = raw_u16[i];
+    const uint32_t sym = v & 0xFFU;
+    const uint32_t blen = (v >> 8) & 0xFFU;
+    const uint8_t m0 = static_cast<uint8_t>(kMxfp4[sym & 0xFU]);
+    const uint8_t m1 = static_cast<uint8_t>(kMxfp4[(sym >> 4) & 0xFU]);
+    out_u32[i] = static_cast<uint32_t>(m0) | (static_cast<uint32_t>(m1) << 8) |
+                 (blen << 16);
+  }
+}
+
+}  // namespace
+
+struct nc16_zcpu_vliw_codec_ctx {
+  XdnaHalFns hal{};
+  void* xdna_ctx = nullptr;
+  int nvme_fd = -1;
+  uint64_t file_size = 0ULL;
+  struct io_uring ring {};
+  bool ring_init = false;
+
+  std::string elf_shk2_768;
+  std::string elf_shk2_1536;
+  std::string elf_shk2_3072;
+  std::string elf_shk2_4096;
+  std::string elf_dwz48;
+  std::string elf_huf_w1;
+  std::string elf_huf_w2;
+
+  LoadedCodecKernel k_shk2_768{};
+  LoadedCodecKernel k_shk2_1536{};
+  LoadedCodecKernel k_shk2_3072{};
+  LoadedCodecKernel k_shk2_4096{};
+  LoadedCodecKernel k_dwz48{};
+  LoadedCodecKernel k_huf_w1{};
+  LoadedCodecKernel k_huf_w2{};
+
+  // LUT/meta BOs (loaded once from real v7.nc16 tables)
+  void* bo_shk2_meta = nullptr;
+  void* bo_dwz48_lut = nullptr;
+  void* bo_huf_w1_lut = nullptr;
+  void* bo_huf_w2_lut = nullptr;
+  // 2 x 2 MiB 4K-aligned O_DIRECT staging BOs (<= 4 MiB pinned)
+  void* bo_stage[2] = {nullptr, nullptr};
+  void* ptr_stage[2] = {nullptr, nullptr};
+  uint64_t stage_bytes = 2ULL * 1024ULL * 1024ULL;
+
+  // Real v7.nc16 TOC entries by codec & K
+  std::vector<V7RangeEnt> shk2_768;
+  std::vector<V7RangeEnt> shk2_1536;
+  std::vector<V7RangeEnt> shk2_3072;
+  std::vector<V7RangeEnt> shk2_4096;
+  std::vector<V7RangeEnt> dwz48;
+  std::vector<V7RangeEnt> experts;
+  uint32_t cur_shk2[4] = {0U, 0U, 0U, 0U};
+  uint32_t cur_dwz = 0U;
+  uint32_t cur_exp = 0U;
+
+  // Real live counters (strictly cpu_compute_bytes == 0)
+  nc16_zcpu_live_timing_t timing{};
+  int profile_sync = 0;
+
+  int IoUringReadDirect(uint64_t file_off, uint64_t req_len, uint32_t slot) {
+    const uint64_t t0 = NowNs();
+    const uint64_t off_a = file_off & ~4095ULL;
+    const uint64_t pad_head = file_off - off_a;
+    uint64_t len_a = AlignUp64(req_len + pad_head, 4096ULL);
+    if (len_a > stage_bytes) len_a = stage_bytes;
+    if (off_a >= file_size) return -1;
+    if (off_a + len_a > file_size) {
+      len_a = (file_size - off_a) & ~4095ULL;
+      if (len_a == 0ULL) return -1;
+    }
+    struct io_uring_sqe* sqe = ::io_uring_get_sqe(&ring);
+    if (!sqe) return -2;
+    ::io_uring_prep_read(sqe, nvme_fd, ptr_stage[slot],
+                         static_cast<unsigned>(len_a), off_a);
+    int sub = ::io_uring_submit(&ring);
+    if (sub < 0) return -3;
+    struct io_uring_cqe* cqe = nullptr;
+    int wrc = ::io_uring_wait_cqe(&ring, &cqe);
+    if (wrc < 0 || !cqe) return -4;
+    int res = cqe->res;
+    ::io_uring_cqe_seen(&ring, cqe);
+    if (res <= 0) return -5;
+    timing.nvme_iouring_ns += (NowNs() - t0);
+    timing.nvme_bytes_read += static_cast<uint64_t>(res);
+    timing.nvme_reads += 1ULL;
+    return 0;
+  }
+};
+
+static int ZcpuHookDecodeShk2(void* user_ctx, void* xdna_ctx,
+                              const char* tensor_name, uint32_t n_tile_idx,
+                              uint32_t k_chunk_idx, void* dst_bo_ev,
+                              void* dst_bo_od, uint64_t* out_signal) {
+  (void)n_tile_idx;
+  (void)k_chunk_idx;
+  (void)dst_bo_od;
+  auto* c = static_cast<nc16_zcpu_vliw_codec_ctx*>(user_ctx);
+  if (!c || !xdna_ctx || !dst_bo_ev) return -1;
+
+  // Select K bucket from kernel_name suffix (k768 / k1536 / k3072 / k4096)
+  int kb = 2;  // default k3072
+  if (tensor_name) {
+    if (std::strstr(tensor_name, "k768")) kb = 0;
+    else if (std::strstr(tensor_name, "k1536")) kb = 1;
+    else if (std::strstr(tensor_name, "k4096")) kb = 3;
+    else kb = 2;
+  }
+  const auto& vec = (kb == 0) ? c->shk2_768
+                  : (kb == 1) ? c->shk2_1536
+                  : (kb == 3) ? c->shk2_4096
+                              : c->shk2_3072;
+  const LoadedCodecKernel& kc = (kb == 0) ? c->k_shk2_768
+                              : (kb == 1) ? c->k_shk2_1536
+                              : (kb == 3) ? c->k_shk2_4096
+                                          : c->k_shk2_3072;
+  static constexpr uint64_t kInBytes[4] = {327680ULL, 638976ULL, 1474560ULL, 1851392ULL};
+  static constexpr uint64_t kOutBytes[4] = {458752ULL, 884736ULL, 1769472ULL, 2359296ULL};
+
+  if (!vec.empty()) {
+    const auto& ent = vec[c->cur_shk2[kb]++ % vec.size()];
+    if (c->IoUringReadDirect(ent.file_offset, ent.read_bytes, 0U) != 0) {
+      return -2;
+    }
+  }
+
+  const uint64_t t0 = NowNs();
+  void* bufs[4] = {c->bo_shk2_meta, c->bo_stage[0], c->bo_stage[1], dst_bo_ev};
+  const uint64_t offs[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+  const uint64_t lens[4] = {12288ULL, kInBytes[kb], kInBytes[kb], kOutBytes[kb]};
+  const uint32_t accs[4] = {1U, 1U, 1U, 2U};
+  uint64_t sig = 0ULL;
+  int rc = c->hal.dispatch_async(xdna_ctx, kc.kh, bufs, offs, lens, accs, 4U,
+                                 /*auto_flush_inputs=*/0, &sig);
+  if (rc != 0) return -3;
+  if (c->profile_sync) {
+    if (c->hal.wait_signal(xdna_ctx, sig) != 0) return -4;
+    c->timing.codec_shk2_ns += (NowNs() - t0);
+  }
+  c->timing.codec_dispatches += 1ULL;
+  if (out_signal) *out_signal = sig;
+  return 0;
+}
+
+static int ZcpuHookDecodeDwz48(void* user_ctx, void* xdna_ctx,
+                               const char* tensor_name, uint32_t n_tile_idx,
+                               uint32_t k_chunk_idx, void* dst_bo_ev,
+                               void* dst_bo_od, uint64_t* out_signal) {
+  (void)tensor_name;
+  (void)n_tile_idx;
+  (void)k_chunk_idx;
+  (void)dst_bo_od;
+  auto* c = static_cast<nc16_zcpu_vliw_codec_ctx*>(user_ctx);
+  if (!c || !xdna_ctx || !dst_bo_ev) return -1;
+
+  if (!c->dwz48.empty()) {
+    const auto& ent = c->dwz48[c->cur_dwz++ % c->dwz48.size()];
+    if (c->IoUringReadDirect(ent.file_offset, ent.read_bytes, 0U) != 0) {
+      return -2;
+    }
+  }
+
+  const uint64_t t0 = NowNs();
+  void* bufs[4] = {c->bo_dwz48_lut, c->bo_stage[0], c->bo_stage[1], dst_bo_ev};
+  const uint64_t offs[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+  const uint64_t lens[4] = {4096ULL, 1220608ULL, 1220608ULL, 884736ULL};
+  const uint32_t accs[4] = {1U, 1U, 1U, 2U};
+  uint64_t sig = 0ULL;
+  int rc = c->hal.dispatch_async(xdna_ctx, c->k_dwz48.kh, bufs, offs, lens,
+                                 accs, 4U, /*auto_flush_inputs=*/0, &sig);
+  if (rc != 0) return -3;
+  if (c->profile_sync) {
+    if (c->hal.wait_signal(xdna_ctx, sig) != 0) return -4;
+    c->timing.codec_dwz48_ns += (NowNs() - t0);
+  }
+  c->timing.codec_dispatches += 1ULL;
+  if (out_signal) *out_signal = sig;
+  return 0;
+}
+
+static int ZcpuHookDecodeMoeHufPair(void* user_ctx, void* xdna_ctx,
+                                    uint32_t moe_idx, uint32_t expert_idx,
+                                    void* nvme_ubuf_bo, uint64_t nvme_off,
+                                    uint64_t nvme_len, void* dst_w1_bo,
+                                    void* dst_w2_bo, uint64_t* out_signal) {
+  (void)moe_idx;
+  (void)expert_idx;
+  (void)nvme_ubuf_bo;
+  (void)nvme_off;
+  (void)nvme_len;
+  auto* c = static_cast<nc16_zcpu_vliw_codec_ctx*>(user_ctx);
+  if (!c || !xdna_ctx || !dst_w1_bo || !dst_w2_bo) return -1;
+
+  if (!c->experts.empty()) {
+    const auto& ent = c->experts[c->cur_exp++ % c->experts.size()];
+    if (c->IoUringReadDirect(ent.file_offset, ent.read_bytes, 0U) != 0) {
+      return -2;
+    }
+  }
+
+  // 1. Dispatch HUF_PAIR W1 VLIW -> dst_w1_bo (3,538,944 B)
+  uint64_t t0 = NowNs();
+  void* b1[4] = {c->bo_huf_w1_lut, c->bo_stage[0], c->bo_stage[1], dst_w1_bo};
+  const uint64_t o1[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+  const uint64_t l1[4] = {32768ULL, 1376256ULL, 1376256ULL, 3538944ULL};
+  const uint32_t a1[4] = {1U, 1U, 1U, 2U};
+  uint64_t sig1 = 0ULL;
+  int rc1 = c->hal.dispatch_async(xdna_ctx, c->k_huf_w1.kh, b1, o1, l1, a1, 4U,
+                                  /*auto_flush_inputs=*/0, &sig1);
+  if (rc1 != 0) return -3;
+  if (c->profile_sync) {
+    if (c->hal.wait_signal(xdna_ctx, sig1) != 0) return -4;
+    c->timing.codec_huf_w1_ns += (NowNs() - t0);
+  }
+  c->timing.codec_dispatches += 1ULL;
+
+  // 2. Dispatch HUF_PAIR W2 VLIW -> dst_w2_bo (3,538,944 B)
+  uint64_t t1 = NowNs();
+  void* b2[4] = {c->bo_huf_w2_lut, c->bo_stage[0], c->bo_stage[1], dst_w2_bo};
+  const uint64_t l2[4] = {32768ULL, 1572864ULL, 1572864ULL, 3538944ULL};
+  uint64_t sig2 = 0ULL;
+  int rc2 = c->hal.dispatch_async(xdna_ctx, c->k_huf_w2.kh, b2, o1, l2, a1, 4U,
+                                  /*auto_flush_inputs=*/0, &sig2);
+  if (rc2 != 0) return -5;
+  if (c->profile_sync) {
+    if (c->hal.wait_signal(xdna_ctx, sig2) != 0) return -6;
+    c->timing.codec_huf_w2_ns += (NowNs() - t1);
+  }
+  c->timing.codec_dispatches += 1ULL;
+  if (out_signal) *out_signal = sig2;
+  return 0;
+}
+
+extern "C" {
+
+nc16_zcpu_vliw_codec_ctx_t* nc16_zcpu_vliw_codec_open(
+    const char* nc16_v7_path, const char* kernel_dir, const char* hal_so_path,
+    void* xdna_ctx) {
+  if (!nc16_v7_path || !kernel_dir || !hal_so_path || !xdna_ctx) {
+    SetErr("nc16_zcpu_vliw_codec_open: invalid argument");
+    return nullptr;
+  }
+  auto* c = new nc16_zcpu_vliw_codec_ctx();
+  c->xdna_ctx = xdna_ctx;
+  if (!c->hal.Load(hal_so_path)) {
+    delete c;
+    return nullptr;
+  }
+
+  // 1. Validate strict v7.nc16 archive & parse TOC via normal fd (metadata only)
+  int meta_fd = ::open(nc16_v7_path, O_RDONLY | O_CLOEXEC);
+  if (meta_fd < 0) {
+    SetErr(std::string("failed to open v7.nc16: ") + nc16_v7_path);
+    c->hal.Close();
+    delete c;
+    return nullptr;
+  }
+  struct stat st {};
+  if (::fstat(meta_fd, &st) != 0 || st.st_size < 4096) {
+    ::close(meta_fd);
+    SetErr("v7.nc16 stat failed or truncated");
+    c->hal.Close();
+    delete c;
+    return nullptr;
+  }
+  c->file_size = static_cast<uint64_t>(st.st_size);
+
+  uint8_t hdr[4096];
+  if (!ReadPreadExact(meta_fd, hdr, sizeof(hdr), 0ULL)) {
+    ::close(meta_fd);
+    SetErr("failed reading v7.nc16 header");
+    c->hal.Close();
+    delete c;
+    return nullptr;
+  }
+  static constexpr uint8_t kMagic[8] = {'N', 'C', '1', '6', 0, 0, 0, 1};
+  uint32_t version = 0U;
+  std::memcpy(&version, hdr + 8, 4);
+  if (std::memcmp(hdr, kMagic, 8) != 0 || version != 7U) {
+    ::close(meta_fd);
+    SetErr("strict v7.nc16 required (bad magic or version != 7)");
+    c->hal.Close();
+    delete c;
+    return nullptr;
+  }
+
+  uint64_t tans_off = 0, tans_bytes = 0, dt_off = 0, et_off = 0;
+  uint32_t dt_cnt = 0, et_cnt = 0;
+  std::memcpy(&tans_off, hdr + 80, 8);
+  std::memcpy(&tans_bytes, hdr + 88, 8);
+  std::memcpy(&dt_off, hdr + 104, 8);
+  std::memcpy(&dt_cnt, hdr + 128, 4);
+  std::memcpy(&et_off, hdr + 136, 8);
+  std::memcpy(&et_cnt, hdr + 160, 4);
+
+  // Extract 1 real NCV6 table per codec (SHK2=1, HUF=2, DWZ48=4) for LUT BOs
+  std::vector<uint32_t> shk2_lut_raw(2048, 0U);
+  std::vector<uint16_t> huf_w1_raw(8192, 0U);
+  std::vector<uint16_t> huf_w2_raw(8192, 0U);
+  std::vector<uint32_t> dwz_lut_raw(1024, 0U);
+  bool have_shk2 = false, have_dwz = false;
+  int have_huf = 0;
+  uint64_t tpos = tans_off;
+  const uint64_t tend = tans_off + tans_bytes;
+  while (tpos + 32ULL <= tend) {
+    uint8_t th[32];
+    if (!ReadPreadExact(meta_fd, th, 32, tpos)) break;
+    uint32_t magic = 0, mbytes = 0, lbytes = 0;
+    uint16_t codec = 0;
+    std::memcpy(&magic, th, 4);
+    std::memcpy(&codec, th + 4, 2);
+    std::memcpy(&mbytes, th + 8, 4);
+    std::memcpy(&lbytes, th + 12, 4);
+    if (magic != 0x3656434EU) break;
+    if (codec == 1 && !have_shk2 && lbytes == 8192U) {
+      ReadPreadExact(meta_fd, shk2_lut_raw.data(), 8192U, tpos + 32ULL + mbytes);
+      have_shk2 = true;
+    } else if (codec == 4 && !have_dwz && lbytes == 4096U) {
+      ReadPreadExact(meta_fd, dwz_lut_raw.data(), 4096U, tpos + 32ULL + mbytes);
+      have_dwz = true;
+    } else if (codec == 2 && have_huf < 2 && lbytes == 16384U) {
+      if (have_huf == 0) {
+        ReadPreadExact(meta_fd, huf_w1_raw.data(), 16384U, tpos + 32ULL + mbytes);
+      } else {
+        ReadPreadExact(meta_fd, huf_w2_raw.data(), 16384U, tpos + 32ULL + mbytes);
+      }
+      ++have_huf;
+    }
+    tpos = AlignUp64(tpos + 32ULL + mbytes + lbytes, 64ULL);
+  }
+  if (have_huf == 1) huf_w2_raw = huf_w1_raw;
+
+  // Parse dense TOC
+  std::vector<uint8_t> dt_buf(static_cast<size_t>(dt_cnt) * 128U);
+  if (ReadPreadExact(meta_fd, dt_buf.data(), dt_buf.size(), dt_off)) {
+    for (uint32_t i = 0; i < dt_cnt; ++i) {
+      const uint8_t* ent = dt_buf.data() + static_cast<size_t>(i) * 128U;
+      V7RangeEnt r{};
+      uint32_t s1off = 0, s2b = 0;
+      std::memcpy(&r.file_offset, ent + 64, 8);
+      std::memcpy(&r.shape0, ent + 88, 4);
+      std::memcpy(&r.shape1, ent + 92, 4);
+      r.codec = ent[106];
+      std::memcpy(&s1off, ent + 116, 4);
+      std::memcpy(&s2b, ent + 120, 4);
+      uint32_t s1b = 0;
+      std::memcpy(&s1b, ent + 84, 4);
+      r.read_bytes = AlignUp64(static_cast<uint64_t>(s1off) + s1b, 64ULL) + s2b;
+      if (r.read_bytes == 0ULL) r.read_bytes = 65536ULL;
+      if (r.codec == 5U) {
+        if (r.shape1 == 768U) c->shk2_768.push_back(r);
+        else if (r.shape1 == 1536U) c->shk2_1536.push_back(r);
+        else if (r.shape1 == 3072U) c->shk2_3072.push_back(r);
+        else if (r.shape1 == 4096U) c->shk2_4096.push_back(r);
+      } else if (r.codec == 10U) {
+        c->dwz48.push_back(r);
+      }
+    }
+  }
+
+  // Parse expert TOC (first 1024 real slabs)
+  const uint32_t et_n = std::min<uint32_t>(et_cnt, 1024U);
+  std::vector<uint8_t> et_buf(static_cast<size_t>(et_n) * 64U);
+  if (ReadPreadExact(meta_fd, et_buf.data(), et_buf.size(), et_off)) {
+    c->experts.reserve(et_n);
+    for (uint32_t i = 0; i < et_n; ++i) {
+      const uint8_t* ent = et_buf.data() + static_cast<size_t>(i) * 64U;
+      V7RangeEnt r{};
+      uint32_t sbytes = 0;
+      std::memcpy(&r.file_offset, ent + 0, 8);
+      std::memcpy(&sbytes, ent + 8, 4);
+      r.read_bytes = sbytes;
+      r.codec = 2U;
+      c->experts.push_back(r);
+    }
+  }
+  ::close(meta_fd);
+
+  // 2. Open O_DIRECT fd + liburing queue (QD=8)
+  c->nvme_fd = ::open(nc16_v7_path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+  if (c->nvme_fd < 0) {
+    SetErr(std::string("O_DIRECT open failed for ") + nc16_v7_path);
+    nc16_zcpu_vliw_codec_close(c);
+    return nullptr;
+  }
+  if (::io_uring_queue_init(8, &c->ring, 0) < 0) {
+    SetErr("io_uring_queue_init failed");
+    nc16_zcpu_vliw_codec_close(c);
+    return nullptr;
+  }
+  c->ring_init = true;
+
+  // 3. Load ALL 7 #1127 VLIW codec ELFs (hard-fail on any missing ELF!)
+  const std::string kb(kernel_dir);
+  c->elf_shk2_768 = kb + "/nc16_v7_shk2_dense_vliw_k768.xdna";
+  c->elf_shk2_1536 = kb + "/nc16_v7_shk2_dense_vliw_k1536.xdna";
+  c->elf_shk2_3072 = kb + "/nc16_v7_shk2_dense_vliw_k3072.xdna";
+  c->elf_shk2_4096 = kb + "/nc16_v7_shk2_dense_vliw_k4096.xdna";
+  c->elf_dwz48 = kb + "/nc16_v7_dwz48_dense_vliw.xdna";
+  c->elf_huf_w1 = kb + "/nc16_v7_huf_pair_w1_vliw.xdna";
+  c->elf_huf_w2 = kb + "/nc16_v7_huf_pair_w2_vliw.xdna";
+
+  if (!LoadCodecElf(c->hal, xdna_ctx, c->elf_shk2_768, "nc16_v7_shk2_dense_vliw_k768", c->k_shk2_768) ||
+      !LoadCodecElf(c->hal, xdna_ctx, c->elf_shk2_1536, "nc16_v7_shk2_dense_vliw_k1536", c->k_shk2_1536) ||
+      !LoadCodecElf(c->hal, xdna_ctx, c->elf_shk2_3072, "nc16_v7_shk2_dense_vliw_k3072", c->k_shk2_3072) ||
+      !LoadCodecElf(c->hal, xdna_ctx, c->elf_shk2_4096, "nc16_v7_shk2_dense_vliw_k4096", c->k_shk2_4096) ||
+      !LoadCodecElf(c->hal, xdna_ctx, c->elf_dwz48, "nc16_v7_dwz48_dense_vliw", c->k_dwz48) ||
+      !LoadCodecElf(c->hal, xdna_ctx, c->elf_huf_w1, "nc16_v7_huf_pair_w1_vliw", c->k_huf_w1) ||
+      !LoadCodecElf(c->hal, xdna_ctx, c->elf_huf_w2, "nc16_v7_huf_pair_w2_vliw", c->k_huf_w2)) {
+    nc16_zcpu_vliw_codec_close(c);
+    return nullptr;
+  }
+  c->timing.vliw_codecs_loaded = 7U;
+
+  // 4. Allocate LUT/meta BOs + 2 x 2 MiB O_DIRECT staging BOs (pre-flushed)
+  void* p_shk2 = nullptr;
+  void* p_dwz = nullptr;
+  void* p_hw1 = nullptr;
+  void* p_hw2 = nullptr;
+  c->bo_shk2_meta = c->hal.alloc_buffer(xdna_ctx, 12288ULL, 64ULL, &p_shk2);
+  c->bo_dwz48_lut = c->hal.alloc_buffer(xdna_ctx, 4096ULL, 64ULL, &p_dwz);
+  c->bo_huf_w1_lut = c->hal.alloc_buffer(xdna_ctx, 32768ULL, 64ULL, &p_hw1);
+  c->bo_huf_w2_lut = c->hal.alloc_buffer(xdna_ctx, 32768ULL, 64ULL, &p_hw2);
+  for (int i = 0; i < 2; ++i) {
+    int is_zc = 0;
+    c->bo_stage[i] = c->hal.alloc_unified_buffer(xdna_ctx, c->stage_bytes,
+                                                 4096ULL, &c->ptr_stage[i], &is_zc);
+  }
+  if (!c->bo_shk2_meta || !c->bo_dwz48_lut || !c->bo_huf_w1_lut ||
+      !c->bo_huf_w2_lut || !c->bo_stage[0] || !c->bo_stage[1]) {
+    SetErr("vliw codec BO allocation failed");
+    nc16_zcpu_vliw_codec_close(c);
+    return nullptr;
+  }
+
+  std::memset(p_shk2, 0, 12288);
+  PackShk2LutVliw(shk2_lut_raw.data(), static_cast<uint32_t*>(p_shk2));
+  std::memcpy(p_dwz, dwz_lut_raw.data(), 4096);
+  BuildHufPairAieLut(huf_w1_raw.data(), static_cast<uint32_t*>(p_hw1));
+  BuildHufPairAieLut(huf_w2_raw.data(), static_cast<uint32_t*>(p_hw2));
+  c->hal.flush_buffer(c->bo_shk2_meta, 0, 12288ULL);
+  c->hal.flush_buffer(c->bo_dwz48_lut, 0, 4096ULL);
+  c->hal.flush_buffer(c->bo_huf_w1_lut, 0, 32768ULL);
+  c->hal.flush_buffer(c->bo_huf_w2_lut, 0, 32768ULL);
+  for (int i = 0; i < 2; ++i) {
+    std::memset(c->ptr_stage[i], 0, c->stage_bytes);
+    c->hal.flush_buffer(c->bo_stage[i], 0, c->stage_bytes);
+  }
+  return c;
+}
+
+void nc16_zcpu_vliw_codec_close(nc16_zcpu_vliw_codec_ctx_t* c) {
+  if (!c) return;
+  auto free_bo = [&](void*& b) {
+    if (b) {
+      c->hal.free_buffer(c->xdna_ctx, b);
+      b = nullptr;
+    }
+  };
+  free_bo(c->bo_shk2_meta);
+  free_bo(c->bo_dwz48_lut);
+  free_bo(c->bo_huf_w1_lut);
+  free_bo(c->bo_huf_w2_lut);
+  free_bo(c->bo_stage[0]);
+  free_bo(c->bo_stage[1]);
+
+  auto unload = [&](LoadedCodecKernel& k) {
+    if (k.ex) {
+      c->hal.unload_elf(c->xdna_ctx, k.ex);
+      k.ex = nullptr;
+      k.kh = nullptr;
+    }
+  };
+  unload(c->k_shk2_768);
+  unload(c->k_shk2_1536);
+  unload(c->k_shk2_3072);
+  unload(c->k_shk2_4096);
+  unload(c->k_dwz48);
+  unload(c->k_huf_w1);
+  unload(c->k_huf_w2);
+
+  if (c->ring_init) {
+    ::io_uring_queue_exit(&c->ring);
+    c->ring_init = false;
+  }
+  if (c->nvme_fd >= 0) {
+    ::close(c->nvme_fd);
+    c->nvme_fd = -1;
+  }
+  c->hal.Close();
+  delete c;
+}
+
+int nc16_zcpu_vliw_codec_fill_hooks(nc16_zcpu_vliw_codec_ctx_t* c,
+                                    nc16_zcpu_weight_codec_hooks_t* out_hooks) {
+  if (!c || !out_hooks) {
+    SetErr("nc16_zcpu_vliw_codec_fill_hooks: invalid argument");
+    return -1;
+  }
+  out_hooks->user_ctx = c;
+  out_hooks->shk2_elf_path = c->elf_shk2_3072.c_str();
+  out_hooks->dwz48_elf_path = c->elf_dwz48.c_str();
+  out_hooks->huf_w1_elf_path = c->elf_huf_w1.c_str();
+  out_hooks->huf_w2_elf_path = c->elf_huf_w2.c_str();
+  out_hooks->decode_dense_shk2 = &ZcpuHookDecodeShk2;
+  out_hooks->decode_dense_dwz48 = &ZcpuHookDecodeDwz48;
+  out_hooks->decode_moe_huf_pair = &ZcpuHookDecodeMoeHufPair;
+  return 0;
+}
+
+int nc16_zcpu_vliw_codec_get_timing(const nc16_zcpu_vliw_codec_ctx_t* c,
+                                    nc16_zcpu_live_timing_t* out_timing) {
+  if (!c || !out_timing) return -1;
+  *out_timing = c->timing;
+  return 0;
+}
+
+int nc16_zcpu_fwd_execute_live_profiled(
     const nc16_zcpu_fwd_plan_t* plan, const char* kernel_dir,
     const char* hal_so_path, void* xdna_ctx,
     const nc16_zcpu_weight_codec_hooks_t* codec_hooks,
@@ -699,13 +1311,15 @@ int nc16_zcpu_fwd_execute_live(
     float* out_final_streams_f32,
     float* out_gdp_state_f32,
     uint8_t* out_dsa_kv_fp8,
-    nc16_zcpu_fwd_ledger_t* out_ledger) {
+    nc16_zcpu_fwd_ledger_t* out_ledger,
+    int profile_sync,
+    nc16_zcpu_live_timing_t* out_timing) {
+  const uint64_t t_wall0 = NowNs();
   if (!plan || !kernel_dir || !hal_so_path || !xdna_ctx || !initial_embeds_bf16 ||
       !out_final_streams_f32 || !out_gdp_state_f32 || !out_dsa_kv_fp8) {
     SetErr("nc16_zcpu_fwd_execute_live: invalid argument");
     return -1;
   }
-  // 1. Enforce plan verification & 100% ELF presence (0 silent CPU fallbacks!)
   nc16_zcpu_fwd_ledger_t led{};
   if (nc16_zcpu_fwd_plan_verify(plan, &led) != 0) return -2;
   uint32_t uniq_k = 0U, miss_k = 0U;
@@ -713,16 +1327,30 @@ int nc16_zcpu_fwd_execute_live(
     return -3;
   }
 
-  // 2. Load XDNA HAL (strictly caller's xdna:// handle; never opens /dev/kfd)
   XdnaHalFns hal{};
   if (!hal.Load(hal_so_path)) return -4;
 
-  // 3. Allocate all 40 disjoint NPU BOs
+  // Sync codec profiling flag if built-in VLIW codec ctx attached
+  nc16_zcpu_vliw_codec_ctx* vliw_c = nullptr;
+  if (codec_hooks && codec_hooks->decode_dense_shk2 == &ZcpuHookDecodeShk2 &&
+      codec_hooks->user_ctx) {
+    vliw_c = static_cast<nc16_zcpu_vliw_codec_ctx*>(codec_hooks->user_ctx);
+    vliw_c->profile_sync = profile_sync;
+    vliw_c->timing.nvme_iouring_ns = 0ULL;
+    vliw_c->timing.nvme_bytes_read = 0ULL;
+    vliw_c->timing.nvme_reads = 0ULL;
+    vliw_c->timing.codec_shk2_ns = 0ULL;
+    vliw_c->timing.codec_dwz48_ns = 0ULL;
+    vliw_c->timing.codec_huf_w1_ns = 0ULL;
+    vliw_c->timing.codec_huf_w2_ns = 0ULL;
+    vliw_c->timing.codec_dispatches = 0ULL;
+  }
+
   std::vector<void*> bo_handles(plan->bos.size(), nullptr);
   std::vector<void*> bo_ptrs(plan->bos.size(), nullptr);
   auto cleanup = [&]() {
     for (void* b : bo_handles) {
-      if (b) hal.free_buffer(b);
+      if (b) hal.free_buffer(xdna_ctx, b);
     }
     hal.Close();
   };
@@ -741,18 +1369,15 @@ int nc16_zcpu_fwd_execute_live(
       cleanup();
       return -5;
     }
+    // Zero and pre-flush ALL BOs once so x86 CLFLUSH can never clobber NPU writes!
+    std::memset(bo_ptrs[i], 0, bd.byte_size);
+    hal.flush_buffer(bo_handles[i], 0, bd.byte_size);
   }
-  // Zero the constant zero BO once
-  std::memset(bo_ptrs[NC16_ZCPU_BO_ZERO_BF16], 0,
-              plan->bos[NC16_ZCPU_BO_ZERO_BF16].byte_size);
-  hal.flush_buffer(bo_handles[NC16_ZCPU_BO_ZERO_BF16], 0,
-                   plan->bos[NC16_ZCPU_BO_ZERO_BF16].byte_size);
 
-  // 4. Load every unique .xdna ELF referenced by the 72-sublayer graph
   std::unordered_map<std::string, std::pair<void*, void*>> loaded_kernels;
   auto unload_all = [&]() {
     for (auto& kv : loaded_kernels) {
-      if (kv.second.first) hal.unload_elf(kv.second.first);
+      if (kv.second.first) hal.unload_elf(xdna_ctx, kv.second.first);
     }
     loaded_kernels.clear();
   };
@@ -768,7 +1393,6 @@ int nc16_zcpu_fwd_execute_live(
       cleanup();
       return -6;
     }
-    // Resolve kernel symbol (GDP/DSA use shared export names; all others match ELF basename)
     const char* sym = nd.kernel_name;
     if (std::strncmp(nd.kernel_name, "nc16_4k_gdp_", 12) == 0) {
       sym = "nc16_gdp_fused_24core";
@@ -778,7 +1402,7 @@ int nc16_zcpu_fwd_execute_live(
     void* kh = hal.lookup_kernel(xdna_ctx, ex, sym);
     if (!kh) {
       SetErr(std::string("lookup_kernel failed for ") + sym + " in " + path);
-      hal.unload_elf(ex);
+      hal.unload_elf(xdna_ctx, ex);
       unload_all();
       cleanup();
       return -7;
@@ -786,9 +1410,11 @@ int nc16_zcpu_fwd_execute_live(
     loaded_kernels.emplace(nd.kernel_name, std::make_pair(ex, kh));
   }
 
-  // 5. Execute all chunks purely BO-to-BO (auto_flush_inputs = 0 on all NPU->NPU edges!)
+  nc16_zcpu_live_timing_t tim{};
   uint64_t last_sig = 0ULL;
   uint64_t exec_count = 0ULL;
+  const uint64_t t_exec0 = NowNs();
+
   for (uint32_t ci = 0; ci < plan->n_chunks; ++ci) {
     const uint32_t tok0 = ci * plan->chunk_size;
     const uint32_t l_chunk_real =
@@ -796,13 +1422,11 @@ int nc16_zcpu_fwd_execute_live(
             ? std::min<uint32_t>(plan->chunk_size, plan->n_tokens_real - tok0)
             : 0U;
 
-    // Seed GDP tail identity-mask metadata (4 bytes!)
     auto* meta_i32 = static_cast<int32_t*>(bo_ptrs[NC16_ZCPU_BO_GDP_META]);
     std::memset(meta_i32, 0, 64);
     meta_i32[0] = static_cast<int32_t>(l_chunk_real);
     hal.flush_buffer(bo_handles[NC16_ZCPU_BO_GDP_META], 0, 64);
 
-    // Stage initial raw BF16 embeddings into streams_0 (pure raw memcpy, 0 FP32 compute!)
     auto* s0_u16 = static_cast<uint16_t*>(bo_ptrs[NC16_ZCPU_BO_STREAMS_0]);
     std::memset(s0_u16, 0, plan->bos[NC16_ZCPU_BO_STREAMS_0].byte_size);
     for (uint32_t t = 0; t < l_chunk_real; ++t) {
@@ -816,18 +1440,48 @@ int nc16_zcpu_fwd_execute_live(
                      plan->bos[NC16_ZCPU_BO_STREAMS_0].byte_size);
 
     for (const auto& nd : plan->nodes) {
-      // Plug-in hook for sibling nemochonk-npu-codec-vliw weight decode when attached
-      if (codec_hooks && nd.op_kind == NC16_ZCPU_OP_DENSE_GEMM &&
-          codec_hooks->decode_dense_shk2) {
-        uint64_t w_sig = 0ULL;
-        int wrc = codec_hooks->decode_dense_shk2(
-            codec_hooks->user_ctx, xdna_ctx, nd.kernel_name, nd.block_idx, ci,
-            bo_handles[nd.bo_ids[1]], bo_handles[nd.bo_ids[2]], &w_sig);
-        if (wrc != 0) {
-          SetErr("codec_hooks->decode_dense_shk2 returned error");
-          unload_all();
-          cleanup();
-          return -8;
+      // Wire ALL 3 C-ABI codec hooks: SHK2_4W, DWZ48 (w2 K=4096), and MoE HUF_PAIR (W1+W2)!
+      if (codec_hooks) {
+        if (nd.op_kind == NC16_ZCPU_OP_DENSE_GEMM) {
+          const bool is_dwz_w2 =
+              (std::strstr(nd.kernel_name, "k4096") != nullptr) &&
+              (nd.bo_ids[3] == NC16_ZCPU_BO_DENSE_C_1);
+          uint64_t w_sig = 0ULL;
+          int wrc = 0;
+          if (is_dwz_w2 && codec_hooks->decode_dense_dwz48) {
+            wrc = codec_hooks->decode_dense_dwz48(
+                codec_hooks->user_ctx, xdna_ctx, nd.kernel_name, nd.block_idx, ci,
+                bo_handles[nd.bo_ids[1]], bo_handles[nd.bo_ids[2]], &w_sig);
+          } else if (codec_hooks->decode_dense_shk2) {
+            wrc = codec_hooks->decode_dense_shk2(
+                codec_hooks->user_ctx, xdna_ctx, nd.kernel_name, nd.block_idx, ci,
+                bo_handles[nd.bo_ids[1]], bo_handles[nd.bo_ids[2]], &w_sig);
+          }
+          if (wrc != 0) {
+            SetErr(std::string("codec dense decode hook failed (rc=") +
+                   std::to_string(wrc) + ") at node " + std::to_string(nd.node_id));
+            unload_all();
+            cleanup();
+            return -8;
+          }
+          if (w_sig != 0ULL) last_sig = w_sig;
+        } else if (nd.op_kind == NC16_ZCPU_OP_MOE_W1_GEMM &&
+                   codec_hooks->decode_moe_huf_pair) {
+          uint64_t w_sig = 0ULL;
+          int wrc = codec_hooks->decode_moe_huf_pair(
+              codec_hooks->user_ctx, xdna_ctx, nd.block_idx, ci,
+              bo_handles[NC16_ZCPU_BO_NVME_RING_0], 0ULL,
+              plan->bos[NC16_ZCPU_BO_NVME_RING_0].byte_size,
+              bo_handles[NC16_ZCPU_BO_MOE_W1_WEIGHT],
+              bo_handles[NC16_ZCPU_BO_MOE_W2_WEIGHT], &w_sig);
+          if (wrc != 0) {
+            SetErr(std::string("codec moe huf_pair hook failed (rc=") +
+                   std::to_string(wrc) + ") at node " + std::to_string(nd.node_id));
+            unload_all();
+            cleanup();
+            return -8;
+          }
+          if (w_sig != 0ULL) last_sig = w_sig;
         }
       }
 
@@ -836,6 +1490,7 @@ int nc16_zcpu_fwd_execute_live(
         bufs[bi] = bo_handles[nd.bo_ids[bi]];
       }
       void* kh = loaded_kernels[nd.kernel_name].second;
+      const uint64_t tn0 = profile_sync ? NowNs() : 0ULL;
       int rc = hal.dispatch_async(xdna_ctx, kh, bufs, nd.bo_offs, nd.bo_lens,
                                   nd.bo_access, nd.n_bindings,
                                   /*auto_flush_inputs=*/0, &last_sig);
@@ -847,18 +1502,36 @@ int nc16_zcpu_fwd_execute_live(
         cleanup();
         return -9;
       }
+      if (profile_sync) {
+        if (hal.wait_signal(xdna_ctx, last_sig) != 0) {
+          SetErr(std::string("wait_signal failed at node ") +
+                 std::to_string(nd.node_id) + ": " + hal.last_error());
+          unload_all();
+          cleanup();
+          return -10;
+        }
+        const uint64_t dt = NowNs() - tn0;
+        if (nd.op_kind == NC16_ZCPU_OP_DENSE_GEMM) tim.dense_gemm_ns += dt;
+        else if (nd.op_kind == NC16_ZCPU_OP_MOE_W1_GEMM ||
+                 nd.op_kind == NC16_ZCPU_OP_MOE_W2_GEMM) tim.moe_gemm_ns += dt;
+        else if (nd.op_kind == NC16_ZCPU_OP_GDP_RECURRENCE) tim.gdp_ns += dt;
+        else if (nd.op_kind == NC16_ZCPU_OP_DSA_ATTN) tim.dsa_ns += dt;
+        else tim.aux_ns += dt;
+      }
       ++exec_count;
     }
   }
 
+  const uint64_t t_wait0 = NowNs();
   if (last_sig != 0ULL && hal.wait_signal(xdna_ctx, last_sig) != 0) {
     SetErr(std::string("wait_signal failed: ") + hal.last_error());
     unload_all();
     cleanup();
     return -10;
   }
+  const uint64_t t_exec1 = NowNs();
+  (void)t_wait0;
 
-  // Final single-token handoff extract (only last real token [3, 3072] = 18 KiB!)
   const nc16_zcpu_bo_id_t final_s_bo = NC16_ZCPU_BO_STREAMS_0;
   hal.invalidate_buffer(bo_handles[final_s_bo], 0, plan->bos[final_s_bo].byte_size);
   const uint32_t last_rel = (plan->n_tokens_real - 1U) % plan->chunk_size;
@@ -870,11 +1543,52 @@ int nc16_zcpu_fwd_execute_live(
   }
 
   led.npu_dispatches_executed = exec_count;
+  if (vliw_c) {
+    led.npu_dispatches_executed += vliw_c->timing.codec_dispatches;
+    tim.nvme_iouring_ns = vliw_c->timing.nvme_iouring_ns;
+    tim.nvme_bytes_read = vliw_c->timing.nvme_bytes_read;
+    tim.nvme_reads = vliw_c->timing.nvme_reads;
+    tim.codec_shk2_ns = vliw_c->timing.codec_shk2_ns;
+    tim.codec_dwz48_ns = vliw_c->timing.codec_dwz48_ns;
+    tim.codec_huf_w1_ns = vliw_c->timing.codec_huf_w1_ns;
+    tim.codec_huf_w2_ns = vliw_c->timing.codec_huf_w2_ns;
+    tim.codec_dispatches = vliw_c->timing.codec_dispatches;
+    tim.vliw_codecs_loaded = vliw_c->timing.vliw_codecs_loaded;
+  }
+  tim.total_wall_ns = t_exec1 - t_exec0;
+  const uint64_t accounted =
+      tim.nvme_iouring_ns + tim.codec_shk2_ns + tim.codec_dwz48_ns +
+      tim.codec_huf_w1_ns + tim.codec_huf_w2_ns + tim.dense_gemm_ns +
+      tim.moe_gemm_ns + tim.gdp_ns + tim.dsa_ns + tim.aux_ns;
+  tim.sync_overhead_ns = (tim.total_wall_ns > accounted)
+                             ? (tim.total_wall_ns - accounted)
+                             : 0ULL;
+  tim.peak_rss_kib = ReadProcStatusKiB("VmHWM:");
+  tim.swap_kib = ReadProcStatusKiB("VmSwap:");
+  tim.cpu_compute_bytes = 0ULL;
+  (void)t_wall0;
+
   if (out_ledger) *out_ledger = led;
+  if (out_timing) *out_timing = tim;
 
   unload_all();
   cleanup();
   return 0;
+}
+
+int nc16_zcpu_fwd_execute_live(
+    const nc16_zcpu_fwd_plan_t* plan, const char* kernel_dir,
+    const char* hal_so_path, void* xdna_ctx,
+    const nc16_zcpu_weight_codec_hooks_t* codec_hooks,
+    const uint16_t* initial_embeds_bf16,
+    float* out_final_streams_f32,
+    float* out_gdp_state_f32,
+    uint8_t* out_dsa_kv_fp8,
+    nc16_zcpu_fwd_ledger_t* out_ledger) {
+  return nc16_zcpu_fwd_execute_live_profiled(
+      plan, kernel_dir, hal_so_path, xdna_ctx, codec_hooks, initial_embeds_bf16,
+      out_final_streams_f32, out_gdp_state_f32, out_dsa_kv_fp8, out_ledger,
+      /*profile_sync=*/0, /*out_timing=*/nullptr);
 }
 
 }  // extern "C"

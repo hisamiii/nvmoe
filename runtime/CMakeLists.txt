@@ -408,6 +408,7 @@ target_compile_options(nc16_zero_cpu_fwd PRIVATE
 target_link_libraries(nc16_zero_cpu_fwd PRIVATE
   dl
   Threads::Threads
+  PkgConfig::LIBURING
 )
 
 # C++ unit + O_DIRECT throughput + RSS test binaries
