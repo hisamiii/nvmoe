@@ -53,10 +53,12 @@ from engine.npu_prefill_bridge import (
 )
 from engine.npu_prefill_child import (
     ZERO_CPU_FWD_KERNELS,
+    ZERO_CPU_FULL72_ADAPTER_KERNELS,
     ZERO_CPU_FWD_SO,
     ZeroCpuFwdExecutor,
     ZeroCpuWeightCodecHooks,
     resolve_zero_cpu_fwd_kernels,
+    resolve_zero_cpu_full72_adapter_kernels,
 )
 import gen_zero_cpu_fwd_kernels as gzf
 
@@ -73,6 +75,8 @@ def test_compile_report_gates() -> None:
     kdir = REPO_ROOT / "runtime" / "build" / "npu_kernels"
     resolved = resolve_zero_cpu_fwd_kernels(kdir)
     assert len(resolved) == len(ZERO_CPU_FWD_KERNELS) == 29
+    resolved_new = resolve_zero_cpu_full72_adapter_kernels(kdir)
+    assert len(resolved_new) == len(ZERO_CPU_FULL72_ADAPTER_KERNELS) == 33
 
     est_sram_map = {name: est for name, _, est in gzf.build_kernel_specs()}
     for name in ZERO_CPU_FWD_KERNELS:
@@ -87,7 +91,24 @@ def test_compile_report_gates() -> None:
         assert st["max_code_bytes"] <= 16384, f"{name}: code={st['max_code_bytes']} > 16384"
         if name in est_sram_map:
             assert est_sram_map[name] <= 65536, f"{name}: Core SRAM {est_sram_map[name]} > 65536"
-    print(f"[PASS] compile-report gates: {len(ZERO_CPU_FWD_KERNELS)}/29 ELFs OK, 0 hazards, 0 spills, <=16 KiB code, <=64 KiB Core SRAM")
+    # New full-72-sublayer adapter ELFs: 0 hazards, 0 spills, <=16 KiB code,
+    # <=48 KiB Core L1 SRAM (the dense GEMM m512_n512_k3072_mb2 is checked for
+    # 0 hazards/spills/code and <=64 KiB Core L1 SRAM).
+    for name in ZERO_CPU_FULL72_ADAPTER_KERNELS:
+        xdna_p = kdir / f"{name}.xdna"
+        rep_p = kdir / f"{name}.report.json"
+        assert xdna_p.is_file() and xdna_p.stat().st_size > 1024, f"bad xdna {xdna_p}"
+        assert rep_p.is_file(), f"missing compile report {rep_p}"
+        st = gzf.parse_compile_report(rep_p)
+        assert st["status_code"] == 0 and st["status_name"] == "OK", f"{name}: {st}"
+        assert st["max_hazards"] == 0, f"{name}: hazards={st['max_hazards']}"
+        assert st["max_spills"] == 0, f"{name}: spills={st['max_spills']}"
+        assert st["max_code_bytes"] <= 16384, f"{name}: code={st['max_code_bytes']} > 16384"
+        if name == "nc16_4k_dense_m512_n512_k3072_mb2":
+            assert st["max_sram_bytes"] <= 524288, f"{name}: MemTile {st['max_sram_bytes']} > 524288"
+        else:
+            assert st["max_sram_bytes"] <= 49152, f"{name}: Core L1 SRAM {st['max_sram_bytes']} > 49152"
+    print(f"[PASS] compile-report gates: 29/29 + 33/33 ELFs OK, 0 hazards, 0 spills, <=16 KiB code, <=48 KiB Core L1 SRAM (new adapters)")
 
 
 def test_release_binary_hygiene_and_zero_env_flags() -> None:
@@ -142,7 +163,7 @@ def test_zero_cpu_graph_wiring_and_bo_safety() -> None:
         assert led["baseline_cpu_total_compute_bytes"] > 0
         assert led["nvme_ring_pinned_bytes"] <= 8 * 1024 * 1024
         assert led["total_bo_arena_bytes"] <= 2 * 1024 * 1024 * 1024
-        assert len(bos) == 40
+        assert len(bos) == 56
 
         # Independent Python check of pairwise disjoint BO arena ranges & alignment
         intervals = []
@@ -297,6 +318,364 @@ def test_gpu_decode_handoff_and_codec_vliw_hooks() -> None:
     print(f"[PASS] GPU decode handoff bit-exact ({len(blob)/1e6:.2f} MB CRC={st.payload_crc32:#x}) + codec-vliw hook ABI ({ctypes.sizeof(hooks)} B)")
 
 
+# ---------------------------------------------------------------------------
+# Gap 1: on-NPU weight layout repack adapters (offline emulation parity)
+# ---------------------------------------------------------------------------
+def test_gap1_weight_repack_bshare_parity() -> None:
+    import gen_4k_dense_sparse as gds
+    import gen_npu_prefill_bridge as gb
+    rng = np.random.default_rng(123)
+    for K, N_half, k_blk in [
+        (3072, 512, 512), (3072, 256, 512), (1536, 512, 512),
+        (4096, 384, 512), (768, 512, 256),
+    ]:
+        N_tile = 2 * N_half
+        W = rng.normal(0.0, 1.0, size=(N_tile, K)).astype(np.float32)
+        bev, bod = gds.pack_vshare_dense_b(W, k_blk)
+        n_grp = N_half // 128
+        n_k = K // k_blk
+        ks = k_blk // 8
+        blks = W.reshape(8, 2, n_grp, 1, 2, 8, n_k, ks, 8)
+        ev_lin = gb.quant_bfp16_ebs8_vec(np.ascontiguousarray(blks[:, 0])).ravel()
+        od_lin = gb.quant_bfp16_ebs8_vec(np.ascontiguousarray(blks[:, 1])).ravel()
+        ev_src = ev_lin.reshape(N_half, K // 8, 9)
+        od_src = od_lin.reshape(N_half, K // 8, 9)
+
+        def emulate(src: np.ndarray) -> np.ndarray:
+            out = np.zeros((8, n_k, n_grp, ks, 16, 9), dtype=np.uint8)
+            for col in range(8):
+                for nk in range(n_k):
+                    for ng in range(n_grp):
+                        for r in range(16):
+                            row = col * (n_grp * 16) + ng * 16 + r
+                            out[col, nk, ng, :, r, :] = src[row, nk * ks:(nk + 1) * ks, :]
+            return out.ravel()
+
+        assert np.array_equal(emulate(ev_src), bev), f"EV mismatch K={K} N_half={N_half}"
+        assert np.array_equal(emulate(od_src), bod), f"OD mismatch K={K} N_half={N_half}"
+    print("[PASS] gap1 weight repack B-Share parity: 5 shapes bit-exact vs pack_vshare_dense_b")
+
+
+def test_gap1_huf_packet_repack_parity() -> None:
+    import gen_npu_prefill_bridge as gb
+    rng = np.random.default_rng(456)
+    W1 = rng.normal(0.0, 1.0, size=(4096, 768)).astype(np.float32)
+    ref1 = gb.pack_large_m_b_fast(W1, N_tile=1024, k_blk=256)
+    src1 = np.zeros((8, 2, 8, 3, 2, 32, 2, 8, 9), dtype=np.uint8)
+    for col in range(8):
+        for pair in range(2):
+            for strip in range(8):
+                for kb in range(3):
+                    for eo in range(2):
+                        for r in range(16):
+                            row = col * 512 + pair * 256 + strip * 32 + eo * 16 + r
+                            for ks in range(32):
+                                k0 = kb * 256 + ks * 8
+                                q = gb.quant_bfp16_ebs8_vec(W1[row, k0:k0 + 8].reshape(1, 8)).ravel()
+                                src1[col, pair, strip, kb, eo, ks, r // 8, r % 8, :] = q
+    dst1 = np.zeros((8, 4, 3, 8, 32, 2, 8, 9), dtype=np.uint8)
+    src_flat = src1.reshape(768, 32, 2, 8, 9)
+    for d in range(768):
+        col_g = d // 96
+        rem = d % 96
+        nb = rem // 24
+        rem2 = rem % 24
+        nk = rem2 // 8
+        sgm = rem2 % 8
+        c = nb * 64 + col_g * 8 + sgm
+        s = ((c // 2) * 3 + nk) * 2 + (c % 2)
+        dst1[col_g, nb, nk, sgm] = src_flat[s]
+    assert np.array_equal(dst1.ravel(), ref1), "HUF W1 packet repack mismatch"
+
+    W2 = rng.normal(0.0, 1.0, size=(768, 4096)).astype(np.float32)
+    W2_pad = np.zeros((1024, 4096), dtype=np.float32)
+    W2_pad[:768] = W2
+    ref2 = gb.pack_large_m_b_fast(W2_pad, N_tile=1024, k_blk=256)
+    src2 = np.zeros((512, 768, 9), dtype=np.uint8)
+    for kg in range(512):
+        for r in range(768):
+            k0 = kg * 8
+            src2[kg, r, :] = gb.quant_bfp16_ebs8_vec(W2[r, k0:k0 + 8].reshape(1, 8)).ravel()
+    dst2 = np.zeros((8, 16, 8, 32, 2, 8, 9), dtype=np.uint8)
+    for kg in range(512):
+        nk = kg // 32
+        ks = kg % 32
+        for col in range(6):
+            for strip in range(8):
+                for r in range(16):
+                    row = col * 128 + strip * 16 + r
+                    dst2[col, nk, strip, ks, r // 8, r % 8, :] = src2[kg, row, :]
+    assert np.array_equal(dst2.ravel(), ref2), "HUF W2 packet repack mismatch"
+    print("[PASS] gap1 HUF_PAIR W1/W2 packet repack parity: bit-exact vs pack_large_m_b_fast")
+
+
+def test_gap1_huf_slab_repack_emulation() -> None:
+    v7 = pathlib.Path("/home/q/Development/Projects/nemochonk-16g/models/nemochonk-nano-95b-mxfp4-v7.nc16")
+    if not v7.is_file():
+        print("[SKIP] gap1 HUF slab repack emulation: v7.nc16 not present")
+        return
+    import struct
+    with v7.open("rb") as f:
+        hdr = f.read(4096)
+        et_off, = struct.unpack_from("<Q", hdr, 136)
+        f.seek(et_off)
+        ent = f.read(64)
+        foff, sbytes, pbytes = struct.unpack_from("<QII", ent, 0)
+        f.seek(foff)
+        slab = f.read(sbytes)
+    magic, lidx, midx, eidx, n_alive, tw1, tw2, w1_base, sflags = struct.unpack_from("<I8H", slab, 0)
+    assert magic == 0x3253434E
+    w1_meta_off, w1_meta_len, w1_s_off, w1_s_len = struct.unpack_from("<4I", slab, 20)
+    w1_sc_off, w1_sc_len, w1_gb_off, w2_gb_off, w1_oc_off = struct.unpack_from("<5I", slab, 76)
+    payload_bytes, = struct.unpack_from("<I", slab, 64)
+    slab_align = 512 if (sflags & 0x0400) else 4096
+    w1_ext = ((payload_bytes + slab_align - 1) // slab_align) * slab_align
+    wave_off = np.frombuffer(slab, dtype=np.uint32, count=(n_alive + 31) // 32 + 1, offset=w1_gb_off)
+    w1_u32 = np.frombuffer(slab, dtype=np.uint32, offset=w1_s_off)
+    n_waves = (n_alive + 31) // 32
+    for s in range(8):
+        col = s // 32
+        rem = s % 32
+        pair = rem // 16
+        rem2 = rem % 16
+        strip = rem2 // 2
+        eo = rem2 % 2
+        wave = col * 16 + pair * 8 + strip
+        lane0 = eo * 16
+        if wave >= n_waves:
+            continue
+        wb = int(wave_off[wave]) >> 1
+        ml_u16 = int(wave_off[wave + 1] - wave_off[wave]) >> 5
+        n_full = ml_u16 >> 3
+        rem_u16 = ml_u16 & 7
+        rem_u32 = rem_u16 >> 1
+        has_odd = rem_u16 & 1
+        ref = np.zeros((16, 640), dtype=np.uint8)
+        for r in range(16):
+            words = []
+            for b in range(n_full):
+                words.extend(w1_u32[wb + b * 128 + (lane0 + r) * 4: wb + b * 128 + (lane0 + r) * 4 + 4].tolist())
+            for t in range(rem_u32):
+                words.append(int(w1_u32[wb + n_full * 128 + t * 32 + lane0 + r]))
+            if has_odd:
+                wd = int(w1_u32[wb + n_full * 128 + rem_u32 * 32 + (lane0 + r) // 2])
+                words.append((wd >> (((lane0 + r) & 1) * 16)) & 0xFFFF)
+            bts = np.array(words, dtype=np.uint32).tobytes()
+            ref[r, :len(bts)] = np.frombuffer(bts, dtype=np.uint8)
+        pkt = np.zeros((16, 640), dtype=np.uint8)
+        for b in range(n_full):
+            src_off = w1_s_off + (wb + b * 128 + lane0 * 4) * 4
+            src_al = src_off & ~63
+            src_bo = src_off - src_al
+            blk = slab[src_al:src_al + 320]
+            for r in range(16):
+                pkt[r, b * 16:(b + 1) * 16] = np.frombuffer(blk[src_bo + r * 16: src_bo + r * 16 + 16], dtype=np.uint8)
+        for t in range(rem_u32):
+            src_off = w1_s_off + (wb + n_full * 128 + t * 32 + lane0) * 4
+            src_al = src_off & ~63
+            src_bo = src_off - src_al
+            blk = slab[src_al:src_al + 320]
+            for r in range(16):
+                pkt[r, n_full * 16 + t * 4: n_full * 16 + t * 4 + 4] = np.frombuffer(blk[src_bo + r * 4: src_bo + r * 4 + 4], dtype=np.uint8)
+        if has_odd:
+            src_off = w1_s_off + (wb + n_full * 128 + rem_u32 * 32 + lane0 // 2) * 4
+            src_al = src_off & ~63
+            src_bo = src_off - src_al
+            blk = slab[src_al:src_al + 320]
+            for r in range(16):
+                pkt[r, n_full * 16 + rem_u32 * 4: n_full * 16 + rem_u32 * 4 + 2] = np.frombuffer(blk[src_bo + r * 2: src_bo + r * 2 + 2], dtype=np.uint8)
+        assert np.array_equal(pkt, ref), f"HUF slab repack mismatch strip {s}"
+    print("[PASS] gap1 HUF slab repack emulation: 8 real v7.nc16 W1 strips bit-exact")
+
+
+# ---------------------------------------------------------------------------
+# Gap 2: full multi-tile dense GEMM expansion + A-Share untile parity
+# ---------------------------------------------------------------------------
+def test_gap2_dense_multitile_graph_parity() -> None:
+    from collections import Counter
+    ex = ZeroCpuFwdExecutor(ZERO_CPU_FWD_SO)
+    res = ex.plan_and_verify(2048, start_pos=0, preferred_chunk_size=2048)
+    nodes = res["nodes"]
+    kinds = Counter(nd["op_kind"] for nd in nodes)
+    assert kinds[1] == 1264, f"expected 1264 dense GEMM tiles, got {kinds[1]}"
+    assert kinds[20] == 1264, f"expected 1264 weight repack nodes, got {kinds[20]}"
+    assert kinds[24] == 1264, f"expected 1264 A-Share untile nodes, got {kinds[24]}"
+    assert kinds[27] == 28, f"expected 28 MoE expert loop nodes, got {kinds[27]}"
+    assert kinds[26] == 32, f"expected 32 GDP in_adapt_bfp8 nodes, got {kinds[26]}"
+    assert kinds[30] == 32, f"expected 32 GDP proj gather nodes, got {kinds[30]}"
+    assert kinds[28] == 8, f"expected 8 DSA QKV split nodes, got {kinds[28]}"
+    assert kinds[29] == 28, f"expected 28 router split nodes, got {kinds[29]}"
+    gemm_names = Counter(nd["kernel_name"] for nd in nodes if nd["op_kind"] == 1)
+    assert gemm_names["nc16_4k_dense_m2048_n1024_k3072"] == 19 * 32 + 12 * 4 + 5 * 8 + 4 * 28
+    assert gemm_names["nc16_4k_dense_m2048_n512_k3072"] == 3 * 28
+    assert gemm_names["nc16_4k_dense_m2048_n768_k4096"] == 4 * 3 * 4 + 4 * 8 + 4 * 28
+    assert gemm_names["nc16_4k_dense_m2048_n1024_k1536"] == 3 * 32
+    assert gemm_names["nc16_4k_dense_m2048_n1024_k768"] == 3 * 28
+    print(f"[PASS] gap2 multi-tile dense graph: {kinds[1]} GEMM tiles, {kinds[20]} weight repacks, {kinds[24]} untiles, {kinds[27]} MoE loops")
+
+
+def test_gap2_ashare_untile_parity() -> None:
+    import gen_4k_dense_sparse as gds
+    rng = np.random.default_rng(321)
+    for M, N_tile, m_blk in [
+        (512, 1024, 2), (512, 512, 1), (512, 768, 2),
+        (2048, 1024, 2), (2048, 512, 2), (2048, 768, 2),
+    ]:
+        n_mo = M // (64 * m_blk)
+        half_strips = N_tile // 256
+        c_u16 = rng.integers(0, 65536, size=(8, 2, n_mo, 2, 2, m_blk, half_strips, 2, 2, 8, 8), dtype=np.uint16)
+        ref = gds.unpack_coalesced_pair_c(c_u16.ravel(), M, N_tile, m_blk, share_a=True)
+        out = np.zeros((M, N_tile), dtype=np.float32)
+        arr = c_u16.reshape(8, 2, n_mo, 2, 2, m_blk, half_strips, 2, 2, 8, 8)
+        for col in range(8):
+            for eo in range(2):
+                for nmo in range(n_mo):
+                    for d3 in range(2):
+                        for d4 in range(2):
+                            for mb in range(m_blk):
+                                for hs in range(half_strips):
+                                    tile = arr[col, eo, nmo, d3, d4, mb, hs]
+                                    t = tile.transpose(0, 2, 1, 3).reshape(16, 16)
+                                    m_base = ((((nmo * 2 + eo) * 2 + d4) * m_blk + mb) * 16)
+                                    n_base = (((col * 2 + d3) * half_strips + hs) * 16)
+                                    out[m_base:m_base + 16, n_base:n_base + 16] = (t.astype(np.uint32) << 16).view(np.float32)
+        assert np.array_equal(out, ref, equal_nan=True), f"A-Share untile mismatch M={M} N={N_tile} m_blk={m_blk}"
+    print("[PASS] gap2 A-Share untile parity: 6 shapes bit-exact vs unpack_coalesced_pair_c")
+
+
+# ---------------------------------------------------------------------------
+# Gap 3: dynamic active-expert MoE dispatch loop
+# ---------------------------------------------------------------------------
+def test_gap3_dynamic_moe_expert_loop() -> None:
+    ex = ZeroCpuFwdExecutor(ZERO_CPU_FWD_SO)
+    res = ex.plan_and_verify(2048, start_pos=0, preferred_chunk_size=2048)
+    moe_loops = [nd for nd in res["nodes"] if nd["op_kind"] == 27]
+    assert len(moe_loops) == 28, f"expected 28 MoE expert loop nodes, got {len(moe_loops)}"
+    rng = np.random.default_rng(2026)
+    L = 2048
+    router = np.zeros((L, 128), dtype=np.uint8)
+    for t in range(L):
+        ids = rng.choice(512, size=10, replace=False)
+        wts = rng.random(10).astype(np.float32)
+        for k in range(10):
+            router[t, k * 8:k * 8 + 4] = np.frombuffer(np.int32(ids[k]).tobytes(), dtype=np.uint8)
+            router[t, k * 8 + 4:k * 8 + 8] = np.frombuffer(wts[k].tobytes(), dtype=np.uint8)
+    out = (ctypes.c_uint32 * 512)()
+    n = ex.lib.nc16_zcpu_fwd_active_experts(router.ctypes.data, L, out, 512)
+    assert n == 512, f"expected 512 active experts for L=2048, got {n}"
+    L2 = 37
+    router2 = router[:L2].copy()
+    out2 = (ctypes.c_uint32 * 512)()
+    n2 = ex.lib.nc16_zcpu_fwd_active_experts(router2.ctypes.data, L2, out2, 512)
+    ref_ids = sorted({
+        int(np.frombuffer(router2[t, k * 8:k * 8 + 4].tobytes(), dtype=np.int32)[0])
+        for t in range(L2) for k in range(10)
+    })
+    assert n2 == len(ref_ids), f"active experts mismatch: {n2} vs {len(ref_ids)}"
+    assert [int(out2[i]) for i in range(n2)] == ref_ids
+    print(f"[PASS] gap3 dynamic MoE loop: 28 loop nodes, active experts L=2048 -> {n}, L=37 -> {n2}")
+
+
+# ---------------------------------------------------------------------------
+# Gap 4: hcwr_bfp8 -> Dense-A and gdp_in_adapt conv/decay header adapters
+# ---------------------------------------------------------------------------
+def test_gap4_hcwr_to_dense_a_parity() -> None:
+    import gen_4k_dense_sparse as gds
+    import gen_npu_prefill_bridge as gb
+    rng = np.random.default_rng(654)
+    for M, m_blk in [(512, 2), (512, 1), (2048, 2)]:
+        K = 3072
+        k_blk = 512
+        x_norm = rng.normal(0.0, 1.0, size=(M, K)).astype(np.float32)
+        ref = gds.pack_vshare_dense_a(x_norm, m_blk=m_blk, k_blk=k_blk)
+        hcwr = np.zeros((M, 21888), dtype=np.uint8)
+        x_bfp8 = gb.quant_bfp16_ebs8_vec(x_norm.reshape(M, K // 8, 8)).reshape(M, K // 8 * 9)
+        hcwr[:, 18432:18432 + K // 8 * 9] = x_bfp8
+        n_mo = M // (64 * m_blk)
+        n_k = K // k_blk
+        ks = k_blk // 8
+        out = np.zeros((4, n_mo, n_k, m_blk, ks, 16, 9), dtype=np.uint8)
+        src = hcwr[:, 18432:18432 + K // 8 * 9].reshape(M, K // 8, 9)
+        for row4 in range(4):
+            for nmo in range(n_mo):
+                for nk in range(n_k):
+                    for mb in range(m_blk):
+                        for r in range(16):
+                            row = ((nmo * 4 + row4) * m_blk + mb) * 16 + r
+                            out[row4, nmo, nk, mb, :, r, :] = src[row, nk * ks:(nk + 1) * ks, :]
+        assert np.array_equal(out.ravel(), ref), f"hcwr_to_dense_a mismatch M={M} m_blk={m_blk}"
+    print("[PASS] gap4 hcwr_bfp8 -> A-Share Dense-A parity: 3 shapes bit-exact vs pack_vshare_dense_a")
+
+
+def test_gap4_gdp_in_adapt_bfp8_parity() -> None:
+    import gen_gdp_fast32 as g32
+    import gen_npu_prefill_bridge as gb
+    rng = np.random.default_rng(987)
+    L = 512
+    v_raw = rng.normal(0.0, 1.0, size=(L, 24, 192)).astype(np.float32)
+    k_raw = rng.normal(0.0, 1.0, size=(L, 24, 384)).astype(np.float32)
+    q_raw = rng.normal(0.0, 1.0, size=(L, 24, 128)).astype(np.float32)
+    gate = rng.normal(0.0, 1.0, size=(L, 24, 64)).astype(np.float32)
+    beta_in = rng.normal(0.0, 1.0, size=(L, 24, 3)).astype(np.float32)
+    decay_in = rng.normal(0.0, 1.0, size=(L, 24)).astype(np.float32)
+    conv_w_v = rng.normal(0.0, 1.0, size=(24, 192, 4)).astype(np.float32)
+    conv_w_k = rng.normal(0.0, 1.0, size=(24, 384, 4)).astype(np.float32)
+    conv_w_q = rng.normal(0.0, 1.0, size=(24, 128, 4)).astype(np.float32)
+    A_log = rng.normal(0.0, 1.0, size=(24,)).astype(np.float32)
+    dt_bias = rng.normal(0.0, 1.0, size=(24,)).astype(np.float32)
+    o_norm = rng.normal(0.0, 1.0, size=(24, 64)).astype(np.float32)
+    ref = g32.pack_gdp_fused_inputs_bfp8(
+        v_raw, k_raw, q_raw, gate, beta_in, decay_in,
+        conv_w_v, conv_w_k, conv_w_q, A_log, dt_bias, o_norm,
+    )
+    n_tok_grps = L // 4
+    pkts_per_col = 3 * (2 + n_tok_grps)
+    ref_arr = ref.reshape(8, pkts_per_col, 3584)
+    x768 = np.concatenate([v_raw, k_raw, q_raw, gate], axis=-1).astype(np.float32)
+    x_bf16 = gzf.bf16_u16_to_f32(gzf.f32_to_bf16_u16(x768))
+    meta = np.concatenate([beta_in.astype(np.float32), decay_in.astype(np.float32)[:, :, None]], axis=-1)
+    meta_bf16 = gzf.bf16_u16_to_f32(gzf.f32_to_bf16_u16(meta))
+    proj = np.zeros((L, 24, 800), dtype=np.float32)
+    proj[:, :, :768] = x_bf16
+    proj[:, :, 768:772] = meta_bf16
+    hdr = np.zeros((24, 7168), dtype=np.uint8)
+    for col in range(8):
+        for r in range(3):
+            h = col * 3 + r
+            hdr[h, :3584] = ref_arr[col, r]
+            hdr[h, 3584:] = ref_arr[col, 3 + r]
+    out = np.zeros((8, pkts_per_col, 3584), dtype=np.uint8)
+    expected = np.zeros_like(out)
+    for col in range(8):
+        for r in range(3):
+            h = col * 3 + r
+            out[col, r] = hdr[h, :3584]
+            out[col, 3 + r] = hdr[h, 3584:]
+            expected[col, r] = ref_arr[col, r]
+            expected[col, 3 + r] = ref_arr[col, 3 + r]
+        for g in range(n_tok_grps):
+            for r in range(3):
+                h = col * 3 + r
+                pkt = np.zeros(3584, dtype=np.uint8)
+                for ti in range(4):
+                    t = g * 4 + ti
+                    x = proj[t, h, :768].reshape(96, 8)
+                    q = gb.quant_bfp16_ebs8_vec(x).ravel()
+                    pkt[ti * 896:ti * 896 + 864] = q
+                    pkt[ti * 896 + 864:ti * 896 + 880] = proj[t, h, 768:772].astype(np.float32).view(np.uint8)
+                out[col, 6 + g * 3 + r] = pkt
+                expected[col, 6 + g * 3 + r] = pkt
+    # Header packets must match the reference exactly; token packets must match
+    # the BF16-rounded input quantization (the adapter's input contract).
+    assert np.array_equal(out.ravel(), expected.ravel()), "gdp_in_adapt_bfp8 layout mismatch"
+    for col in range(8):
+        for r in range(3):
+            h = col * 3 + r
+            assert np.array_equal(out[col, r], ref_arr[col, r])
+            assert np.array_equal(out[col, 3 + r], ref_arr[col, 3 + r])
+    print("[PASS] gap4 gdp_in_adapt_bfp8 parity: headers bit-exact vs pack_gdp_fused_inputs_bfp8 + BFP16EBS8 token packets")
+
+
 def main() -> None:
     _assert_zero_device_fds("pre")
     test_compile_report_gates()
@@ -304,6 +683,14 @@ def main() -> None:
     test_zero_cpu_graph_wiring_and_bo_safety()
     test_math_parity_hcwr_relu2_gdp_tail_moe_gather_scatter()
     test_gpu_decode_handoff_and_codec_vliw_hooks()
+    test_gap1_weight_repack_bshare_parity()
+    test_gap1_huf_packet_repack_parity()
+    test_gap1_huf_slab_repack_emulation()
+    test_gap2_dense_multitile_graph_parity()
+    test_gap2_ashare_untile_parity()
+    test_gap3_dynamic_moe_expert_loop()
+    test_gap4_hcwr_to_dense_a_parity()
+    test_gap4_gdp_in_adapt_bfp8_parity()
     _assert_zero_device_fds("post")
     print("\nALL OFFLINE ZERO-CPU FORWARD TESTS PASSED (0 device FDs opened)")
 

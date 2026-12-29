@@ -7,6 +7,7 @@
 // BO-to-BO across AIE2P micro-kernels (`cpu_compute_bytes == 0`).
 
 #include "npu_zero_cpu_fwd.h"
+#include "nc16_format.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -16,6 +17,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -196,6 +198,7 @@ struct nc16_zcpu_fwd_plan {
   uint32_t start_pos = 0;
   std::vector<nc16_zcpu_bo_desc_t> bos;
   std::vector<nc16_zcpu_dispatch_node_t> nodes;
+  std::vector<std::array<int32_t, 4>> dense_meta;
   nc16_zcpu_fwd_ledger_t ledger{};
 };
 
@@ -266,8 +269,6 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
     SetErr("nc16_zcpu_fwd_plan_create: n_tokens_real must be >= 1");
     return nullptr;
   }
-  // Choose native NPU tile chunk size in {512, 2048}: even short prompts < 512
-  // pad cleanly to 512 so ZERO silent CPU fallbacks ever trigger!
   uint32_t chunk = (preferred_chunk_size == 512U || preferred_chunk_size == 2048U)
                        ? preferred_chunk_size
                        : ((n_tokens_real <= 512U) ? 512U : 2048U);
@@ -281,7 +282,7 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
   plan->n_chunks = n_chunks;
   plan->start_pos = start_pos;
 
-  // 1. Lay out all 40 disjoint, 64B-aligned (4 KiB for NVMe O_DIRECT ring) BOs.
+  // 1. Lay out all disjoint, 64B-aligned (4 KiB for NVMe O_DIRECT ring) BOs.
   plan->bos.resize(NC16_ZCPU_BO_COUNT);
   uint64_t arena_cursor = 0ULL;
   auto init_bo = [&](nc16_zcpu_bo_id_t id, const char* name, uint64_t bytes,
@@ -308,12 +309,9 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
   init_bo(NC16_ZCPU_BO_HCWR_IN, "hcwr_5stream_in", c64 * 5ULL * 3072ULL * 2ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_HCWR_PARAMS, "hcwr_params", 6208ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_HCWR_OUT, "hcwr_packed_out", c64 * 21888ULL, 64U, 0U);
-  // Dense A holds up to HCWR packed output (21,888 B/tok >= K=4096 BFP16EBS8 4,608 B/tok)
   init_bo(NC16_ZCPU_BO_DENSE_A, "dense_a_bfp8", c64 * 21888ULL, 64U, 0U);
-  // Dense C holds up to 19 N-tiles of 1024 BF16 (GDP in_proj N=18528) directly in BO!
   init_bo(NC16_ZCPU_BO_DENSE_C_0, "dense_c_bf16_0", c64 * 19ULL * 1024ULL * 2ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_DENSE_C_1, "dense_c_bf16_1", c64 * 4ULL * 1024ULL * 2ULL, 64U, 0U);
-  // Weight BOs (double-buffered half-tiles up to N_tile=1024, K=4096 -> 512 * 512 * 9 = 2,359,296 B)
   const uint64_t w_half_max = 512ULL * (4096ULL / 8ULL) * 9ULL;
   init_bo(NC16_ZCPU_BO_DENSE_W_EV_0, "dense_w_ev_0", w_half_max, 64U, 0U);
   init_bo(NC16_ZCPU_BO_DENSE_W_OD_0, "dense_w_od_0", w_half_max, 64U, 0U);
@@ -321,20 +319,15 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
   init_bo(NC16_ZCPU_BO_DENSE_W_OD_1, "dense_w_od_1", w_half_max, 64U, 0U);
   init_bo(NC16_ZCPU_BO_ZERO_BF16, "zero_bf16_tile", c64 * 1024ULL * 2ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_GDP_META, "gdp_tail_meta", 64ULL, 64U, 0U);
-  // GDP raw_in: 8 cols * 3 heads * (4 hdr + L/4 tok) * 6,400 B (supports warm & cold!)
   init_bo(NC16_ZCPU_BO_GDP_RAW, "gdp_raw_in", 24ULL * (4ULL + c64 / 4ULL) * 6400ULL, 64U, 0U);
-  // GDP y_s_out: 24 * (L/16 + 8) * 2,048 B
   init_bo(NC16_ZCPU_BO_GDP_YS, "gdp_ys_out", 24ULL * (c64 / 16ULL + 8ULL) * 2048ULL, 64U, 0U);
-  // DSA Q/KV/O BOs (causal + 2048 sliding window)
   const uint64_t n_qb = c64 / 64ULL;
   init_bo(NC16_ZCPU_BO_DSA_Q_BFP8, "dsa_q_bfp8", n_qb * 32ULL * 9216ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_DSA_KV_BFP8, "dsa_kv_bfp8", n_qb * 66ULL * 18432ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_DSA_O_BF16, "dsa_o_bf16", c64 * 8192ULL, 64U, 0U);
-  // Router BOs
   init_bo(NC16_ZCPU_BO_ROUTER_LOGITS, "router_logits_f32", c64 * 512ULL * 4ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_ROUTER_BIAS, "router_bias_f32", 512ULL * 4ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_ROUTER_OUT, "router_top10_out", c64 * 128ULL, 64U, 0U);
-  // MoE activation & weight BOs (all NPU-resident; 1024-col untile output width!)
   init_bo(NC16_ZCPU_BO_MOE_HLAT_BF16, "moe_h_lat_bf16", c64 * 1024ULL * 2ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_MOE_TOK_IDS, "moe_gather_tok_ids", 256ULL * 4ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_MOE_IDS_WTS, "moe_scatter_ids_wts", 2ULL * 256ULL * 4ULL, 64U, 0U);
@@ -348,29 +341,49 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
   init_bo(NC16_ZCPU_BO_MOE_NORM_W, "moe_norm_w_bf16", 768ULL * 2ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_MOE_W1_WEIGHT, "moe_w1_weight_bfp8", 3538944ULL, 64U, 0U);
   init_bo(NC16_ZCPU_BO_MOE_W2_WEIGHT, "moe_w2_weight_bfp8", 4718592ULL, 64U, 0U);
-  // Pinned <= 6 MiB io_uring O_DIRECT NVMe zero-copy ring (3 x 2 MiB = 6 MiB <= 8 MiB MEMLOCK!)
   init_bo(NC16_ZCPU_BO_NVME_RING_0, "nvme_ubuf_ring_0", 2ULL * 1024ULL * 1024ULL, 4096U, 1U);
   init_bo(NC16_ZCPU_BO_NVME_RING_1, "nvme_ubuf_ring_1", 2ULL * 1024ULL * 1024ULL, 4096U, 1U);
   init_bo(NC16_ZCPU_BO_NVME_RING_2, "nvme_ubuf_ring_2", 2ULL * 1024ULL * 1024ULL, 4096U, 1U);
+  // New BOs for the 4 full-72-sublayer parity gaps.
+  init_bo(NC16_ZCPU_BO_DENSE_W_LIN_EV, "dense_w_lin_ev", w_half_max, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_DENSE_W_LIN_OD, "dense_w_lin_od", w_half_max, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_DENSE_META, "dense_meta", 64ULL * 2048ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_GDP_HDR, "gdp_hdr_packets", 24ULL * 7168ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_MOE_SLAB_RAW, "moe_slab_raw", 3ULL * 1024ULL * 1024ULL, 4096U, 0U);
+  init_bo(NC16_ZCPU_BO_MOE_HUF_IN, "moe_huf_in", 3145728ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_MOE_HUF_DESC, "moe_huf_desc", 262144ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_MOE_HUF_HDR, "moe_huf_hdr", 131072ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_MOE_W1_LIN, "moe_w1_lin", 3538944ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_MOE_W2_LIN, "moe_w2_lin", 3538944ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_DENSE_OUT, "dense_out_bf16", c64 * 18528ULL * 2ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_GDP_PROJ_PACKED, "gdp_proj_packed", c64 * 24ULL * 800ULL * 2ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_DENSE_A_LIN, "dense_a_lin_bfp8", 3ULL * c64 * 4608ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_DSA_KV_BF16, "dsa_kv_bf16", c64 * 512ULL * 2ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_ROUTER_GATE_BF16, "router_gate_bf16", c64 * 512ULL * 2ULL, 64U, 0U);
+  init_bo(NC16_ZCPU_BO_DENSE_OUT_ACC, "dense_out_acc_bf16", c64 * 18528ULL * 2ULL, 64U, 0U);
 
-  // 2. Build the complete 44-block / 72-sublayer BO-to-BO dispatch graph for one chunk
-  //    (repeated across `n_chunks` with warm state carry on GDP/DSA).
   const std::string cstr = std::to_string(chunk);
-  auto add_node = [&](uint32_t blk, nc16_zcpu_op_kind_t kind, const std::string& kname,
-                      std::initializer_list<std::pair<nc16_zcpu_bo_id_t, uint32_t>> binds) {
+  struct Bind {
+    nc16_zcpu_bo_id_t bo;
+    uint32_t access;
+    uint64_t off;
+    uint64_t len;
+  };
+  auto add_node_ex = [&](uint32_t blk, nc16_zcpu_op_kind_t kind, const std::string& kname,
+                         std::initializer_list<Bind> binds) {
     nc16_zcpu_dispatch_node_t nd{};
     nd.node_id = static_cast<uint32_t>(plan->nodes.size());
     nd.block_idx = blk;
     nd.op_kind = static_cast<uint32_t>(kind);
     nd.n_bindings = 0U;
     std::snprintf(nd.kernel_name, sizeof(nd.kernel_name), "%s", kname.c_str());
-    for (const auto& kv : binds) {
+    for (const auto& b : binds) {
       if (nd.n_bindings >= NC16_ZCPU_MAX_BINDINGS) break;
-      const uint32_t bid = static_cast<uint32_t>(kv.first);
+      const uint32_t bid = static_cast<uint32_t>(b.bo);
       nd.bo_ids[nd.n_bindings] = bid;
-      nd.bo_offs[nd.n_bindings] = 0ULL;
-      nd.bo_lens[nd.n_bindings] = plan->bos[bid].byte_size;
-      nd.bo_access[nd.n_bindings] = kv.second;
+      nd.bo_offs[nd.n_bindings] = b.off;
+      nd.bo_lens[nd.n_bindings] = (b.len == 0ULL) ? (plan->bos[bid].byte_size - b.off) : b.len;
+      nd.bo_access[nd.n_bindings] = b.access;
       auto& bdesc = plan->bos[bid];
       if (bdesc.first_use_node == UINT32_MAX) bdesc.first_use_node = nd.node_id;
       bdesc.last_use_node = nd.node_id;
@@ -378,79 +391,178 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
     }
     plan->nodes.push_back(nd);
   };
-
   const std::string k_hcwr = "nc16_zcpu_hcwr_bfp8_" + cstr;
-  const std::string k_untile = "nc16_zcpu_dense_c_untile_" + cstr;
   const std::string k_relu2 = "nc16_zcpu_relu2_dense_a_" + cstr;
-  const std::string k_gdp_in = "nc16_zcpu_gdp_in_adapt_" + cstr;
   const std::string k_gdp_core = (start_pos > 0U ? ("nc16_4k_gdp_" + cstr + "_warm")
                                                  : ("nc16_4k_gdp_" + cstr));
-  const std::string k_gdp_out = "nc16_zcpu_gdp_out_to_a_" + cstr;
-  const std::string k_dsa_q = "nc16_zcpu_dsa_q_adapt_" + cstr;
-  const std::string k_dsa_kv = "nc16_zcpu_dsa_kv_adapt_" + cstr;
   const std::string k_dsa_core = (start_pos > 0U ? ("nc16_4k_dsa_" + cstr + "_win")
                                                  : ("nc16_4k_dsa_" + cstr));
-  const std::string k_dsa_out = "nc16_zcpu_dsa_o_to_a_" + cstr;
   const std::string k_rt_adapt = "nc16_zcpu_router_bf16_adapt_" + cstr;
   const std::string k_rt_top10 = "nc16_4k_router_top10_" + cstr;
   const std::string k_rn768 = "nc16_zcpu_rmsnorm_768_a_" + cstr;
-  const std::string k_d3072 = "nc16_4k_dense_m" + cstr + "_n1024_k3072";
-  const std::string k_d3072_n512 = "nc16_4k_dense_m" + cstr + "_n512_k3072";
-  const std::string k_d1536 = "nc16_4k_dense_m" + cstr + "_n1024_k1536";
-  const std::string k_d4096 = "nc16_4k_dense_m" + cstr + "_n768_k4096";
-  const std::string k_d768 = "nc16_4k_dense_m" + cstr + "_n1024_k768";
+  const std::string k_gdp_in = "nc16_zcpu_gdp_in_adapt_bfp8_" + cstr;
+  const std::string k_gdp_gather = "nc16_zcpu_gdp_proj_gather_" + cstr;
+  const std::string k_dsa_split = "nc16_zcpu_dsa_qkv_split_" + cstr;
+  const std::string k_rt_split = "nc16_zcpu_router_split_" + cstr;
+  const std::string k_dsa_q = "nc16_zcpu_dsa_q_adapt_" + cstr;
+  const std::string k_dsa_kv = "nc16_zcpu_dsa_kv_adapt_" + cstr;
+  const std::string k_dsa_out = "nc16_zcpu_dsa_o_to_a_" + cstr;
+  const std::string k_gdp_out = "nc16_zcpu_gdp_out_to_a_" + cstr;
+  const std::string k_lin4096 = "nc16_zcpu_linear_to_ashare_m" + cstr + "_k4096_mb2";
+  const std::string k_lin1536 = "nc16_zcpu_linear_to_ashare_m" + cstr + "_k1536_mb2";
+  const std::string k_lin768 = "nc16_zcpu_linear_to_ashare_m" + cstr + "_k768_mb2";
+  const std::string k_h2a = "nc16_zcpu_hcwr_to_dense_a_m" + cstr + "_mb2";
+
+  // Emits all N-tiles and K-chunks for one dense projection.
+  auto emit_dense_tiles = [&](uint32_t blk, uint32_t N_total, uint32_t K_total,
+                              uint32_t n_tile, uint32_t k_chunk, uint32_t m_blk,
+                              nc16_zcpu_bo_id_t out_bo, uint64_t out_row_stride,
+                              uint64_t out_col_base, uint64_t out_chunk_stride,
+                              uint32_t out_chunk_n_tiles, bool acc_k,
+                              nc16_zcpu_bo_id_t a_bo, uint64_t a_off_base,
+                              uint64_t a_chunk_stride) {
+    (void)m_blk;
+    const uint32_t n_tiles = (N_total + n_tile - 1U) / n_tile;
+    const uint32_t k_chunks = (K_total + k_chunk - 1U) / k_chunk;
+    const uint32_t ks = k_chunk / 8U;
+    const uint64_t w_half_bytes = static_cast<uint64_t>(n_tile / 2U) * ks * 9ULL;
+    const uint64_t c_tile_bytes = c64 * static_cast<uint64_t>(n_tile) * 2ULL;
+    const uint64_t a_tile_bytes = c64 * static_cast<uint64_t>(ks) * 9ULL;
+    const std::string k_gemm =
+        (chunk == 512U && n_tile == 512U && k_chunk == 3072U)
+            ? "nc16_4k_dense_m512_n512_k3072_mb2"
+            : ("nc16_4k_dense_m" + cstr + "_n" + std::to_string(n_tile) + "_k" + std::to_string(k_chunk));
+    const std::string k_untile = "nc16_zcpu_dense_c_untile_ashare_m" + cstr + "_n" + std::to_string(n_tile);
+    const std::string k_wrepack = "nc16_zcpu_wrepack_bshare_k" + std::to_string(k_chunk) + "_n" + std::to_string(n_tile / 2U);
+    for (uint32_t ni = 0; ni < n_tiles; ++ni) {
+      for (uint32_t ki = 0; ki < k_chunks; ++ki) {
+        add_node_ex(blk, NC16_ZCPU_OP_WREPACK_B_SHARE, k_wrepack, {
+          {NC16_ZCPU_BO_DENSE_W_LIN_EV, 1U, 0ULL, w_half_bytes},
+          {NC16_ZCPU_BO_DENSE_W_LIN_OD, 1U, 0ULL, w_half_bytes},
+          {NC16_ZCPU_BO_DENSE_W_EV_0, 2U, 0ULL, w_half_bytes},
+          {NC16_ZCPU_BO_DENSE_W_OD_0, 2U, 0ULL, w_half_bytes},
+        });
+        add_node_ex(blk, NC16_ZCPU_OP_DENSE_GEMM, k_gemm, {
+          {a_bo, 1U, a_off_base + static_cast<uint64_t>(ki) * a_chunk_stride, a_tile_bytes},
+          {NC16_ZCPU_BO_DENSE_W_EV_0, 1U, 0ULL, w_half_bytes},
+          {NC16_ZCPU_BO_DENSE_W_OD_0, 1U, 0ULL, w_half_bytes},
+          {NC16_ZCPU_BO_DENSE_C_0, 2U, 0ULL, c_tile_bytes},
+        });
+        const uint64_t chunk_idx = (out_chunk_n_tiles > 0U) ? (ni / out_chunk_n_tiles) : 0ULL;
+        const uint64_t ni_in_chunk = (out_chunk_n_tiles > 0U) ? (ni % out_chunk_n_tiles) : ni;
+        const uint64_t out_off = out_col_base + chunk_idx * out_chunk_stride +
+                                 ni_in_chunk * static_cast<uint64_t>(n_tile) * 2ULL;
+        const uint64_t meta_off = static_cast<uint64_t>(plan->dense_meta.size()) * 64ULL;
+        const int32_t acc_en = (ki > 0U) ? 1 : 0;
+        nc16_zcpu_bo_id_t cur_out = out_bo;
+        nc16_zcpu_bo_id_t cur_acc = NC16_ZCPU_BO_ZERO_BF16;
+        if (acc_k) {
+          cur_out = (ki % 2U == 0U) ? NC16_ZCPU_BO_DENSE_OUT : NC16_ZCPU_BO_DENSE_OUT_ACC;
+          cur_acc = (ki % 2U == 0U) ? NC16_ZCPU_BO_DENSE_OUT_ACC : NC16_ZCPU_BO_DENSE_OUT;
+        }
+        plan->dense_meta.push_back({static_cast<int32_t>(out_row_stride), 0, acc_en, 0});
+        add_node_ex(blk, NC16_ZCPU_OP_DENSE_C_UNTILE_ASHARE, k_untile, {
+          {NC16_ZCPU_BO_DENSE_C_0, 1U, 0ULL, c_tile_bytes},
+          {acc_en ? cur_acc : NC16_ZCPU_BO_ZERO_BF16, 1U, acc_en ? out_off : 0ULL, 0ULL},
+          {cur_out, 2U, out_off, 0ULL},
+          {NC16_ZCPU_BO_DENSE_META, 1U, meta_off, 64ULL},
+        });
+      }
+    }
+  };
 
   const auto sched = BuildExact44BlockSchedule();
-  int stream_cur = 0;  // ping-pong between STREAMS_0 and STREAMS_1
+  int stream_cur = 0;
+
+  auto emit_hcwr_read = [&](uint32_t blk, nc16_zcpu_bo_id_t s_in) {
+    add_node_ex(blk, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr, {
+      {s_in, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_HCWR_PARAMS, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_HCWR_OUT, 2U, 0ULL, 0ULL},
+    });
+    add_node_ex(blk, NC16_ZCPU_OP_HCWR_TO_DENSE_A, k_h2a, {
+      {NC16_ZCPU_BO_HCWR_OUT, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_DENSE_A, 2U, 0ULL, 0ULL},
+    });
+  };
 
   auto emit_gdp_mixer = [&](uint32_t blk) {
-    // 1. GDP in_proj [18528, 3072] -> dense_c_0 (zero host FP32!)
-    add_node(blk, NC16_ZCPU_OP_DENSE_GEMM, k_d3072,
-             {{NC16_ZCPU_BO_DENSE_A, 1U}, {NC16_ZCPU_BO_DENSE_W_EV_0, 1U},
-              {NC16_ZCPU_BO_DENSE_W_OD_0, 1U}, {NC16_ZCPU_BO_DENSE_C_0, 2U}});
-    // 2. BO-to-BO GDP in adapter (kills 19.4 GB host FP32 bounce + tail identity mask!)
-    add_node(blk, NC16_ZCPU_OP_GDP_IN_ADAPT, k_gdp_in,
-             {{NC16_ZCPU_BO_DENSE_C_0, 1U}, {NC16_ZCPU_BO_GDP_META, 1U},
-              {NC16_ZCPU_BO_GDP_RAW, 2U}});
-    // 3. 32-core AIE2P WY GDP recurrence
-    add_node(blk, NC16_ZCPU_OP_GDP_RECURRENCE, k_gdp_core,
-             {{NC16_ZCPU_BO_GDP_RAW, 1U}, {NC16_ZCPU_BO_GDP_YS, 2U}});
-    // 4. BO-to-BO GDP y_s_out -> gdp.wo Dense-A BFP16EBS8 (kills 1.6 GB bounce!)
-    add_node(blk, NC16_ZCPU_OP_GDP_OUT_TO_A, k_gdp_out,
-             {{NC16_ZCPU_BO_GDP_YS, 1U}, {NC16_ZCPU_BO_DENSE_A, 2U}});
-    // 5. gdp.wo [3072, 1536] -> dense_c_0 -> untile into upd_a
-    add_node(blk, NC16_ZCPU_OP_DENSE_GEMM, k_d1536,
-             {{NC16_ZCPU_BO_DENSE_A, 1U}, {NC16_ZCPU_BO_DENSE_W_EV_1, 1U},
-              {NC16_ZCPU_BO_DENSE_W_OD_1, 1U}, {NC16_ZCPU_BO_DENSE_C_0, 2U}});
-    add_node(blk, NC16_ZCPU_OP_DENSE_C_UNTILE, k_untile,
-             {{NC16_ZCPU_BO_DENSE_C_0, 1U}, {NC16_ZCPU_BO_ZERO_BF16, 1U},
-              {NC16_ZCPU_BO_UPD_A, 2U}});
+    // 1. GDP in_proj [18528, 3072] -> DENSE_OUT [L, 18528] row-major (19 N-tiles)
+    emit_dense_tiles(blk, 18528U, 3072U, 1024U, 3072U, 2U, NC16_ZCPU_BO_DENSE_OUT,
+                     18528ULL * 2ULL, 0ULL, 0ULL, 0U, false,
+                     NC16_ZCPU_BO_DENSE_A, 0ULL, 0ULL);
+    // 2. Gather [L, 18528] -> [L, 24, 800] BF16
+    add_node_ex(blk, NC16_ZCPU_OP_GDP_PROJ_GATHER, k_gdp_gather, {
+      {NC16_ZCPU_BO_DENSE_OUT, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_GDP_META, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_GDP_PROJ_PACKED, 2U, 0ULL, 0ULL},
+    });
+    // 3. Strike 7 BFP16EBS8 raw_in + 2 conv/decay header packets per head
+    add_node_ex(blk, NC16_ZCPU_OP_GDP_IN_ADAPT_BFP8, k_gdp_in, {
+      {NC16_ZCPU_BO_GDP_PROJ_PACKED, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_GDP_HDR, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_GDP_META, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_GDP_RAW, 2U, 0ULL, 0ULL},
+    });
+    // 4. 32-core AIE2P WY GDP recurrence
+    add_node_ex(blk, NC16_ZCPU_OP_GDP_RECURRENCE, k_gdp_core, {
+      {NC16_ZCPU_BO_GDP_RAW, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_GDP_YS, 2U, 0ULL, 0ULL},
+    });
+    // 5. GDP y_s_out -> linear Dense-A -> A-Share Dense-A
+    add_node_ex(blk, NC16_ZCPU_OP_GDP_OUT_TO_A, k_gdp_out, {
+      {NC16_ZCPU_BO_GDP_YS, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_DENSE_A_LIN, 2U, 0ULL, 0ULL},
+    });
+    add_node_ex(blk, NC16_ZCPU_OP_HCWR_TO_DENSE_A, k_lin1536, {
+      {NC16_ZCPU_BO_DENSE_A_LIN, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_DENSE_A, 2U, 0ULL, 0ULL},
+    });
+    // 6. gdp.wo [3072, 1536] -> DENSE_OUT [L, 3072] row-major (3 N-tiles)
+    emit_dense_tiles(blk, 3072U, 1536U, 1024U, 1536U, 2U, NC16_ZCPU_BO_DENSE_OUT,
+                     3072ULL * 2ULL, 0ULL, 0ULL, 0U, false,
+                     NC16_ZCPU_BO_DENSE_A, 0ULL, 0ULL);
   };
 
   auto emit_dsa_mixer = [&](uint32_t blk) {
-    // 1. DSA QKV [4608, 3072] -> dense_c_0
-    add_node(blk, NC16_ZCPU_OP_DENSE_GEMM, k_d3072,
-             {{NC16_ZCPU_BO_DENSE_A, 1U}, {NC16_ZCPU_BO_DENSE_W_EV_0, 1U},
-              {NC16_ZCPU_BO_DENSE_W_OD_0, 1U}, {NC16_ZCPU_BO_DENSE_C_0, 2U}});
-    // 2. BO-to-BO DSA Q scaled pack + KV pack
-    add_node(blk, NC16_ZCPU_OP_DSA_Q_ADAPT, k_dsa_q,
-             {{NC16_ZCPU_BO_DENSE_C_0, 1U}, {NC16_ZCPU_BO_DSA_Q_BFP8, 2U}});
-    add_node(blk, NC16_ZCPU_OP_DSA_KV_ADAPT, k_dsa_kv,
-             {{NC16_ZCPU_BO_DENSE_C_0, 1U}, {NC16_ZCPU_BO_DSA_KV_BFP8, 2U}});
-    // 3. 32-core AIE2P DSA attention (causal or sliding-2048 window, 0 CPU fallback!)
-    add_node(blk, NC16_ZCPU_OP_DSA_ATTN, k_dsa_core,
-             {{NC16_ZCPU_BO_DSA_Q_BFP8, 1U}, {NC16_ZCPU_BO_DSA_KV_BFP8, 1U},
-              {NC16_ZCPU_BO_DSA_O_BF16, 2U}});
-    // 4. BO-to-BO DSA O -> dsa.wo Dense-A BFP16EBS8 (K=4096)
-    add_node(blk, NC16_ZCPU_OP_DSA_O_TO_A, k_dsa_out,
-             {{NC16_ZCPU_BO_DSA_O_BF16, 1U}, {NC16_ZCPU_BO_DENSE_A, 2U}});
-    // 5. dsa.wo [3072, 4096] -> dense_c_0 -> untile into upd_a
-    add_node(blk, NC16_ZCPU_OP_DENSE_GEMM, k_d4096,
-             {{NC16_ZCPU_BO_DENSE_A, 1U}, {NC16_ZCPU_BO_DENSE_W_EV_1, 1U},
-              {NC16_ZCPU_BO_DENSE_W_OD_1, 1U}, {NC16_ZCPU_BO_DENSE_C_0, 2U}});
-    add_node(blk, NC16_ZCPU_OP_DENSE_C_UNTILE, k_untile,
-             {{NC16_ZCPU_BO_DENSE_C_0, 1U}, {NC16_ZCPU_BO_ZERO_BF16, 1U},
-              {NC16_ZCPU_BO_UPD_A, 2U}});
+    // 1. DSA QKV [4608, 3072] -> DENSE_OUT [L, 4608] row-major (5 N-tiles)
+    emit_dense_tiles(blk, 4608U, 3072U, 1024U, 3072U, 2U, NC16_ZCPU_BO_DENSE_OUT,
+                     4608ULL * 2ULL, 0ULL, 0ULL, 0U, false,
+                     NC16_ZCPU_BO_DENSE_A, 0ULL, 0ULL);
+    // 2. Split Q [L, 4096] + KV [L, 512]
+    add_node_ex(blk, NC16_ZCPU_OP_DSA_QKV_SPLIT, k_dsa_split, {
+      {NC16_ZCPU_BO_DENSE_OUT, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_DSA_O_BF16, 2U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_DSA_KV_BF16, 2U, 0ULL, 0ULL},
+    });
+    // 3. DSA Q scaled pack + KV pack
+    add_node_ex(blk, NC16_ZCPU_OP_DSA_Q_ADAPT, k_dsa_q, {
+      {NC16_ZCPU_BO_DSA_O_BF16, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_DSA_Q_BFP8, 2U, 0ULL, 0ULL},
+    });
+    add_node_ex(blk, NC16_ZCPU_OP_DSA_KV_ADAPT, k_dsa_kv, {
+      {NC16_ZCPU_BO_DSA_KV_BF16, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_DSA_KV_BFP8, 2U, 0ULL, 0ULL},
+    });
+    // 4. DSA attention
+    add_node_ex(blk, NC16_ZCPU_OP_DSA_ATTN, k_dsa_core, {
+      {NC16_ZCPU_BO_DSA_Q_BFP8, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_DSA_KV_BFP8, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_DSA_O_BF16, 2U, 0ULL, 0ULL},
+    });
+    // 5. DSA O -> linear Dense-A -> A-Share Dense-A
+    add_node_ex(blk, NC16_ZCPU_OP_DSA_O_TO_A, k_dsa_out, {
+      {NC16_ZCPU_BO_DSA_O_BF16, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_DENSE_A_LIN, 2U, 0ULL, 0ULL},
+    });
+    add_node_ex(blk, NC16_ZCPU_OP_HCWR_TO_DENSE_A, k_lin4096, {
+      {NC16_ZCPU_BO_DENSE_A_LIN, 1U, 0ULL, 0ULL},
+      {NC16_ZCPU_BO_DENSE_A, 2U, 0ULL, 0ULL},
+    });
+    // 6. dsa.wo [3072, 4096] -> DENSE_OUT [L, 3072] row-major (4 N-tiles)
+    emit_dense_tiles(blk, 3072U, 4096U, 768U, 4096U, 2U, NC16_ZCPU_BO_DENSE_OUT,
+                     3072ULL * 2ULL, 0ULL, 0ULL, 0U, false,
+                     NC16_ZCPU_BO_DENSE_A, 0ULL, 0ULL);
   };
 
   for (const auto& blk : sched) {
@@ -458,108 +570,128 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
     const nc16_zcpu_bo_id_t s_out = stream_cur == 0 ? NC16_ZCPU_BO_STREAMS_1 : NC16_ZCPU_BO_STREAMS_0;
 
     if (blk.kind == BLK_MLP) {
-      // HC-Read + RMSNorm -> Dense-A (K=3072)
-      add_node(blk.block_idx, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr,
-               {{s_in, 1U}, {NC16_ZCPU_BO_HCWR_PARAMS, 1U}, {NC16_ZCPU_BO_DENSE_A, 2U}});
-      // ffn.w1 [12288, 3072] -> dense_c_0 -> vtanh clamped ReLU^2 -> dense_a (K=4096 x 3)
-      add_node(blk.block_idx, NC16_ZCPU_OP_DENSE_GEMM, k_d3072,
-               {{NC16_ZCPU_BO_DENSE_A, 1U}, {NC16_ZCPU_BO_DENSE_W_EV_0, 1U},
-                {NC16_ZCPU_BO_DENSE_W_OD_0, 1U}, {NC16_ZCPU_BO_DENSE_C_0, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_RELU2_DENSE_A, k_relu2,
-               {{NC16_ZCPU_BO_DENSE_C_0, 1U}, {NC16_ZCPU_BO_DENSE_A, 2U}});
-      // ffn.w2 [3072, 12288] -> dense_c_1 -> untile+acc into upd_a
-      add_node(blk.block_idx, NC16_ZCPU_OP_DENSE_GEMM, k_d4096,
-               {{NC16_ZCPU_BO_DENSE_A, 1U}, {NC16_ZCPU_BO_DENSE_W_EV_1, 1U},
-                {NC16_ZCPU_BO_DENSE_W_OD_1, 1U}, {NC16_ZCPU_BO_DENSE_C_1, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_DENSE_C_UNTILE, k_untile,
-               {{NC16_ZCPU_BO_DENSE_C_1, 1U}, {NC16_ZCPU_BO_ZERO_BF16, 1U},
-                {NC16_ZCPU_BO_UPD_A, 2U}});
+      emit_hcwr_read(blk.block_idx, s_in);
+      // ffn.w1 [12288, 3072] -> 3 contiguous [L, 4096] chunks (12 N-tiles)
+      emit_dense_tiles(blk.block_idx, 12288U, 3072U, 1024U, 3072U, 2U, NC16_ZCPU_BO_DENSE_OUT,
+                       4096ULL * 2ULL, 0ULL, c64 * 4096ULL * 2ULL, 4U, false,
+                       NC16_ZCPU_BO_DENSE_A, 0ULL, 0ULL);
+      // relu2 on each 4096-wide chunk -> linear Dense-A -> A-Share Dense-A
+      for (uint32_t kc = 0; kc < 3U; ++kc) {
+        add_node_ex(blk.block_idx, NC16_ZCPU_OP_RELU2_DENSE_A, k_relu2, {
+          {NC16_ZCPU_BO_DENSE_OUT, 1U, kc * c64 * 4096ULL * 2ULL, c64 * 4096ULL * 2ULL},
+          {NC16_ZCPU_BO_DENSE_A_LIN, 2U, kc * c64 * 4608ULL, c64 * 4608ULL},
+        });
+        add_node_ex(blk.block_idx, NC16_ZCPU_OP_HCWR_TO_DENSE_A, k_lin4096, {
+          {NC16_ZCPU_BO_DENSE_A_LIN, 1U, kc * c64 * 4608ULL, c64 * 4608ULL},
+          {NC16_ZCPU_BO_DENSE_A, 2U, kc * c64 * 4608ULL, c64 * 4608ULL},
+        });
+      }
+      // ffn.w2 [3072, 12288] -> 4 N-tiles x 3 K-chunks, accumulate into DENSE_OUT
+      emit_dense_tiles(blk.block_idx, 3072U, 12288U, 768U, 4096U, 2U, NC16_ZCPU_BO_DENSE_OUT,
+                       3072ULL * 2ULL, 0ULL, 0ULL, 0U, true,
+                       NC16_ZCPU_BO_DENSE_A, 0ULL, c64 * 4608ULL);
       // HC-Write into ping-pong stream s_out
-      add_node(blk.block_idx, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr,
-               {{NC16_ZCPU_BO_HCWR_IN, 1U}, {NC16_ZCPU_BO_HCWR_PARAMS, 1U}, {s_out, 2U}});
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr, {
+        {NC16_ZCPU_BO_HCWR_IN, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_HCWR_PARAMS, 1U, 0ULL, 0ULL},
+        {s_out, 2U, 0ULL, 0ULL},
+      });
       stream_cur ^= 1;
     } else if (blk.kind == BLK_GDP_ONLY) {
-      add_node(blk.block_idx, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr,
-               {{s_in, 1U}, {NC16_ZCPU_BO_HCWR_PARAMS, 1U}, {NC16_ZCPU_BO_DENSE_A, 2U}});
+      emit_hcwr_read(blk.block_idx, s_in);
       emit_gdp_mixer(blk.block_idx);
-      add_node(blk.block_idx, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr,
-               {{NC16_ZCPU_BO_HCWR_IN, 1U}, {NC16_ZCPU_BO_HCWR_PARAMS, 1U}, {s_out, 2U}});
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr, {
+        {NC16_ZCPU_BO_HCWR_IN, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_HCWR_PARAMS, 1U, 0ULL, 0ULL},
+        {s_out, 2U, 0ULL, 0ULL},
+      });
       stream_cur ^= 1;
     } else {
-      // Shortcut-MoE + Mixer (GDP or DSA):
-      // 1. Shortcut-MoE HC-Read + RMSNorm -> Dense-A (K=3072)
-      add_node(blk.block_idx, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr,
-               {{s_in, 1U}, {NC16_ZCPU_BO_HCWR_PARAMS, 1U}, {NC16_ZCPU_BO_DENSE_A, 2U}});
-      // 2. Router gate [512, 3072] + Latent down_proj [768, 3072] (all NPU, even L<1024!)
-      add_node(blk.block_idx, NC16_ZCPU_OP_DENSE_GEMM, k_d3072_n512,
-               {{NC16_ZCPU_BO_DENSE_A, 1U}, {NC16_ZCPU_BO_DENSE_W_EV_0, 1U},
-                {NC16_ZCPU_BO_DENSE_W_OD_0, 1U}, {NC16_ZCPU_BO_DENSE_C_0, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_ROUTER_BF16_ADAPT, k_rt_adapt,
-               {{NC16_ZCPU_BO_DENSE_C_0, 1U}, {NC16_ZCPU_BO_ROUTER_LOGITS, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_ROUTER_TOP10, k_rt_top10,
-               {{NC16_ZCPU_BO_ROUTER_LOGITS, 1U}, {NC16_ZCPU_BO_ROUTER_BIAS, 1U},
-                {NC16_ZCPU_BO_ROUTER_OUT, 2U}});
-      // Latent down_proj untiled into moe_h_lat_bf16
-      add_node(blk.block_idx, NC16_ZCPU_OP_DENSE_C_UNTILE, k_untile,
-               {{NC16_ZCPU_BO_DENSE_C_0, 1U}, {NC16_ZCPU_BO_ZERO_BF16, 1U},
-                {NC16_ZCPU_BO_MOE_HLAT_BF16, 2U}});
-      // 3. Mixer HC-Read + RMSNorm -> Mixer (GDP or DSA)
-      add_node(blk.block_idx, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr,
-               {{s_in, 1U}, {NC16_ZCPU_BO_HCWR_PARAMS, 1U}, {NC16_ZCPU_BO_DENSE_A, 2U}});
+      emit_hcwr_read(blk.block_idx, s_in);
+      // Router gate + latent down_proj [1280, 3072] -> DENSE_OUT [L, 1280] (3 N-tiles of 512)
+      emit_dense_tiles(blk.block_idx, 1280U, 3072U, 512U, 3072U, 2U, NC16_ZCPU_BO_DENSE_OUT,
+                       1280ULL * 2ULL, 0ULL, 0ULL, 0U, false,
+                       NC16_ZCPU_BO_DENSE_A, 0ULL, 0ULL);
+      // Split gate [L, 512] + down [L, 768]
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_ROUTER_SPLIT, k_rt_split, {
+        {NC16_ZCPU_BO_DENSE_OUT, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_ROUTER_GATE_BF16, 2U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_MOE_HLAT_BF16, 2U, 0ULL, 0ULL},
+      });
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_ROUTER_BF16_ADAPT, k_rt_adapt, {
+        {NC16_ZCPU_BO_ROUTER_GATE_BF16, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_ROUTER_LOGITS, 2U, 0ULL, 0ULL},
+      });
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_ROUTER_TOP10, k_rt_top10, {
+        {NC16_ZCPU_BO_ROUTER_LOGITS, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_ROUTER_BIAS, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_ROUTER_OUT, 2U, 0ULL, 0ULL},
+      });
+      // Mixer HC-Read + RMSNorm -> Mixer (GDP or DSA)
+      emit_hcwr_read(blk.block_idx, s_in);
       if (blk.kind == BLK_MOE_GDP) {
         emit_gdp_mixer(blk.block_idx);
       } else {
         emit_dsa_mixer(blk.block_idx);
       }
-      // 4. Fused Mixer HC-Write + Shared-Expert HC-Read + RMSNorm -> s_out + Dense-A!
-      add_node(blk.block_idx, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr,
-               {{NC16_ZCPU_BO_HCWR_IN, 1U}, {NC16_ZCPU_BO_HCWR_PARAMS, 1U},
-                {NC16_ZCPU_BO_HCWR_OUT, 2U}});
-      // 5. Shared Experts: w1 [4096, 3072] -> vtanh clamped ReLU^2 -> w2 [3072, 4096] -> upd_b
-      add_node(blk.block_idx, NC16_ZCPU_OP_DENSE_GEMM, k_d3072,
-               {{NC16_ZCPU_BO_DENSE_A, 1U}, {NC16_ZCPU_BO_DENSE_W_EV_0, 1U},
-                {NC16_ZCPU_BO_DENSE_W_OD_0, 1U}, {NC16_ZCPU_BO_DENSE_C_0, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_RELU2_DENSE_A, k_relu2,
-               {{NC16_ZCPU_BO_DENSE_C_0, 1U}, {NC16_ZCPU_BO_DENSE_A, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_DENSE_GEMM, k_d4096,
-               {{NC16_ZCPU_BO_DENSE_A, 1U}, {NC16_ZCPU_BO_DENSE_W_EV_1, 1U},
-                {NC16_ZCPU_BO_DENSE_W_OD_1, 1U}, {NC16_ZCPU_BO_DENSE_C_1, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_DENSE_C_UNTILE, k_untile,
-               {{NC16_ZCPU_BO_DENSE_C_1, 1U}, {NC16_ZCPU_BO_ZERO_BF16, 1U},
-                {NC16_ZCPU_BO_UPD_B, 2U}});
-      // 6. Routed MoE Experts (100% NPU-resident activation pipeline: Gather -> W1 -> ReLU^2 -> W2 -> Scatter!)
-      add_node(blk.block_idx, NC16_ZCPU_OP_MOE_GATHER_W1A, "nc16_zcpu_moe_gather_w1a_256",
-               {{NC16_ZCPU_BO_MOE_HLAT_BF16, 1U}, {NC16_ZCPU_BO_MOE_TOK_IDS, 1U},
-                {NC16_ZCPU_BO_MOE_W1_A, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_MOE_W1_GEMM, "nc16_gemm_ws_m256_nt1024_k768_nb4_kb256",
-               {{NC16_ZCPU_BO_MOE_W1_A, 1U}, {NC16_ZCPU_BO_MOE_W1_WEIGHT, 1U},
-                {NC16_ZCPU_BO_MOE_W1_C, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_MOE_W1_RELU2_W2A, "nc16_zcpu_moe_w1_relu2_w2a_256",
-               {{NC16_ZCPU_BO_MOE_W1_C, 1U}, {NC16_ZCPU_BO_MOE_W2_A, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_MOE_W2_GEMM, "nc16_gemm_ws_m256_nt1024_k4096_nb1_kb256",
-               {{NC16_ZCPU_BO_MOE_W2_A, 1U}, {NC16_ZCPU_BO_MOE_W2_WEIGHT, 1U},
-                {NC16_ZCPU_BO_MOE_W2_C, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_MOE_SCATTER_W2C, "nc16_zcpu_moe_scatter_w2c_256",
-               {{NC16_ZCPU_BO_MOE_SCAT_DATA, 1U}, {NC16_ZCPU_BO_MOE_IDS_WTS, 1U},
-                {NC16_ZCPU_BO_MOE_ROUTED_1, 2U}});
-      // 7. RMSNorm-768 -> up_proj [3072, 768] -> upd_a -> fused bf16_add_hc_write(upd_a + upd_b) -> s_out!
-      add_node(blk.block_idx, NC16_ZCPU_OP_RMSNORM_768_A, k_rn768,
-               {{NC16_ZCPU_BO_MOE_ROUTED_1, 1U}, {NC16_ZCPU_BO_MOE_NORM_W, 1U},
-                {NC16_ZCPU_BO_DENSE_A, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_DENSE_GEMM, k_d768,
-               {{NC16_ZCPU_BO_DENSE_A, 1U}, {NC16_ZCPU_BO_DENSE_W_EV_0, 1U},
-                {NC16_ZCPU_BO_DENSE_W_OD_0, 1U}, {NC16_ZCPU_BO_DENSE_C_0, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_DENSE_C_UNTILE, k_untile,
-               {{NC16_ZCPU_BO_DENSE_C_0, 1U}, {NC16_ZCPU_BO_ZERO_BF16, 1U},
-                {NC16_ZCPU_BO_UPD_A, 2U}});
-      add_node(blk.block_idx, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr,
-               {{NC16_ZCPU_BO_HCWR_IN, 1U}, {NC16_ZCPU_BO_HCWR_PARAMS, 1U},
-                {s_out, 2U}});
+      // Fused Mixer HC-Write + Shared-Expert HC-Read + RMSNorm -> s_out + DENSE_A
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr, {
+        {NC16_ZCPU_BO_HCWR_IN, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_HCWR_PARAMS, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_HCWR_OUT, 2U, 0ULL, 0ULL},
+      });
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_HCWR_TO_DENSE_A, k_h2a, {
+        {NC16_ZCPU_BO_HCWR_OUT, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_DENSE_A, 2U, 0ULL, 0ULL},
+      });
+      // Shared Experts: w1 [4096, 3072] -> relu2 -> linear_to_ashare -> w2 [3072, 4096]
+      emit_dense_tiles(blk.block_idx, 4096U, 3072U, 1024U, 3072U, 2U, NC16_ZCPU_BO_DENSE_OUT,
+                       4096ULL * 2ULL, 0ULL, 0ULL, 0U, false,
+                       NC16_ZCPU_BO_DENSE_A, 0ULL, 0ULL);
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_RELU2_DENSE_A, k_relu2, {
+        {NC16_ZCPU_BO_DENSE_OUT, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_DENSE_A_LIN, 2U, 0ULL, 0ULL},
+      });
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_HCWR_TO_DENSE_A, k_lin4096, {
+        {NC16_ZCPU_BO_DENSE_A_LIN, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_DENSE_A, 2U, 0ULL, 0ULL},
+      });
+      emit_dense_tiles(blk.block_idx, 3072U, 4096U, 768U, 4096U, 2U, NC16_ZCPU_BO_DENSE_OUT,
+                       3072ULL * 2ULL, 0ULL, 0ULL, 0U, false,
+                       NC16_ZCPU_BO_DENSE_A, 0ULL, 0ULL);
+      // Dynamic active-expert MoE dispatch loop (gap 3): one node per MoE block.
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_MOE_EXPERT_LOOP, "nc16_zcpu_moe_expert_loop", {
+        {NC16_ZCPU_BO_ROUTER_OUT, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_MOE_HLAT_BF16, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_MOE_SLAB_RAW, 2U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_MOE_HUF_IN, 2U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_MOE_W1_LIN, 2U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_MOE_W2_LIN, 2U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_MOE_W1_WEIGHT, 2U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_MOE_W2_WEIGHT, 2U, 0ULL, 0ULL},
+      });
+      // RMSNorm-768 -> up_proj [3072, 768] -> DENSE_OUT [L, 3072]
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_RMSNORM_768_A, k_rn768, {
+        {NC16_ZCPU_BO_MOE_ROUTED_1, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_MOE_NORM_W, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_DENSE_A_LIN, 2U, 0ULL, 0ULL},
+      });
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_HCWR_TO_DENSE_A, k_lin768, {
+        {NC16_ZCPU_BO_DENSE_A_LIN, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_DENSE_A, 2U, 0ULL, 0ULL},
+      });
+      emit_dense_tiles(blk.block_idx, 3072U, 768U, 1024U, 768U, 2U, NC16_ZCPU_BO_DENSE_OUT,
+                       3072ULL * 2ULL, 0ULL, 0ULL, 0U, false,
+                       NC16_ZCPU_BO_DENSE_A, 0ULL, 0ULL);
+      add_node_ex(blk.block_idx, NC16_ZCPU_OP_HCWR_BFP8, k_hcwr, {
+        {NC16_ZCPU_BO_HCWR_IN, 1U, 0ULL, 0ULL},
+        {NC16_ZCPU_BO_HCWR_PARAMS, 1U, 0ULL, 0ULL},
+        {s_out, 2U, 0ULL, 0ULL},
+      });
       stream_cur ^= 1;
     }
   }
 
-  // Populate ledger (exact baseline vs zero-CPU after!)
   auto& led = plan->ledger;
   led.n_tokens_real = n_tokens_real;
   led.n_tokens_pad = n_pad;
@@ -580,7 +712,6 @@ nc16_zcpu_fwd_plan_t* nc16_zcpu_fwd_plan_create(uint32_t n_tokens_real,
   led.total_bo_arena_bytes = arena_cursor;
   led.nvme_ring_pinned_bytes = 3ULL * 2ULL * 1024ULL * 1024ULL;
   led.silent_cpu_fallbacks = 0U;
-
   return plan;
 }
 
@@ -689,6 +820,29 @@ int nc16_zcpu_fwd_plan_get_node(const nc16_zcpu_fwd_plan_t* plan, uint32_t idx,
   return 0;
 }
 
+uint32_t nc16_zcpu_fwd_active_experts(const uint8_t* router_out,
+                                      uint32_t n_tokens,
+                                      uint32_t* out_expert_ids,
+                                      uint32_t max_experts) {
+  if (!router_out || !out_expert_ids || max_experts == 0U) return 0U;
+  std::vector<uint8_t> seen(NC16_ZCPU_N_EXPERTS, 0U);
+  for (uint32_t t = 0; t < n_tokens; ++t) {
+    const uint8_t* row = router_out + static_cast<size_t>(t) * 128ULL;
+    for (uint32_t k = 0; k < NC16_ZCPU_TOPK; ++k) {
+      int32_t eid = 0;
+      std::memcpy(&eid, row + k * 8U, 4U);
+      if (eid >= 0 && static_cast<uint32_t>(eid) < NC16_ZCPU_N_EXPERTS) {
+        seen[static_cast<size_t>(eid)] = 1U;
+      }
+    }
+  }
+  uint32_t n = 0U;
+  for (uint32_t e = 0; e < NC16_ZCPU_N_EXPERTS && n < max_experts; ++e) {
+    if (seen[e]) out_expert_ids[n++] = e;
+  }
+  return n;
+}
+
 int nc16_zcpu_fwd_verify_kernel_dir(const nc16_zcpu_fwd_plan_t* plan,
                                     const char* kernel_dir,
                                     uint32_t* out_unique_kernels,
@@ -731,6 +885,8 @@ struct V7RangeEnt {
   uint32_t shape0 = 0U;
   uint32_t shape1 = 0U;
   uint8_t codec = 0U;
+  uint16_t moe_idx = 0U;
+  uint16_t expert_idx = 0U;
 };
 
 struct LoadedCodecKernel {
@@ -797,6 +953,210 @@ static void BuildHufPairAieLut(const uint16_t* raw_u16, uint32_t* out_u32) {
 
 }  // namespace
 
+// Builds the HUF_PAIR slab repack descriptor table + per-strip headers from a
+// raw v7.nc16 expert slab (metadata only; no activation compute). Supports the
+// W1 wave32 b128 layout and the W2 ZSKIP-1L layout with raw E8M0 scales.
+struct HufSlabRepackMeta {
+  uint32_t n_strips = 0U;
+  uint32_t strip_pkt_bytes = 0U;
+  uint32_t hdr_bytes = 0U;
+};
+
+static int BuildHufSlabRepackMeta(const uint8_t* slab, uint64_t slab_bytes,
+                                  uint8_t* desc_out, uint64_t desc_cap,
+                                  uint8_t* hdr_out, uint64_t hdr_cap,
+                                  HufSlabRepackMeta* out_meta, bool w2_mode) {
+  if (!slab || !desc_out || !hdr_out || !out_meta || slab_bytes < 640ULL) return -1;
+  nc16_expert_slab_hdr_t hdr{};
+  std::memcpy(&hdr, slab, sizeof(hdr));
+  if (hdr.magic != NC16_SLAB_MAGIC) return -2;
+  if ((hdr.flags & NC16_SLAB_FLAG_V6_SCALES_TANS) != 0U) return -3;
+  const uint64_t slab_align = (hdr.flags & NC16_SLAB_FLAG_V7_ALIGN512) ? 512ULL : 4096ULL;
+  const uint64_t w1_ext = AlignUp64(hdr.payload_bytes, slab_align);
+  if (w1_ext + sizeof(nc16_v6_w2_hdr_t) > slab_bytes) return -4;
+  nc16_v6_w2_hdr_t w2h{};
+  std::memcpy(&w2h, slab + w1_ext, sizeof(w2h));
+  if (w2h.magic != NC16_V6_W2_MAGIC) return -5;
+  if (w2h.scales_codec != 0U) return -6;
+  auto put_u32 = [](uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4U); };
+
+  if (!w2_mode) {
+    const uint32_t n_alive = hdr.n_alive;
+    const uint32_t n_waves = (n_alive + 31U) / 32U;
+    const uint32_t* wave_off = reinterpret_cast<const uint32_t*>(slab + hdr.w1_grp_base_off);
+    const uint8_t* w1_sc = slab + hdr.w1_scales_off;
+    const uint8_t w1_base = static_cast<uint8_t>(hdr.w1_base_e8m0);
+    const uint32_t w1_pkt = 10752U;
+    const uint32_t w1_hdr = 512U;
+    const uint32_t w1_strips = 256U;
+    if (w1_strips * w1_hdr > hdr_cap) return -7;
+    std::memset(hdr_out, 0, static_cast<size_t>(w1_strips) * w1_hdr);
+    uint64_t desc_cursor = AlignUp64(16ULL + static_cast<uint64_t>(w1_strips) * 4ULL, 64ULL);
+    if (desc_cursor > desc_cap) return -8;
+    std::memset(desc_out, 0, static_cast<size_t>(desc_cursor));
+    put_u32(desc_out + 0, w1_strips);
+    put_u32(desc_out + 4, w1_pkt);
+    put_u32(desc_out + 8, w1_hdr);
+    put_u32(desc_out + 12, 0U);
+    for (uint32_t s = 0; s < w1_strips; ++s) {
+      const uint32_t col = s / 32U;
+      const uint32_t rem = s % 32U;
+      const uint32_t pair = rem / 16U;
+      const uint32_t rem2 = rem % 16U;
+      const uint32_t strip = rem2 / 2U;
+      const uint32_t eo = rem2 % 2U;
+      const uint32_t wave = col * 16U + pair * 8U + strip;
+      const uint32_t lane0 = eo * 16U;
+      const uint32_t row_base = wave * 32U + lane0;
+      uint32_t n_blocks = 0U;
+      const uint64_t block_off = desc_cursor;
+      uint8_t* blk = desc_out + block_off;
+      if (wave < n_waves) {
+        const uint32_t wb = wave_off[wave] >> 1;
+        const uint32_t ml_u16 = (wave_off[wave + 1U] - wave_off[wave]) >> 5;
+        const uint32_t n_full = ml_u16 >> 3;
+        const uint32_t rem_u16 = ml_u16 & 7U;
+        const uint32_t rem_u32 = rem_u16 >> 1;
+        const uint32_t has_odd = rem_u16 & 1U;
+        auto add_entry = [&](uint64_t src_off, uint32_t dst_row_off, uint32_t row_stride,
+                             uint32_t copy_len, uint32_t n_rows) {
+          const uint64_t src_al = src_off & ~63ULL;
+          const uint32_t src_bo = static_cast<uint32_t>(src_off - src_al);
+          uint8_t* e = blk + 4U + n_blocks * 24U;
+          put_u32(e + 0, static_cast<uint32_t>(src_al));
+          put_u32(e + 4, src_bo);
+          put_u32(e + 8, dst_row_off);
+          put_u32(e + 12, row_stride);
+          put_u32(e + 16, copy_len);
+          put_u32(e + 20, n_rows);
+          ++n_blocks;
+        };
+        for (uint32_t b = 0; b < n_full; ++b) {
+          const uint64_t src_off = static_cast<uint64_t>(hdr.w1_stream_off) +
+                                   (static_cast<uint64_t>(wb) + b * 128ULL + lane0 * 4ULL) * 4ULL;
+          add_entry(src_off, w1_hdr + b * 16U, 16U, 16U, 16U);
+        }
+        for (uint32_t t = 0; t < rem_u32; ++t) {
+          const uint64_t src_off = static_cast<uint64_t>(hdr.w1_stream_off) +
+                                   (static_cast<uint64_t>(wb) + n_full * 128ULL + t * 32ULL + lane0) * 4ULL;
+          add_entry(src_off, w1_hdr + n_full * 16U + t * 4U, 4U, 4U, 16U);
+        }
+        if (has_odd) {
+          const uint64_t src_off = static_cast<uint64_t>(hdr.w1_stream_off) +
+                                   (static_cast<uint64_t>(wb) + n_full * 128ULL + rem_u32 * 32ULL + lane0 / 2U) * 4ULL;
+          add_entry(src_off, w1_hdr + n_full * 16U + rem_u32 * 4U, 2U, 2U, 16U);
+        }
+      }
+      put_u32(blk + 0, n_blocks);
+      put_u32(desc_out + 16U + s * 4U, static_cast<uint32_t>(block_off));
+      desc_cursor = AlignUp64(block_off + 4ULL + static_cast<uint64_t>(n_blocks) * 24ULL, 64ULL);
+      if (desc_cursor > desc_cap) return -9;
+      uint8_t* sh = hdr_out + static_cast<size_t>(s) * w1_hdr;
+      for (uint32_t r = 0; r < 16U; ++r) {
+        const uint32_t row = row_base + r;
+        if (row < n_alive) {
+          const uint8_t* sc = w1_sc + static_cast<size_t>(row) * 24ULL;
+          std::memcpy(sh + r * 24U, sc, 24U);
+          uint32_t ctx = 0U;
+          for (uint32_t b = 0; b < 24U; ++b) {
+            if (sc[b] > w1_base) ctx |= (1U << b);
+          }
+          put_u32(sh + 384U + r * 4U, ctx);
+        }
+      }
+    }
+    out_meta->n_strips = w1_strips;
+    out_meta->strip_pkt_bytes = w1_pkt;
+    out_meta->hdr_bytes = w1_hdr;
+    return 0;
+  }
+
+  // W2 mode: 512 step8 packets, 6,144 B each.
+  const uint32_t w2_pkt = 6144U;
+  const uint32_t w2_hdr = 1024U;
+  const uint32_t w2_strips = 512U;
+  const uint64_t w2_base_off = w1_ext;
+  const uint8_t* w2_base = slab + w2_base_off;
+  const uint32_t* grp64_off = reinterpret_cast<const uint32_t*>(w2_base + w2h.col_dir_off);
+  const uint8_t* col_u16len = w2_base + w2h.col_dir_off + 256U;
+  const uint8_t* w2_scales = w2_base + w2h.scales_off;
+  const uint8_t w2_base_e = static_cast<uint8_t>(w2h.base_e8m0);
+  if (static_cast<uint64_t>(w2_strips) * w2_hdr > hdr_cap) return -10;
+  std::memset(hdr_out, 0, static_cast<size_t>(w2_strips) * w2_hdr);
+  uint64_t desc_cursor = AlignUp64(16ULL + static_cast<uint64_t>(w2_strips) * 4ULL, 64ULL);
+  if (desc_cursor > desc_cap) return -11;
+  std::memset(desc_out, 0, static_cast<size_t>(desc_cursor));
+  put_u32(desc_out + 0, w2_strips);
+  put_u32(desc_out + 4, w2_pkt);
+  put_u32(desc_out + 8, w2_hdr);
+  put_u32(desc_out + 12, 0U);
+  std::vector<uint32_t> col_stream_off(4096U, 0U);
+  {
+    uint32_t wp = 0U;
+    for (uint32_t step16 = 0; step16 < 256U; ++step16) {
+      const uint32_t grp = step16 / 4U;
+      if ((step16 % 4U) == 0U) wp = grp64_off[grp];
+      for (uint32_t j = 0; j < 16U; ++j) {
+        const uint32_t k = step16 * 16U + j;
+        col_stream_off[k] = wp;
+        wp += col_u16len[k];
+      }
+    }
+  }
+  for (uint32_t s = 0; s < w2_strips; ++s) {
+    const uint32_t col = s / 64U;
+    const uint32_t rem = s % 64U;
+    const uint32_t pair = rem / 32U;
+    const uint32_t rem2 = rem % 32U;
+    const uint32_t step8 = rem2 / 2U;
+    const uint32_t eo = rem2 % 2U;
+    const uint32_t k_group = ((col * 2U + pair) * 16U + step8) * 2U + eo;
+    const uint32_t k0 = k_group * 8U;
+    const uint32_t sb = k_group / 4U;
+    uint32_t n_blocks = 0U;
+    const uint64_t block_off = desc_cursor;
+    uint8_t* blk = desc_out + block_off;
+    uint32_t act_mask = 0U;
+    for (uint32_t j = 0; j < 8U; ++j) {
+      const uint32_t k = k0 + j;
+      const uint32_t len_u16 = col_u16len[k];
+      if (len_u16 == 0U) continue;
+      act_mask |= (1U << j);
+      const uint64_t src_off = w2_base_off + static_cast<uint64_t>(w2h.stream_off) +
+                               static_cast<uint64_t>(col_stream_off[k]) * 2ULL;
+      const uint64_t src_al = src_off & ~63ULL;
+      const uint32_t src_bo = static_cast<uint32_t>(src_off - src_al);
+      uint8_t* e = blk + 4U + n_blocks * 24U;
+      put_u32(e + 0, static_cast<uint32_t>(src_al));
+      put_u32(e + 4, src_bo);
+      put_u32(e + 8, w2_hdr + j * 640U);
+      put_u32(e + 12, 0U);
+      put_u32(e + 16, len_u16 * 2U);
+      put_u32(e + 20, 1U);
+      ++n_blocks;
+    }
+    put_u32(blk + 0, n_blocks);
+    put_u32(desc_out + 16U + s * 4U, static_cast<uint32_t>(block_off));
+    desc_cursor = AlignUp64(block_off + 4ULL + static_cast<uint64_t>(n_blocks) * 24ULL, 64ULL);
+    if (desc_cursor > desc_cap) return -12;
+    uint8_t* sh = hdr_out + static_cast<size_t>(s) * w2_hdr;
+    for (uint32_t r = 0; r < 768U; ++r) {
+      sh[r] = w2_scales[static_cast<size_t>(r) * 128ULL + sb];
+    }
+    for (uint32_t rp = 0; rp < 384U; ++rp) {
+      const uint8_t sc = w2_scales[static_cast<size_t>(2U * rp) * 128ULL + sb];
+      if (sc > w2_base_e) {
+        sh[768U + (rp / 32U) * 4U + ((rp % 32U) / 8U)] |= static_cast<uint8_t>(1U << (rp % 8U));
+      }
+    }
+    put_u32(sh + 816U, act_mask);
+  }
+  out_meta->n_strips = w2_strips;
+  out_meta->strip_pkt_bytes = w2_pkt;
+  out_meta->hdr_bytes = w2_hdr;
+  return 0;
+}
+
 struct nc16_zcpu_vliw_codec_ctx {
   XdnaHalFns hal{};
   void* xdna_ctx = nullptr;
@@ -861,6 +1221,35 @@ struct nc16_zcpu_vliw_codec_ctx {
     if (!sqe) return -2;
     ::io_uring_prep_read(sqe, nvme_fd, ptr_stage[slot],
                          static_cast<unsigned>(len_a), off_a);
+    int sub = ::io_uring_submit(&ring);
+    if (sub < 0) return -3;
+    struct io_uring_cqe* cqe = nullptr;
+    int wrc = ::io_uring_wait_cqe(&ring, &cqe);
+    if (wrc < 0 || !cqe) return -4;
+    int res = cqe->res;
+    ::io_uring_cqe_seen(&ring, cqe);
+    if (res <= 0) return -5;
+    timing.nvme_iouring_ns += (NowNs() - t0);
+    timing.nvme_bytes_read += static_cast<uint64_t>(res);
+    timing.nvme_reads += 1ULL;
+    return 0;
+  }
+
+  int IoUringReadToPtr(uint64_t file_off, uint64_t req_len, void* dst,
+                       uint64_t dst_bytes) {
+    const uint64_t t0 = NowNs();
+    const uint64_t off_a = file_off & ~4095ULL;
+    const uint64_t pad_head = file_off - off_a;
+    uint64_t len_a = AlignUp64(req_len + pad_head, 4096ULL);
+    if (len_a > dst_bytes) len_a = dst_bytes;
+    if (off_a >= file_size) return -1;
+    if (off_a + len_a > file_size) {
+      len_a = (file_size - off_a) & ~4095ULL;
+      if (len_a == 0ULL) return -1;
+    }
+    struct io_uring_sqe* sqe = ::io_uring_get_sqe(&ring);
+    if (!sqe) return -2;
+    ::io_uring_prep_read(sqe, nvme_fd, dst, static_cast<unsigned>(len_a), off_a);
     int sub = ::io_uring_submit(&ring);
     if (sub < 0) return -3;
     struct io_uring_cqe* cqe = nullptr;
@@ -1157,6 +1546,8 @@ nc16_zcpu_vliw_codec_ctx_t* nc16_zcpu_vliw_codec_open(
       uint32_t sbytes = 0;
       std::memcpy(&r.file_offset, ent + 0, 8);
       std::memcpy(&sbytes, ent + 8, 4);
+      std::memcpy(&r.moe_idx, ent + 18, 2);
+      std::memcpy(&r.expert_idx, ent + 20, 2);
       r.read_bytes = sbytes;
       r.codec = 2U;
       c->experts.push_back(r);
@@ -1374,6 +1765,16 @@ int nc16_zcpu_fwd_execute_live_profiled(
     hal.flush_buffer(bo_handles[i], 0, bd.byte_size);
   }
 
+  // Fill per-untile-node meta (dst_row_stride, dst_col_offset, acc_enable, 0).
+  if (!plan->dense_meta.empty()) {
+    auto* meta_ptr = static_cast<uint8_t*>(bo_ptrs[NC16_ZCPU_BO_DENSE_META]);
+    for (size_t i = 0; i < plan->dense_meta.size(); ++i) {
+      std::memcpy(meta_ptr + i * 64ULL, plan->dense_meta[i].data(), 16ULL);
+    }
+    hal.flush_buffer(bo_handles[NC16_ZCPU_BO_DENSE_META], 0,
+                     plan->bos[NC16_ZCPU_BO_DENSE_META].byte_size);
+  }
+
   std::unordered_map<std::string, std::pair<void*, void*>> loaded_kernels;
   auto unload_all = [&]() {
     for (auto& kv : loaded_kernels) {
@@ -1410,6 +1811,41 @@ int nc16_zcpu_fwd_execute_live_profiled(
     loaded_kernels.emplace(nd.kernel_name, std::make_pair(ex, kh));
   }
 
+  // Load the dynamic MoE expert-loop kernels (gap 3) if the plan uses them.
+  bool has_moe_loop = false;
+  for (const auto& nd : plan->nodes) {
+    if (nd.op_kind == NC16_ZCPU_OP_MOE_EXPERT_LOOP) { has_moe_loop = true; break; }
+  }
+  if (has_moe_loop) {
+    static const char* kMoeKernels[] = {
+        "nc16_zcpu_huf_slab_repack_w1", "nc16_zcpu_huf_slab_repack_w2",
+        "nc16_zcpu_huf_pkt_repack_w1", "nc16_zcpu_huf_pkt_repack_w2",
+        "nc16_zcpu_moe_gather_w1a_256", "nc16_gemm_ws_m256_nt1024_k768_nb4_kb256",
+        "nc16_zcpu_moe_w1_relu2_w2a_256", "nc16_gemm_ws_m256_nt1024_k4096_nb1_kb256",
+        "nc16_zcpu_moe_scatter_w2c_256",
+    };
+    for (const char* kn : kMoeKernels) {
+      if (loaded_kernels.count(kn)) continue;
+      const std::string path = kbase + "/" + kn + ".xdna";
+      void* ex = hal.load_elf(xdna_ctx, path.c_str());
+      if (!ex) {
+        SetErr(std::string("load_elf failed for MoE kernel ") + path + ": " + hal.last_error());
+        unload_all();
+        cleanup();
+        return -6;
+      }
+      void* kh = hal.lookup_kernel(xdna_ctx, ex, kn);
+      if (!kh) {
+        SetErr(std::string("lookup_kernel failed for MoE kernel ") + kn);
+        hal.unload_elf(xdna_ctx, ex);
+        unload_all();
+        cleanup();
+        return -7;
+      }
+      loaded_kernels.emplace(kn, std::make_pair(ex, kh));
+    }
+  }
+
   nc16_zcpu_live_timing_t tim{};
   uint64_t last_sig = 0ULL;
   uint64_t exec_count = 0ULL;
@@ -1440,49 +1876,264 @@ int nc16_zcpu_fwd_execute_live_profiled(
                      plan->bos[NC16_ZCPU_BO_STREAMS_0].byte_size);
 
     for (const auto& nd : plan->nodes) {
-      // Wire ALL 3 C-ABI codec hooks: SHK2_4W, DWZ48 (w2 K=4096), and MoE HUF_PAIR (W1+W2)!
-      if (codec_hooks) {
-        if (nd.op_kind == NC16_ZCPU_OP_DENSE_GEMM) {
-          const bool is_dwz_w2 =
-              (std::strstr(nd.kernel_name, "k4096") != nullptr) &&
-              (nd.bo_ids[3] == NC16_ZCPU_BO_DENSE_C_1);
-          uint64_t w_sig = 0ULL;
-          int wrc = 0;
-          if (is_dwz_w2 && codec_hooks->decode_dense_dwz48) {
-            wrc = codec_hooks->decode_dense_dwz48(
-                codec_hooks->user_ctx, xdna_ctx, nd.kernel_name, nd.block_idx, ci,
-                bo_handles[nd.bo_ids[1]], bo_handles[nd.bo_ids[2]], &w_sig);
-          } else if (codec_hooks->decode_dense_shk2) {
-            wrc = codec_hooks->decode_dense_shk2(
-                codec_hooks->user_ctx, xdna_ctx, nd.kernel_name, nd.block_idx, ci,
-                bo_handles[nd.bo_ids[1]], bo_handles[nd.bo_ids[2]], &w_sig);
+      // Wire the C-ABI codec hooks: SHK2_4W / DWZ48 decode into the linear-row
+      // weight BOs before the on-NPU B-Share repack node (gap 1).
+      if (codec_hooks && nd.op_kind == NC16_ZCPU_OP_WREPACK_B_SHARE) {
+        bool is_dwz_w2 = false;
+        if (std::strstr(nd.kernel_name, "k4096") != nullptr) {
+          for (const auto& bs : BuildExact44BlockSchedule()) {
+            if (bs.block_idx == nd.block_idx) {
+              is_dwz_w2 = (bs.kind == BLK_MLP || bs.kind == BLK_MOE_GDP || bs.kind == BLK_MOE_DSA);
+              break;
+            }
           }
-          if (wrc != 0) {
-            SetErr(std::string("codec dense decode hook failed (rc=") +
-                   std::to_string(wrc) + ") at node " + std::to_string(nd.node_id));
-            unload_all();
-            cleanup();
-            return -8;
-          }
-          if (w_sig != 0ULL) last_sig = w_sig;
-        } else if (nd.op_kind == NC16_ZCPU_OP_MOE_W1_GEMM &&
-                   codec_hooks->decode_moe_huf_pair) {
-          uint64_t w_sig = 0ULL;
-          int wrc = codec_hooks->decode_moe_huf_pair(
-              codec_hooks->user_ctx, xdna_ctx, nd.block_idx, ci,
-              bo_handles[NC16_ZCPU_BO_NVME_RING_0], 0ULL,
-              plan->bos[NC16_ZCPU_BO_NVME_RING_0].byte_size,
-              bo_handles[NC16_ZCPU_BO_MOE_W1_WEIGHT],
-              bo_handles[NC16_ZCPU_BO_MOE_W2_WEIGHT], &w_sig);
-          if (wrc != 0) {
-            SetErr(std::string("codec moe huf_pair hook failed (rc=") +
-                   std::to_string(wrc) + ") at node " + std::to_string(nd.node_id));
-            unload_all();
-            cleanup();
-            return -8;
-          }
-          if (w_sig != 0ULL) last_sig = w_sig;
         }
+        uint64_t w_sig = 0ULL;
+        int wrc = 0;
+        if (is_dwz_w2 && codec_hooks->decode_dense_dwz48) {
+          wrc = codec_hooks->decode_dense_dwz48(
+              codec_hooks->user_ctx, xdna_ctx, nd.kernel_name, nd.block_idx, ci,
+              bo_handles[nd.bo_ids[0]], bo_handles[nd.bo_ids[1]], &w_sig);
+        } else if (codec_hooks->decode_dense_shk2) {
+          wrc = codec_hooks->decode_dense_shk2(
+              codec_hooks->user_ctx, xdna_ctx, nd.kernel_name, nd.block_idx, ci,
+              bo_handles[nd.bo_ids[0]], bo_handles[nd.bo_ids[1]], &w_sig);
+        }
+        if (wrc != 0) {
+          SetErr(std::string("codec dense decode hook failed (rc=") +
+                 std::to_string(wrc) + ") at node " + std::to_string(nd.node_id));
+          unload_all();
+          cleanup();
+          return -8;
+        }
+        if (w_sig != 0ULL) last_sig = w_sig;
+      }
+
+      // Dynamic active-expert MoE dispatch loop (gap 3): no hardcoded 1-expert
+      // stub. Reads the router top-10 output, computes the unique active expert
+      // set, and dispatches the per-expert slab repack + HUF_PAIR codecs +
+      // packet repacks + gather/W1/ReLU2/W2/scatter pipeline BO-to-BO.
+      if (nd.op_kind == NC16_ZCPU_OP_MOE_EXPERT_LOOP) {
+        if (last_sig != 0ULL) {
+          if (hal.wait_signal(xdna_ctx, last_sig) != 0) {
+            SetErr(std::string("wait_signal before MoE loop failed: ") + hal.last_error());
+            unload_all();
+            cleanup();
+            return -10;
+          }
+          last_sig = 0ULL;
+        }
+        hal.invalidate_buffer(bo_handles[NC16_ZCPU_BO_ROUTER_OUT], 0,
+                              plan->bos[NC16_ZCPU_BO_ROUTER_OUT].byte_size);
+        const uint8_t* router = static_cast<const uint8_t*>(bo_ptrs[NC16_ZCPU_BO_ROUTER_OUT]);
+        uint32_t active[NC16_ZCPU_N_EXPERTS];
+        const uint32_t n_active = nc16_zcpu_fwd_active_experts(
+            router, l_chunk_real, active, NC16_ZCPU_N_EXPERTS);
+        int32_t moe_idx = -1;
+        for (const auto& bs : BuildExact44BlockSchedule()) {
+          if (bs.block_idx == nd.block_idx) { moe_idx = bs.moe_idx; break; }
+        }
+        auto dispatch_k = [&](const char* kname, void* const* bufs, const uint64_t* offs,
+                              const uint64_t* lens, const uint32_t* accs, uint32_t n) -> int {
+          auto it = loaded_kernels.find(kname);
+          if (it == loaded_kernels.end()) return -1;
+          uint64_t sig = 0ULL;
+          int rc = hal.dispatch_async(xdna_ctx, it->second.second, bufs, offs, lens, accs, n, 0, &sig);
+          if (rc != 0) return rc;
+          last_sig = sig;
+          ++exec_count;
+          return 0;
+        };
+        for (uint32_t ai = 0; ai < n_active; ++ai) {
+          const uint32_t eid = active[ai];
+          const V7RangeEnt* slab_ent = nullptr;
+          if (vliw_c) {
+            for (const auto& e : vliw_c->experts) {
+              if (e.moe_idx == static_cast<uint16_t>(moe_idx) &&
+                  e.expert_idx == static_cast<uint16_t>(eid)) {
+                slab_ent = &e;
+                break;
+              }
+            }
+          }
+          if (!slab_ent || !vliw_c) continue;
+          if (vliw_c->IoUringReadToPtr(slab_ent->file_offset, slab_ent->read_bytes,
+                                       bo_ptrs[NC16_ZCPU_BO_MOE_SLAB_RAW],
+                                       plan->bos[NC16_ZCPU_BO_MOE_SLAB_RAW].byte_size) != 0) {
+            SetErr("MoE slab NVMe read failed");
+            unload_all();
+            cleanup();
+            return -11;
+          }
+          hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_SLAB_RAW], 0,
+                           plan->bos[NC16_ZCPU_BO_MOE_SLAB_RAW].byte_size);
+          // W1 slab repack
+          HufSlabRepackMeta m1{};
+          if (BuildHufSlabRepackMeta(static_cast<const uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_SLAB_RAW]),
+                                     slab_ent->read_bytes,
+                                     static_cast<uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_HUF_DESC]),
+                                     plan->bos[NC16_ZCPU_BO_MOE_HUF_DESC].byte_size,
+                                     static_cast<uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_HUF_HDR]),
+                                     plan->bos[NC16_ZCPU_BO_MOE_HUF_HDR].byte_size, &m1, false) != 0) {
+            SetErr("HUF W1 slab repack meta build failed");
+            unload_all();
+            cleanup();
+            return -12;
+          }
+          hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_HUF_DESC], 0,
+                           plan->bos[NC16_ZCPU_BO_MOE_HUF_DESC].byte_size);
+          hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_HUF_HDR], 0,
+                           plan->bos[NC16_ZCPU_BO_MOE_HUF_HDR].byte_size);
+          {
+            void* b[4] = {bo_handles[NC16_ZCPU_BO_MOE_SLAB_RAW], bo_handles[NC16_ZCPU_BO_MOE_HUF_DESC],
+                          bo_handles[NC16_ZCPU_BO_MOE_HUF_HDR], bo_handles[NC16_ZCPU_BO_MOE_HUF_IN]};
+            const uint64_t o[4] = {0, 0, 0, 0};
+            const uint64_t l[4] = {plan->bos[NC16_ZCPU_BO_MOE_SLAB_RAW].byte_size,
+                                   plan->bos[NC16_ZCPU_BO_MOE_HUF_DESC].byte_size,
+                                   plan->bos[NC16_ZCPU_BO_MOE_HUF_HDR].byte_size,
+                                   plan->bos[NC16_ZCPU_BO_MOE_HUF_IN].byte_size};
+            const uint32_t a[4] = {1, 1, 1, 2};
+            if (dispatch_k("nc16_zcpu_huf_slab_repack_w1", b, o, l, a, 4) != 0) {
+              SetErr("HUF W1 slab repack dispatch failed");
+              unload_all(); cleanup(); return -13;
+            }
+          }
+          // W2 slab repack
+          HufSlabRepackMeta m2{};
+          if (BuildHufSlabRepackMeta(static_cast<const uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_SLAB_RAW]),
+                                     slab_ent->read_bytes,
+                                     static_cast<uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_HUF_DESC]),
+                                     plan->bos[NC16_ZCPU_BO_MOE_HUF_DESC].byte_size,
+                                     static_cast<uint8_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_HUF_HDR]),
+                                     plan->bos[NC16_ZCPU_BO_MOE_HUF_HDR].byte_size, &m2, true) != 0) {
+            SetErr("HUF W2 slab repack meta build failed");
+            unload_all(); cleanup(); return -14;
+          }
+          hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_HUF_DESC], 0,
+                           plan->bos[NC16_ZCPU_BO_MOE_HUF_DESC].byte_size);
+          hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_HUF_HDR], 0,
+                           plan->bos[NC16_ZCPU_BO_MOE_HUF_HDR].byte_size);
+          {
+            void* b[4] = {bo_handles[NC16_ZCPU_BO_MOE_SLAB_RAW], bo_handles[NC16_ZCPU_BO_MOE_HUF_DESC],
+                          bo_handles[NC16_ZCPU_BO_MOE_HUF_HDR], bo_handles[NC16_ZCPU_BO_MOE_HUF_IN]};
+            const uint64_t o[4] = {0, 0, 0, 0};
+            const uint64_t l[4] = {plan->bos[NC16_ZCPU_BO_MOE_SLAB_RAW].byte_size,
+                                   plan->bos[NC16_ZCPU_BO_MOE_HUF_DESC].byte_size,
+                                   plan->bos[NC16_ZCPU_BO_MOE_HUF_HDR].byte_size,
+                                   plan->bos[NC16_ZCPU_BO_MOE_HUF_IN].byte_size};
+            const uint32_t a[4] = {1, 1, 1, 2};
+            if (dispatch_k("nc16_zcpu_huf_slab_repack_w2", b, o, l, a, 4) != 0) {
+              SetErr("HUF W2 slab repack dispatch failed");
+              unload_all(); cleanup(); return -15;
+            }
+          }
+          // HUF_PAIR W1/W2 codecs -> linear outputs
+          {
+            void* b1[4] = {vliw_c->bo_huf_w1_lut, vliw_c->bo_stage[0], vliw_c->bo_stage[1],
+                           bo_handles[NC16_ZCPU_BO_MOE_W1_LIN]};
+            const uint64_t o1[4] = {0, 0, 0, 0};
+            const uint64_t l1[4] = {32768ULL, 1376256ULL, 1376256ULL, 3538944ULL};
+            const uint32_t a1[4] = {1, 1, 1, 2};
+            uint64_t sig1 = 0ULL;
+            if (hal.dispatch_async(xdna_ctx, vliw_c->k_huf_w1.kh, b1, o1, l1, a1, 4, 0, &sig1) != 0) {
+              SetErr("HUF W1 codec dispatch failed"); unload_all(); cleanup(); return -16;
+            }
+            last_sig = sig1; ++exec_count;
+            void* b2[4] = {vliw_c->bo_huf_w2_lut, vliw_c->bo_stage[0], vliw_c->bo_stage[1],
+                           bo_handles[NC16_ZCPU_BO_MOE_W2_LIN]};
+            const uint64_t l2[4] = {32768ULL, 1572864ULL, 1572864ULL, 3538944ULL};
+            uint64_t sig2 = 0ULL;
+            if (hal.dispatch_async(xdna_ctx, vliw_c->k_huf_w2.kh, b2, o1, l2, a1, 4, 0, &sig2) != 0) {
+              SetErr("HUF W2 codec dispatch failed"); unload_all(); cleanup(); return -17;
+            }
+            last_sig = sig2; ++exec_count;
+          }
+          // Packet repacks -> MoE GEMM B layouts
+          {
+            void* b[2] = {bo_handles[NC16_ZCPU_BO_MOE_W1_LIN], bo_handles[NC16_ZCPU_BO_MOE_W1_WEIGHT]};
+            const uint64_t o[2] = {0, 0};
+            const uint64_t l[2] = {3538944ULL, 3538944ULL};
+            const uint32_t a[2] = {1, 2};
+            if (dispatch_k("nc16_zcpu_huf_pkt_repack_w1", b, o, l, a, 2) != 0) {
+              SetErr("HUF W1 packet repack dispatch failed"); unload_all(); cleanup(); return -18;
+            }
+            void* b2[2] = {bo_handles[NC16_ZCPU_BO_MOE_W2_LIN], bo_handles[NC16_ZCPU_BO_MOE_W2_WEIGHT]};
+            const uint64_t l2[2] = {3538944ULL, 4718592ULL};
+            if (dispatch_k("nc16_zcpu_huf_pkt_repack_w2", b2, o, l2, a, 2) != 0) {
+              SetErr("HUF W2 packet repack dispatch failed"); unload_all(); cleanup(); return -19;
+            }
+          }
+          // Build token IDs/weights for this expert from the router output.
+          auto* tok_ids = static_cast<int32_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_TOK_IDS]);
+          auto* ids_wts = static_cast<int32_t*>(bo_ptrs[NC16_ZCPU_BO_MOE_IDS_WTS]);
+          auto* wts_f32 = reinterpret_cast<float*>(ids_wts + 256);
+          for (uint32_t i = 0; i < 256U; ++i) { tok_ids[i] = -1; ids_wts[i] = -1; wts_f32[i] = 0.0f; }
+          uint32_t n_assign = 0U;
+          for (uint32_t t = 0; t < l_chunk_real && n_assign < 256U; ++t) {
+            const uint8_t* row = router + static_cast<size_t>(t) * 128ULL;
+            for (uint32_t k = 0; k < NC16_ZCPU_TOPK && n_assign < 256U; ++k) {
+              int32_t rid = 0;
+              float rw = 0.0f;
+              std::memcpy(&rid, row + k * 8U, 4U);
+              std::memcpy(&rw, row + k * 8U + 4U, 4U);
+              if (rid == static_cast<int32_t>(eid)) {
+                tok_ids[n_assign] = static_cast<int32_t>(t & 255U);
+                ids_wts[n_assign] = static_cast<int32_t>(t & 127U);
+                wts_f32[n_assign] = rw;
+                ++n_assign;
+              }
+            }
+          }
+          hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_TOK_IDS], 0,
+                           plan->bos[NC16_ZCPU_BO_MOE_TOK_IDS].byte_size);
+          hal.flush_buffer(bo_handles[NC16_ZCPU_BO_MOE_IDS_WTS], 0,
+                           plan->bos[NC16_ZCPU_BO_MOE_IDS_WTS].byte_size);
+          // Gather -> W1 GEMM -> ReLU2 -> W2 GEMM -> Scatter
+          {
+            void* b[3] = {bo_handles[NC16_ZCPU_BO_MOE_HLAT_BF16], bo_handles[NC16_ZCPU_BO_MOE_TOK_IDS],
+                          bo_handles[NC16_ZCPU_BO_MOE_W1_A]};
+            const uint64_t o[3] = {0, 0, 0};
+            const uint64_t l[3] = {plan->bos[NC16_ZCPU_BO_MOE_HLAT_BF16].byte_size,
+                                   plan->bos[NC16_ZCPU_BO_MOE_TOK_IDS].byte_size,
+                                   plan->bos[NC16_ZCPU_BO_MOE_W1_A].byte_size};
+            const uint32_t a[3] = {1, 1, 2};
+            if (dispatch_k("nc16_zcpu_moe_gather_w1a_256", b, o, l, a, 3) != 0) {
+              SetErr("MoE gather dispatch failed"); unload_all(); cleanup(); return -20;
+            }
+            void* b1[3] = {bo_handles[NC16_ZCPU_BO_MOE_W1_A], bo_handles[NC16_ZCPU_BO_MOE_W1_WEIGHT],
+                           bo_handles[NC16_ZCPU_BO_MOE_W1_C]};
+            const uint64_t l1[3] = {plan->bos[NC16_ZCPU_BO_MOE_W1_A].byte_size,
+                                    plan->bos[NC16_ZCPU_BO_MOE_W1_WEIGHT].byte_size,
+                                    plan->bos[NC16_ZCPU_BO_MOE_W1_C].byte_size};
+            if (dispatch_k("nc16_gemm_ws_m256_nt1024_k768_nb4_kb256", b1, o, l1, a, 3) != 0) {
+              SetErr("MoE W1 GEMM dispatch failed"); unload_all(); cleanup(); return -21;
+            }
+            void* b2[2] = {bo_handles[NC16_ZCPU_BO_MOE_W1_C], bo_handles[NC16_ZCPU_BO_MOE_W2_A]};
+            const uint64_t l2[2] = {plan->bos[NC16_ZCPU_BO_MOE_W1_C].byte_size,
+                                    plan->bos[NC16_ZCPU_BO_MOE_W2_A].byte_size};
+            const uint32_t a2[2] = {1, 2};
+            if (dispatch_k("nc16_zcpu_moe_w1_relu2_w2a_256", b2, o, l2, a2, 2) != 0) {
+              SetErr("MoE W1 ReLU2 dispatch failed"); unload_all(); cleanup(); return -22;
+            }
+            void* b3[3] = {bo_handles[NC16_ZCPU_BO_MOE_W2_A], bo_handles[NC16_ZCPU_BO_MOE_W2_WEIGHT],
+                           bo_handles[NC16_ZCPU_BO_MOE_W2_C]};
+            const uint64_t l3[3] = {plan->bos[NC16_ZCPU_BO_MOE_W2_A].byte_size,
+                                    plan->bos[NC16_ZCPU_BO_MOE_W2_WEIGHT].byte_size,
+                                    plan->bos[NC16_ZCPU_BO_MOE_W2_C].byte_size};
+            if (dispatch_k("nc16_gemm_ws_m256_nt1024_k4096_nb1_kb256", b3, o, l3, a, 3) != 0) {
+              SetErr("MoE W2 GEMM dispatch failed"); unload_all(); cleanup(); return -23;
+            }
+            void* b4[3] = {bo_handles[NC16_ZCPU_BO_MOE_SCAT_DATA], bo_handles[NC16_ZCPU_BO_MOE_IDS_WTS],
+                           bo_handles[NC16_ZCPU_BO_MOE_ROUTED_1]};
+            const uint64_t l4[3] = {plan->bos[NC16_ZCPU_BO_MOE_SCAT_DATA].byte_size,
+                                    plan->bos[NC16_ZCPU_BO_MOE_IDS_WTS].byte_size,
+                                    plan->bos[NC16_ZCPU_BO_MOE_ROUTED_1].byte_size};
+            if (dispatch_k("nc16_zcpu_moe_scatter_w2c_256", b4, o, l4, a, 3) != 0) {
+              SetErr("MoE scatter dispatch failed"); unload_all(); cleanup(); return -24;
+            }
+          }
+        }
+        continue;
       }
 
       void* bufs[NC16_ZCPU_MAX_BINDINGS];
