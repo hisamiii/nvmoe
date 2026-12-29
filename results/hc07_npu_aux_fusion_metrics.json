@@ -1,0 +1,194 @@
+{
+  "hcwr_bfp8_2048": {
+    "baseline": {
+      "instructions": 16672,
+      "coissued": 2224,
+      "code_bytes": 65216,
+      "core_l1_bytes": 52160,
+      "memtile_bytes": 124480,
+      "hazards": 0,
+      "spills": 0
+    },
+    "fused": {
+      "instructions": 37680,
+      "coissued": 5376,
+      "code_bytes": 148128,
+      "core_l1_bytes": 47104,
+      "memtile_bytes": 155200,
+      "hazards": 0,
+      "spills": 0
+    }
+  },
+  "gdp_in_adapt_2048": {
+    "baseline": {
+      "instructions": 3304,
+      "coissued": 344,
+      "code_bytes": 15968,
+      "core_l1_bytes": 25664,
+      "memtile_bytes": 38464,
+      "hazards": 0,
+      "spills": 0
+    },
+    "fused": {
+      "instructions": 7328,
+      "coissued": 768,
+      "code_bytes": 35872,
+      "core_l1_bytes": 25728,
+      "memtile_bytes": 51264,
+      "hazards": 0,
+      "spills": 0
+    }
+  },
+  "dense_c_untile_2048": {
+    "baseline": {
+      "instructions": 2656,
+      "coissued": 256,
+      "code_bytes": 11584,
+      "core_l1_bytes": 24576,
+      "memtile_bytes": 32768,
+      "hazards": 0,
+      "spills": 0
+    },
+    "fused": {
+      "instructions": 6288,
+      "coissued": 496,
+      "code_bytes": 25824,
+      "core_l1_bytes": 24584,
+      "memtile_bytes": 49152,
+      "hazards": 0,
+      "spills": 0
+    }
+  },
+  "dsa_q_adapt_2048": {
+    "baseline": {
+      "instructions": 4944,
+      "coissued": 176,
+      "code_bytes": 14656,
+      "core_l1_bytes": 12864,
+      "memtile_bytes": 17408,
+      "hazards": 0,
+      "spills": 0
+    },
+    "fused": {
+      "instructions": 20976,
+      "coissued": 832,
+      "code_bytes": 63232,
+      "core_l1_bytes": 12928,
+      "memtile_bytes": 25600,
+      "hazards": 0,
+      "spills": 0
+    }
+  },
+  "dsa_kv_adapt_2048": {
+    "baseline": {
+      "instructions": 4480,
+      "coissued": 160,
+      "code_bytes": 13408,
+      "core_l1_bytes": 12864,
+      "memtile_bytes": 17408,
+      "hazards": 0,
+      "spills": 0
+    },
+    "fused": {
+      "instructions": 20976,
+      "coissued": 832,
+      "code_bytes": 63232,
+      "core_l1_bytes": 12928,
+      "memtile_bytes": 25600,
+      "hazards": 0,
+      "spills": 0
+    }
+  },
+  "relu2_dense_a_2048": {
+    "baseline": {
+      "instructions": 7728,
+      "coissued": 272,
+      "code_bytes": 22752,
+      "core_l1_bytes": 12864,
+      "memtile_bytes": 17408,
+      "hazards": 0,
+      "spills": 0
+    },
+    "fused": {
+      "instructions": 16528,
+      "coissued": 624,
+      "code_bytes": 49184,
+      "core_l1_bytes": 12928,
+      "memtile_bytes": 25600,
+      "hazards": 0,
+      "spills": 0
+    }
+  },
+  "moe_gather_w1a_256": {
+    "baseline": {
+      "instructions": 5936,
+      "coissued": 320,
+      "code_bytes": 19040,
+      "core_l1_bytes": 32256,
+      "memtile_bytes": 32512,
+      "hazards": 0,
+      "spills": 0
+    },
+    "fused": {
+      "instructions": 12944,
+      "coissued": 784,
+      "code_bytes": 41440,
+      "core_l1_bytes": 20032,
+      "memtile_bytes": 57088,
+      "hazards": 0,
+      "spills": 0
+    }
+  },
+  "dram": {
+    "L": 2048,
+    "baseline_aux_bytes": 24371195904,
+    "fused_aux_bytes": 16587616256,
+    "reduction_pct": 31.93761881304518,
+    "hcwr_pair_reduction_pct": 50.0,
+    "per_dispatch_bytes": {
+      "hcwr": 107741184,
+      "gdp_in": 157286400,
+      "untile": 12582912,
+      "relu2": 26214400,
+      "gdp_out": 9830400,
+      "dsa_q": 26214400,
+      "dsa_kv": 3276800,
+      "dsa_o": 26214400,
+      "rmsnorm": 8060928,
+      "router": 6291456,
+      "moe_w1": 5373952,
+      "moe_gather": 615424,
+      "moe_scatter": 1572864
+    },
+    "dispatch_counts_baseline": {
+      "hcwr": 144,
+      "gdp_in": 32,
+      "untile": 128,
+      "relu2": 32,
+      "gdp_out": 32,
+      "dsa_q": 8,
+      "dsa_kv": 8,
+      "dsa_o": 8,
+      "rmsnorm": 28,
+      "router": 28,
+      "moe_w1": 28,
+      "moe_gather": 28,
+      "moe_scatter": 28
+    },
+    "dispatch_counts_fused": {
+      "hcwr": 72,
+      "gdp_in": 32,
+      "untile": 128,
+      "relu2": 32,
+      "gdp_out": 32,
+      "dsa_q": 8,
+      "dsa_kv": 0,
+      "dsa_o": 8,
+      "rmsnorm": 28,
+      "router": 28,
+      "moe_w1": 28,
+      "moe_gather": 28,
+      "moe_scatter": 28
+    }
+  }
+}

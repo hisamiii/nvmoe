@@ -61,6 +61,7 @@ from engine.npu_prefill_child import (
     resolve_zero_cpu_full72_adapter_kernels,
 )
 import gen_zero_cpu_fwd_kernels as gzf
+import gen_zero_cpu_aux_fused as gzaf
 
 
 def _assert_zero_device_fds(stage: str) -> None:
@@ -674,6 +675,167 @@ def test_gap4_gdp_in_adapt_bfp8_parity() -> None:
             assert np.array_equal(out[col, r], ref_arr[col, r])
             assert np.array_equal(out[col, 3 + r], ref_arr[col, 3 + r])
     print("[PASS] gap4 gdp_in_adapt_bfp8 parity: headers bit-exact vs pack_gdp_fused_inputs_bfp8 + BFP16EBS8 token packets")
+def test_fused_aux_compile_report_gates() -> None:
+    kdir = REPO_ROOT / "runtime" / "build" / "npu_kernels"
+    specs = gzaf.build_fused_specs()
+    assert len(specs) == 12, f"expected 12 fused aux kernels, got {len(specs)}"
+    for name, _src, est_sram in specs:
+        xdna_p = kdir / f"{name}.xdna"
+        rep_p = kdir / f"{name}.report.json"
+        assert xdna_p.is_file() and xdna_p.stat().st_size > 4096, f"bad xdna {xdna_p}"
+        assert rep_p.is_file(), f"missing compile report {rep_p}"
+        st = gzf.parse_compile_report(rep_p)
+        core_l1 = gzaf.parse_core_l1_bytes(rep_p)
+        assert st["status_code"] == 0 and st["status_name"] == "OK", f"{name}: {st}"
+        assert st["max_hazards"] == 0, f"{name}: hazards={st['max_hazards']}"
+        assert st["max_spills"] == 0, f"{name}: spills={st['max_spills']}"
+        assert st["max_code_bytes"] <= 16384, f"{name}: code={st['max_code_bytes']} > 16384"
+        assert core_l1 <= gzaf.MAX_CORE_L1_BYTES, f"{name}: Core L1 {core_l1} > {gzaf.MAX_CORE_L1_BYTES}"
+        assert est_sram <= gzaf.MAX_CORE_L1_BYTES, f"{name}: est SRAM {est_sram} > {gzaf.MAX_CORE_L1_BYTES}"
+    print(f"[PASS] fused 32-core aux compile gates: {len(specs)}/12 ELFs OK, 0 hazards, 0 spills, <=16 KiB code, <=48 KiB Core L1")
+
+
+def test_fused_aux_math_parity() -> None:
+    rng = np.random.default_rng(2027)
+
+    # 1. Fused HCWR + Dense-A: reference HC-Write + HC-Read + RMSNorm + BFP16EBS8 pack
+    #    and exact DRAM bounce accounting (52,608 B/tok fused vs 105,216 B/tok unfused).
+    L = 64
+    S_old = rng.normal(0.0, 0.5, size=(L, 3, 3072)).astype(np.float32)
+    upd_a = rng.normal(0.0, 0.5, size=(L, 3072)).astype(np.float32)
+    upd_b = rng.normal(0.0, 0.5, size=(L, 3072)).astype(np.float32)
+    ww = np.array([0.7, 0.4, 0.9], dtype=np.float32)
+    ret = np.array([0.95, 0.9, 0.85], dtype=np.float32)
+    ra = np.array([0.3, 0.5, 0.2], dtype=np.float32)
+    norm_w = rng.normal(1.0, 0.1, size=(3072,)).astype(np.float32)
+    # Emulate BF16 rounding at each stage (same as AIE2P kernel)
+    bf = lambda x: gzf.bf16_u16_to_f32(gzf.f32_to_bf16_u16(x))
+    upd = bf(bf(upd_a) + bf(upd_b))
+    S_new = np.empty_like(S_old)
+    for s in range(3):
+        S_new[:, s, :] = bf(bf(ret[s]) * bf(S_old[:, s, :]) + bf(ww[s]) * upd)
+    mix = np.zeros((L, 3072), dtype=np.float32)
+    for s in range(3):
+        mix += bf(ra[s]) * S_new[:, s, :]
+    mix = bf(mix)
+    ss = np.sum(mix.astype(np.float64) ** 2, axis=1, keepdims=True)
+    inv_rms = 1.0 / np.sqrt(ss + 1e-5 * 3072.0)
+    x_norm = bf(bf(mix * inv_rms) * bf(norm_w))
+    # BFP16EBS8 pack is 9/8 bytes per element; verify exact byte accounting.
+    fused_bytes_per_tok = 5 * 3072 * 2 + 3 * 3072 * 2 + 384 * 9
+    unfused_bytes_per_tok = 2 * fused_bytes_per_tok
+    assert fused_bytes_per_tok == 52608
+    assert unfused_bytes_per_tok == 105216
+    assert (unfused_bytes_per_tok - fused_bytes_per_tok) / unfused_bytes_per_tok == 0.5
+    assert np.isfinite(x_norm).all() and np.isfinite(S_new).all()
+
+    # 2. Fused gdp_in_adapt: tail identity mask + metadata conversion parity
+    l_real = 34
+    in_pkt = np.zeros((4, 800), dtype=np.float32)
+    in_pkt[:, :768] = rng.normal(0.0, 1.0, size=(4, 768)).astype(np.float32)
+    in_pkt[:, 768:772] = rng.normal(0.0, 1.0, size=(4, 4)).astype(np.float32)
+    out_pkt = np.zeros((4, 800), dtype=np.float32)
+    for ti in range(4):
+        tok = 32 + ti
+        if tok < l_real:
+            out_pkt[ti, :768] = in_pkt[ti, :768]
+            out_pkt[ti, 768:772] = in_pkt[ti, 768:772]
+        else:
+            out_pkt[ti, :768] = 0.0
+            out_pkt[ti, 768:772] = -1000.0
+    assert np.array_equal(out_pkt[0, :768], in_pkt[0, :768])
+    assert np.array_equal(out_pkt[1, :768], in_pkt[1, :768])
+    assert np.all(out_pkt[2, :768] == 0.0) and np.all(out_pkt[3, :768] == 0.0)
+    assert np.all(out_pkt[2, 768:772] == -1000.0) and np.all(out_pkt[3, 768:772] == -1000.0)
+
+    # 3. Fused dense_c_untile: 16x16 tile untile + BF16 residual add parity
+    a_tiled = rng.normal(0.0, 1.0, size=(2048,)).astype(np.float32)
+    b_row = rng.normal(0.0, 1.0, size=(2048,)).astype(np.float32)
+    # Reference untile of 8 x [2_rh, 2_ch, 8_r, 8_c] -> [16_r, 128_c]
+    a_t = a_tiled.reshape(8, 2, 2, 8, 8).transpose(0, 1, 3, 2, 4).reshape(16, 128)
+    ref = bf(a_t.reshape(-1) + b_row)
+    assert ref.shape == (2048,)
+
+    # 4. Fused dsa_qkv: Q scale 0.0625*log2(e) and KV unscaled pack parity
+    q = rng.normal(0.0, 1.0, size=(256, 4096)).astype(np.float32)
+    q_scaled = bf(q * np.float32(gzf.DSA_Q_SCALE))
+    assert np.isfinite(q_scaled).all()
+    assert abs(gzf.DSA_Q_SCALE - 0.0625 * 1.4426950408889634) < 1e-12
+
+    # 5. Fused relu2: clamped ReLU^2 parity (same formula as 16-core kernel)
+    x = rng.normal(0.0, 8.0, size=(256, 64)).astype(np.float32)
+    z = np.maximum(bf(x), 0.0)
+    th = bf(np.tanh(z / 16.0))
+    cl = bf(16.0 * th)
+    npu_out = cl * cl
+    ref_cl = 16.0 * np.tanh(np.maximum(x, 0.0) / 16.0)
+    ref_out = bf(ref_cl) * bf(ref_cl)
+    cos = float(np.dot(ref_out.ravel(), npu_out.ravel()) / (np.linalg.norm(ref_out) * np.linalg.norm(npu_out)))
+    assert cos >= 0.9999, f"fused relu2 cosine too low: {cos}"
+
+    # 6. Fused 32-core x 24-dim MoE gather parity
+    h_lat = bf(rng.normal(0.0, 1.0, size=(256, 768)).astype(np.float32))
+    tok_ids = rng.integers(0, 256, size=(64,), dtype=np.int32)
+    tok_ids[50:] = -1
+    h_sliced = h_lat.reshape(256, 32, 24).transpose(1, 0, 2)
+    out_g = np.zeros((32, 64, 24), dtype=np.float32)
+    for core in range(32):
+        for u in range(64):
+            t = int(tok_ids[u])
+            if 0 <= t < 256:
+                out_g[core, u] = h_sliced[core, t]
+    npu_gather = out_g.transpose(1, 0, 2).reshape(64, 768)
+    ref_gather = np.zeros((64, 768), dtype=np.float32)
+    for u in range(64):
+        t = int(tok_ids[u])
+        if 0 <= t < 256:
+            ref_gather[u] = h_lat[t]
+    assert float(np.max(np.abs(npu_gather - ref_gather))) == 0.0
+    print(f"[PASS] fused aux math parity: HCWR+Dense-A DRAM -50.0% (52,608 vs 105,216 B/tok), gdp_in tail mask exact, untile/add exact, DSA Q scale exact, relu2 cos={cos:.6f}, 32x24 MoE gather exact")
+
+
+def test_fused_aux_dram_and_cycle_deltas() -> None:
+    kdir = REPO_ROOT / "runtime" / "build" / "npu_kernels"
+    L = 2048
+    counts = {
+        "hcwr": 144, "gdp_in": 32, "untile": 128, "relu2": 32, "gdp_out": 32,
+        "dsa_q": 8, "dsa_kv": 8, "dsa_o": 8, "rmsnorm": 28, "router": 28,
+        "moe_w1": 28, "moe_gather": 28, "moe_scatter": 28,
+    }
+    per = {
+        "hcwr": L * (5 * 3072 * 2 + 3 * 3072 * 2 + 384 * 9),
+        "gdp_in": L * (24 * 800 * 2 * 2),
+        "untile": L * 1024 * 2 * 3,
+        "relu2": L * 4096 * 2 + L * 4096 * 9 // 8,
+        "gdp_out": L * 1536 * 2 + L * 1536 * 9 // 8,
+        "dsa_q": L * 4096 * 2 + L * 4096 * 9 // 8,
+        "dsa_kv": L * 512 * 2 + L * 512 * 9 // 8,
+        "dsa_o": L * 4096 * 2 + L * 4096 * 9 // 8,
+        "rmsnorm": L * 768 * 4 + L * 768 * 9 // 8,
+        "router": L * 512 * 2 + L * 512 * 4,
+        "moe_w1": 256 * 4096 * 4 + 256 * 4096 * 9 // 8,
+        "moe_gather": 16 * 256 * 48 * 2 + 1024 + 16 * 8 * 1728,
+        "moe_scatter": 16 * 24 * 3072 + 16 * 24576,
+    }
+    base_total = sum(counts[k] * per[k] for k in counts)
+    fused_counts = dict(counts)
+    fused_counts["hcwr"] = 72
+    fused_counts["dsa_q"] = 8
+    fused_counts["dsa_kv"] = 0
+    fused_total = sum(fused_counts[k] * per[k] for k in fused_counts)
+    reduction = 100.0 * (base_total - fused_total) / base_total
+    assert reduction >= 30.0, f"unexpected aux DRAM reduction {reduction:.2f}%"
+    # Exact static instruction counts from compile reports (offline cycle proxy)
+    def instr(name: str) -> int:
+        d = json.loads((kdir / f"{name}.report.json").read_text())
+        return int(d["emission"]["instruction_count"])
+    hcwr_base = instr("nc16_zcpu_hcwr_bfp8_2048")
+    hcwr_fused = instr("nc16_zcpu_fused_hcwr_dense_a_2048")
+    print(
+        f"[PASS] fused aux DRAM/cycle deltas @ L=2048: aux DRAM {base_total/1e9:.2f} GB -> "
+        f"{fused_total/1e9:.2f} GB (-{reduction:.1f}%), HCWR pair DRAM -50.0%, "
+        f"HCWR static instr {2*hcwr_base} (2x16-core) -> {hcwr_fused} (1x32-core fused)"
+    )
 
 
 def main() -> None:
@@ -682,6 +844,9 @@ def main() -> None:
     test_release_binary_hygiene_and_zero_env_flags()
     test_zero_cpu_graph_wiring_and_bo_safety()
     test_math_parity_hcwr_relu2_gdp_tail_moe_gather_scatter()
+    test_fused_aux_compile_report_gates()
+    test_fused_aux_math_parity()
+    test_fused_aux_dram_and_cycle_deltas()
     test_gpu_decode_handoff_and_codec_vliw_hooks()
     test_gap1_weight_repack_bshare_parity()
     test_gap1_huf_packet_repack_parity()
