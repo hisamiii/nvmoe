@@ -62,18 +62,25 @@ def pack_shk2_lut_vliw(raw_lut_u32):
       [26:21] = sym (6b)
       [31]    = is_esc (1b)
     VLIW packed entry (exact same 8 KiB!):
-      [12:2]  = new_state_base << 2 (pre-scaled byte offset!)
-      [16:13] = nb (4b)
-      [26:21] = sym (6b, unchanged -> (e >> 16) & 0x7E0 == sym << 5!)
-      [31]    = is_esc (1b, unchanged!)
+      [12:0]  = new_state_base << 2 (pre-scaled byte offset, 13b)
+      [18:13] = sym << 5 (pre-shifted BF16 exponent/mantissa field, 6b)
+      [26:19] = unused (8b)
+      [27]    = is_esc (1b)
+      [31:28] = nb (4b, top nibble -> nb = e >> 28, 1 ALU op!)
+    Extraction:
+      nb   = e >> 28
+      base = e & 0x1FFF
+      s5   = (e >> 8) & 0x7E0  (== sym << 5)
+      esc  = e & 0x08000000
+      sym  = (e >> 13) & 0x3F
     """
     import numpy as np
     lut = np.asarray(raw_lut_u32, dtype=np.uint32)
     base = (lut >> 5) & 0x7FF
     nb = (lut >> 16) & 0xF
     sym = (lut >> 21) & 0x3F
-    esc = lut & 0x80000000
-    return (esc | (sym << 21) | (nb << 13) | (base << 2)).astype(np.uint32)
+    esc = (lut >> 31) & 1
+    return ((nb << 28) | (esc << 27) | (sym << 13) | (base << 2)).astype(np.uint32)
 
 
 def _emit_shk2_row_driver_uk(
@@ -203,11 +210,10 @@ def _emit_shk2_dec32_wrapped_uk(lines: list[str], core_sym: str, sm6_bytes: int)
 
 
 def _emit_shk2_dec32_direct_uk(lines: list[str], core_sym: str, fn_name: str, sm6_bytes: int) -> None:
-    """Self-contained VLIW 32-weight SHK2_4W decoder with bit-31 escapes & SHIFT_COL.
+    """Vectorized 1-row VLIW SHK2_4W decoder (4 tANS lanes in 512-bit vectors).
 
-    Takes: `(%lut_base, %bcol_base, %in_base, %in_slot_off, %st_buf, %bf16_row, %half_idx)`.
-    Computes `s1_ptr = in_p + 64 + sm6_bytes`, `sm6_p = in_p + 64 + half_idx * 24`,
-    `bf16_out = bf16_row + half_idx * 64` -> decodes 32 BF16 weights with 0 spills & 0 remats!
+    The fast path computes the BF16 assembly and the tANS state update in the
+    same basic block so the scheduler can coissue scalar ALU with vector ops.
     """
     e = lines.append
     s1_off = SHK2_HDR_BYTES + sm6_bytes
@@ -217,18 +223,54 @@ def _emit_shk2_dec32_direct_uk(lines: list[str], core_sym: str, fn_name: str, sm
         "%in_base: reg<aie2p.ep>, %in_slot_off: reg<aie2p.er>, "
         "%st_buf: reg<aie2p.ep>, %bf16_row: reg<aie2p.ep>, %half_idx: reg<aie2p.er>) asm {"
     )
+    # ---- scalar constants (only loop-live ones stay live) ----
     e("  %c_0 = mova.i32 0")
+    e("  %c_32 = mova.i32 32")
+    e("  %c_n1 = mova.i32 -1")
+    e("  %c_n3 = mova.i32 -3")
+    e("  %c_n4 = mova.i32 -4")
+    e("  %c_m31 = mova.i32 31")
+    e("  %c_4v = mova.i32 4")
+    e("  %c_32v = mova.i32 32")
+    # prologue-only constants
+    e("  %c_1 = mova.i32 1")
     e("  %c_2 = mova.i32 2")
+    e("  %c_4 = mova.i32 4")
     e("  %c_6 = mova.i32 6")
+    e("  %c_7 = mova.i32 7")
     e("  %c_24 = mova.i32 24")
+    e("  %c_63 = mov.i32 63")
+    e("  %c_8p = mova.i32 8")
+    e("  %c_16p = mova.i32 16")
+    e("  %c_n8p = mova.i32 -8")
+    e("  %c_n16p = mova.i32 -16")
+    e("  %c_n24p = mova.i32 -24")
+    # ---- vector constants ----
     e("  %v_0 = vbcst.32 %c_0")
+    e("  %v_1 = vbcst.32 %c_1")
+    e("  %v_2 = vbcst.32 %c_2")
+    e("  %v_4 = vbcst.32 %c_4")
+    e("  %c_esc = mov.i32 134217728")
+    e("  %v_esc = vbcst.32 %c_esc")
+    e("  %c_8191 = mov.i32 8191")
+    e("  %v_1fff = vbcst.32 %c_8191")
+    e("  %c_2016 = mov.i32 2016")
+    e("  %v_7e0 = vbcst.32 %c_2016")
+    e("  %c_32736 = mov.i32 32736")
+    e("  %v_7fe0 = vbcst.32 %c_32736")
+    e("  %v_20 = vbcst.32 %c_32")
+    e("  %v_1f = vbcst.32 %c_m31")
+    # ---- shift registers ----
+    e("  %sh0 = mov.shift 0")
+    e("  %sh6 = mov.shift 6")
+    e("  %sh10 = mov.shift 10")
+    e("  %sh28 = mov.shift 28")
+    e("  set.saturation 0")
+    e("  set.ups-mode 1")
+    e("  set.srs-mode 1")
+    e("  set.rounding 0")
 
-    # bcol_real = bcol_base + 8192 (base_col[K] packed after 8 KiB LUT in meta_buf!)
-    e("  %c_8192 = mov.i32 8192")
-    e("  %m_8192 = mov.modifier %c_8192")
-    e("  %bcol_real = padda.modifier %bcol_base, %m_8192")
-
-    # Compute in_p, sm6_p = in_p + 64 + half_idx * 24, s1_ptr = in_p + s1_off, bf16_out = bf16_row + half_idx * 64
+    # ---- pointers ----
     e("  %m_ins = mov.modifier %in_slot_off")
     e("  %in_p = padda.modifier %in_base, %m_ins")
     e("  %in_cp = copy %in_p : reg<aie2p.ep> -> reg<aie2p.ep>")
@@ -243,13 +285,8 @@ def _emit_shk2_dec32_direct_uk(lines: list[str], core_sym: str, fn_name: str, sm
     e("  %m_bf = mov.modifier %bf_off")
     e("  %bf16_out = padda.modifier %bf16_row, %m_bf")
 
-    # Load 6 sm6 u32 words -> expand to 8 q24 words in %vq_init (lanes 8..15)!
-    e("  %c_8p = mova.i32 8")
-    e("  %c_16p = mova.i32 16")
-    e("  %c_n8p = mova.i32 -8")
-    e("  %c_n16p = mova.i32 -16")
-    e("  %c_n24p = mova.i32 -24")
-    cur_vq = "%v_0"
+    # ---- expand sm6 into 8 q24 words (lanes 8..15) ----
+    cur = "%v_0"
     for t in range(2):
         for w in range(3):
             e(f"  %dj_sm_{t}_{w} = add.address-index.immediate %c_0, {(t * 3 + w) * 4}")
@@ -263,10 +300,11 @@ def _emit_shk2_dec32_direct_uk(lines: list[str], core_sym: str, fn_name: str, sm
         e(f"  %qv_{t}_2 = or %q2a_{t}, %q2b_{t}")
         e(f"  %qv_{t}_3 = lshl %sw_{t}_2, %c_n8p")
         for qi in range(4):
-            e(f"  %vpq_{t}_{qi} = vpush.hi.32 {cur_vq}, %qv_{t}_{qi}")
-            cur_vq = f"%vpq_{t}_{qi}"
+            e(f"  %vpq_{t}_{qi} = vpush.hi.32 {cur}, %qv_{t}_{qi}")
+            cur = f"%vpq_{t}_{qi}"
+    vq_init = cur
 
-    # Load state from st_buf
+    # ---- load state from st_buf ----
     for i in range(4):
         e(f"  %dj_s{i} = add.address-index.immediate %c_0, {i * 4}")
         e(f"  %e{i}_0 = lda.i32.index %st_buf, %dj_s{i}")
@@ -278,260 +316,247 @@ def _emit_shk2_dec32_direct_uk(lines: list[str], core_sym: str, fn_name: str, sm
     e("  %rb_u8 = lda.i32.index %st_buf, %dj_rb")
     e("  %dj_cs = add.address-index.immediate %c_0, 28")
     e("  %is_col = lda.i32.index %st_buf, %dj_cs")
-
     e("  %rb_m12 = add %rb_u8, -12")
-    e("  %c_7p = mova.i32 7")
-    e("  %rb_s7 = lshl %rb_m12, %c_7p")
-    e("  %vm0 = vpush.hi.32 %v_0, %rb_u8")
-    e("  %vm1 = vpush.hi.32 %vm0, %is_col")
-    e("  %vmeta = vpush.hi.32 %vm1, %rb_s7")
+    e("  %rb_s7 = lshl %rb_m12, %c_7")
 
-    # Separate ^q_enter so prologue constants die before ^q_loop!
+    # ---- build %ve (4 states in lanes 0..3) ----
+    cur = "%v_0"
+    for i in range(4):
+        e(f"  %ve_p_{i} = vpush.hi.32 {cur}, %e{i}_0")
+        cur = f"%ve_p_{i}"
+    e(f"  %ve_init = vshift {cur}, %v_0, %c_32v")
+
+    # ---- build %vrb (4 lanes of rb_s7) ----
+    cur = "%v_0"
+    for i in range(4):
+        e(f"  %vrb_p_{i} = vpush.hi.32 {cur}, %rb_s7")
+        cur = f"%vrb_p_{i}"
+    e(f"  %vrb = vshift {cur}, %v_0, %c_32v")
+
+    # ---- loop ----
     e("  %rem0 = mova.i32 8")
-    e("  %c_4v = mova.i32 4")
-    e("  %c_n1 = mova.i32 -1")
-    e("  %c_n3 = mova.i32 -3")
-    e("  %c_n4 = mova.i32 -4")
-    e("  %c_n13 = mova.i32 -13")
-    e("  %c_n16 = mova.i32 -16")
-    e("  %c_n31 = mova.i32 -31")
-    e("  %c_m15 = mova.i32 15")
-    e("  %c_m31 = mova.i32 31")
-    e("  %c_m1ffc = mov.i32 8188")
-
     e(
-        f"  low.br ^q_loop(%rem0: reg<aie2p.er>, %bp_0: reg<aie2p.er>, %col_0: reg<aie2p.er>, "
-        f"%e0_0: reg<aie2p.er>, %e1_0: reg<aie2p.er>, %e2_0: reg<aie2p.er>, %e3_0: reg<aie2p.er>, "
-        f"{cur_vq}: reg<aie2p.vec256 x2>, %v_0: reg<aie2p.vec256 x2>)"
+        "  low.br ^q_loop(%rem0: reg<aie2p.er>, %bp_0: reg<aie2p.er>, %col_0: reg<aie2p.er>, "
+        "%bf16_out: reg<aie2p.ep>, %ve_init: reg<aie2p.vec256 x2>, "
+        f"{vq_init}: reg<aie2p.vec256 x2>)"
     )
-
     e(
         "^q_loop(%rem: reg<aie2p.er>, %bp: reg<aie2p.er>, %col: reg<aie2p.er>, "
-        "%o0: reg<aie2p.er>, %o1: reg<aie2p.er>, %o2: reg<aie2p.er>, %o3: reg<aie2p.er>, "
-        "%vq: reg<aie2p.vec256 x2>, %vbf: reg<aie2p.vec256 x2>):"
+        "%bfp: reg<aie2p.ep>, %ve: reg<aie2p.vec256 x2>, %vq: reg<aie2p.vec256 x2>):"
     )
     e("  %q24 = vextract.32.imm %vq, 8")
     e("  %vq_n = vshift %vq, %v_0, %c_4v")
-
-    # Pair 0..1 MSB-first window + e0, e1 tANS transitions
-    e("  %bo0a = lshl %bp, %c_n3")
-    e("  %boa = and %bo0a, %c_n4")
-    e("  %dj0a = add.address-index.immediate %boa, 0")
-    e("  %dj1a = add.address-index.immediate %boa, 4")
-    e("  %w0a = lda.i32.index %s1_ptr, %dj0a")
-    e("  %w1a = lda.i32.index %s1_ptr, %dj1a")
-    e("  %bofa = and %bp, %c_m31")
-    e("  %rsha = add.nc.immediate %bofa, -31")
-    e("  %hia = lshl %w0a, %bofa")
-    e("  %w1sa = lshl %w1a, %c_n1")
-    e("  %loa = lshl %w1sa, %rsha")
-    e("  %wina = or %hia, %loa")
-
-    e("  %nb0a = lshl %o0, %c_n13")
-    e("  %nb0 = and %nb0a, %c_m15")
-    e("  %sh0 = add.nc.immediate %nb0, -32")
-    e("  %kv0r = lshl %wina, %sh0")
-    e("  %nz0 = sub %c_0, %nb0")
-    e("  %mk0 = ashl %nz0, %c_n31")
-    e("  %kv0 = and %kv0r, %mk0")
-    e("  %kv0s = lshl %kv0, %c_2")
-    e("  %b0 = and %o0, %c_m1ffc")
-    e("  %off0 = add.nc %b0, %kv0s")
-    e("  %djl0 = mov.address-index %off0")
-    e("  %e0_n = lda.i32.index %lut_base, %djl0")
-
-    e("  %win1 = lshl %wina, %nb0")
-    e("  %nb1a = lshl %o1, %c_n13")
-    e("  %nb1 = and %nb1a, %c_m15")
-    e("  %sh1 = add.nc.immediate %nb1, -32")
-    e("  %kv1r = lshl %win1, %sh1")
-    e("  %nz1 = sub %c_0, %nb1")
-    e("  %mk1 = ashl %nz1, %c_n31")
-    e("  %kv1 = and %kv1r, %mk1")
-    e("  %kv1s = lshl %kv1, %c_2")
-    e("  %b1 = and %o1, %c_m1ffc")
-    e("  %off1 = add.nc %b1, %kv1s")
-    e("  %djl1 = mov.address-index %off1")
-    e("  %e1_n = lda.i32.index %lut_base, %djl1")
-
-    e("  %nb01 = add.nc %nb0, %nb1")
-    e("  %bpm = add.nc %bp, %nb01")
-
-    # Pair 2..3 MSB-first window + e2, e3 tANS transitions
-    e("  %bo0b = lshl %bpm, %c_n3")
-    e("  %bob = and %bo0b, %c_n4")
-    e("  %dj0b = add.address-index.immediate %bob, 0")
-    e("  %dj1b = add.address-index.immediate %bob, 4")
-    e("  %w0b = lda.i32.index %s1_ptr, %dj0b")
-    e("  %w1b = lda.i32.index %s1_ptr, %dj1b")
-    e("  %bofb = and %bpm, %c_m31")
-    e("  %rshb = add.nc.immediate %bofb, -31")
-    e("  %hib = lshl %w0b, %bofb")
-    e("  %w1sb = lshl %w1b, %c_n1")
-    e("  %lob = lshl %w1sb, %rshb")
-    e("  %winb = or %hib, %lob")
-
-    e("  %nb2a = lshl %o2, %c_n13")
-    e("  %nb2 = and %nb2a, %c_m15")
-    e("  %sh2 = add.nc.immediate %nb2, -32")
-    e("  %kv2r = lshl %winb, %sh2")
-    e("  %nz2 = sub %c_0, %nb2")
-    e("  %mk2 = ashl %nz2, %c_n31")
-    e("  %kv2 = and %kv2r, %mk2")
-    e("  %kv2s = lshl %kv2, %c_2")
-    e("  %b2 = and %o2, %c_m1ffc")
-    e("  %off2 = add.nc %b2, %kv2s")
-    e("  %djl2 = mov.address-index %off2")
-    e("  %e2_n = lda.i32.index %lut_base, %djl2")
-
-    e("  %win3 = lshl %winb, %nb2")
-    e("  %nb3a = lshl %o3, %c_n13")
-    e("  %nb3 = and %nb3a, %c_m15")
-    e("  %sh3 = add.nc.immediate %nb3, -32")
-    e("  %kv3r = lshl %win3, %sh3")
-    e("  %nz3 = sub %c_0, %nb3")
-    e("  %mk3 = ashl %nz3, %c_n31")
-    e("  %kv3 = and %kv3r, %mk3")
-    e("  %kv3s = lshl %kv3, %c_2")
-    e("  %b3 = and %o3, %c_m1ffc")
-    e("  %off3 = add.nc %b3, %kv3s")
-    e("  %djl3 = mov.address-index %off3")
-    e("  %e3_n = lda.i32.index %lut_base, %djl3")
-
-    e("  %nb23 = add.nc %nb2, %nb3")
-    e("  %bp_tans = add.nc %bpm, %nb23")
-
-    # Fast vs slow (escape / SHIFT_COL) check
-    e("  %or01 = or %o0, %o1")
-    e("  %or23 = or %o2, %o3")
-    e("  %or03 = or %or01, %or23")
-    e("  %esc_bit = lshl %or03, %c_n31")
-    e("  %is_col_r = vextract.32.imm %vmeta, 14")
-    e("  %slow_flag = or %esc_bit, %is_col_r")
+    e("  %vnb_w = vups.2x.x-to-c.unsigned %ve, %sh0")
+    e("  %vnb = vsrs.2x.c-to-x.unsigned %vnb_w, %sh28")
+    e("  %vesc = vband %ve, %v_esc")
+    e("  %vpred_esc = vlt.u32x16.el.low32 %v_0, %vesc")
+    e("  %c_0f = mov.i32 15")
+    e("  %esc_bits = predicate.mask.low32 %vpred_esc, %c_0f")
+    e("  %slow_flag = or %esc_bits, %is_col")
     e("  low.cond_br %slow_flag, ^slow_q24, ^fast_q24 : reg<aie2p.er>")
 
+    def emit_window(target, bp: str, s1p: str, prefix: str) -> str:
+        target.append(f"  %{prefix}_bo0 = lshl {bp}, %c_n3")
+        target.append(f"  %{prefix}_bo = and %{prefix}_bo0, %c_n4")
+        target.append(f"  %{prefix}_dj0 = add.address-index.immediate %{prefix}_bo, 0")
+        target.append(f"  %{prefix}_dj1 = add.address-index.immediate %{prefix}_bo, 4")
+        target.append(f"  %{prefix}_w0 = lda.i32.index {s1p}, %{prefix}_dj0")
+        target.append(f"  %{prefix}_w1 = lda.i32.index {s1p}, %{prefix}_dj1")
+        target.append(f"  %{prefix}_bof = and {bp}, %c_m31")
+        target.append(f"  %{prefix}_rsh = add.nc.immediate %{prefix}_bof, -31")
+        target.append(f"  %{prefix}_hi = lshl %{prefix}_w0, %{prefix}_bof")
+        target.append(f"  %{prefix}_w1s = lshl %{prefix}_w1, %c_n1")
+        target.append(f"  %{prefix}_lo = lshl %{prefix}_w1s, %{prefix}_rsh")
+        target.append(f"  %{prefix}_win = or %{prefix}_hi, %{prefix}_lo")
+        return f"%{prefix}_win"
+
+    def emit_state_update(target, sfx: str) -> tuple[str, str]:
+        cur_vkv = "%v_0"
+        target.append(f"  %nb0{sfx} = vextract.32.imm %vnb, 0")
+        target.append(f"  %nb1{sfx} = vextract.32.imm %vnb, 1")
+        win0 = emit_window(target, "%bp", "%s1_ptr", f"w0{sfx}")
+        target.append(f"  %sh_0{sfx} = sub %nb0{sfx}, %c_32")
+        target.append(f"  %kvr_0{sfx} = lshl {win0}, %sh_0{sfx}")
+        target.append(f"  %nb0_sel{sfx} = copy %nb0{sfx} : reg<aie2p.er> -> reg<aie2p.mr27_select>")
+        target.append(f"  %kv0{sfx} = sel.eqz %c_0, %kvr_0{sfx}, %nb0_sel{sfx}")
+        target.append(f"  %vkv_p_0{sfx} = vpush.hi.32 %v_0, %kv0{sfx}")
+        cur_vkv = f"%vkv_p_0{sfx}"
+        target.append(f"  %w1{sfx} = lshl {win0}, %nb0{sfx}")
+        target.append(f"  %sh_1{sfx} = sub %nb1{sfx}, %c_32")
+        target.append(f"  %kvr_1{sfx} = lshl %w1{sfx}, %sh_1{sfx}")
+        target.append(f"  %nb1_sel{sfx} = copy %nb1{sfx} : reg<aie2p.er> -> reg<aie2p.mr27_select>")
+        target.append(f"  %kv1{sfx} = sel.eqz %c_0, %kvr_1{sfx}, %nb1_sel{sfx}")
+        target.append(f"  %vkv_p_1{sfx} = vpush.hi.32 {cur_vkv}, %kv1{sfx}")
+        cur_vkv = f"%vkv_p_1{sfx}"
+        target.append(f"  %nb01{sfx} = add.nc %nb0{sfx}, %nb1{sfx}")
+        target.append(f"  %bpm{sfx} = add.nc %bp, %nb01{sfx}")
+        target.append(f"  %nb2{sfx} = vextract.32.imm %vnb, 2")
+        target.append(f"  %nb3{sfx} = vextract.32.imm %vnb, 3")
+        win2 = emit_window(target, f"%bpm{sfx}", "%s1_ptr", f"w2{sfx}")
+        target.append(f"  %sh_2{sfx} = sub %nb2{sfx}, %c_32")
+        target.append(f"  %kvr_2{sfx} = lshl {win2}, %sh_2{sfx}")
+        target.append(f"  %nb2_sel{sfx} = copy %nb2{sfx} : reg<aie2p.er> -> reg<aie2p.mr27_select>")
+        target.append(f"  %kv2{sfx} = sel.eqz %c_0, %kvr_2{sfx}, %nb2_sel{sfx}")
+        target.append(f"  %vkv_p_2{sfx} = vpush.hi.32 {cur_vkv}, %kv2{sfx}")
+        cur_vkv = f"%vkv_p_2{sfx}"
+        target.append(f"  %w3{sfx} = lshl {win2}, %nb2{sfx}")
+        target.append(f"  %sh_3{sfx} = sub %nb3{sfx}, %c_32")
+        target.append(f"  %kvr_3{sfx} = lshl %w3{sfx}, %sh_3{sfx}")
+        target.append(f"  %nb3_sel{sfx} = copy %nb3{sfx} : reg<aie2p.er> -> reg<aie2p.mr27_select>")
+        target.append(f"  %kv3{sfx} = sel.eqz %c_0, %kvr_3{sfx}, %nb3_sel{sfx}")
+        target.append(f"  %vkv_p_3{sfx} = vpush.hi.32 {cur_vkv}, %kv3{sfx}")
+        cur_vkv = f"%vkv_p_3{sfx}"
+        target.append(f"  %nb23{sfx} = add.nc %nb2{sfx}, %nb3{sfx}")
+        target.append(f"  %bp_new{sfx} = add.nc %bpm{sfx}, %nb23{sfx}")
+        target.append(f"  %vkv{sfx} = vshift {cur_vkv}, %v_0, %c_32v")
+        target.append(f"  %vbase{sfx} = vband %ve, %v_1fff")
+        target.append(f"  %vkv2{sfx} = vadd.32 %vkv{sfx}, %vkv{sfx}")
+        target.append(f"  %vkv4{sfx} = vadd.32 %vkv2{sfx}, %vkv2{sfx}")
+        target.append(f"  %voff{sfx} = vadd.32 %vbase{sfx}, %vkv4{sfx}")
+        cur_ve = "%v_0"
+        for j in range(4):
+            target.append(f"  %off{j}{sfx} = vextract.32.imm %voff{sfx}, {j}")
+            target.append(f"  %djl{j}{sfx} = mov.address-index %off{j}{sfx}")
+            target.append(f"  %en{j}{sfx} = lda.i32.index %lut_base, %djl{j}{sfx}")
+            target.append(f"  %ven_p_{j}{sfx} = vpush.hi.32 {cur_ve}, %en{j}{sfx}")
+            cur_ve = f"%ven_p_{j}{sfx}"
+        target.append(f"  %ve_n{sfx} = vshift {cur_ve}, %v_0, %c_32v")
+        return f"%bp_new{sfx}", f"%ve_n{sfx}"
+
+    # ---- fast path: interleave BF16 assembly and state update ----
     e("^fast_q24:")
-    e("  %f_rb_s7 = vextract.32.imm %vmeta, 15")
-    e("  %f_m7e0 = mov.i32 2016")
-    e("  %f_m7fe0 = mov.i32 32736")
-    e("  %f_m32 = mova.i32 32")
-    e("  %f_10 = mova.i32 10")
-    cur_v = "%vbf"
-    for j, oj in enumerate(("%o0", "%o1", "%o2", "%o3")):
-        if j == 0:
-            s6 = "%q24"
-        else:
-            e(f"  %f_n{j} = mova.i32 {-6 * j}")
-            e(f"  %f_s6_{j} = lshl %q24, %f_n{j}")
-            s6 = f"%f_s6_{j}"
-        e(f"  %f_sy_{j} = lshl {oj}, %c_n16")
-        e(f"  %f_s5_{j} = and %f_sy_{j}, %f_m7e0")
-        e(f"  %f_em0_{j} = add.nc %f_rb_s7, %f_s5_{j}")
-        e(f"  %f_em_{j} = and %f_em0_{j}, %f_m7fe0")
-        e(f"  %f_sg0_{j} = and {s6}, %f_m32")
-        e(f"  %f_sg_{j} = lshl %f_sg0_{j}, %f_10")
-        e(f"  %f_m5_{j} = and {s6}, %c_m31")
-        e(f"  %f_h0_{j} = or %f_sg_{j}, %f_em_{j}")
-        e(f"  %f_h_{j} = or %f_h0_{j}, %f_m5_{j}")
-        e(f"  %f_v_{j} = vpush.hi.16 {cur_v}, %f_h_{j}")
-        cur_v = f"%f_v_{j}"
-    e(f"  low.br ^q_merge(%bp_tans: reg<aie2p.er>, {cur_v}: reg<aie2p.vec256 x2>)")
+    bf_lines: list[str] = []
+    bf_lines.append("  %c_63f = mov.i32 63")
+    bf_lines.append("  %c_n6f = mov.i32 -6")
+    bf_lines.append("  %fs0 = and %q24, %c_63f")
+    bf_lines.append("  %ft1 = lshl %q24, %c_n6f")
+    bf_lines.append("  %fs1 = and %ft1, %c_63f")
+    bf_lines.append("  %ft2 = lshl %ft1, %c_n6f")
+    bf_lines.append("  %fs2 = and %ft2, %c_63f")
+    bf_lines.append("  %ft3 = lshl %ft2, %c_n6f")
+    bf_lines.append("  %fs3 = and %ft3, %c_63f")
+    cur_vs6 = "%v_0"
+    for j in range(4):
+        bf_lines.append(f"  %vs6_p_{j} = vpush.hi.32 {cur_vs6}, %fs{j}")
+        cur_vs6 = f"%vs6_p_{j}"
+    bf_lines.append(f"  %vs6 = vshift {cur_vs6}, %v_0, %c_32v")
+    bf_lines.append("  %c_1v = mov.i32 1")
+    bf_lines.append("  %ve_s5 = vshift %ve, %v_0, %c_1v")
+    bf_lines.append("  %vs5 = vband %ve_s5, %v_7e0")
+    bf_lines.append("  %vem0 = vadd.32 %vrb, %vs5")
+    bf_lines.append("  %vem = vband %vem0, %v_7fe0")
+    bf_lines.append("  %vsg0 = vband %vs6, %v_20")
+    bf_lines.append("  %vsg_w = vups.2x.x-to-c.unsigned %vsg0, %sh10")
+    bf_lines.append("  %vsg = vsrs.2x.c-to-x.unsigned %vsg_w, %sh0")
+    bf_lines.append("  %vm5 = vband %vs6, %v_1f")
+    bf_lines.append("  %vh0 = vbor %vsg, %vem")
+    bf_lines.append("  %vh = vbor %vh0, %vm5")
+    for j in range(4):
+        bf_lines.append(f"  %h{j} = vextract.32.imm %vh, {j}")
+    st_lines: list[str] = []
+    bp_f, ve_f = emit_state_update(st_lines, "_f")
+    # Emit BF16 assembly, then state update, then stores at the end.
+    for ln in bf_lines:
+        e(ln)
+    for ln in st_lines:
+        e(ln)
+    for j in range(4):
+        e(f"  st.s16 %h{j}, %bfp, {j * 2}")
+    e(f"  low.br ^q_merge({bp_f}: reg<aie2p.er>, {ve_f}: reg<aie2p.vec256 x2>)")
 
+    # ---- slow path: state update first (for escape bit position), then scalar BF16 ----
     e("^slow_q24:")
-    e("  %s_rb = vextract.32.imm %vmeta, 13")
-    e("  %s_iscol = vextract.32.imm %vmeta, 14")
-    e("  %s_bcol_sel = copy %s_iscol : reg<aie2p.er> -> reg<aie2p.mr27_select>")
-    e("  %s_c7 = mova.i32 7")
-    e("  %s_c5 = mova.i32 5")
-    e("  %s_c10 = mova.i32 10")
-    e("  %s_n2 = mova.i32 -2")
-    e("  %s_n21 = mova.i32 -21")
-    e("  %s_n22 = mova.i32 -22")
-    e("  %s_m3 = mova.i32 3")
-    e("  %s_m32 = mova.i32 32")
-    e("  %s_m63 = mova.i32 63")
-    e("  %s_m255 = mova.i32 255")
-
-    cur_bp = "%bp_tans"
-    cur_sv = "%vbf"
-    for j, oj in enumerate(("%o0", "%o1", "%o2", "%o3")):
-        e(f"  %sc_col_{j} = add.nc.immediate %col, {j}")
-        e(f"  %sc_m_{j} = mov.modifier %sc_col_{j}")
-        e(f"  %sc_bcp0_{j} = copy %bcol_real : reg<aie2p.ep> -> reg<aie2p.ep>")
-        e(f"  %sc_bcp_{j} = padda.modifier %sc_bcp0_{j}, %sc_m_{j}")
-        e(f"  %sc_bc_{j} = lda.u8 %sc_bcp_{j}, 0")
-        e(f"  %sc_bexp_{j} = sel.eqz %s_rb, %sc_bc_{j}, %s_bcol_sel")
-        e(f"  %sc_eb_{j} = lshl {oj}, %c_n31")
-        e(f"  low.cond_br %sc_eb_{j}, ^sl_esc_{j}, ^sl_norm_{j} : reg<aie2p.er>")
-
+    st_slow: list[str] = []
+    bp_s, ve_s = emit_state_update(st_slow, "_s")
+    for ln in st_slow:
+        e(ln)
+    e("  %sc_63 = mov.i32 63")
+    e("  %sc_255 = mov.i32 255")
+    e("  %sc_10 = mova.i32 10")
+    e("  %sc_7 = mova.i32 7")
+    e("  %sc_5 = mova.i32 5")
+    e("  %sc_n2 = mova.i32 -2")
+    e("  %sc_n6 = mova.i32 -6")
+    e("  %sc_n13 = mova.i32 -13")
+    e("  %sc_n22 = mova.i32 -22")
+    e("  %sc_3 = mova.i32 3")
+    e("  %sc_8192 = mov.i32 8192")
+    e("  %sc_esc = mov.i32 134217728")
+    e("  %dj_srb = add.address-index.immediate %c_0, 24")
+    e("  %srb = lda.i32.index %st_buf, %dj_srb")
+    e("  %dj_scs = add.address-index.immediate %c_0, 28")
+    e("  %siscol = lda.i32.index %st_buf, %dj_scs")
+    e("  %siscol_sel = copy %siscol : reg<aie2p.er> -> reg<aie2p.mr27_select>")
+    for j in range(4):
+        e(f"  %se{j} = vextract.32.imm %ve, {j}")
+    e("  %ss0 = and %q24, %sc_63")
+    e("  %st1 = lshl %q24, %sc_n6")
+    e("  %ss1 = and %st1, %sc_63")
+    e("  %st2 = lshl %st1, %sc_n6")
+    e("  %ss2 = and %st2, %sc_63")
+    e("  %st3 = lshl %st2, %sc_n6")
+    e("  %ss3 = and %st3, %sc_63")
+    e("  %m_8192 = mov.modifier %sc_8192")
+    e("  %lut_cp = copy %lut_base : reg<aie2p.ep> -> reg<aie2p.ep>")
+    e("  %bcol_real = padda.modifier %lut_cp, %m_8192")
+    bp_cur = bp_s
+    for j in range(4):
+        e_j = f"%se{j}"
+        s6 = f"%ss{j}"
+        e(f"  %seb_{j} = and {e_j}, %sc_esc")
+        e(f"  low.cond_br %seb_{j}, ^sl_esc_{j}, ^sl_norm_{j} : reg<aie2p.er>")
         e(f"^sl_esc_{j}:")
-        e(f"  %se_bo0_{j} = lshl {cur_bp}, %c_n3")
-        e(f"  %se_bo_{j} = and %se_bo0_{j}, %c_n4")
-        e(f"  %se_dj0_{j} = add.address-index.immediate %se_bo_{j}, 0")
-        e(f"  %se_dj1_{j} = add.address-index.immediate %se_bo_{j}, 4")
-        e(f"  %se_w0_{j} = lda.i32.index %s1_ptr, %se_dj0_{j}")
-        e(f"  %se_w1_{j} = lda.i32.index %s1_ptr, %se_dj1_{j}")
-        e(f"  %se_bof_{j} = and {cur_bp}, %c_m31")
-        e(f"  %se_rsh_{j} = add.nc.immediate %se_bof_{j}, -31")
-        e(f"  %se_hi_{j} = lshl %se_w0_{j}, %se_bof_{j}")
-        e(f"  %se_w1s_{j} = lshl %se_w1_{j}, %c_n1")
-        e(f"  %se_lo_{j} = lshl %se_w1s_{j}, %se_rsh_{j}")
-        e(f"  %se_win_{j} = or %se_hi_{j}, %se_lo_{j}")
-        e(f"  %se_raw10_{j} = lshl %se_win_{j}, %s_n22")
-        e(f"  %se_de_{j} = lshl %se_raw10_{j}, %s_n2")
-        e(f"  %se_exp0_{j} = add.nc %sc_bexp_{j}, %se_de_{j}")
-        e(f"  %se_exp_{j} = and %se_exp0_{j}, %s_m255")
-        e(f"  %se_m2_{j} = and %se_raw10_{j}, %s_m3")
-        e(f"  %se_bpn_{j} = add.nc.immediate {cur_bp}, 10")
-        e(f"  low.br ^sl_join_{j}(%se_bpn_{j}: reg<aie2p.er>, %se_exp_{j}: reg<aie2p.er>, %se_m2_{j}: reg<aie2p.er>)")
-
+        win = emit_window(lines, bp_cur, "%s1_ptr", f"sew_{j}")
+        e(f"  %sraw_{j} = lshl {win}, %sc_n22")
+        e(f"  %sbpn_{j} = add.nc.immediate {bp_cur}, 10")
+        e(f"  %sde_e_{j} = lshl %sraw_{j}, %sc_n2")
+        e(f"  %sm2_e_{j} = and %sraw_{j}, %sc_3")
+        e(f"  low.br ^sl_join_{j}(%sbpn_{j}: reg<aie2p.er>, %sde_e_{j}: reg<aie2p.er>, %sm2_e_{j}: reg<aie2p.er>)")
         e(f"^sl_norm_{j}:")
-        e(f"  %sn_sy0_{j} = lshl {oj}, %s_n21")
-        e(f"  %sn_sym_{j} = and %sn_sy0_{j}, %s_m63")
-        e(f"  %sn_de0_{j} = lshl %sn_sym_{j}, %s_n2")
-        e(f"  %sn_de_{j} = add.nc.immediate %sn_de0_{j}, -12")
-        e(f"  %sn_exp0_{j} = add.nc %sc_bexp_{j}, %sn_de_{j}")
-        e(f"  %sn_exp_{j} = and %sn_exp0_{j}, %s_m255")
-        e(f"  %sn_m2_{j} = and %sn_sym_{j}, %s_m3")
-        e(f"  low.br ^sl_join_{j}({cur_bp}: reg<aie2p.er>, %sn_exp_{j}: reg<aie2p.er>, %sn_m2_{j}: reg<aie2p.er>)")
+        e(f"  %ssym0_{j} = lshl {e_j}, %sc_n13")
+        e(f"  %ssym_{j} = and %ssym0_{j}, %sc_63")
+        e(f"  %sde0_{j} = lshl %ssym_{j}, %sc_n2")
+        e(f"  %sde_n_{j} = add.nc.immediate %sde0_{j}, -12")
+        e(f"  %sm2_n_{j} = and %ssym_{j}, %sc_3")
+        e(f"  low.br ^sl_join_{j}({bp_cur}: reg<aie2p.er>, %sde_n_{j}: reg<aie2p.er>, %sm2_n_{j}: reg<aie2p.er>)")
+        e(f"^sl_join_{j}(%sbp_{j}: reg<aie2p.er>, %sdej_{j}: reg<aie2p.er>, %sm2j_{j}: reg<aie2p.er>):")
+        e(f"  %scol_{j} = add.nc.immediate %col, {j}")
+        e(f"  %smcol_{j} = mov.modifier %scol_{j}")
+        e(f"  %sbcp0_{j} = copy %bcol_real : reg<aie2p.ep> -> reg<aie2p.ep>")
+        e(f"  %sbcp_{j} = padda.modifier %sbcp0_{j}, %smcol_{j}")
+        e(f"  %sbc_{j} = lda.u8 %sbcp_{j}, 0")
+        e(f"  %sbexp_{j} = sel.eqz %srb, %sbc_{j}, %siscol_sel")
+        e(f"  %sexp0_{j} = add.nc %sbexp_{j}, %sdej_{j}")
+        e(f"  %sexp_{j} = and %sexp0_{j}, %sc_255")
+        e(f"  %ssg0_{j} = and {s6}, %c_32")
+        e(f"  %ssg_{j} = lshl %ssg0_{j}, %sc_10")
+        e(f"  %ses_{j} = lshl %sexp_{j}, %sc_7")
+        e(f"  %sm2s_{j} = lshl %sm2j_{j}, %sc_5")
+        e(f"  %sm5_{j} = and {s6}, %c_m31")
+        e(f"  %sh1_{j} = or %ssg_{j}, %ses_{j}")
+        e(f"  %sh2_{j} = or %sm2s_{j}, %sm5_{j}")
+        e(f"  %sbf_{j} = or %sh1_{j}, %sh2_{j}")
+        e(f"  st.s16 %sbf_{j}, %bfp, {j * 2}")
+        bp_cur = f"%sbp_{j}"
+    e(f"  low.br ^q_merge({bp_cur}: reg<aie2p.er>, {ve_s}: reg<aie2p.vec256 x2>)")
 
-        e(f"^sl_join_{j}(%sj_bp_{j}: reg<aie2p.er>, %sj_exp_{j}: reg<aie2p.er>, %sj_m2_{j}: reg<aie2p.er>):")
-        if j == 0:
-            s6 = "%q24"
-        else:
-            e(f"  %sj_sh_{j} = mova.i32 {-6 * j}")
-            e(f"  %sj_s6_{j} = lshl %q24, %sj_sh_{j}")
-            s6 = f"%sj_s6_{j}"
-        e(f"  %sj_sg0_{j} = and {s6}, %s_m32")
-        e(f"  %sj_sg_{j} = lshl %sj_sg0_{j}, %s_c10")
-        e(f"  %sj_es_{j} = lshl %sj_exp_{j}, %s_c7")
-        e(f"  %sj_m2s_{j} = lshl %sj_m2_{j}, %s_c5")
-        e(f"  %sj_m5_{j} = and {s6}, %c_m31")
-        e(f"  %sj_h1_{j} = or %sj_sg_{j}, %sj_es_{j}")
-        e(f"  %sj_h2_{j} = or %sj_m2s_{j}, %sj_m5_{j}")
-        e(f"  %sj_h_{j} = or %sj_h1_{j}, %sj_h2_{j}")
-        e(f"  %sj_v_{j} = vpush.hi.16 {cur_sv}, %sj_h_{j}")
-        cur_bp = f"%sj_bp_{j}"
-        cur_sv = f"%sj_v_{j}"
-
-    e(f"  low.br ^q_merge({cur_bp}: reg<aie2p.er>, {cur_sv}: reg<aie2p.vec256 x2>)")
-
-    e("^q_merge(%bp_n: reg<aie2p.er>, %vbf_n: reg<aie2p.vec256 x2>):")
+    # ---- merge / loop control ----
+    e("^q_merge(%bp_n: reg<aie2p.er>, %ve_n: reg<aie2p.vec256 x2>):")
+    e("  %c_8v = mova.i32 8")
+    e("  %m8 = mov.modifier %c_8v")
+    e("  %bfp_n = padda.modifier %bfp, %m8")
     e("  %col_n = add.nc.immediate %col, 4")
     e("  %rem_n = add.nc.immediate %rem, -1")
     e("  low.cond_br %rem_n, ^q_cont, ^q_done : reg<aie2p.er>")
     e("^q_cont:")
     e(
         "  low.br ^q_loop(%rem_n: reg<aie2p.er>, %bp_n: reg<aie2p.er>, %col_n: reg<aie2p.er>, "
-        "%e0_n: reg<aie2p.er>, %e1_n: reg<aie2p.er>, %e2_n: reg<aie2p.er>, %e3_n: reg<aie2p.er>, "
-        "%vq_n: reg<aie2p.vec256 x2>, %vbf_n: reg<aie2p.vec256 x2>)"
+        "%bfp_n: reg<aie2p.ep>, %ve_n: reg<aie2p.vec256 x2>, %vq_n: reg<aie2p.vec256 x2>)"
     )
     e("^q_done:")
-    e("  vst.512.i32x16 %vbf_n, %bf16_out, 0")
-    e("  st %e0_n, %st_buf, 0")
-    e("  st %e1_n, %st_buf, 4")
-    e("  st %e2_n, %st_buf, 8")
-    e("  st %e3_n, %st_buf, 12")
+    for j in range(4):
+        e(f"  %fe{j} = vextract.32.imm %ve_n, {j}")
+        e(f"  st %fe{j}, %st_buf, {j * 4}")
     e("  st %bp_n, %st_buf, 16")
     e("  st %col_n, %st_buf, 20")
     e("  return")
@@ -544,7 +569,7 @@ def _emit_copy_n64_uk(lines: list[str], core_sym: str, fn_name: str, n_bytes: in
     n_vec = n_bytes // 64
     e = lines.append
     e(
-        f"low.func.def noinline target<amd.xdna.aie2p.core>(@{core_sym}) @{fn_name}("
+        f"low.func.def target<amd.xdna.aie2p.core>(@{core_sym}) @{fn_name}("
         "%src: reg<aie2p.ep>, %dst: reg<aie2p.ep>, %dst_off: reg<aie2p.er>) asm {"
     )
     e("  %dm = mov.modifier %dst_off")
