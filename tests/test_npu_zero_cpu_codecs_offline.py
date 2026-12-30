@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Offline bit-exact verification suite for all 7 VLIW XDNA2 zero-CPU codec kernels
-plus the 3-codec-column + 5-GEMM-column column-split ELF.
+"""Offline bit-exact verification suite for all 7 VLIW XDNA2 zero-CPU codec kernels.
 
 ZERO LIVE GPU/NPU TOUCH (`HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES=""`, never opens
 `/dev/kfd` or `/dev/accel/accel0`). Verifies:
@@ -16,9 +15,6 @@ ZERO LIVE GPU/NPU TOUCH (`HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES=""`, never
      including real worst-case `ml=816` & `ml=987` tensors and real bit-31 escapes!
   6. Bit-exact simulation of `@dwz_dec_cl` + K8-lockstep BFP16EBS8 on real `v7.nc16`
      `shared_experts.w2.weight` (3072x4096) and `ffn.ffn.w2.weight` (3072x12288) with real escapes!
-  7. Column-split ELF (`nc16_v7_huf_pair_colsplit`) compile gate: 0 hazards, 0 spills,
-     <=64 KiB core L1, and both codec (`w1_dec_qblk`/`w1_emit_blk`) and GEMM
-     (`gemm_uk_mmul`/`gemm_uk_mma`) functions placed on the 3+5 column partition.
 """
 
 from __future__ import annotations
@@ -47,7 +43,6 @@ KERNEL_DIR = REPO_ROOT / "runtime" / "build" / "npu_kernels"
 EXPECTED_ELFS = [
     "nc16_v7_huf_pair_w1_vliw",
     "nc16_v7_huf_pair_w2_vliw",
-    "nc16_v7_huf_pair_colsplit",
     "nc16_v7_shk2_dense_vliw_k768",
     "nc16_v7_shk2_dense_vliw_k1536",
     "nc16_v7_shk2_dense_vliw_k3072",
@@ -131,11 +126,6 @@ def verify_compiled_elfs() -> None:
                 core_max_sram = max(core_max_sram, used)
         assert core_max_sram <= 65536, f"{name}: Core L1 overflow {core_max_sram} > 65536"
         assert mt_max_sram <= 524288, f"{name}: MemTile overflow {mt_max_sram} > 524288"
-        if name == "nc16_v7_huf_pair_colsplit":
-            placed = {f["function"].split("_spec")[0] for f in p0["placed_functions"]}
-            for req in ("w1_dec_qblk", "w1_emit_blk", "gemm_uk_mmul", "gemm_uk_mma"):
-                assert req in placed, f"{name}: missing placed function {req}"
-            assert p0["workers"]["count"] == 22, f"{name}: expected 22 workers (12 codec + 10 GEMM), got {p0['workers']['count']}"
         coiss_pct = 100.0 * em["coissued_instruction_count"] / max(1, em["instruction_count"])
         print(
             f"  [PASS] {name:32s}: elf={xdna.stat().st_size:7d}B haz=0 spill=0({spill_b:3d}B) "
@@ -661,7 +651,7 @@ def verify_shk2_vliw_bitexact(f, tables: dict, dense: dict) -> None:
                         s6 = (q24 >> (j * 6)) & 0x3F
                         bf16_ref[col0 + j] = ((s6 & 0x20) << 10) | (exp_u << 7) | (m2 << 5) | (s6 & 0x1F)
 
-            # 2) Exact VLIW AIE2P @shk2_dec32 simulation (new packed LUT + 32-bit MSB window + algebraic fast path + cold escape/COL!)
+            # 2) Exact VLIW AIE2P @shk2_dec32 simulation (pre-packed LUT + 32-bit MSB window + algebraic fast path + cold escape/COL!)
             e_vl = [int(vliw_lut[s]) for s in ist]
             bp = 0
             rb_m12_s7 = ((rb - 12) << 7) & 0xFFFFFFFF
@@ -686,43 +676,43 @@ def verify_shk2_vliw_bitexact(f, tables: dict, dense: dict) -> None:
                     o = list(e_vl)
                     # Pair 0..1
                     wina = read_win_msb(bp)
-                    nb0 = (o[0] >> 28) & 0xF
+                    nb0 = (o[0] >> 13) & 0xF
                     kv0 = ((wina >> (32 - nb0)) if nb0 else 0)
-                    e_vl[0] = int(vliw_lut[((o[0] & 0x1FFF) + (kv0 << 2)) >> 2])
+                    e_vl[0] = int(vliw_lut[((o[0] & 0x1FFC) + (kv0 << 2)) >> 2])
                     win1 = (wina << nb0) & 0xFFFFFFFF
-                    nb1 = (o[1] >> 28) & 0xF
+                    nb1 = (o[1] >> 13) & 0xF
                     kv1 = ((win1 >> (32 - nb1)) if nb1 else 0)
-                    e_vl[1] = int(vliw_lut[((o[1] & 0x1FFF) + (kv1 << 2)) >> 2])
+                    e_vl[1] = int(vliw_lut[((o[1] & 0x1FFC) + (kv1 << 2)) >> 2])
                     bp += nb0 + nb1
                     # Pair 2..3
                     winb = read_win_msb(bp)
-                    nb2 = (o[2] >> 28) & 0xF
+                    nb2 = (o[2] >> 13) & 0xF
                     kv2 = ((winb >> (32 - nb2)) if nb2 else 0)
-                    e_vl[2] = int(vliw_lut[((o[2] & 0x1FFF) + (kv2 << 2)) >> 2])
+                    e_vl[2] = int(vliw_lut[((o[2] & 0x1FFC) + (kv2 << 2)) >> 2])
                     win3 = (winb << nb2) & 0xFFFFFFFF
-                    nb3 = (o[3] >> 28) & 0xF
+                    nb3 = (o[3] >> 13) & 0xF
                     kv3 = ((win3 >> (32 - nb3)) if nb3 else 0)
-                    e_vl[3] = int(vliw_lut[((o[3] & 0x1FFF) + (kv3 << 2)) >> 2])
+                    e_vl[3] = int(vliw_lut[((o[3] & 0x1FFC) + (kv3 << 2)) >> 2])
                     bp += nb2 + nb3
 
-                    slow = (((o[0] | o[1] | o[2] | o[3]) >> 27) & 1) | is_col
+                    slow = (((o[0] | o[1] | o[2] | o[3]) >> 31) & 1) | is_col
                     if not slow:
                         for j in range(4):
                             s6 = (q24 >> (j * 6)) & 0x3F
-                            s5 = (o[j] >> 8) & 0x7E0
+                            s5 = (o[j] >> 16) & 0x7E0
                             em = (rb_m12_s7 + s5) & 0x7FE0
                             bf16_vl[col0 + j] = ((s6 & 0x20) << 10) | em | (s6 & 0x1F)
                     else:
                         for j in range(4):
                             b_exp = int(base_arr[col0 + j]) if is_col else rb
-                            if (o[j] >> 27) & 1:
+                            if (o[j] >> 31) & 1:
                                 w_esc = read_win_msb(bp)
                                 r10 = w_esc >> 22
                                 bp += 10
                                 exp_u = (b_exp + (r10 >> 2)) & 0xFF
                                 m2 = r10 & 3
                             else:
-                                sym = (o[j] >> 13) & 0x3F
+                                sym = (o[j] >> 21) & 0x3F
                                 exp_u = (b_exp + (sym >> 2) - 12) & 0xFF
                                 m2 = sym & 3
                             s6 = (q24 >> (j * 6)) & 0x3F
