@@ -2752,10 +2752,6 @@ func.def inline @v7_u5_run_k64_range(
                 i32, i32, i32, i32, i32, vector<4xi32>, vector<4xi32>, i32, i32,
                 vector<4xi32>, vector<4xi32>, vector<4xi32>, i32) {
       %j_base = index.mul %blk, %c4 : index
-      %voff_nx = scalar.addi %voff, %c1536_i : i32
-      %vv_nx = vector.from_elements %voff_nx : vector<1xi32>
-      %nsm0, %nsm1, %nsm2 = low.invoke @v7_ld_sm6_k64_b128_raw(%vv_nx, %sm6_wbase)
-          : (vector<1xi32>, i64) -> (vector<4xi32>, vector<4xi32>, vector<4xi32>)
       %s0_0 = vector.extract %csm0[%c0] : vector<4xi32> -> i32
       %s0_1 = vector.extract %csm0[%c1] : vector<4xi32> -> i32
       %s0_2 = vector.extract %csm0[%c2] : vector<4xi32> -> i32
@@ -2819,8 +2815,12 @@ func.def inline @v7_u5_run_k64_range(
       %s1_bo_b = scalar.shli %rc_b, %c9_i : i32
       %s1_vo_b = scalar.addi %s1_bo_b, %voff0 : i32
       %vs1_b = vector.from_elements %s1_vo_b : vector<1xi32>
-      %np_b = low.invoke @v7_ld_b128_sgpr_raw(%vs1_b, %s1_wbase)
-          : (vector<1xi32>, i64) -> (vector<4xi32>)
+      %voff_nx = scalar.addi %voff, %c1536_i : i32
+      %vv_nx = vector.from_elements %voff_nx : vector<1xi32>
+      %np_b, %nsm0, %nsm1, %nsm2 = low.invoke @v7_ld_s1_plus_sm6_b128_raw(
+          %vs1_b, %s1_wbase, %vv_nx, %sm6_wbase)
+          : (vector<1xi32>, i64, vector<1xi32>, i64)
+          -> (vector<4xi32>, vector<4xi32>, vector<4xi32>, vector<4xi32>)
 
       // Half B (ht=2..3): keep ALL 4 b128 loads (s1 + 3x sm6 = 2,048 B) 100% in flight
       // across BOTH ht=2 and ht=3 (32 BF16 decodes + FMAs), then commit np_b right after Half B!
