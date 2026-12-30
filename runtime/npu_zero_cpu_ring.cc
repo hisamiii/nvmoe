@@ -1496,13 +1496,15 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
       return -1;
   }
 
-  // Load Single-Kernel Fused Exact 2-Pass 2:4 Sparse W2 kernel (m_blk=3, k_blk=512, k_p1=3584, k_p2=256)
+  // Load Strike 5 Single-Kernel Fused Exact 2-Pass 2:4 Sparse W2 kernel
+  // (m_blk=3, k_blk=256, k_p1=3584, k_p2=256, <=48 KiB L1, 0 hazards, 0 spills)
   const bool w2_is_4bind = (B >= 512);
   if (w2_is_4bind) {
     const uint64_t w2_m =
         use_xl ? 61440ULL : (use_m32k ? 30720ULL : (use_m16k ? 15360ULL : 3840ULL));
     const std::string w2_name =
-        "nc16_4k_w2_2pass_m" + std::to_string(w2_m) + "_n768_k3584_p256";
+        "nc16_4k_w2_2pass_sub6_m" + std::to_string(w2_m) +
+        "_n768_k3584_p256_l1_48k";
     if (!LoadKernel(ctx->xdna, kdir + "/" + w2_name + ".xdna", w2_name.c_str(),
                     &k_w2)) {
       cleanup_kernels();
@@ -1943,8 +1945,8 @@ int nc16_zcpu_run_72l_prefill_4k_fuse(nc16_zcpu_ctx_t* ctx,
     if (w2_is_4bind) {
       const uint64_t b_half_bytes = 1462272ULL;
       void* h[4] = {b_a, b_wev, b_wod, b_c};
-      // Fused 2-pass 2:4 sparse m_blk=3 k_blk=512 (k_p1=3584, k_p2=256 padded to 512 -> 4096 QEX)
-      uint64_t l[4] = {sparse_M * 4096ULL * 11ULL / 16ULL, b_half_bytes,
+      // Strike 5 fused 2-pass 2:4 sparse m_blk=3 k_blk=256 (k_p1=3584, k_p2=256 -> 3840 QEX, 0% p2 pad)
+      uint64_t l[4] = {sparse_M * 3840ULL * 11ULL / 16ULL, b_half_bytes,
                        b_half_bytes, sparse_M * 768ULL * 2ULL};
       for (uint32_t i = 0; i < n_sparse_dispatches; ++i) {
         if (!submit_pipelined(k_w2.kernel, h, o4, l, f4, 4)) break;

@@ -104,6 +104,7 @@ class Prefill4KResult(ctypes.Structure):
 STRIKE5_B32K_KERNELS = [
     # Dense N=768 + legacy N=1024 + 4-row Cascade (n1024, n640, n768)
     "nc16_4k_dense_m49152_n768_k3072",
+    "nc16_4k_dense_m49152_n768_k3072_l1_48k",
     "nc16_4k_dense_m49152_n1024_k3072",
     "nc16_4k_cascade_dense_m16384_n1024_k3072",
     "nc16_4k_cascade_dense_m24576_n640_k3072",
@@ -111,6 +112,7 @@ STRIKE5_B32K_KERNELS = [
     # Sparse W2 (stall-fixed k512_m3 + high-reuse m6_k256)
     "nc16_4k_w2_2pass_m61440_n768_k3584_p256",
     "nc16_4k_w2_2pass_sub6_m61440_n768_k3584_p256",
+    "nc16_4k_w2_2pass_sub6_m61440_n768_k3584_p256_l1_48k",
     # Fused HCWR (v3 legacy + Wide-N spr=2)
     "nc16_4k_dense_hcwr_m11520_n1024_k1536",
     "nc16_4k_dense_hcwr_m15360_n512_k3072",
@@ -247,6 +249,24 @@ def build_strike5_kernels(out_dir: pathlib.Path, jobs: int = 4, include_slab: bo
         ]
     for name, (M, N, K, mb, kb) in dense_specs:
         queue_loom(name, gds.generate_4k_dense_vshare(M, N, K, mb, kb, name))
+    # Strike 5 <=48 KiB L1 dense N=768 variants (zero-cpu forward latent down_proj
+    # + #1085 grouped slab shapes).
+    for M, mb, kb in [
+        (512, 2, 512),
+        (2048, 2, 512),
+        (1920, 3, 384),
+        (3840, 3, 384),
+        (15360, 3, 384),
+        (30720, 3, 384),
+        (49152, 3, 384),
+    ]:
+        name = f"nc16_4k_dense_m{M}_n768_k3072_l1_48k"
+        queue_loom(
+            name,
+            gds.generate_4k_dense_vshare(
+                M, 768, 3072, mb, kb, name, core_cap_limit=49136
+            ),
+        )
 
     # 2) Sparse W2 (stall-fixed k512_m3 + high-reuse m6_k256)
     w2_m_list = [61440] + ([1920, 3840] if include_slab else [])
@@ -256,6 +276,23 @@ def build_strike5_kernels(out_dir: pathlib.Path, jobs: int = 4, include_slab: bo
         if M % 384 == 0:
             n2 = f"nc16_4k_w2_2pass_sub6_m{M}_n768_k3584_p256"
             queue_loom(n2, gw2.generate_4k_w2_2pass_sub6(M, 768, 4096, 3584, 256, 6, n2))
+    # Strike 5 <=48 KiB L1 sparse ReLU^2 W2 variants (m_blk=3, k_blk=256).
+    for M in (1920, 3840, 15360, 30720, 61440):
+        n1 = f"nc16_4k_w2_2pass_m{M}_n768_k3584_p256_l1_48k"
+        queue_loom(
+            n1,
+            gw2.generate_4k_w2_2pass_fast(
+                M, 768, 4096, 3, 256, 3584, 256, n1, core_cap_limit=49136
+            ),
+        )
+    for M in (3840, 15360, 30720, 61440):
+        n2 = f"nc16_4k_w2_2pass_sub6_m{M}_n768_k3584_p256_l1_48k"
+        queue_loom(
+            n2,
+            gw2.generate_4k_w2_2pass_sub6(
+                M, 768, 4096, 3584, 256, 3, n2, core_cap_limit=49136
+            ),
+        )
 
     # 3) Fused HCWR (v3 legacy + Wide-N spr=2)
     for M, N, K in [(11520, 1024, 1536), (15360, 512, 3072)]:

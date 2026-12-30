@@ -79,7 +79,23 @@ typedef enum nc16_zcpu_bo_id {
   NC16_ZCPU_BO_NVME_RING_0 = 37,    // 2 MiB pinned O_DIRECT io_uring zero-copy slot 0
   NC16_ZCPU_BO_NVME_RING_1 = 38,    // 2 MiB pinned O_DIRECT io_uring zero-copy slot 1
   NC16_ZCPU_BO_NVME_RING_2 = 39,    // 2 MiB pinned O_DIRECT io_uring zero-copy slot 2
-  NC16_ZCPU_BO_COUNT = 40
+  NC16_ZCPU_BO_DENSE_W_LIN_EV = 40, // linear-row codec output (even half) before B-Share repack
+  NC16_ZCPU_BO_DENSE_W_LIN_OD = 41, // linear-row codec output (odd half) before B-Share repack
+  NC16_ZCPU_BO_DENSE_META = 42,     // per-untile-node [dst_row_stride, dst_col_off] meta
+  NC16_ZCPU_BO_GDP_HDR = 43,        // 24 heads x 7,168 B static GDP conv/decay header packets
+  NC16_ZCPU_BO_MOE_SLAB_RAW = 44,   // raw v7.nc16 expert slab (NVMe O_DIRECT target)
+  NC16_ZCPU_BO_MOE_HUF_IN = 45,     // repacked HUF_PAIR per-strip codec input packets
+  NC16_ZCPU_BO_MOE_HUF_DESC = 46,   // HUF slab repack descriptor table (metadata)
+  NC16_ZCPU_BO_MOE_HUF_HDR = 47,    // HUF slab repack per-strip headers (e_val/ctx_bits)
+  NC16_ZCPU_BO_MOE_W1_LIN = 48,     // HUF_PAIR W1 codec linear output before packet repack
+  NC16_ZCPU_BO_MOE_W2_LIN = 49,     // HUF_PAIR W2 codec linear output before packet repack
+  NC16_ZCPU_BO_DENSE_OUT = 50,      // row-major [L, 18528] BF16 dense projection output
+  NC16_ZCPU_BO_GDP_PROJ_PACKED = 51,// [L, 24, 800] BF16 gathered GDP in_proj output
+  NC16_ZCPU_BO_DENSE_A_LIN = 52,    // linear-row BFP16EBS8 Dense-A before A-Share repack
+  NC16_ZCPU_BO_DSA_KV_BF16 = 53,    // [L, 512] BF16 DSA K/V split output
+  NC16_ZCPU_BO_ROUTER_GATE_BF16 = 54, // [L, 512] BF16 router gate split output
+  NC16_ZCPU_BO_DENSE_OUT_ACC = 55,  // row-major K-chunk accumulator ping-pong buffer
+  NC16_ZCPU_BO_COUNT = 56
 } nc16_zcpu_bo_id_t;
 
 typedef enum nc16_zcpu_op_kind {
@@ -102,7 +118,18 @@ typedef enum nc16_zcpu_op_kind {
   NC16_ZCPU_OP_MOE_W2_GEMM = 16,
   NC16_ZCPU_OP_MOE_SCATTER_W2C = 17,
   NC16_ZCPU_OP_RMSNORM_768_A = 18,
-  NC16_ZCPU_OP_WEIGHT_DECODE_HOOK = 19
+  NC16_ZCPU_OP_WEIGHT_DECODE_HOOK = 19,
+  NC16_ZCPU_OP_WREPACK_B_SHARE = 20,
+  NC16_ZCPU_OP_HUF_SLAB_REPACK = 21,
+  NC16_ZCPU_OP_HUF_PKT_REPACK_W1 = 22,
+  NC16_ZCPU_OP_HUF_PKT_REPACK_W2 = 23,
+  NC16_ZCPU_OP_DENSE_C_UNTILE_ASHARE = 24,
+  NC16_ZCPU_OP_HCWR_TO_DENSE_A = 25,
+  NC16_ZCPU_OP_GDP_IN_ADAPT_BFP8 = 26,
+  NC16_ZCPU_OP_MOE_EXPERT_LOOP = 27,
+  NC16_ZCPU_OP_DSA_QKV_SPLIT = 28,
+  NC16_ZCPU_OP_ROUTER_SPLIT = 29,
+  NC16_ZCPU_OP_GDP_PROJ_GATHER = 30
 } nc16_zcpu_op_kind_t;
 
 typedef struct nc16_zcpu_bo_desc {
@@ -214,6 +241,14 @@ uint32_t nc16_zcpu_fwd_plan_node_count(const nc16_zcpu_fwd_plan_t* plan);
 int nc16_zcpu_fwd_plan_get_node(const nc16_zcpu_fwd_plan_t* plan, uint32_t idx,
                                 nc16_zcpu_dispatch_node_t* out_node);
 
+// Computes the unique active expert IDs for one MoE layer from a router top-10
+// output buffer [n_tokens, 128 B] (10 x (i32 expert_id, f32 weight) pairs).
+// Returns the number of unique active experts written to out_expert_ids (sorted).
+uint32_t nc16_zcpu_fwd_active_experts(const uint8_t* router_out,
+                                      uint32_t n_tokens,
+                                      uint32_t* out_expert_ids,
+                                      uint32_t max_experts);
+
 // Verifies that every `.xdna` ELF referenced by the 72-sublayer plan exists on
 // disk inside `kernel_dir` (0 device opens). Returns 0 if all present, else
 // negative count of missing ELFs and populates last_error().
@@ -260,6 +295,10 @@ int nc16_zcpu_vliw_codec_fill_hooks(nc16_zcpu_vliw_codec_ctx_t* cctx,
                                     nc16_zcpu_weight_codec_hooks_t* out_hooks);
 int nc16_zcpu_vliw_codec_get_timing(const nc16_zcpu_vliw_codec_ctx_t* cctx,
                                     nc16_zcpu_live_timing_t* out_timing);
+int nc16_zcpu_vliw_codec_get_coalesce_stats(
+    const nc16_zcpu_vliw_codec_ctx_t* cctx, uint64_t* out_active_experts,
+    uint64_t* out_total_pairs, uint64_t* out_unique_experts,
+    uint64_t* out_reads_saved);
 
 // Live execution entry point with optional per-phase timing breakdown
 // (if profile_sync != 0, checkpoints each op category to record exact ns).
