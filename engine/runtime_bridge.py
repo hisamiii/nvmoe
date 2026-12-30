@@ -120,6 +120,19 @@ def load_runtime_lib(so_path: Path = RUNTIME_C_SO) -> ctypes.CDLL:
     lib.nc16_cache_create_v5.restype = ctypes.c_void_p
     lib.nc16_cache_destroy.argtypes = [ctypes.c_void_p]
     lib.nc16_cache_destroy.restype = None
+    if hasattr(lib, "nc16_cache_set_eviction_guidance"):
+        lib.nc16_cache_set_eviction_guidance.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+        ]
+        lib.nc16_cache_set_eviction_guidance.restype = None
+    if hasattr(lib, "nc16_cache_set_eviction_guidance_weight"):
+        lib.nc16_cache_set_eviction_guidance_weight.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_double,
+        ]
+        lib.nc16_cache_set_eviction_guidance_weight.restype = None
     lib.nc16_cache_begin_token.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int32,
@@ -642,6 +655,25 @@ class ExpertCacheBridge:
             self._pred_ref = np.ascontiguousarray(pred_scores, dtype=np.float32)
             ptr = self._pred_ref.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self._lib.nc16_cache_update_layer_preds(self._handle, int(layer), ptr)
+
+    def set_eviction_guidance(self, scores: Optional[np.ndarray]) -> None:
+        if not hasattr(self._lib, "nc16_cache_set_eviction_guidance"):
+            return
+        if scores is None:
+            self._lib.nc16_cache_set_eviction_guidance(self._handle, None, 0)
+            return
+        arr = np.ascontiguousarray(scores, dtype=np.float32).ravel()
+        self._guidance_ref = arr
+        self._lib.nc16_cache_set_eviction_guidance(
+            self._handle,
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            int(arr.size),
+        )
+
+    def set_eviction_guidance_weight(self, weight: float) -> None:
+        if not hasattr(self._lib, "nc16_cache_set_eviction_guidance_weight"):
+            return
+        self._lib.nc16_cache_set_eviction_guidance_weight(self._handle, float(weight))
 
     def access(self, item_id: int) -> Tuple[bool, List[int]]:
         hit = int(
@@ -2009,6 +2041,13 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
             ctypes.c_uint32,
         ]
         lib.nc16_decode_commit_crystalball_epoch.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_set_eviction_guidance"):
+        lib.nc16_decode_set_eviction_guidance.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+        ]
+        lib.nc16_decode_set_eviction_guidance.restype = ctypes.c_int
     if hasattr(lib, "nc16_decode_set_horizon_tokens"):
         lib.nc16_decode_set_horizon_tokens.argtypes = [
             ctypes.c_void_p,
@@ -2504,6 +2543,27 @@ class DecodeStepBridge:
         if rc < 0:
             raise RuntimeError(
                 f"nc16_decode_commit_crystalball_epoch failed: {self.last_error()}"
+            )
+        return int(rc)
+
+    def set_eviction_guidance(self, scores) -> int:
+        if not hasattr(self._lib, "nc16_decode_set_eviction_guidance"):
+            return 0
+        if scores is None:
+            rc = int(self._lib.nc16_decode_set_eviction_guidance(self._handle, None, 0))
+        else:
+            arr = np.ascontiguousarray(scores, dtype=np.float32).ravel()
+            self._guidance_ref = arr
+            rc = int(
+                self._lib.nc16_decode_set_eviction_guidance(
+                    self._handle,
+                    arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    int(arr.size),
+                )
+            )
+        if rc < 0:
+            raise RuntimeError(
+                f"nc16_decode_set_eviction_guidance failed: {self.last_error()}"
             )
         return int(rc)
 

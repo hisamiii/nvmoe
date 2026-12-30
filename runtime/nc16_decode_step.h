@@ -732,6 +732,10 @@ int nc16_decode_get_resident_bitmap(void* ctx, uint64_t* out_words,
                                     uint32_t n_words);
 int nc16_decode_cancel_crystalball_epoch(void* ctx, uint32_t min_epoch);
 int nc16_decode_commit_crystalball_epoch(void* ctx, uint32_t valid_epoch);
+// End-to-end eviction guidance: `scores` is [n_moe_layers * n_experts] float32
+// in layer-major expert layout (Crystal-Ball p_need). nullptr clears guidance.
+int nc16_decode_set_eviction_guidance(void* ctx, const float* scores,
+                                      uint32_t n_scores);
 int nc16_decode_set_horizon_tokens(void* ctx, const int32_t* tokens,
                                    uint32_t n);
 

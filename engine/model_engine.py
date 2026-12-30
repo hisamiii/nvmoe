@@ -4374,13 +4374,23 @@ class NemoChonkEngine:
         # Pump top-2 high-confidence M00 cold experts during the idle Penumbra
         # screen window; M01..M27 candidates upgrade priority only when GPU
         # router-lookahead agrees (zero NVMe contention!).
-        plan = head.plan_prefetch(
+        plan_out = head.plan_prefetch(
             h_f32,
             path_weights=w,
             resident_bitmap=bm,
             theta_w1=0.68,
             max_candidates=24,
+            return_p_need=True,
         )
+        plan, p_need_full = plan_out
+        # End-to-end eviction guidance: feed the full cold-union P_need matrix
+        # to the live UnifiedExpertCache so eviction protects the next block's
+        # predicted cold-tail experts (zero effect on active weights/routing).
+        if hasattr(self.decode_step, "set_eviction_guidance"):
+            try:
+                self.decode_step.set_eviction_guidance(p_need_full)
+            except Exception:
+                pass
         if not plan:
             return 0
         items = [

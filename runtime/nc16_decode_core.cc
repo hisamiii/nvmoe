@@ -336,6 +336,19 @@ int DecodeContext::ReadyFirstWaitDemand(const uint64_t* demand_tags, uint32_t n_
   uint32_t guard = 0;
   while (!rf_tracker.AllCompleted() && uring->InFlight() > 0 &&
          guard++ < 65536u) {
+    // Non-blocking batch CQE harvest first: all already-ready completions are
+    // materialized before we ever block for a new CQE (0 syscalls when ready).
+    uring_comps_scratch.clear();
+    int hrc = uring->ReapReadyCompletions(&uring_comps_scratch);
+    if (hrc != 0) return hrc;
+    if (!uring_comps_scratch.empty()) {
+      ProcessCqeCompletions(uring_comps_scratch);
+      if (MaterializeReadyMisses(miss_reqs, n_miss, miss_slots, rf_done) != 0) {
+        return -1;
+      }
+    }
+    if (rf_tracker.AllCompleted() || uring->InFlight() == 0) break;
+    // Wait for exactly one event-driven CQE (io_uring_wait_cqe_nr, no spin).
     uring_comps_scratch.clear();
     int rc = uring->WaitCompletions(1, &uring_comps_scratch);
     if (rc != 0) return rc;
@@ -415,6 +428,50 @@ int DecodeContext::StageCrystalBallPrefetch(const int32_t* layers,
     if (cb_queue->DraftStagedBytes() > before) staged++;
   }
   return static_cast<int>(staged);
+}
+
+int DecodeContext::SetEvictionGuidance(const float* scores, uint32_t n_scores) {
+  if (!cache) return -1;
+  const size_t need =
+      static_cast<size_t>(n_moe_layers) * static_cast<size_t>(n_experts);
+  if (scores == nullptr || n_scores < need || need == 0) {
+    cache->SetEvictionGuidance(nullptr);
+    eviction_guidance_active = false;
+    return 0;
+  }
+  if (eviction_guidance_buf.size() != need) eviction_guidance_buf.resize(need);
+  std::memcpy(eviction_guidance_buf.data(), scores, need * sizeof(float));
+  cache->SetEvictionGuidance(eviction_guidance_buf.data());
+  eviction_guidance_active = true;
+  eviction_guidance_updates++;
+  return 0;
+}
+
+void DecodeContext::MarkCacheProtected(int32_t iid, uint8_t on) {
+  if (iid < 0 || static_cast<size_t>(iid) >= cache_protect_mask.size()) return;
+  cache_protect_mask[static_cast<size_t>(iid)] = on ? 1u : 0u;
+}
+
+void DecodeContext::SetPrefetchMask(int32_t iid, uint8_t on) {
+  if (iid < 0) return;
+  if (static_cast<size_t>(iid) < prefetch_item_mask.size()) {
+    prefetch_item_mask[static_cast<size_t>(iid)] = on ? 1u : 0u;
+  }
+  MarkCacheProtected(iid, on);
+}
+
+void DecodeContext::ClearCacheProtection(const int32_t* iids, uint32_t n) {
+  for (uint32_t i = 0; i < n; ++i) {
+    const int32_t iid = iids[i];
+    if (iid < 0 || static_cast<size_t>(iid) >= cache_protect_mask.size()) {
+      continue;
+    }
+    // Keep protection while the item is still an active prefetch.
+    const bool prefetch_active =
+        static_cast<size_t>(iid) < prefetch_item_mask.size() &&
+        prefetch_item_mask[static_cast<size_t>(iid)] != 0u;
+    if (!prefetch_active) cache_protect_mask[static_cast<size_t>(iid)] = 0u;
+  }
 }
 
 int DecodeContext::GetResidentBitmap(uint64_t* out_words,
@@ -562,7 +619,7 @@ void DecodeContext::ActivatePendingCrystalBall() {
     pe.draft_epoch = item.draft_epoch;
     pe.draft_tier = true;
     active_prefetches.push_back(pe);
-    prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+    SetPrefetchMask(iid, 1u);
   }
 }
 
@@ -596,7 +653,7 @@ void DecodeContext::DrainNonEpochPrefetches(uint32_t keep_epoch) {
     }
     if (!pf.abandoned && pf.item_id >= 0 &&
         static_cast<size_t>(pf.item_id) < prefetch_item_mask.size()) {
-      prefetch_item_mask[static_cast<size_t>(pf.item_id)] = 0u;
+      SetPrefetchMask(pf.item_id, 0u);
     }
     if (!pf.submitted) {
       active_prefetches[i] = active_prefetches.back();
@@ -623,7 +680,7 @@ uint32_t DecodeContext::CancelCrystalBallEpoch(uint32_t min_epoch) {
     if (pf.draft_tier && pf.draft_epoch < min_epoch) {
       if (pf.item_id >= 0 &&
           static_cast<size_t>(pf.item_id) < prefetch_item_mask.size()) {
-        prefetch_item_mask[static_cast<size_t>(pf.item_id)] = 0u;
+        SetPrefetchMask(pf.item_id, 0u);
       }
       if (!pf.submitted) {
         cancelled++;
@@ -708,7 +765,7 @@ void DecodeContext::IssueHorizonPrefetches(uint32_t cur_moe_idx) {
       pe.ready = false;
       pe.abandoned = false;
       active_prefetches.push_back(pe);
-      prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+      SetPrefetchMask(iid, 1u);
       perf.verify_k_hopt_prefetches++;
     }
   }
@@ -781,7 +838,7 @@ void DecodeContext::PumpStagedPrefetches(
       // Cannot promote this class right now; cancel cleanly with 0 SSD bytes.
       if (pf.item_id >= 0 &&
           static_cast<size_t>(pf.item_id) < prefetch_item_mask.size()) {
-        prefetch_item_mask[static_cast<size_t>(pf.item_id)] = 0u;
+        SetPrefetchMask(pf.item_id, 0u);
       }
       active_prefetches[static_cast<size_t>(best_i)] = active_prefetches.back();
       active_prefetches.pop_back();
@@ -827,7 +884,7 @@ uint32_t DecodeContext::ReclaimReadyPrefetches(uint8_t cls, uint32_t need) {
     if (pf.submitted && pf.ready && pf.cls == cls && pf.slab_slot >= 0) {
       if (!pf.abandoned && pf.item_id >= 0 &&
           static_cast<size_t>(pf.item_id) < prefetch_item_mask.size()) {
-        prefetch_item_mask[static_cast<size_t>(pf.item_id)] = 0u;
+        SetPrefetchMask(pf.item_id, 0u);
       }
       ReturnFreeSlot(pf.slab_slot);
       active_prefetches[i] = active_prefetches.back();
@@ -943,7 +1000,7 @@ void DecodeContext::IssuePrologueTokenPrefetches(int32_t token_id,
       pe.ready = false;
       pe.abandoned = false;
       active_prefetches.push_back(pe);
-      prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+      SetPrefetchMask(iid, 1u);
     }
   }
   PumpStagedPrefetches(out_reqs, /*pending_demand_reads=*/0u);
@@ -958,7 +1015,7 @@ void DecodeContext::DrainAllPrefetches() {
   for (const auto& pf : active_prefetches) {
     if (!pf.abandoned && pf.item_id >= 0 &&
         static_cast<size_t>(pf.item_id) < prefetch_item_mask.size()) {
-      prefetch_item_mask[static_cast<size_t>(pf.item_id)] = 0;
+      SetPrefetchMask(pf.item_id, 0u);
     }
     if (pf.submitted && pf.slab_slot >= 0) {
       ReturnFreeSlot(pf.slab_slot);
@@ -974,7 +1031,7 @@ void DecodeContext::ReleaseStalePrefetches(int32_t max_layer_done) {
     if (!pf.abandoned && pf.moe_layer <= max_layer_done) {
       if (pf.item_id >= 0 &&
           static_cast<size_t>(pf.item_id) < prefetch_item_mask.size()) {
-        prefetch_item_mask[static_cast<size_t>(pf.item_id)] = 0;
+        SetPrefetchMask(pf.item_id, 0u);
       }
       if (!pf.submitted) {
         // Zero-I/O cancellation in userspace: 0 SSD bytes wasted!
@@ -1129,7 +1186,7 @@ void DecodeContext::IssueRouterLookaheadPrefetches(
       pe.ready = false;
       pe.abandoned = false;
       active_prefetches.push_back(pe);
-      prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+      SetPrefetchMask(iid, 1u);
       queued++;
     }
   }
@@ -1341,7 +1398,7 @@ void DecodeContext::VkIssueRouterLookaheadPrefetches(
       pe.ready = false;
       pe.abandoned = false;
       active_prefetches.push_back(pe);
-      prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+      SetPrefetchMask(iid, 1u);
       queued++;
     }
   }
@@ -1407,7 +1464,7 @@ void DecodeContext::IssueSpecPrefetches(uint32_t start_moe_layer, uint32_t looka
       pe.ready = false;
       pe.abandoned = false;
       active_prefetches.push_back(pe);
-      prefetch_item_mask[static_cast<size_t>(iid)] = 1u;
+      SetPrefetchMask(iid, 1u);
       non_draft_active++;
 
       nc16::SlabReadRequest req;
@@ -1703,6 +1760,31 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
     return nullptr;
   }
 
+  // Strict <= 16.00 GiB (0 swap) truthful RAM accounting: every major
+  // resident region is named and checked before any allocation happens.
+  {
+    nc16::RamBudget budget;
+    const uint64_t dsa_hot_bytes =
+        static_cast<uint64_t>(init->n_dsa_layers) * 2ULL *
+        static_cast<uint64_t>(init->max_hot_kv_tokens) * 256ULL * sizeof(float);
+    const uint64_t pred_bytes =
+        static_cast<uint64_t>(init->n_moe_layers) *
+        static_cast<uint64_t>(init->n_experts) * sizeof(float);
+    const bool ok =
+        budget.Add("dense_buf", init->dense_buf_bytes) &&
+        budget.Add("slab_pool", init->slab_pool_bytes) &&
+        budget.Add("vk_ws", init->vk_ws_bytes) &&
+        budget.Add("gdp_state", init->gdp_state_bytes) &&
+        budget.Add("dsa_hot_kv", dsa_hot_bytes) &&
+        budget.Add("pred_all", pred_bytes) &&
+        budget.Add("eviction_guidance", pred_bytes) &&
+        budget.Add("cache_protect_mask", init->n_expert_items);
+    if (!ok || !budget.WithinCap()) {
+      SetDecodeError("nc16_decode_ctx_create: strict 16.00 GiB RAM budget exceeded");
+      return nullptr;
+    }
+  }
+
   auto ctx = std::make_unique<DecodeContext>();
   ctx->hal = init->hal;
   ctx->uring = static_cast<nc16::UringWeightProvider*>(init->uring);
@@ -1836,6 +1918,24 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
     std::fill(ctx->slot_byte_off.begin(), ctx->slot_byte_off.end(), 0ULL);
   }
   ctx->prefetch_item_mask.assign(init->n_expert_items, 0u);
+  ctx->cache_protect_mask.assign(init->n_expert_items, 0u);
+  if (ctx->cache && init->n_expert_items > 0) {
+    ctx->cache->SetEvictionProtectMaskPtr(ctx->cache_protect_mask.data());
+  }
+  if (init->n_moe_layers > 0 && init->n_experts > 0) {
+    ctx->eviction_guidance_buf.assign(
+        static_cast<size_t>(init->n_moe_layers) * init->n_experts, 0.0f);
+  }
+  if (ctx->cache) {
+    if (const char* ev = std::getenv("NC16_EVICTION_GUIDANCE_WEIGHT")) {
+      ctx->cache->SetEvictionGuidanceWeight(std::atof(ev));
+    }
+    if (const char* ev = std::getenv("NC16_EVICTION_GUIDANCE")) {
+      if (std::atoi(ev) == 0) {
+        ctx->cache->SetEvictionGuidanceWeight(0.0);
+      }
+    }
+  }
   ctx->active_prefetches.reserve(64);
   ctx->token_early_table.resize(DecodeContext::kTokenTableSlots);
   if (init->n_moe_layers > 1u && init->n_experts > 0u) {

@@ -33,6 +33,7 @@ enum class EvictionPolicy : uint8_t {
   kSieveGuarded = 2,  // O(1) SIEVE with 4-token (2240-req) MoE burst guard
   kHoptNextUse = 3,   // B1: finite-horizon next-use (H-OPT 2612.35846)
   kHawkeyeReuseEma = 4,  // H3: causal Belady-imitation, per-item reuse-distance EMA
+  kBeladyHazard = 5,     // Belady-MIN-style next-use hazard + eviction guidance, pin-safe
 };
 
 // H1 admission gate (opt-in; kNone preserves exact current behavior).
@@ -198,6 +199,22 @@ struct UnifiedCacheConfig {
   double topic_horizon_rescue_cut = -1.0;
   double topic_horizon_pcut = 0.5;
 
+  // Eviction guidance (Crystal-Ball p_need / topic occupancy, set through
+  // SetEvictionGuidance). Unlike topic_horizon_* (opt-in, weight 0), calling
+  // SetEvictionGuidance enables guidance with this weight; nullptr disables.
+  // Higher guidance = kept. For kBeladyHazard it lowers the predicted
+  // next-use distance (guidance is a causal future-use probability).
+  double eviction_guidance_weight = 1.0;
+  double eviction_guidance_rescue_cut = -1.0;
+  double eviction_guidance_pcut = 0.5;
+
+  // Belady-MIN / hazard-aware eviction (kBeladyHazard): invert the RLS
+  // hazard (and guidance) to a predicted next-use token distance and evict
+  // argmax(distance * slab_size). Strictly causal; optional 1-hit bypass.
+  uint32_t belady_horizon = 16;
+  bool belady_allow_bypass = true;
+  bool belady_size_aware = true;
+
   // Opt-in preset: finite-horizon next-use eviction driven by the same
   // causal OnlineGeometricRls hazard scores as V5DualEmaRls.
   static UnifiedCacheConfig V5HoptNextUse(uint64_t cap_bytes,
@@ -223,6 +240,21 @@ struct UnifiedCacheConfig {
     cfg.use_3band_lagrange = false;
     return cfg;
   }
+
+  // Opt-in preset: Belady-MIN-style next-use eviction from the causal RLS
+  // hazard (+ SetEvictionGuidance). Evicts argmax(predicted_next_use *
+  // slab_size); guidance lowers predicted next-use distance.
+  static UnifiedCacheConfig V5BeladyHazard(uint64_t cap_bytes,
+                                           uint32_t horizon = 16) {
+    UnifiedCacheConfig cfg = V5DualEmaRls(cap_bytes, 0);
+    cfg.policy = EvictionPolicy::kBeladyHazard;
+    cfg.burst_guard_reqs = 0;
+    cfg.use_3band_lagrange = false;
+    cfg.hopt_gamma = 0.60;
+    cfg.hopt_rls_horizon = 16;
+    cfg.belady_horizon = horizon;
+    return cfg;
+  }
 };
 
 struct CacheAccessResult {
@@ -242,6 +274,8 @@ struct UnifiedCacheStats {
   uint64_t peak_resident_bytes = 0;
   uint64_t hopt_bypasses = 0;  // kHoptNextUse 1-hit bypass admissions skipped
   uint64_t gate_bypasses = 0;   // H1 admission-gate bypasses (misses not admitted)
+  uint64_t protected_skips = 0; // admissions skipped to preserve pinned/in-flight items
+  uint64_t guidance_updates = 0;  // SetEvictionGuidance calls with non-null scores
 };
 
 // Exact byte formula for compact fp16 geometric-hazard RLS state.
@@ -426,6 +460,28 @@ class UnifiedExpertCache {
   // from tokens <= t-1); pass nullptr to disable.
   void SetTopicScores(const float* topic_scores);
 
+  // End-to-end eviction guidance (Crystal-Ball p_need / topic occupancy).
+  // `guidance_scores` has n_layers * n_experts floats in the item_exp_ layout
+  // (layer * n_experts + expert). The cache copies the buffer; passing nullptr
+  // disables guidance and restores exact baseline behavior (zero parity diff).
+  // For kEmaRlsHazard it adds eviction_guidance_weight * alpha_l * g to the
+  // resident score; for kBeladyHazard it lowers predicted next-use distance.
+  void SetEvictionGuidance(const float* guidance_scores);
+  void SetEvictionGuidanceWeight(double weight);
+  double EvictionGuidanceWeight() const { return cfg_.eviction_guidance_weight; }
+
+  // Per-item protect mask (1 = pinned / in-flight; never evicted). The cache
+  // copies the n_items-byte mask; nullptr clears protection. Admissions are
+  // streamed through rather than evicting a protected item when no unprotected
+  // victim remains, so pinned/in-flight slots can never be broken.
+  void SetEvictionProtectMask(const uint8_t* protect_mask);
+  // Zero-copy variant for the live decode hot path: the caller owns the mask
+  // and must keep it alive until the next call / cache destruction.
+  void SetEvictionProtectMaskPtr(const uint8_t* protect_mask);
+
+  // Honest metadata RAM footprint of this cache's policy state (bytes).
+  uint64_t MetadataBytes() const;
+
   // kHoptNextUse oracle mode only (trace replay): per-request-position
   // absolute next-use request indices over the flat request stream (large
   // sentinel = never again). The cache truncates visible distances at the
@@ -454,6 +510,7 @@ class UnifiedExpertCache {
                    void* user = nullptr);
 
   bool IsResident(int32_t item_id) const;
+  const UnifiedCacheConfig& Config() const { return cfg_; }
   uint64_t ResidentBytes() const { return static_cast<uint64_t>(used_bytes_); }
   uint64_t CapacityBytes() const { return cfg_.capacity_bytes; }
   const UnifiedCacheStats& Stats() const { return stats_; }
@@ -482,6 +539,8 @@ class UnifiedExpertCache {
   double HoptKeyScore(int32_t x) const;
   void RebuildSizeWeights();
   double ComputeItemScore(int32_t x, double td) const;
+  double ComputeGuidance(int32_t x) const;
+  bool IsProtected(int32_t x) const;
   inline bool HeapLess(int32_t i, int32_t j) const {
     return (cscore_[i] < cscore_[j]) ||
            (cscore_[i] == cscore_[j] &&
@@ -536,6 +595,11 @@ class UnifiedExpertCache {
   int32_t cur_tok_ = -1;
   const float* cur_pred_ = nullptr;
   const float* topic_ = nullptr;   // topic-horizon occupancy probabilities
+  std::vector<float> guidance_buf_;     // copied SetEvictionGuidance scores
+  bool has_guidance_ = false;
+  std::vector<uint8_t> protect_buf_;    // copied per-item protect mask
+  const uint8_t* protect_ptr_ = nullptr;  // zero-copy live protect mask
+  bool has_protect_ = false;
   bool scores_dirty_ = true;
   bool use_slow_ = false;
 

@@ -1311,6 +1311,8 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
   uint32_t n_miss = 0;
   int32_t pinned_slots[16];
   uint32_t n_pinned = 0;
+  int32_t layer_prot_iids[16];
+  uint32_t n_layer_prot = 0;
   auto is_pinned = [&](int32_t s) -> bool {
     for (uint32_t p = 0; p < n_pinned; ++p) {
       if (pinned_slots[p] == s) return true;
@@ -1342,6 +1344,9 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
     // PHYSICAL residency because logical admission is deferred to
     // verify_commit. Outside windows this is exactly the baseline call.
     const auto cres = cache->Access(iid, &evicted_scratch, h1c_window);
+    // Protect this layer's active/in-flight item from intra-layer eviction.
+    MarkCacheProtected(iid, 1u);
+    if (n_layer_prot < 16u) layer_prot_iids[n_layer_prot++] = iid;
     H1cRecordAccess(iid);
     for (int32_t ev_id : evicted_scratch) {
       if (ev_id >= 0 && static_cast<size_t>(ev_id) < item_to_slot.size()) {
@@ -1363,7 +1368,7 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
       if (pf_idx >= 0) {
         // Item became resident already; release redundant prefetch entry cleanly
         auto& pf = active_prefetches[static_cast<size_t>(pf_idx)];
-        prefetch_item_mask[static_cast<size_t>(iid)] = 0u;
+        SetPrefetchMask(iid, 0u);
         if (!pf.submitted) {
           spec_staged_cancelled_zero_io++;
           active_prefetches[static_cast<size_t>(pf_idx)] = active_prefetches.back();
@@ -1386,7 +1391,7 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
       const PrefetchEntry pf = active_prefetches[static_cast<size_t>(pf_idx)];
       active_prefetches[static_cast<size_t>(pf_idx)] = active_prefetches.back();
       active_prefetches.pop_back();
-      prefetch_item_mask[static_cast<size_t>(iid)] = 0u;
+      SetPrefetchMask(iid, 0u);
 
       // If iid somehow still held an old slot, return it cleanly.
       if (item_to_slot[iid] >= 0 && item_to_slot[iid] != pf.slab_slot) {
@@ -1418,7 +1423,7 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
       // If item was staged in userspace queue (not yet submitted), drop staged entry!
       if (pf_idx >= 0 &&
           !active_prefetches[static_cast<size_t>(pf_idx)].submitted) {
-        prefetch_item_mask[static_cast<size_t>(iid)] = 0u;
+        SetPrefetchMask(iid, 0u);
         active_prefetches[static_cast<size_t>(pf_idx)] = active_prefetches.back();
         active_prefetches.pop_back();
         spec_staged_cancelled_zero_io++;
@@ -1448,6 +1453,8 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
                              false};
     }
   }
+
+  ClearCacheProtection(layer_prot_iids, n_layer_prot);
 
   // Update online TokenExpertTable + L-1 -> L CoActTable causally!
   // H1c: suppressed inside verify windows (speculative state pollution).

@@ -144,6 +144,25 @@ void nc16_cache_destroy(void* handle) {
   delete static_cast<nc16::UnifiedExpertCache*>(handle);
 }
 
+void nc16_cache_set_eviction_guidance(void* handle, const float* scores,
+                                      uint32_t n_scores) {
+  if (!handle) return;
+  auto* c = static_cast<nc16::UnifiedExpertCache*>(handle);
+  if (scores == nullptr) {
+    c->SetEvictionGuidance(nullptr);
+    return;
+  }
+  const size_t need = static_cast<size_t>(c->Config().n_layers) *
+                      static_cast<size_t>(c->Config().n_experts);
+  if (n_scores < need) return;
+  c->SetEvictionGuidance(scores);
+}
+
+void nc16_cache_set_eviction_guidance_weight(void* handle, double weight) {
+  if (!handle) return;
+  static_cast<nc16::UnifiedExpertCache*>(handle)->SetEvictionGuidanceWeight(weight);
+}
+
 void nc16_cache_begin_token(void* handle, int32_t tok,
                             const float* pred_scores) {
   if (!handle) return;
