@@ -1126,24 +1126,46 @@ class CrystalBallHead:
         theta_w1: Optional[float] = None,
         max_candidates: int = DEFAULT_STAGING_SLOTS,
         extra_boosts: Optional[Sequence[Tuple[int, int, float]]] = None,
-    ) -> List[PrefetchPlanItem]:
+        return_p_need: bool = False,
+    ):
         """Runs `#1018` head and produces layer-band-ordered `kPrefetchDraft` candidates.
 
         Sorting order matches `#1073` Section 3.1 verbatim: `(layer_band, -P_need)`
         where `layer_band = layer_id // 4` (`M00..M03` first, ..., `M24..M27` last).
+        When `return_p_need=True`, returns `(items, p_need)` where `p_need` is
+        the full `[28, 512]` float32 cold-union score matrix (also usable as
+        end-to-end `SetEvictionGuidance` input).
         """
         if not self.enabled:
-            return []
+            return ([], np.zeros((self.n_moe_layers, self.n_experts), dtype=np.float32)) if return_p_need else []
         th_full = self.theta_full if theta_full is None else float(theta_full)
         th_w1 = self.theta_w1 if theta_w1 is None else float(theta_w1)
 
-        ls, es, ps, _ = self.score_cold_union(
-            h_draft,
-            path_weights=path_weights,
-            resident_bitmap=resident_bitmap,
-            theta_w1=th_w1,
-            return_p_need=False,
-        )
+        if return_p_need:
+            # Single forward: compute raw unmasked P_need (resident experts
+            # keep nonzero guidance for eviction protection), then filter
+            # resident candidates in Python using the residency bitmap.
+            ls, es, ps, p_need_full = self.score_cold_union(
+                h_draft,
+                path_weights=path_weights,
+                resident_bitmap=None,
+                theta_w1=th_w1,
+                return_p_need=True,
+            )
+            if resident_bitmap is not None and ls.size:
+                bm = np.ascontiguousarray(resident_bitmap, dtype=np.uint64)
+                idx = ls.astype(np.int64) * self.n_experts + es.astype(np.int64)
+                bits = (bm[idx >> 6] >> (idx & 63).astype(np.uint64)) & np.uint64(1)
+                keep = bits == 0
+                ls, es, ps = ls[keep], es[keep], ps[keep]
+        else:
+            ls, es, ps, p_need_full = self.score_cold_union(
+                h_draft,
+                path_weights=path_weights,
+                resident_bitmap=resident_bitmap,
+                theta_w1=th_w1,
+                return_p_need=False,
+            )
 
         merged: Dict[Tuple[int, int], float] = {}
         for l, e, p in zip(ls.tolist(), es.tolist(), ps.tolist()):
@@ -1182,6 +1204,8 @@ class CrystalBallHead:
         items.sort(key=lambda it: (it.layer_band, -it.p_need, it.layer_id, it.expert_id))
         if max_candidates > 0 and len(items) > max_candidates:
             items = items[:max_candidates]
+        if return_p_need:
+            return items, p_need_full
         return items
 
 

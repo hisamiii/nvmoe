@@ -31,6 +31,7 @@
 #endif
 
 struct io_uring;
+struct io_uring_cqe;
 
 namespace nc16 {
 
@@ -110,6 +111,8 @@ struct UringPriorityStats {
   uint64_t backfill_promotions = 0;
   uint64_t cancelled_zero_io = 0;
   uint64_t draft_dropped_budget = 0;  // B3: draft prefetch dropped (over budget)
+  uint64_t rejected_misaligned = 0;   // O_DIRECT alignment/overflow guard rejects
+  uint64_t pump_calls = 0;
 };
 
 struct SparseW2Extent {
@@ -127,6 +130,9 @@ struct UringProviderStats {
   uint64_t prefetch_dropped_cap = 0;
   uint64_t wait_cqe_calls = 0;
   uint64_t io_errors = 0;
+  uint64_t misaligned_rejected = 0;
+  uint64_t batch_reap_calls = 0;
+  uint64_t max_batch_reaped = 0;
 };
 
 // 4K-aligned RAII slab buffer for O_DIRECT I/O.
@@ -209,7 +215,22 @@ class UringWeightProvider {
   int SubmitAsync(const std::vector<SlabReadRequest>& requests,
                   std::vector<SlabReadCompletion>* out_reaped = nullptr);
 
-  // Non-blocking drain of all already-ready CQEs (0 syscalls).
+  // Non-blocking batched SQE submission: harvests already-ready CQEs first,
+  // then submits as many requests as fit in the ring/SQ without blocking on
+  // completions. Returns the number of requests submitted (>= 0), or -errno.
+  // All requests are alignment-validated before any SQE is prepared.
+  int SubmitAsyncNonBlocking(
+      const std::vector<SlabReadRequest>& requests,
+      std::vector<SlabReadCompletion>* out_reaped = nullptr);
+
+  // O_DIRECT zero-copy alignment/overflow validation (512 B LBA alignment for
+  // v7 slabs, non-null dst, no offset+length overflow). Returns 0 or -EINVAL.
+  static int ValidateSlabRequests(
+      const std::vector<SlabReadRequest>& requests, bool use_o_direct,
+      uint64_t alignment = 512);
+
+  // Non-blocking batched drain of all already-ready CQEs (0 syscalls, uses
+  // io_uring_peek_batch_cqe to harvest the whole ready batch per call).
   int ReapReadyCompletions(std::vector<SlabReadCompletion>* out_completions = nullptr);
 
   // Event-driven wait (io_uring_wait_cqe, 0 busy-spin) until every tag in
@@ -299,6 +320,7 @@ class UringWeightProvider {
   void DestroyRing();
   int SubmitOneSqe(const SlabReadRequest& req);
   int ReapOneCqe(bool blocking, SlabReadCompletion* out_cqe);
+  void ConsumeCqe(io_uring_cqe* cqe, SlabReadCompletion* out_cqe);
 
   UringProviderConfig config_;
   int fd_ = -1;

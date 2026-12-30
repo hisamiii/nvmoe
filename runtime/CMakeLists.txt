@@ -444,6 +444,22 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_eviction_guidance.cc")
   target_link_libraries(test_eviction_guidance PRIVATE nc16_runtime)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_nvme_mask.cc")
+  add_executable(test_nvme_mask
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_nvme_mask.cc
+  )
+  target_compile_options(test_nvme_mask PRIVATE -O3 -march=native -Wall -Wextra -UNDEBUG)
+  target_link_libraries(test_nvme_mask PRIVATE nc16_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_nvme_mask_replay.cc")
+  add_executable(bench_nvme_mask_replay
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_nvme_mask_replay.cc
+  )
+  target_compile_options(bench_nvme_mask_replay PRIVATE -O3 -march=native -Wall -Wextra)
+  target_link_libraries(bench_nvme_mask_replay PRIVATE nc16_runtime)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_topic_horizon.cc")
   add_executable(test_topic_horizon
     ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_topic_horizon.cc

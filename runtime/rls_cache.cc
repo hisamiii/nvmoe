@@ -1356,6 +1356,10 @@ UnifiedExpertCache::UnifiedExpertCache(const UnifiedCacheConfig& config,
     hopt_lut_ = HoptDistanceLut(cfg_.hopt_gamma, cfg_.hopt_rls_horizon,
                                 cfg_.hopt_rls_horizon);
   }
+  if (cfg_.policy == EvictionPolicy::kBeladyHazard) {
+    hopt_lut_ = HoptDistanceLut(cfg_.hopt_gamma, cfg_.hopt_rls_horizon,
+                                cfg_.belady_horizon);
+  }
 }
 
 UnifiedExpertCache::~UnifiedExpertCache() = default;
@@ -1442,7 +1446,8 @@ uint32_t UnifiedExpertCache::TopColdPrefetchCandidates(
     const int32_t iid = layer_items_[p];
     if (in_c_[iid]) continue;
     if (exclude_item && exclude_item[iid]) continue;
-    const double sc = ComputeItemScore(iid, td);
+    double sc = ComputeItemScore(iid, td);
+    if (cfg_.policy == EvictionPolicy::kBeladyHazard) sc = -sc;
     if (sc < min_score) continue;
     if (cnt < cap_k || sc > best_sc[cnt - 1]) {
       uint32_t pos = (cnt < cap_k) ? cnt++ : (cap_k - 1);
@@ -1490,6 +1495,92 @@ void UnifiedExpertCache::SetTopicScores(const float* topic_scores) {
   if (topic_scores == topic_) return;
   topic_ = topic_scores;
   scores_dirty_ = true;
+}
+
+void UnifiedExpertCache::SetEvictionGuidance(const float* guidance_scores) {
+  if (guidance_scores == nullptr) {
+    if (has_guidance_) {
+      has_guidance_ = false;
+      guidance_buf_.clear();
+      guidance_buf_.shrink_to_fit();
+      scores_dirty_ = true;
+    }
+    return;
+  }
+  const size_t need =
+      static_cast<size_t>(cfg_.n_layers) * static_cast<size_t>(cfg_.n_experts);
+  if (need == 0) return;
+  if (guidance_buf_.size() != need) guidance_buf_.resize(need);
+  std::memcpy(guidance_buf_.data(), guidance_scores, need * sizeof(float));
+  has_guidance_ = true;
+  stats_.guidance_updates++;
+  scores_dirty_ = true;
+}
+
+void UnifiedExpertCache::SetEvictionGuidanceWeight(double weight) {
+  if (cfg_.eviction_guidance_weight == weight) return;
+  cfg_.eviction_guidance_weight = weight;
+  scores_dirty_ = true;
+}
+
+void UnifiedExpertCache::SetEvictionProtectMask(const uint8_t* protect_mask) {
+  const size_t n = item_size_.size();
+  protect_ptr_ = nullptr;
+  if (protect_mask == nullptr) {
+    if (has_protect_) {
+      has_protect_ = false;
+      protect_buf_.clear();
+      protect_buf_.shrink_to_fit();
+      scores_dirty_ = true;
+    }
+    return;
+  }
+  protect_buf_.assign(protect_mask, protect_mask + n);
+  has_protect_ = true;
+  scores_dirty_ = true;
+}
+
+void UnifiedExpertCache::SetEvictionProtectMaskPtr(const uint8_t* protect_mask) {
+  protect_buf_.clear();
+  protect_ptr_ = protect_mask;
+  has_protect_ = (protect_mask != nullptr);
+  scores_dirty_ = true;
+}
+
+uint64_t UnifiedExpertCache::MetadataBytes() const {
+  uint64_t bytes = 0;
+  bytes += item_size_.size() * sizeof(double);
+  bytes += (item_exp_.size() + item_layer_.size() + layer_items_.size() +
+            layer_items_off_.size() + in_c_.size() + pos_.size() +
+            clist_.size() + hk_has_hist_.size()) *
+           sizeof(int32_t);
+  bytes += (last_req_.size() + ins_req_.size() + gate_last_miss_req_.size()) *
+           sizeof(int64_t);
+  bytes += (log_s_.size() + log_s2_.size() + cscore_.size() +
+            inv_sz_pow_.size() + log_sz_pen_.size() + gate_freq_.size() +
+            hk_ema_dist_.size()) *
+           sizeof(double);
+  bytes += guidance_buf_.size() * sizeof(float);
+  bytes += protect_buf_.size();
+  bytes += hopt_lut_.CapDistance() ? sizeof(HoptDistanceLut) : 0;
+  return bytes;
+}
+
+bool UnifiedExpertCache::IsProtected(int32_t x) const {
+  if (!has_protect_ || x < 0) return false;
+  if (protect_ptr_ != nullptr) {
+    return static_cast<size_t>(x) < item_size_.size() &&
+           protect_ptr_[static_cast<size_t>(x)] != 0u;
+  }
+  return static_cast<size_t>(x) < protect_buf_.size() &&
+         protect_buf_[static_cast<size_t>(x)] != 0u;
+}
+
+double UnifiedExpertCache::ComputeGuidance(int32_t x) const {
+  if (!has_guidance_ || cfg_.eviction_guidance_weight == 0.0) return 0.0;
+  const int32_t idx = item_exp_[x];
+  if (idx < 0 || static_cast<size_t>(idx) >= guidance_buf_.size()) return 0.0;
+  return std::max(0.0, static_cast<double>(guidance_buf_[static_cast<size_t>(idx)]));
 }
 
 void UnifiedExpertCache::SetHoptOracleStream(const int64_t* next_use_by_req_pos,
@@ -1555,7 +1646,10 @@ void UnifiedExpertCache::UpdateLayerPreds(int32_t layer,
                                           const float* pred_scores) {
   if (pred_scores == nullptr) return;
   cur_pred_ = pred_scores;
-  if (scores_dirty_ || cfg_.policy != EvictionPolicy::kEmaRlsHazard) return;
+  if (scores_dirty_ || (cfg_.policy != EvictionPolicy::kEmaRlsHazard &&
+                        cfg_.policy != EvictionPolicy::kBeladyHazard)) {
+    return;
+  }
   const double td = static_cast<double>(cur_tok_ >= 0 ? cur_tok_ : 0);
   // Snapshot resident items in `layer` first so HeapSiftDown never skips an
   // unvisited item swapped into slot j (F07 hardening).
@@ -1624,7 +1718,7 @@ int32_t UnifiedExpertCache::EvictOne(bool (*skip_fn)(int32_t, void*),
       pos_[mv] = 0;
       HeapSiftDown(0);
     }
-    if (skip_fn != nullptr && skip_fn(v, user)) {
+    if ((skip_fn != nullptr && skip_fn(v, user)) || IsProtected(v)) {
       pos_[v] = -1;
       guard_hold_buf_.push_back(v);
       continue;
@@ -1654,8 +1748,34 @@ int32_t UnifiedExpertCache::EvictOne(bool (*skip_fn)(int32_t, void*),
 }
 
 double UnifiedExpertCache::ComputeItemScore(int32_t x, double td) const {
+  if (IsProtected(x)) return 1.0e30;
   if (cfg_.policy == EvictionPolicy::kHoptNextUse) {
     return HoptKeyScore(x);
+  }
+  if (cfg_.policy == EvictionPolicy::kBeladyHazard) {
+    // Belady-MIN-style causal key: predicted next-use token distance from
+    // the RLS hazard combined with eviction guidance, times slab size.
+    // Negated so the min-heap root is argmax(key) = eviction victim.
+    double p = 0.0;
+    if (cur_pred_ != nullptr) {
+      const int32_t idx = item_exp_[x];
+      if (idx >= 0 && idx < static_cast<int32_t>(cfg_.n_layers * cfg_.n_experts)) {
+        p = std::max(0.0, static_cast<double>(cur_pred_[idx]));
+      }
+    }
+    const double g = ComputeGuidance(x);
+    if (g > 0.0) {
+      const double wg = std::min(1.0, cfg_.eviction_guidance_weight * g);
+      p = 1.0 - (1.0 - std::min(1.0, p)) * (1.0 - wg);
+    }
+    uint32_t d = hopt_lut_.DistanceForHazard(static_cast<float>(p));
+    double key = static_cast<double>(d);
+    if (cfg_.belady_size_aware) {
+      const double sz_mib =
+          (item_size_[x] > 1.0) ? (item_size_[x] / 1048576.0) : 1.0;
+      key *= sz_mib;
+    }
+    return -key;
   }
   // H3xH4 protect-due overlay: items whose causal reuse-distance EMA predicts
   // them due within protect_due_tok tokens are shielded from eviction.
@@ -1696,6 +1816,18 @@ double UnifiedExpertCache::ComputeItemScore(int32_t x, double td) const {
       const double ph = static_cast<double>(topic_[item_exp_[x]]);
       const double bonus = ph - cfg_.topic_horizon_pcut;
       if (bonus > 0.0) th += cfg_.topic_horizon_weight * bonus;
+    }
+    if (has_guidance_ && cfg_.eviction_guidance_weight != 0.0) {
+      const double g = ComputeGuidance(x);
+      if (g > 0.0) {
+        if (cfg_.eviction_guidance_rescue_cut >= 0.0 &&
+            pv <= cfg_.eviction_guidance_rescue_cut) {
+          const double bonus = g - cfg_.eviction_guidance_pcut;
+          if (bonus > 0.0) th += a * cfg_.eviction_guidance_weight * bonus;
+        } else {
+          th += a * cfg_.eviction_guidance_weight * g;
+        }
+      }
     }
     return (e_eff + a * pv + th) * inv_sz_pow_[x];
   } else if (mode == 1) {
@@ -2081,6 +2213,17 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
           break;
         }
       }
+      if (cfg_.policy == EvictionPolicy::kBeladyHazard &&
+          cfg_.belady_allow_bypass && guard_hold_buf_.empty()) {
+        const double sx = ComputeItemScore(x, td);
+        // Strict < on the negated key: ties at the horizon cap must admit,
+        // not stream through (matches Hopt forecast-mode bypass semantics).
+        if (sx < cscore_[0]) {
+          stats_.hopt_bypasses++;
+          hopt_skip_admit = true;
+          break;
+        }
+      }
       const int32_t v = clist_[0];
       nc_--;
       if (nc_ > 0) {
@@ -2093,6 +2236,11 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
       // If we strictly need a slot of class x_cls (not just bytes), hold back
       // other classes so we free a matching-class slot!
       if (need_class_evict() && item_class_[v] != x_cls) {
+        pos_[v] = -1;
+        guard_hold_buf_.push_back(v);
+        continue;
+      }
+      if (IsProtected(v)) {
         pos_[v] = -1;
         guard_hold_buf_.push_back(v);
         continue;
@@ -2119,11 +2267,15 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
       if (out_evicted) out_evicted->push_back(v);
     }
     // If heap emptied while still needing eviction, evict lowest-score guarded
-    // items (preferring matching class first when class-capped).
+    // items (preferring matching class first when class-capped), but NEVER
+    // evict a pinned/in-flight protected item: stream the admission through
+    // instead when only protected items remain.
+    bool held_protected_only = false;
     for (size_t gi = 0; gi < guard_hold_buf_.size(); ++gi) {
       if (!need_evict()) break;
       const int32_t v = guard_hold_buf_[gi];
       if (v < 0) continue;
+      if (IsProtected(v)) continue;
       if (need_class_evict() && item_class_[v] != x_cls) continue;
       const double vsz = item_size_[v];
       in_c_[v] = 0;
@@ -2139,6 +2291,13 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
       if (out_evicted) out_evicted->push_back(v);
       guard_hold_buf_[gi] = -1;
     }
+    if (need_evict()) {
+      // No unprotected victim available: skip admitting the incoming item so
+      // pinned/in-flight residents are never broken.
+      held_protected_only = true;
+      hopt_skip_admit = true;
+      stats_.protected_skips++;
+    }
     for (size_t gi = 0; gi < guard_hold_buf_.size(); ++gi) {
       const int32_t g = guard_hold_buf_[gi];
       if (g < 0) continue;
@@ -2149,6 +2308,7 @@ CacheAccessResult UnifiedExpertCache::AccessEmaRls(
       HeapSiftUp(idx);
     }
     guard_hold_buf_.clear();
+    (void)held_protected_only;
   }
 
   if (!need_evict() && !hopt_skip_admit) {

@@ -1,0 +1,12 @@
+{
+  "schema": "nc16.crystalball_guidance.v1",
+  "trace_dir": "/home/q/Development/Scratch/trace_v7_scaled",
+  "split": "test",
+  "model": "/home/q/Development/Projects/nemochonk-16g/models/crystalball_r256_int8.bin",
+  "n_tokens": 50000,
+  "bytes": 716800000,
+  "elapsed_sec": 4.988835222000489,
+  "p_need_mean": 0.03280727805974228,
+  "p_need_max": 0.9999961853027344,
+  "quantization": "uint8 p*255"
+}

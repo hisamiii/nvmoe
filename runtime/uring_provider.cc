@@ -40,6 +40,26 @@ inline bool IsPtrAligned512(const void* p) {
 
 }  // namespace
 
+int UringWeightProvider::ValidateSlabRequests(
+    const std::vector<SlabReadRequest>& requests, bool use_o_direct,
+    uint64_t alignment) {
+  if (alignment == 0 || (alignment & (alignment - 1)) != 0) return -EINVAL;
+  for (const auto& req : requests) {
+    if (req.dst == nullptr || req.length == 0) return -EINVAL;
+    // Reject offset+length overflow (uint64 wraparound).
+    if (req.file_offset > UINT64_MAX - req.length) return -EINVAL;
+    if (use_o_direct) {
+      const uint64_t a = alignment;
+      if ((req.file_offset & (a - 1)) != 0 ||
+          (req.length & (a - 1)) != 0 ||
+          (reinterpret_cast<uintptr_t>(req.dst) & (a - 1)) != 0) {
+        return -EINVAL;
+      }
+    }
+  }
+  return 0;
+}
+
 // ============================================================================
 // AlignedSlabPool
 // ============================================================================
@@ -311,17 +331,8 @@ int UringWeightProvider::SubmitOneSqe(const SlabReadRequest& req) {
   return 0;
 }
 
-int UringWeightProvider::ReapOneCqe(bool blocking, SlabReadCompletion* out_cqe) {
-  io_uring_cqe* cqe = nullptr;
-  int rc = 0;
-  if (blocking) {
-    stats_.wait_cqe_calls++;
-    rc = io_uring_wait_cqe(ring_.get(), &cqe);
-  } else {
-    rc = io_uring_peek_cqe(ring_.get(), &cqe);
-  }
-  if (rc < 0) return rc;
-
+void UringWeightProvider::ConsumeCqe(io_uring_cqe* cqe,
+                                     SlabReadCompletion* out_cqe) {
   const uint64_t data = io_uring_cqe_get_data64(cqe);
   const bool is_prefetch = (data & kPrefetchTagBit) != 0;
   const uint64_t tag = data & ~kPrefetchTagBit;
@@ -346,6 +357,19 @@ int UringWeightProvider::ReapOneCqe(bool blocking, SlabReadCompletion* out_cqe) 
     out_cqe->res = res;
     out_cqe->is_prefetch = is_prefetch;
   }
+}
+
+int UringWeightProvider::ReapOneCqe(bool blocking, SlabReadCompletion* out_cqe) {
+  io_uring_cqe* cqe = nullptr;
+  int rc = 0;
+  if (blocking) {
+    stats_.wait_cqe_calls++;
+    rc = io_uring_wait_cqe(ring_.get(), &cqe);
+  } else {
+    rc = io_uring_peek_cqe(ring_.get(), &cqe);
+  }
+  if (rc < 0) return rc;
+  ConsumeCqe(cqe, out_cqe);
   return 0;
 }
 
@@ -354,6 +378,10 @@ int UringWeightProvider::SubmitAsync(
     std::vector<SlabReadCompletion>* out_reaped) {
   if (!IsOpen()) return -EBADF;
   if (requests.empty()) return 0;
+  if (ValidateSlabRequests(requests, config_.use_o_direct) != 0) {
+    stats_.misaligned_rejected++;
+    return -EINVAL;
+  }
 
   for (const auto& req : requests) {
     if (in_flight_ >= config_.queue_depth) {
@@ -374,16 +402,55 @@ int UringWeightProvider::SubmitAsync(
   return (submitted < 0) ? submitted : 0;
 }
 
+int UringWeightProvider::SubmitAsyncNonBlocking(
+    const std::vector<SlabReadRequest>& requests,
+    std::vector<SlabReadCompletion>* out_reaped) {
+  if (!IsOpen()) return -EBADF;
+  if (requests.empty()) return 0;
+  if (ValidateSlabRequests(requests, config_.use_o_direct) != 0) {
+    stats_.misaligned_rejected++;
+    return -EINVAL;
+  }
+  if (in_flight_ > 0) {
+    int rrc = ReapReadyCompletions(out_reaped);
+    if (rrc < 0) return rrc;
+  }
+  const uint32_t qd = std::clamp(config_.queue_depth, 1u, 256u);
+  uint32_t submitted = 0;
+  for (const auto& req : requests) {
+    if (in_flight_ >= qd) break;
+    int rc = SubmitOneSqe(req);
+    if (rc < 0) {
+      if (submitted > 0) io_uring_submit(ring_.get());
+      return (submitted > 0) ? static_cast<int>(submitted) : rc;
+    }
+    submitted++;
+  }
+  if (submitted > 0) {
+    int s = io_uring_submit(ring_.get());
+    if (s < 0) return s;
+  }
+  return static_cast<int>(submitted);
+}
+
 int UringWeightProvider::ReapReadyCompletions(
     std::vector<SlabReadCompletion>* out_completions) {
   if (!IsOpen()) return -EBADF;
   int first_err = 0;
+  io_uring_cqe* cqes[64];
   while (in_flight_ > 0) {
-    SlabReadCompletion comp;
-    int rc = ReapOneCqe(/*blocking=*/false, &comp);
-    if (rc < 0) break;
-    if (comp.res < 0 && first_err == 0) first_err = comp.res;
-    if (out_completions) out_completions->push_back(comp);
+    const unsigned want = static_cast<unsigned>(
+        std::min<uint32_t>(in_flight_, 64u));
+    const unsigned got = io_uring_peek_batch_cqe(ring_.get(), cqes, want);
+    if (got == 0) break;
+    stats_.batch_reap_calls++;
+    if (got > stats_.max_batch_reaped) stats_.max_batch_reaped = got;
+    for (unsigned i = 0; i < got; ++i) {
+      SlabReadCompletion comp;
+      ConsumeCqe(cqes[i], &comp);
+      if (comp.res < 0 && first_err == 0) first_err = comp.res;
+      if (out_completions) out_completions->push_back(comp);
+    }
   }
   return first_err;
 }
@@ -450,18 +517,20 @@ int UringWeightProvider::WaitCompletions(
   uint32_t reaped = 0;
   int first_err = 0;
   while (reaped < target) {
-    const uint32_t need = target - reaped;
-    // Reap any already-ready CQEs without a syscall first.
-    while (in_flight_ > 0 && reaped < target) {
-      SlabReadCompletion comp;
-      if (ReapOneCqe(/*blocking=*/false, &comp) < 0) break;
-      if (comp.res < 0 && first_err == 0) first_err = comp.res;
-      if (out_completions) out_completions->push_back(comp);
-      reaped++;
+    // Non-blocking batched harvest first (0 syscalls when CQEs are ready).
+    if (in_flight_ > 0) {
+      std::vector<SlabReadCompletion> batch;
+      int rrc = ReapReadyCompletions(&batch);
+      if (rrc < 0 && first_err == 0) first_err = rrc;
+      for (const auto& comp : batch) {
+        if (comp.res < 0 && first_err == 0) first_err = comp.res;
+        if (out_completions) out_completions->push_back(comp);
+        reaped++;
+      }
     }
     if (reaped >= target) break;
 
-    // Single event-driven syscall waiting for all remaining CQEs (zero busy-spin).
+    // Single event-driven syscall waiting for the remaining CQEs (zero busy-spin).
     const uint32_t wait_nr = target - reaped;
     io_uring_cqe* cqe = nullptr;
     int rc = 0;
@@ -470,15 +539,17 @@ int UringWeightProvider::WaitCompletions(
       rc = io_uring_wait_cqe_nr(ring_.get(), &cqe, wait_nr);
     } while (rc == -EINTR);
     if (rc < 0) return rc;
-
-    while (in_flight_ > 0 && reaped < target) {
-      SlabReadCompletion comp;
-      if (ReapOneCqe(/*blocking=*/false, &comp) < 0) break;
-      if (comp.res < 0 && first_err == 0) first_err = comp.res;
-      if (out_completions) out_completions->push_back(comp);
-      reaped++;
+    // Harvest the batch that woke us (plus any extra already-ready CQEs).
+    if (in_flight_ > 0) {
+      std::vector<SlabReadCompletion> batch;
+      int rrc = ReapReadyCompletions(&batch);
+      if (rrc < 0 && first_err == 0) first_err = rrc;
+      for (const auto& comp : batch) {
+        if (comp.res < 0 && first_err == 0) first_err = comp.res;
+        if (out_completions) out_completions->push_back(comp);
+        reaped++;
+      }
     }
-    (void)need;
   }
   return first_err;
 }
@@ -493,6 +564,10 @@ int UringWeightProvider::ReadBatchBlocking(
     std::vector<SlabReadCompletion>* out_completions) {
   if (!IsOpen()) return -EBADF;
   if (requests.empty()) return 0;
+  if (ValidateSlabRequests(requests, config_.use_o_direct) != 0) {
+    stats_.misaligned_rejected++;
+    return -EINVAL;
+  }
 
   const uint32_t qd = config_.queue_depth;
   // Fast path: entire batch fits in queue_depth -> 1 submit + 1 wait_cqe_nr!
@@ -908,6 +983,18 @@ void UringPriorityQueue::SetHwQdTarget(uint32_t qd) {
 }
 
 void UringPriorityQueue::StagePrefetch(const StagedIoRequest& item) {
+  if (item.req.length == 0 ||
+      item.req.file_offset > UINT64_MAX - item.req.length) {
+    pstats_.rejected_misaligned++;
+    return;
+  }
+  if (prov_ && prov_->Config().use_o_direct) {
+    if ((item.req.file_offset & 511ULL) != 0 ||
+        (item.req.length & 511ULL) != 0) {
+      pstats_.rejected_misaligned++;
+      return;
+    }
+  }
   if (item.priority == IoPriority::kPrefetchDraft) {
     // B3 budget gate: staged + in-flight draft bytes must fit the slack
     // budget; over-budget draft requests are dropped, never submitted.
@@ -1009,6 +1096,7 @@ int UringPriorityQueue::Pump(std::vector<SlabReadCompletion>* out_reaped,
     pstats_.backfill_promotions++;
   }
   staged_.erase(staged_.begin(), staged_.begin() + n_take);
+  pstats_.pump_calls++;
   const int rc = prov_->SubmitAsync(batch, out_reaped);
   ReleaseDraftReaped(out_reaped);
   return rc;

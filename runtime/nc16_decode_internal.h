@@ -38,6 +38,7 @@
 #include "packed_slab_arena.h"
 #include "omni_suffix.h"
 #include "penumbra_lmhead.h"
+#include "ram_budget.h"
 #include "ready_first_moe.h"
 #include "rls_cache.h"
 #include "shannon_fast_codec.h"
@@ -736,8 +737,8 @@ struct DecodeContext {
   bool enable_spec_prefetch = false;
   uint32_t spec_prefetch_max_per_layer = 6;
   float spec_prefetch_min_score = 0.0f;
-  uint32_t spec_lookahead_depth = 2;
-  uint32_t spec_max_active = 6;
+  uint32_t spec_lookahead_depth = 4;
+  uint32_t spec_max_active = 10;
   uint32_t spec_hw_qd = 4;        // Target kernel NVMe QD (WD PC SN5000S sweet spot)
   uint32_t spec_max_ready = 16;   // Max completed prefetches staged in RAM (0 NVMe load)
   float spec_depth_margin = 0.14f;
@@ -817,6 +818,13 @@ struct DecodeContext {
   std::vector<uint16_t> embed_bf16_scratch;
   std::vector<float> cached_router_biases;  // [n_moe_layers * n_experts] L1/L2 cached
   std::vector<float> pred_all_buf;
+  // End-to-end eviction guidance (Crystal-Ball p_need) + per-item protect mask
+  // for pinned / in-flight slabs. Guidance buffer is copied into the cache on
+  // update; protect mask is zero-copy and updated in place by the hot loop.
+  std::vector<float> eviction_guidance_buf;
+  bool eviction_guidance_active = false;
+  std::vector<uint8_t> cache_protect_mask;
+  uint64_t eviction_guidance_updates = 0;
   std::vector<int32_t> evicted_scratch;
   std::vector<nc16::SlabReadRequest> uring_reqs_scratch;
   std::vector<nc16::SlabReadCompletion> uring_comps_scratch;
@@ -1001,6 +1009,14 @@ struct DecodeContext {
   uint32_t CancelCrystalBallEpoch(uint32_t min_epoch);
   uint32_t CommitCrystalBallEpoch(uint32_t valid_epoch);
   void IssueHorizonPrefetches(uint32_t cur_moe_idx);
+  // End-to-end eviction guidance: copy n_moe_layers*n_experts scores in the
+  // item_exp layout into the live UnifiedExpertCache (SetEvictionGuidance).
+  int SetEvictionGuidance(const float* scores, uint32_t n_scores);
+  // Hot-loop helpers: mark/unmark pinned/in-flight items in the cache protect
+  // mask and keep prefetch_item_mask + protect mask in sync.
+  void MarkCacheProtected(int32_t iid, uint8_t on);
+  void SetPrefetchMask(int32_t iid, uint8_t on);
+  void ClearCacheProtection(const int32_t* iids, uint32_t n);
 
   uint32_t InFlightPrefetchCount() const;
 
