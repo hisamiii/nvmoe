@@ -323,7 +323,6 @@ def generate_4k_w2_2pass_fast(
     k_p1: int = 4096,
     k_p2: int = 256,
     kernel_name: str = "nc16_4k_w2_2pass_m30720_n768_k4096_p256",
-    core_cap_limit: int = 64000,
 ) -> str:
     """32-Core Single-Kernel Fused Exact 2-Pass Sparse W2 (VShare A-share, a=2, b=2).
 
@@ -357,10 +356,10 @@ def generate_4k_w2_2pass_fast(
     mt_b_half_bytes = n_b_half_recs * b_rec_bytes
     mt_b_bytes = 2 * mt_b_half_bytes
 
-    a_core_cap = 3 if (k_p2 > 0 and 3 * a_pkt_bytes + 2 * b_rec_bytes + c_bf16_bytes <= core_cap_limit) else 2
-    b_core_cap = 2 if (a_core_cap * a_pkt_bytes + 2 * b_rec_bytes + c_bf16_bytes <= core_cap_limit) else 1
+    a_core_cap = 3 if (k_p2 > 0 and 3 * a_pkt_bytes + 2 * b_rec_bytes + c_bf16_bytes <= 64000) else 2
+    b_core_cap = 2 if (a_core_cap * a_pkt_bytes + 2 * b_rec_bytes + c_bf16_bytes <= 64000) else 1
     core_tot = a_core_cap * a_pkt_bytes + b_core_cap * b_rec_bytes + c_bf16_bytes
-    assert core_tot <= core_cap_limit, f"Core overflow: {core_tot} > {core_cap_limit}"
+    assert core_tot <= 64000, f"Core overflow: {core_tot}"
 
     mt_c_cap = 2 if (mt_b_bytes + 2 * a_pkt_bytes + 4 * c_bf16_bytes <= 524288) else 1
     mt_a_cap = 2
@@ -832,7 +831,6 @@ def generate_4k_w2_2pass_sub6(
     k_p2: int = 256,
     G: int = 6,
     kernel_name: str = "nc16_4k_w2_2pass_sub6_m61440_n768_k3584_p256",
-    core_cap_limit: int = 64000,
 ) -> str:
     """32-Core High-Reuse (`m_blk=6, k_blk=256`) Fused 2-Pass Sparse W2 (`5.67 B/MMA`, `0%` p2 pad).
 
@@ -843,8 +841,7 @@ def generate_4k_w2_2pass_sub6(
     branchless slot counters, and `a_core_cap=2, b_core_cap=2` inside `60,928 / 65,536 B` Core SRAM!
     """
     return generate_4k_w2_2pass_fast(
-        M=M, N=N, K=K, m_blk=G, k_blk=256, k_p1=k_p1, k_p2=k_p2,
-        kernel_name=kernel_name, core_cap_limit=core_cap_limit
+        M=M, N=N, K=K, m_blk=G, k_blk=256, k_p1=k_p1, k_p2=k_p2, kernel_name=kernel_name
     )
 
 
@@ -875,3 +872,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
