@@ -53,10 +53,21 @@ class PackedSlabArena {
   // Allocate `size` bytes (rounded up to granularity). Returns the byte
   // offset inside the arena, or -1 when no contiguous span fits (OOM-safe:
   // the arena is never overrun). Best-fit from the address-ordered free list.
-  int64_t Alloc(uint64_t size);
-  // Free a span previously returned by Alloc (offset + rounded size).
+  // If `out_alloc_bytes` is non-null, receives the exact span size carved out
+  // (which may exceed RoundUp(size) when min_split_bytes_ absorbs an unusable
+  // tail sliver).
+  int64_t Alloc(uint64_t size, uint64_t* out_alloc_bytes = nullptr);
+  // Free a span previously returned by Alloc (offset + exact allocated size).
   // Coalesces with adjacent free spans. Returns false on invalid input.
   bool Free(uint64_t off, uint64_t size);
+
+  // Prevents creating unusable free-list slivers smaller than `min_split`:
+  // when a chosen free span has remainder < min_split, the whole span is
+  // handed to the allocation and returned intact on Free().
+  void SetMinSplitBytes(uint64_t min_split) {
+    min_split_bytes_ = min_split ? RoundUp(min_split) : 0;
+  }
+  uint64_t min_split_bytes() const { return min_split_bytes_; }
 
   // Size rounded up to the arena granularity (public for callers that need
   // to track the exact span size of an allocation).
@@ -96,6 +107,7 @@ class PackedSlabArena {
   std::vector<Span> free_;
   uint64_t capacity_ = 0;
   uint32_t granularity_ = 4096;
+  uint64_t min_split_bytes_ = 0;
   uint64_t free_bytes_ = 0;
   uint64_t alloc_count_ = 0;
   uint64_t oom_count_ = 0;

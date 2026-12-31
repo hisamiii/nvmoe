@@ -399,7 +399,7 @@ int DecodeContext::RecordMoeStepA(uint32_t b_idx, const nc16_block_desc_t& b) {
   }
 
   if (spec_cand_count > 0) {
-    // Overlap cur_b and spec_cand[0..D-1] pre-norms (<=5 WGs on 40 CUs -> 0 extra us!)
+    // Overlap cur_b moe_pre_norm and spec_cand[0..D-1] pre-norms (<=5 WGs on 40 CUs -> 0 extra us!).
     if (DispatchReadStreamsRmsNorm(b.moe_read_logit, b.moe_pre_norm_w,
                                    ws.routed_in, 0) != 0)
       return -1;
@@ -1087,8 +1087,19 @@ int DecodeContext::RecordFinalReadoutAndLmHead(int32_t mode, float cs_margin,
 }
 
 bool DecodeContext::CanPrelaunchMoeMixerShared(uint32_t b_idx, int32_t token_pos) const {
-  if (ProfActive() || UseK1FastPath() || b_idx >= blocks.size()) return false;
+  if (ProfActive() || b_idx >= blocks.size()) return false;
   const auto& b = blocks[b_idx];
+  if (UseK1FastPath()) {
+    if (!k1_prelaunch_mixer || b_idx >= k1_blocks.size()) return false;
+    if (b.ltype == NC16_BLOCK_SHORTCUT_MOE_GDP) return true;
+    if (b.ltype == NC16_BLOCK_SHORTCUT_MOE_ATTN &&
+        token_pos < static_cast<int32_t>(dsa_topk) &&
+        token_pos < static_cast<int32_t>(max_hot_kv_tokens) &&
+        kernels.dsa_kv_append_bf16 != nullptr) {
+      return true;
+    }
+    return false;
+  }
   if (b.ltype == NC16_BLOCK_SHORTCUT_MOE_GDP) return true;
   if (b.ltype == NC16_BLOCK_SHORTCUT_MOE_ATTN &&
       token_pos < static_cast<int32_t>(dsa_topk)) {
@@ -1166,7 +1177,12 @@ int DecodeContext::PrelaunchMoeMixerShared(uint32_t b_idx, int32_t token_pos) {
                             b.attn_ret_logit, ws.upd, 1) != 0)
         return -1;
     }
-    if (RecordSharedExperts(b_idx, b) != 0) return -1;
+    // In K1 prelaunch-mixer mode, launch ONLY Mixer (NOT Shared) so GPU runs
+    // Mixer with 0 bubble during WaitSignal + cpu_route + uring demand submit,
+    // while Batch 1 still overlaps hit e8m0 + w1 + w2 with Shared Experts!
+    if (!k1_prelaunch_mixer) {
+      if (RecordSharedExperts(b_idx, b) != 0) return -1;
+    }
     uint64_t ms_sig = 0;
     return SubmitAsync(&ms_sig, /*device_only=*/true);
   }
@@ -1199,18 +1215,9 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
   v6_last_count = 0;
   const uint64_t t_route0 = NowUs();
 
-  // 1. Round h_lat[768] to exact BF16 & compute exact router top-10 in L1-cached
-  //    stack buffers (eliminates ~395k uncached WC GPU-BO reads in RLS Predict/Observe!).
-  float h_lat_loc[768];
+  // 1. Compute exact router top-10 FIRST (2 KiB WC read) so we can launch
+  //    O_DIRECT demand misses BEFORE copying h_lat or running rls->PredictLayer!
   float r_logits_loc[512];
-  float* h_lat_gpu = WsF32(ws.h_lat);
-  std::memcpy(h_lat_loc, h_lat_gpu,
-              static_cast<size_t>(expert_latent_dim) * sizeof(float));
-  for (uint32_t i = 0; i < expert_latent_dim; ++i) {
-    h_lat_loc[i] = Bf16RoundF32(h_lat_loc[i]);
-  }
-  std::memcpy(h_lat_gpu, h_lat_loc,
-              static_cast<size_t>(expert_latent_dim) * sizeof(float));
   std::memcpy(r_logits_loc, WsF32(ws.router_logits),
               static_cast<size_t>(n_experts) * sizeof(float));
   const uint32_t moe_idx = static_cast<uint32_t>(b.moe_idx);
@@ -1247,6 +1254,116 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
     top10[k] = order[k];
     sum_s += scores[top10[k]];
   }
+  float* top_w = WsF32(ws.top_w);
+  const float inv_sum = (sum_s > 0.0f) ? (route_scale / sum_s) : 0.0f;
+  for (uint32_t k = 0; k < topk; ++k) {
+    top_w[k] = scores[top10[k]] * inv_sum;
+  }
+
+  // 2. Reap any already-completed SpecPrefetch CQEs (0 syscalls when none pending!)
+  const uint32_t gantt_inf0 = uring->InFlight();
+  uint32_t gantt_reaped0 = 0;
+  if (enable_spec_prefetch && uring->InFlight() > 0) {
+    uring_comps_scratch.clear();
+    (void)uring->ReapReadyCompletions(&uring_comps_scratch);
+    gantt_reaped0 = static_cast<uint32_t>(uring_comps_scratch.size());
+    ProcessCqeCompletions(uring_comps_scratch);
+  }
+  const uint32_t gantt_inf1 = uring->InFlight();
+  uint32_t gantt_pf_rdy = 0, gantt_pf_inf = 0;
+
+  // 2b. Early Demand Launch: fire O_DIRECT reads for cold misses that can grab
+  //     a free slot RIGHT NOW (~55 us earlier!) BEFORE h_lat copy, PredictLayer,
+  //     and cache->Access run. 100% bit-exact & identical cache eviction order!
+  int32_t early_slot[16];
+  uint64_t early_tag[16];
+  bool early_done[16];
+  for (uint32_t k = 0; k < 16u; ++k) {
+    early_slot[k] = -1;
+    early_tag[k] = 0;
+    early_done[k] = false;
+  }
+  uint32_t early_dem_sub = 0;
+  if (early_demand_submit && slab_direct_io_safe && !h1c_window) {
+    uring_reqs_scratch.clear();
+    for (uint32_t sk = 0; sk < topk; ++sk) {
+      const int32_t eid = top10[sk];
+      const int32_t iid = expert_map[static_cast<size_t>(moe_idx) * n_experts +
+                                     static_cast<size_t>(eid)];
+      if (iid < 0 || item_to_slot[static_cast<size_t>(iid)] >= 0) continue;
+      // Skip if already in active_prefetches (submitted); will adopt below!
+      bool pf_sub_hit = false;
+      if (enable_spec_prefetch &&
+          static_cast<size_t>(iid) < prefetch_item_mask.size() &&
+          prefetch_item_mask[static_cast<size_t>(iid)] != 0u) {
+        for (const auto& ap : active_prefetches) {
+          if (!ap.abandoned && ap.submitted && ap.item_id == iid) {
+            pf_sub_hit = true;
+            break;
+          }
+        }
+      }
+      if (pf_sub_hit) continue;
+      const auto& ed = expert_toc[static_cast<size_t>(iid)];
+      const int32_t ss = AllocFreeSlot(ItemClass(iid), ed.slab_bytes);
+      if (ss < 0) continue;  // Will use normal EvictForArenaSlot path below.
+      const uint64_t tag = next_io_tag++;
+      early_slot[sk] = ss;
+      early_tag[sk] = tag;
+      nc16::SlabReadRequest req;
+      req.file_offset = ed.file_offset;
+      req.length = ed.slab_bytes;
+      req.dst = static_cast<void*>(slab_pool_host + SlotBaseOff(ss));
+      req.user_tag = tag;
+      req.is_prefetch = false;
+      uring_reqs_scratch.push_back(req);
+    }
+    if (!uring_reqs_scratch.empty()) {
+      if (uring_reqs_scratch.size() > 1u) {
+        std::sort(uring_reqs_scratch.begin(), uring_reqs_scratch.end(),
+                  [](const nc16::SlabReadRequest& a,
+                     const nc16::SlabReadRequest& b) {
+                    return a.file_offset < b.file_offset;
+                  });
+      }
+      early_dem_sub = static_cast<uint32_t>(uring_reqs_scratch.size());
+      perf.zero_copy_slab_reads += early_dem_sub;
+      uring_comps_scratch.clear();
+      int rc = uring->SubmitAsync(uring_reqs_scratch, &uring_comps_scratch);
+      if (rc != 0) {
+        for (uint32_t sk = 0; sk < topk; ++sk) {
+          if (early_slot[sk] >= 0) ReturnFreeSlot(early_slot[sk]);
+        }
+        SetDecodeError("uring->SubmitAsync (early demand) failed rc=" +
+                       std::to_string(rc));
+        return -1;
+      }
+      ProcessCqeCompletions(uring_comps_scratch);
+      for (const auto& comp : uring_comps_scratch) {
+        for (uint32_t sk = 0; sk < topk; ++sk) {
+          if (early_slot[sk] >= 0 && early_tag[sk] == comp.user_tag) {
+            early_done[sk] = true;
+          }
+        }
+      }
+    }
+  }
+
+  // Copy h_lat[768] (already BF16-rounded on GPU when K1 mode=4) into L1 stack!
+  float h_lat_loc[768];
+  float* h_lat_gpu = WsF32(ws.h_lat);
+  std::memcpy(h_lat_loc, h_lat_gpu,
+              static_cast<size_t>(expert_latent_dim) * sizeof(float));
+  const bool k1_already_bf16 =
+      !ProfDisableK1() && UseK1FastPath() && b_idx < k1_blocks.size() &&
+      k1_blocks[b_idx].moe_down_ks.valid && ws.k1_ks_partial2.len > 0;
+  if (!k1_already_bf16) {
+    for (uint32_t i = 0; i < expert_latent_dim; ++i) {
+      h_lat_loc[i] = Bf16RoundF32(h_lat_loc[i]);
+    }
+    std::memcpy(h_lat_gpu, h_lat_loc,
+                static_cast<size_t>(expert_latent_dim) * sizeof(float));
+  }
   // 0-FLOP tap capture: mirror this layer's top-k expert IDs into the
   // persistent host router mirror (normal pipelined path; the warm 1-CB
   // path already logs them GPU-side at gpu_route_log_off).
@@ -1254,17 +1371,11 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
     for (uint32_t k = 0; k < topk && k < 16u; ++k) {
       tap_router_host[moe_idx][k] = top10[k];
     }
-    // 0-FLOP latent mirror for the offline topic-horizon head: this is the
-    // exact bf16-rounded h_lat the router just consumed and that PredictLayer
-    // is about to receive, so a dump here is bit-identical to the latency the
-    // bench's RLS preds are computed from.
     std::memcpy(tap_h_lat_host[moe_idx], h_lat_loc,
                 static_cast<size_t>(expert_latent_dim) * sizeof(float));
   }
   // Prefill-histogram warm seeding (NC16_WARM_SEED, default 1): accumulate
-  // this layer's router top-k activation counts host-side (zero GPU
-  // dispatches, topk increments per MoE layer per token). Read + reset via
-  // nc16_decode_read_router_hist after prefill.
+  // this layer's router top-k activation counts host-side.
   if (warm_seed_hist_enabled && moe_idx < 28u &&
       warm_seed_counts.size() >=
           static_cast<size_t>(moe_idx + 1u) * n_experts) {
@@ -1276,18 +1387,6 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
       }
     }
     if (moe_idx == 0u) warm_seed_tokens++;
-  }
-  float* top_w = WsF32(ws.top_w);
-  const float inv_sum = (sum_s > 0.0f) ? (route_scale / sum_s) : 0.0f;
-  for (uint32_t k = 0; k < topk; ++k) {
-    top_w[k] = scores[top10[k]] * inv_sum;
-  }
-
-  // 2. Reap any already-completed SpecPrefetch CQEs (0 syscalls!)
-  if (enable_spec_prefetch && uring->InFlight() > 0) {
-    uring_comps_scratch.clear();
-    (void)uring->ReapReadyCompletions(&uring_comps_scratch);
-    ProcessCqeCompletions(uring_comps_scratch);
   }
 
   // 3. RLS prediction + UnifiedExpertCache access + O(1) slot allocation
@@ -1402,6 +1501,7 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
 
       if (pf.ready) {
         perf.spec_prefetch_hits_ready++;
+        gantt_pf_rdy++;
         const uint8_t* dst_slot = slab_pool_host + SlotBaseOff(pf.slab_slot);
         nc16_expert_slab_hdr_t sh;
         std::memcpy(&sh, dst_slot, sizeof(sh));
@@ -1415,6 +1515,7 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
       } else {
         SyncGpuSlotEntry(iid, -1, nullptr);
         perf.spec_prefetch_hits_inflight++;
+        gantt_pf_inf++;
         const auto& ed = expert_toc[static_cast<size_t>(iid)];
         miss_reqs[n_miss++] = {static_cast<int32_t>(sk), pf.slab_slot, iid,
                                ed.file_offset, ed.slab_bytes, pf.tag, true};
@@ -1428,33 +1529,55 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
         active_prefetches.pop_back();
         spec_staged_cancelled_zero_io++;
       }
-      int32_t ss = item_to_slot[iid];
-      if (ss < 0) {
-        const uint8_t cls = ItemClass(iid);
-        const uint64_t sb = expert_toc[static_cast<size_t>(iid)].slab_bytes;
-        ss = EvictForArenaSlot(cls, sb, pinned_slots, n_pinned);
-        if (ss < 0 && h1c_window) {
-          evicted_scratch.clear();
-          (void)cache->Access(iid, &evicted_scratch);
-          ReleaseEvictedItems(evicted_scratch);
-          ss = AllocFreeSlot(cls, sb);
-        }
-        if (ss < 0) {
-          SetDecodeError("slab slot pool exhausted without eviction");
-          return -1;
+      if (early_slot[sk] >= 0) {
+        // Adopt the already-submitted early demand read (0 extra I/O!)
+        const int32_t ss = early_slot[sk];
+        if (item_to_slot[iid] >= 0 && item_to_slot[iid] != ss) {
+          ReturnFreeSlot(item_to_slot[iid]);
         }
         item_to_slot[iid] = ss;
-        H1cRecordNewSlot(iid, ss);
+        pinned_slots[n_pinned++] = ss;
+        const auto& ed = expert_toc[static_cast<size_t>(iid)];
+        miss_reqs[n_miss++] = {static_cast<int32_t>(sk), ss, iid,
+                               ed.file_offset, ed.slab_bytes, early_tag[sk],
+                               /*already_submitted=*/true};
+      } else {
+        int32_t ss = item_to_slot[iid];
+        if (ss < 0) {
+          const uint8_t cls = ItemClass(iid);
+          const uint64_t sb = expert_toc[static_cast<size_t>(iid)].slab_bytes;
+          ss = EvictForArenaSlot(cls, sb, pinned_slots, n_pinned);
+          if (ss < 0 && h1c_window) {
+            evicted_scratch.clear();
+            (void)cache->Access(iid, &evicted_scratch);
+            ReleaseEvictedItems(evicted_scratch);
+            ss = AllocFreeSlot(cls, sb);
+          }
+          if (ss < 0) {
+            SetDecodeError("slab slot pool exhausted without eviction");
+            return -1;
+          }
+          item_to_slot[iid] = ss;
+          H1cRecordNewSlot(iid, ss);
+        }
+        pinned_slots[n_pinned++] = ss;
+        const auto& ed = expert_toc[static_cast<size_t>(iid)];
+        miss_reqs[n_miss++] = {static_cast<int32_t>(sk), ss, iid,
+                               ed.file_offset, ed.slab_bytes, next_io_tag++,
+                               false};
       }
-      pinned_slots[n_pinned++] = ss;
-      const auto& ed = expert_toc[static_cast<size_t>(iid)];
-      miss_reqs[n_miss++] = {static_cast<int32_t>(sk), ss, iid,
-                             ed.file_offset, ed.slab_bytes, next_io_tag++,
-                             false};
     }
   }
 
-  ClearCacheProtection(layer_prot_iids, n_layer_prot);
+  // Keep layer_prot_iids protected across all PumpStagedPrefetches calls in
+  // this layer (initial submit, ReadyFirstWaitDemand backfill, post-wait refill)
+  // so no active hit or in-flight miss slot can ever be evicted mid-layer.
+  struct LayerProtGuard {
+    DecodeContext* self;
+    const int32_t* iids;
+    uint32_t n;
+    ~LayerProtGuard() { self->ClearCacheProtection(iids, n); }
+  } layer_prot_guard{this, layer_prot_iids, n_layer_prot};
 
   // Update online TokenExpertTable + L-1 -> L CoActTable causally!
   // H1c: suppressed inside verify windows (speculative state pollution).
@@ -1464,7 +1587,8 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
     ReleaseStalePrefetches(static_cast<int32_t>(moe_idx));
   }
 
-  perf.cpu_route_us += (NowUs() - t_route0);
+  const uint64_t t_route1 = NowUs();
+  perf.cpu_route_us += (t_route1 - t_route0);
 
   // 4. Fire batched O_DIRECT io_uring reads for demand misses PLUS L+1/L+2 SpecPrefetch!
   uint64_t demand_tags[16];
@@ -1488,6 +1612,9 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
       if (ready_first_moe) {
         rf_tracker.RegisterMiss(mr.io_tag, static_cast<uint32_t>(mr.slot_k),
                                 static_cast<uint32_t>(mr.slab_slot));
+        if (mr.slot_k >= 0 && mr.slot_k < 16 && early_done[mr.slot_k]) {
+          rf_tracker.MarkCompleted(mr.io_tag);
+        }
       }
       if (mr.already_submitted) continue;
       nc16::SlabReadRequest req;
@@ -1520,11 +1647,31 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
   // lower-priority L+2/L+3 candidates staged in userspace until WaitForTags completes!
   const uint32_t pending_dem_new = static_cast<uint32_t>(uring_reqs_scratch.size());
   const bool defer_spec = (n_miss > 0 && spec_defer_on_miss && !spec_backfill_qd);
-  if (enable_spec_prefetch && !h1c_window && chain_tail && spec_cand_count > 0) {
-    IssueRouterLookaheadPrefetches(uring_reqs_scratch, pending_dem_new,
-                                   /*stage_only=*/defer_spec);
-  } else if (enable_spec_prefetch && !h1c_window && !defer_spec) {
-    PumpStagedPrefetches(uring_reqs_scratch, pending_dem_new);
+  const bool defer_spec_behind_gpu =
+      hide_spec_cpu && !ProfDisableK1() && UseK1FastPath() &&
+      b_idx < k1_blocks.size() &&
+      (n_hit == 0 || UseK1MoeBatched(hit_slots, n_hit));
+  float spec_logits_copy[kSpecMaxDepth * 512];
+  int32_t saved_spec_b_idx[kSpecMaxDepth] = {-1, -1, -1, -1};
+  uint32_t saved_spec_cnt = 0;
+  const bool have_spec_logits_copy =
+      defer_spec_behind_gpu && n_miss == 0 && enable_spec_prefetch &&
+      !h1c_window && chain_tail && spec_cand_count > 0 &&
+      ws.k1_spec_router_logits.len >=
+          static_cast<uint64_t>(spec_cand_count) * n_experts * sizeof(float);
+  if (have_spec_logits_copy) {
+    saved_spec_cnt = spec_cand_count;
+    std::memcpy(saved_spec_b_idx, spec_cand_b_idx, sizeof(saved_spec_b_idx));
+    std::memcpy(spec_logits_copy, WsF32(ws.k1_spec_router_logits),
+                static_cast<size_t>(spec_cand_count) * n_experts * sizeof(float));
+  }
+  if (!defer_spec_behind_gpu) {
+    if (enable_spec_prefetch && !h1c_window && chain_tail && spec_cand_count > 0) {
+      IssueRouterLookaheadPrefetches(uring_reqs_scratch, pending_dem_new,
+                                     /*stage_only=*/defer_spec);
+    } else if (enable_spec_prefetch && !h1c_window && !defer_spec) {
+      PumpStagedPrefetches(uring_reqs_scratch, pending_dem_new);
+    }
   }
   if (!uring_reqs_scratch.empty()) {
     const uint64_t t_sub0 = NowUs();
@@ -1537,15 +1684,50 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
     }
     ProcessCqeCompletions(uring_comps_scratch);
   }
+  uint32_t gantt_pf_sub =
+      static_cast<uint32_t>(uring_reqs_scratch.size()) - pending_dem_new;
+  const uint32_t gantt_inf_after_sub = uring->InFlight();
+  const uint64_t t_after_sub = NowUs();
+  if (gantt_cur && moe_idx < 28u) {
+    auto& gl = gantt_cur->layers[moe_idx];
+    gl.b_idx = static_cast<int32_t>(b_idx);
+    gl.ltype = b.ltype;
+    gl.n_hit = n_hit;
+    gl.n_miss = n_miss;
+    uint32_t mb = 0;
+    for (uint32_t i = 0; i < n_miss; ++i) mb += miss_reqs[i].slab_bytes;
+    gl.miss_bytes = mb;
+    gl.pf_rdy_hit = gantt_pf_rdy;
+    gl.pf_inf_hit = gantt_pf_inf;
+    gl.inf_before_reap = gantt_inf0;
+    gl.reaped_start = gantt_reaped0;
+    gl.inf_after_reap = gantt_inf1;
+    gl.dem_sub = pending_dem_new;
+    gl.pf_sub = gantt_pf_sub;
+    gl.inf_after_sub = gantt_inf_after_sub;
+    uint32_t st_cnt = 0;
+    for (const auto& ap : active_prefetches) {
+      if (!ap.abandoned && !ap.submitted) st_cnt++;
+    }
+    gl.staged_cnt = st_cnt;
+    gl.active_rdy_cnt = ReadyPrefetchCount();
+    gl.free_slots_cnt = FreeSlotCount(0);
+    gl.spec_cands = spec_cand_count;
+    gl.t_route_1 = static_cast<uint32_t>(t_route1 - gantt_cur->t0_us);
+    gl.t_sub_1 = static_cast<uint32_t>(t_after_sub - gantt_cur->t0_us);
+  }
 
   // 5. GPU Batch 1 (overlapped with NVMe DMA!):
-  //    When UseK1FastPath(), overlap hit e8m0 + w1 + w2 with K1 Mixer + Shared!
-  //    Otherwise preserve #909 CB-MS prelaunch or v5/v3 fallback.
+  //    When UseK1FastPath(), wave-fuse hit e8m0 + w1 + w2 with K1 Mixer + Shared!
+  //    When k1_prelaunch_mixer && ms_prelaunched, Mixer already launched behind
+  //    Step A, so Batch 1 overlaps hit e8m0 + w1 + w2 with Shared Experts!
   const bool use_k1 = !ProfDisableK1() && UseK1FastPath() && b_idx < k1_blocks.size();
+  const bool k1_mixer_prelaunched = use_k1 && ms_prelaunched && k1_prelaunch_mixer;
   const bool use_k1_hit_moe =
-      use_k1 && !ms_prelaunched &&
+      use_k1 && (!ms_prelaunched || k1_mixer_prelaunched) &&
       (n_hit == 0 || UseK1MoeBatched(hit_slots, n_hit));
   cur_moe_is_k1_batched = false;
+  bool merge_already_done = false;
 
   if (use_k1_hit_moe) {
     // Zero h_act ONCE on host (~3 us for 160 KiB) so dead cols are 0.0 for both hits & misses!
@@ -1558,186 +1740,322 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
       return -1;
     }
     const auto& k1b = k1_blocks[b_idx];
-    // Stage 1: Mixer pre-norm
-    if (DispatchReadStreamsRmsNorm(b.attn_read_logit, b.attn_norm_w,
-                                   ws.x_norm, 1) != 0)
-      return -1;
-    if (MaybeCaptureTap(TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
-    if (ProfSyncFlush(&stg.streams_rw) != 0) return -1;
-    // Stage 2: Overlap hit e8m0_batch (w1+w2 scales!) with 6-way GDP / 3-way DSA in_proj!
-    if (n_hit > 0) {
-      if (DispatchK1E8m0Batch(hit_slots, n_hit, /*desc_rel_off=*/0ULL,
-                              ProfActive() ? 1 : 0) != 0)
-        return -1;
-      if (ProfSyncFlush(&stg.moe_e8m0_w1) != 0) return -1;
-    }
-    if (b.ltype == NC16_BLOCK_SHORTCUT_MOE_GDP) {
-      if (k1_shk2_ready && k1b.gdp_shk2.valid && kernels.sfc_bf16_shk2_gemv) {
-        if (DispatchK1Shk2(k1b.gdp_shk2, ws.x_norm, ws.k1_gdp_multi_y, 0,
-                           1) != 0)
+    bool hits_done_in_mixer = false;
+
+    if (k1_mixer_prelaunched) {
+      // Mixer already queued behind Step A (0 GPU bubble during cpu_route!).
+      // Overlap hit e8m0_batch (barrier=0) with shared_norm (barrier=1 inside
+      // RecordSharedExperts), then overlap hit w1/w2 with shared_w1/shared_w2!
+      if (n_hit > 0) {
+        if (DispatchK1E8m0Batch(hit_slots, n_hit, /*desc_rel_off=*/0ULL,
+                                0) != 0)
           return -1;
+      }
+      if (RecordSharedExperts(b_idx, b, (n_hit > 0) ? hit_slots : nullptr,
+                              n_hit) != 0)
+        return -1;
+    } else {
+      // Stage 1: Mixer pre-norm
+      if (DispatchReadStreamsRmsNorm(b.attn_read_logit, b.attn_norm_w,
+                                     ws.x_norm, 1) != 0)
+        return -1;
+      if (MaybeCaptureTap(TapSlotForSubIdx(b.sub_idx), 1) != 0) return -1;
+      if (ProfSyncFlush(&stg.streams_rw) != 0) return -1;
+      // Stage 2: Overlap hit e8m0_batch (w1+w2 scales!) with 6-way GDP / 3-way DSA in_proj!
+      if (n_hit > 0) {
+        if (DispatchK1E8m0Batch(hit_slots, n_hit, /*desc_rel_off=*/0ULL,
+                                ProfActive() ? 1 : 0) != 0)
+          return -1;
+        if (ProfSyncFlush(&stg.moe_e8m0_w1) != 0) return -1;
+      }
+      const bool wave_hits_in_mixer =
+          k1_wave_fuse && !ProfActive() && n_hit > 0;
+      if (b.ltype == NC16_BLOCK_SHORTCUT_MOE_GDP) {
+        if (k1_shk2_ready && k1b.gdp_shk2.valid && kernels.sfc_bf16_shk2_gemv) {
+          if (DispatchK1Shk2(k1b.gdp_shk2, ws.x_norm, ws.k1_gdp_multi_y, 0,
+                             1) != 0)
+            return -1;
+        } else {
+          if (DispatchK1Multi(k1b.gdp_multi, ws.x_norm, ws.k1_gdp_multi_y, 1) !=
+              0)
+            return -1;
+        }
+        if (ProfSyncFlush(&stg.gdp_wq) != 0) return -1;
+        // Stage 3: Wave-fused hit w1_batch || gdp_step_fast (hides gdp_step!)
+        if (wave_hits_in_mixer) {
+          if (DispatchK1MoeW1Batch(hit_slots, n_hit, 0ULL, 0) != 0) return -1;
+        }
+        const uint64_t mb = ws.k1_gdp_multi_y.off;
+        if (DispatchGdpStepBuffers(b, mb + 0ULL, mb + 6144ULL, mb + 24576ULL,
+                                   mb + 61440ULL, mb + 73728ULL, mb + 74240ULL,
+                                   1, false) != 0)
+          return -1;
+        if (ProfSyncFlush(&stg.gdp_step) != 0) return -1;
+        // Stage 4: Wave-fused hit w2_batch || gdp_wo + hc_write_streams!
+        if (wave_hits_in_mixer) {
+          if (DispatchK1MoeW2Batch(hit_slots, n_hit, 0ULL, 0) != 0) return -1;
+          hits_done_in_mixer = true;
+        }
+        if (DispatchK1KsplitOnly(b.gdp_wo, k1b.gdp_wo_ks, ws.gdp_y,
+                                 ws.k1_ks_partial, 1) != 0)
+          return -1;
+        if (DispatchK1Combine(b.gdp_wo.n_out, k1b.gdp_wo_ks.ks, /*mode=2*/ 2,
+                              ws.k1_ks_partial, ws.upd, b.attn_write_logit,
+                              b.attn_ret_logit, ws.upd, 1) != 0)
+          return -1;
+        if (ProfSyncFlush(&stg.gdp_wo) != 0) return -1;
       } else {
-        if (DispatchK1Multi(k1b.gdp_multi, ws.x_norm, ws.k1_gdp_multi_y, 1) !=
+        // DSA Mixer with 3-way multi QKV + coop attention + ks=4 wo+hc_write!
+        if (DispatchK1Multi(k1b.dsa_multi, ws.x_norm, ws.k1_dsa_multi_y, 1) !=
             0)
           return -1;
-      }
-      if (ProfSyncFlush(&stg.gdp_wq) != 0) return -1;
-      // Stage 3: gdp_step_fast -> gdp_wo -> hc_write (ZERO stall on w1_batch!)
-      const uint64_t mb = ws.k1_gdp_multi_y.off;
-      if (DispatchGdpStepBuffers(b, mb + 0ULL, mb + 6144ULL, mb + 24576ULL,
-                                 mb + 61440ULL, mb + 73728ULL, mb + 74240ULL,
-                                 1, false) != 0)
-        return -1;
-      if (ProfSyncFlush(&stg.gdp_step) != 0) return -1;
-      // Stage 4: gdp_wo (ks=8) + fused hc_write_streams!
-      if (DispatchK1KsplitOnly(b.gdp_wo, k1b.gdp_wo_ks, ws.gdp_y,
-                               ws.k1_ks_partial, 1) != 0)
-        return -1;
-      if (DispatchK1Combine(b.gdp_wo.n_out, k1b.gdp_wo_ks.ks, /*mode=2*/ 2,
-                            ws.k1_ks_partial, ws.upd, b.attn_write_logit,
-                            b.attn_ret_logit, ws.upd, 1) != 0)
-        return -1;
-      if (ProfSyncFlush(&stg.gdp_wo) != 0) return -1;
-    } else {
-      // DSA Mixer with 3-way multi QKV + coop attention + ks=4 wo+hc_write!
-      if (DispatchK1Multi(k1b.dsa_multi, ws.x_norm, ws.k1_dsa_multi_y, 1) !=
-          0)
-        return -1;
-      if (ProfSyncFlush(&stg.dsa_qkv) != 0) return -1;
-      const uint64_t q_off = ws.k1_dsa_multi_y.off + 0ULL;
-      const uint64_t k_off = ws.k1_dsa_multi_y.off + 4096ULL * 4ULL;
-      const uint64_t v_off = ws.k1_dsa_multi_y.off + 4352ULL * 4ULL;
-      const int32_t dsa_idx = b.dsa_idx;
-      const uint32_t n_total = static_cast<uint32_t>(token_pos + 1);
-      const uint64_t hk_off = DsaHotKOff(dsa_idx);
-      const uint64_t hv_off = DsaHotVOff(dsa_idx);
-      const uint64_t layer_bytes = DsaLayerBytes();
+        if (ProfSyncFlush(&stg.dsa_qkv) != 0) return -1;
+        const uint64_t q_off = ws.k1_dsa_multi_y.off + 0ULL;
+        const uint64_t k_off = ws.k1_dsa_multi_y.off + 4096ULL * 4ULL;
+        const uint64_t v_off = ws.k1_dsa_multi_y.off + 4352ULL * 4ULL;
+        const int32_t dsa_idx = b.dsa_idx;
+        const uint32_t n_total = static_cast<uint32_t>(token_pos + 1);
+        const uint64_t hk_off = DsaHotKOff(dsa_idx);
+        const uint64_t hv_off = DsaHotVOff(dsa_idx);
+        const uint64_t layer_bytes = DsaLayerBytes();
 
-      if (n_total <= dsa_topk && n_total <= max_hot_kv_tokens &&
-          kernels.dsa_kv_append_bf16 != nullptr) {
-        const uint64_t app_sc[2] = {static_cast<uint64_t>(token_pos),
-                                    static_cast<uint64_t>(max_hot_kv_tokens)};
-        void* const app_bufs[4] = {ws_buf, ws_buf, dsa_hot_kv_buf,
-                                   dsa_hot_kv_buf};
-        const uint64_t app_offs[4] = {k_off, v_off, hk_off, hv_off};
-        const uint64_t app_lens[4] = {ws.dsa_k.len, ws.dsa_v.len, layer_bytes,
-                                      layer_bytes};
-        if (Dispatch(kernels.dsa_kv_append_bf16, 1, 1, 1, app_sc, 2, app_bufs,
-                     app_offs, app_lens, 4, 1) != 0)
-          return -1;
-        if (DispatchDsaDecodeCore(n_total, q_off, dsa_hot_kv_buf, hk_off,
-                                  hv_off, 1) != 0)
-          return -1;
-        pending_dsa_kv.push_back({dsa_idx, token_pos, token_pos, 0u});
-      } else {
-        // Long-context DSA (> dsa_topk): sync & gather KV (hit w1/w2 run in Stage 5!)
-        uint64_t sig = 0;
-        if (SubmitAsync(&sig) != 0) return -1;
-        if (WaitSignal(sig) != 0) return -1;
-        FlushPendingDsaKv();
-        const float* k_raw = reinterpret_cast<const float*>(ws_host + k_off);
-        const float* v_raw = reinterpret_cast<const float*>(ws_host + v_off);
-        float k_new[256], v_new[256];
-        for (int i = 0; i < 256; ++i) {
-          k_new[i] = Bf16RoundF32(k_raw[i]);
-          v_new[i] = Bf16RoundF32(v_raw[i]);
-        }
-        if (kv_pager) {
-          uint8_t fp8[512];
-          PackFp8E4M3Kv(k_new, v_new, fp8);
-          kv_pager->AppendTokenKv(static_cast<uint32_t>(dsa_idx),
-                                  static_cast<uint32_t>(token_pos), fp8);
-        }
-        const uint32_t slot_pos =
-            static_cast<uint32_t>(token_pos) % max_hot_kv_tokens;
-        const uint64_t layer_floats =
-            static_cast<uint64_t>(max_hot_kv_tokens) * 256ULL;
-        float* hot_k_layer =
-            dsa_hot_kv_host + (static_cast<uint64_t>(dsa_idx) * 2ULL) * layer_floats;
-        float* hot_v_layer =
-            dsa_hot_kv_host + (static_cast<uint64_t>(dsa_idx) * 2ULL + 1ULL) * layer_floats;
-        std::memcpy(hot_k_layer + static_cast<uint64_t>(slot_pos) * 256ULL,
-                    k_new, 256 * sizeof(float));
-        std::memcpy(hot_v_layer + static_cast<uint64_t>(slot_pos) * 256ULL,
-                    v_new, 256 * sizeof(float));
-        const uint32_t n_ctx = std::min(n_total, dsa_topk);
-        const uint32_t start = n_total - n_ctx;
-        float* k_ctx = WsF32(ws.dsa_k_ctx);
-        float* v_ctx = WsF32(ws.dsa_v_ctx);
-        std::vector<uint32_t> cold_tokens, cold_slots;
-        for (uint32_t j = 0; j < n_ctx; ++j) {
-          const uint32_t tp = start + j;
-          if (n_total - tp <= max_hot_kv_tokens) {
-            const uint32_t sp = tp % max_hot_kv_tokens;
-            std::memcpy(k_ctx + static_cast<uint64_t>(j) * 256ULL,
-                        hot_k_layer + static_cast<uint64_t>(sp) * 256ULL,
-                        256 * sizeof(float));
-            std::memcpy(v_ctx + static_cast<uint64_t>(j) * 256ULL,
-                        hot_v_layer + static_cast<uint64_t>(sp) * 256ULL,
-                        256 * sizeof(float));
-          } else if (kv_pager) {
-            cold_tokens.push_back(tp);
-            cold_slots.push_back(j);
-          }
-        }
-        if (!cold_tokens.empty() && kv_pager) {
-          const size_t n_cold = cold_tokens.size();
-          if (dsa_page_tmp.size() < n_cold * 512ULL)
-            dsa_page_tmp.resize(n_cold * 512ULL);
-          if (kv_pager->GatherTopKTokens(static_cast<uint32_t>(dsa_idx),
-                                         cold_tokens.data(),
-                                         static_cast<uint32_t>(n_cold),
-                                         dsa_page_tmp.data()) != 0) {
-            SetDecodeError("kv_pager->GatherTopKTokens failed");
+        if (n_total <= dsa_topk && n_total <= max_hot_kv_tokens &&
+            kernels.dsa_kv_append_bf16 != nullptr) {
+          const uint64_t app_sc[2] = {static_cast<uint64_t>(token_pos),
+                                      static_cast<uint64_t>(max_hot_kv_tokens)};
+          void* const app_bufs[4] = {ws_buf, ws_buf, dsa_hot_kv_buf,
+                                     dsa_hot_kv_buf};
+          const uint64_t app_offs[4] = {k_off, v_off, hk_off, hv_off};
+          const uint64_t app_lens[4] = {ws.dsa_k.len, ws.dsa_v.len, layer_bytes,
+                                        layer_bytes};
+          if (Dispatch(kernels.dsa_kv_append_bf16, 1, 1, 1, app_sc, 2, app_bufs,
+                       app_offs, app_lens, 4, 1) != 0)
             return -1;
+          if (wave_hits_in_mixer) {
+            if (DispatchK1MoeW1Batch(hit_slots, n_hit, 0ULL, 0) != 0) return -1;
           }
-          for (size_t ci = 0; ci < n_cold; ++ci) {
-            const uint8_t* src = dsa_page_tmp.data() + ci * 512ULL;
-            const uint32_t j = cold_slots[ci];
-            float* kd = k_ctx + static_cast<uint64_t>(j) * 256ULL;
-            float* vd = v_ctx + static_cast<uint64_t>(j) * 256ULL;
-            for (int c = 0; c < 256; ++c) {
-              kd[c] = e4m3_lut[src[c]];
-              vd[c] = e4m3_lut[src[256 + c]];
+          if (DispatchDsaDecodeCore(n_total, q_off, dsa_hot_kv_buf, hk_off,
+                                    hv_off, 1) != 0)
+            return -1;
+          pending_dsa_kv.push_back({dsa_idx, token_pos, token_pos, 0u});
+          if (wave_hits_in_mixer) {
+            if (DispatchK1MoeW2Batch(hit_slots, n_hit, 0ULL, 0) != 0) return -1;
+            hits_done_in_mixer = true;
+          }
+        } else {
+          // Long-context DSA (> dsa_topk): sync & gather KV (hit w1/w2 run in Stage 5!)
+          uint64_t sig = 0;
+          if (SubmitAsync(&sig) != 0) return -1;
+          if (WaitSignal(sig) != 0) return -1;
+          FlushPendingDsaKv();
+          const float* k_raw = reinterpret_cast<const float*>(ws_host + k_off);
+          const float* v_raw = reinterpret_cast<const float*>(ws_host + v_off);
+          float k_new[256], v_new[256];
+          for (int i = 0; i < 256; ++i) {
+            k_new[i] = Bf16RoundF32(k_raw[i]);
+            v_new[i] = Bf16RoundF32(v_raw[i]);
+          }
+          if (kv_pager) {
+            uint8_t fp8[512];
+            PackFp8E4M3Kv(k_new, v_new, fp8);
+            kv_pager->AppendTokenKv(static_cast<uint32_t>(dsa_idx),
+                                    static_cast<uint32_t>(token_pos), fp8);
+          }
+          const uint32_t slot_pos =
+              static_cast<uint32_t>(token_pos) % max_hot_kv_tokens;
+          const uint64_t layer_floats =
+              static_cast<uint64_t>(max_hot_kv_tokens) * 256ULL;
+          float* hot_k_layer =
+              dsa_hot_kv_host + (static_cast<uint64_t>(dsa_idx) * 2ULL) * layer_floats;
+          float* hot_v_layer =
+              dsa_hot_kv_host + (static_cast<uint64_t>(dsa_idx) * 2ULL + 1ULL) * layer_floats;
+          std::memcpy(hot_k_layer + static_cast<uint64_t>(slot_pos) * 256ULL,
+                      k_new, 256 * sizeof(float));
+          std::memcpy(hot_v_layer + static_cast<uint64_t>(slot_pos) * 256ULL,
+                      v_new, 256 * sizeof(float));
+          const uint32_t n_ctx = std::min(n_total, dsa_topk);
+          const uint32_t start = n_total - n_ctx;
+          float* k_ctx = WsF32(ws.dsa_k_ctx);
+          float* v_ctx = WsF32(ws.dsa_v_ctx);
+          std::vector<uint32_t> cold_tokens, cold_slots;
+          for (uint32_t j = 0; j < n_ctx; ++j) {
+            const uint32_t tp = start + j;
+            if (n_total - tp <= max_hot_kv_tokens) {
+              const uint32_t sp = tp % max_hot_kv_tokens;
+              std::memcpy(k_ctx + static_cast<uint64_t>(j) * 256ULL,
+                          hot_k_layer + static_cast<uint64_t>(sp) * 256ULL,
+                          256 * sizeof(float));
+              std::memcpy(v_ctx + static_cast<uint64_t>(j) * 256ULL,
+                          hot_v_layer + static_cast<uint64_t>(sp) * 256ULL,
+                          256 * sizeof(float));
+            } else if (kv_pager) {
+              cold_tokens.push_back(tp);
+              cold_slots.push_back(j);
             }
           }
+          if (!cold_tokens.empty() && kv_pager) {
+            const size_t n_cold = cold_tokens.size();
+            if (dsa_page_tmp.size() < n_cold * 512ULL)
+              dsa_page_tmp.resize(n_cold * 512ULL);
+            if (kv_pager->GatherTopKTokens(static_cast<uint32_t>(dsa_idx),
+                                           cold_tokens.data(),
+                                           static_cast<uint32_t>(n_cold),
+                                           dsa_page_tmp.data()) != 0) {
+              SetDecodeError("kv_pager->GatherTopKTokens failed");
+              return -1;
+            }
+            for (size_t ci = 0; ci < n_cold; ++ci) {
+              const uint8_t* src = dsa_page_tmp.data() + ci * 512ULL;
+              const uint32_t j = cold_slots[ci];
+              float* kd = k_ctx + static_cast<uint64_t>(j) * 256ULL;
+              float* vd = v_ctx + static_cast<uint64_t>(j) * 256ULL;
+              for (int c = 0; c < 256; ++c) {
+                kd[c] = e4m3_lut[src[c]];
+                vd[c] = e4m3_lut[src[256 + c]];
+              }
+            }
+          }
+          if (nc16_hal_batch_begin(hal) != 0) {
+            SetDecodeError(nc16_hal_last_error());
+            return -1;
+          }
+          if (DispatchDsaDecodeCore(n_ctx, q_off, ws_buf, ws.dsa_k_ctx.off,
+                                    ws.dsa_v_ctx.off, 1) != 0)
+            return -1;
         }
-        if (nc16_hal_batch_begin(hal) != 0) {
-          SetDecodeError(nc16_hal_last_error());
+        // dsa_wo (ks=4) + fused hc_write_streams!
+        if (DispatchK1KsplitOnly(b.dsa_wo, k1b.dsa_wo_ks, ws.dsa_o,
+                                 ws.k1_ks_partial, 1) != 0)
           return -1;
-        }
-        if (DispatchDsaDecodeCore(n_ctx, q_off, ws_buf, ws.dsa_k_ctx.off,
-                                  ws.dsa_v_ctx.off, 1) != 0)
+        if (DispatchK1Combine(b.dsa_wo.n_out, k1b.dsa_wo_ks.ks, /*mode=2*/ 2,
+                              ws.k1_ks_partial, ws.upd, b.attn_write_logit,
+                              b.attn_ret_logit, ws.upd, 1) != 0)
           return -1;
       }
-      // dsa_wo (ks=4) + fused hc_write_streams!
-      if (DispatchK1KsplitOnly(b.dsa_wo, k1b.dsa_wo_ks, ws.dsa_o,
-                               ws.k1_ks_partial, 1) != 0)
-        return -1;
-      if (DispatchK1Combine(b.dsa_wo.n_out, k1b.dsa_wo_ks.ks, /*mode=2*/ 2,
-                            ws.k1_ks_partial, ws.upd, b.attn_write_logit,
-                            b.attn_ret_logit, ws.upd, 1) != 0)
-        return -1;
-    }
 
-    // Stage 5: Shared Experts with OVERLAPPED hit w1+w2_zskip_batch!
-    if (RecordSharedExperts(b_idx, b, (n_hit > 0) ? hit_slots : nullptr,
-                            n_hit) != 0)
-      return -1;
+      // Stage 5: On 0-miss layers where all 10 experts already finished in Waves 2-4,
+      // run the exact 1-CB wave-fused Shared + MoE Merge schedule (overlaps
+      // shared_norm||w2_combine_rmsnorm, shared_w1||moe_up_proj, and fuses
+      // shared_w2_zskip + add(routed_out) + hc_write_streams into 1 combine)!
+      const bool can_0miss_fuse =
+          (n_miss == 0) && hits_done_in_mixer && cur_moe_is_k1_batched &&
+          kernels.k1_w2_combine_rmsnorm && k1b.moe_up_ks.valid &&
+          k1b.shared_w1_ks.valid &&
+          ws.k1_ks_partial2.len >=
+              static_cast<uint64_t>(k1b.moe_up_ks.ks) * b.moe_up_proj.n_out * 4ULL &&
+          ((k1_zskip_ready && k1b.w2_zskip.valid && kernels.k1_bf16_w2_zskip) ||
+           (b.shared_w2.codec == NC16_CODEC_BF16_DWZ48 &&
+            kernels.nc16_dwz48_w2_zskip));
+      if (can_0miss_fuse) {
+        if (DispatchReadStreamsRmsNorm(b.ffn_read_logit, b.ffn_norm_w,
+                                       ws.shared_in, 0) != 0)
+          return -1;
+        const uint64_t cr_sc[2] = {static_cast<uint64_t>(cur_moe_combine_slots),
+                                   F32ToU64(rms_eps)};
+        void* const cr_bufs[3] = {ws_buf, dense_buf, ws_buf};
+        const uint64_t cr_offs[3] = {ws.slot_out.off, b.moe_latent_norm_w.off,
+                                     ws.routed_norm.off};
+        const uint64_t cr_lens[3] = {
+            static_cast<uint64_t>(cur_moe_combine_slots) * 768ULL * 4ULL,
+            b.moe_latent_norm_w.len, ws.routed_norm.len};
+        if (Dispatch(kernels.k1_w2_combine_rmsnorm, 1, 1, 1, cr_sc, 2, cr_bufs,
+                     cr_offs, cr_lens, 3, 1) != 0)
+          return -1;
+        if (DispatchK1KsplitOnly(b.shared_w1, k1b.shared_w1_ks, ws.shared_in,
+                                 ws.k1_ks_partial, 0) != 0)
+          return -1;
+        if (DispatchK1KsplitOnly(b.moe_up_proj, k1b.moe_up_ks, ws.routed_norm,
+                                 ws.k1_ks_partial2, 1) != 0)
+          return -1;
+        if (DispatchK1Combine(b.shared_w1.n_out, k1b.shared_w1_ks.ks,
+                              /*mode=1 clamped_relu2*/ 1, ws.k1_ks_partial,
+                              ws.upd, {}, {}, ws.shared_a, 0) != 0)
+          return -1;
+        if (DispatchK1Combine(b.moe_up_proj.n_out, k1b.moe_up_ks.ks, 0,
+                              ws.k1_ks_partial2, ws.upd, {}, {}, ws.routed_out,
+                              1) != 0)
+          return -1;
+        if (b.shared_w2.codec == NC16_CODEC_BF16_DWZ48) {
+          if (DispatchDwz48Only(b.shared_w2, ws.shared_a, 1) != 0) return -1;
+        } else {
+          if (DispatchK1W2ZskipOnly(k1b.w2_zskip, ws.shared_a, 1) != 0)
+            return -1;
+        }
+        if (DispatchK1Combine(
+                3072u,
+                (b.shared_w2.codec == NC16_CODEC_BF16_DWZ48) ? Dwz48Partials()
+                                                             : 128u,
+                /*mode=3 add+hc_write*/ 3, ws.k1_ks_partial, ws.routed_out,
+                b.ffn_write_logit, b.ffn_ret_logit, ws.upd, 1) != 0)
+          return -1;
+        if (DispatchMaybeAbliterate(b, abliterate) != 0) return -1;
+        merge_already_done = true;
+      } else {
+        // Shared Experts (overlap hit w1+w2 only if not already run in Mixer waves!)
+        if (RecordSharedExperts(
+                b_idx, b,
+                (!hits_done_in_mixer && n_hit > 0) ? hit_slots : nullptr,
+                hits_done_in_mixer ? 0u : n_hit) != 0)
+          return -1;
+      }
+    }
 
     if (n_miss > 0) {
       uint64_t b1_sig = 0;
       if (SubmitAsync(&b1_sig, /*device_only=*/true) != 0) return -1;
+      const uint64_t t_b1_end = NowUs();
+
+      // Runway-aware prefetch QD: if next block is immediately MoE (nm==0,
+      // only ~0.45ms runway before L+1 arrives), cap backfill to QD=2 so
+      // in-flight prefetches never head-of-line block L+1's demand misses;
+      // if followed by a non-MoE block (nm>=1, ~1.0-1.5ms runway), allow full QD!
+      const bool next_is_non_moe =
+          (b_idx + 1u < blocks.size()) &&
+          (blocks[b_idx + 1u].ltype == NC16_BLOCK_MLP ||
+           blocks[b_idx + 1u].ltype == NC16_BLOCK_LINEAR_ATTN);
+      const uint32_t miss_pf_qd =
+          (runway_qd_cap && !next_is_non_moe)
+              ? std::min<uint32_t>(2u, spec_hw_qd)
+              : spec_hw_qd;
+
+      // Hide speculative lookahead scoring + prefetch backfill behind GPU Batch 1!
+      if (defer_spec_behind_gpu && enable_spec_prefetch && !h1c_window) {
+        uring_reqs_scratch.clear();
+        if (chain_tail && spec_cand_count > 0) {
+          IssueRouterLookaheadPrefetches(uring_reqs_scratch, 0u,
+                                         /*stage_only=*/true);
+          if (!defer_spec) {
+            PumpStagedPrefetches(uring_reqs_scratch, 0u, miss_pf_qd);
+          }
+        } else if (!defer_spec) {
+          PumpStagedPrefetches(uring_reqs_scratch, 0u, miss_pf_qd);
+        }
+        if (!uring_reqs_scratch.empty()) {
+          gantt_pf_sub += static_cast<uint32_t>(uring_reqs_scratch.size());
+          uring_comps_scratch.clear();
+          int prc = uring->SubmitAsync(uring_reqs_scratch, &uring_comps_scratch);
+          if (prc != 0) {
+            SetDecodeError("uring->SubmitAsync (behind-b1 spec) failed rc=" +
+                           std::to_string(prc));
+            return -1;
+          }
+          ProcessCqeCompletions(uring_comps_scratch);
+        }
+      }
 
       ObserveLayerOrDefer(moe_idx, h_lat_loc, top10, topk);
 
       const uint64_t t_io0 = NowUs();
       SlotDispatchInfo miss_slots[16];
       bool rf_done[16] = {};
+      bool rf_dispatched[16] = {};
+      uint32_t rf_dispatched_cnt = 0;
       int rc = 0;
       if (ready_first_moe) {
         rc = ReadyFirstWaitDemand(demand_tags, n_demand_tags, miss_reqs,
-                                  n_miss, miss_slots, rf_done);
+                                  n_miss, miss_slots, rf_done,
+                                  /*k1_early_dispatch=*/true, rf_dispatched,
+                                  &rf_dispatched_cnt, miss_pf_qd);
       } else {
         uring_comps_scratch.clear();
         rc = enable_spec_prefetch
@@ -1746,17 +2064,21 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
                  : uring->WaitCompletions(n_miss, &uring_comps_scratch);
         if (rc == 0) ProcessCqeCompletions(uring_comps_scratch);
       }
-      perf.uring_wait_us += (NowUs() - t_io0);
+      const uint64_t t_io1 = NowUs();
+      perf.uring_wait_us += (t_io1 - t_io0);
       if (rc != 0) {
         SetDecodeError("uring wait failed rc=" + std::to_string(rc));
         return -1;
       }
 
-      // Immediately promote staged L+1..L+D prefetches to refill NVMe to QD=4
-      // during Batch 2 + Merge + L+1 Step A!
+      // Immediately promote staged L+1..L+D prefetches up to runway-aware QD
+      // during Batch 2 + Merge + Non-MoE + L+1 Step A!
+      uint32_t gantt_refill = 0;
       if (enable_spec_prefetch && !h1c_window && chain_tail) {
         uring_reqs_scratch.clear();
-        PumpStagedPrefetches(uring_reqs_scratch, /*pending_demand_reads=*/0u);
+        PumpStagedPrefetches(uring_reqs_scratch, /*pending_demand_reads=*/0u,
+                             miss_pf_qd);
+        gantt_refill = static_cast<uint32_t>(uring_reqs_scratch.size());
         if (!uring_reqs_scratch.empty()) {
           const uint64_t t_sub1 = NowUs();
           uring_comps_scratch.clear();
@@ -1770,23 +2092,39 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
           ProcessCqeCompletions(uring_comps_scratch);
         }
       }
+      if (gantt_cur && moe_idx < 28u) {
+        auto& gl = gantt_cur->layers[moe_idx];
+        gl.pf_sub = gantt_pf_sub;
+        gl.t_b1_1 = static_cast<uint32_t>(t_b1_end - gantt_cur->t0_us);
+        gl.t_obs_1 = static_cast<uint32_t>(t_io0 - gantt_cur->t0_us);
+        gl.t_io_1 = static_cast<uint32_t>(t_io1 - gantt_cur->t0_us);
+        gl.t_refill_1 = static_cast<uint32_t>(NowUs() - gantt_cur->t0_us);
+        gl.refill_sub = gantt_refill;
+        gl.inf_after_refill = uring->InFlight();
+      }
 
+      SlotDispatchInfo rem_slots[16];
+      uint32_t n_rem = 0;
       for (uint32_t i = 0; i < n_miss; ++i) {
-        if (ready_first_moe && rf_done[i]) continue;
-        const auto& mr = miss_reqs[i];
-        uint8_t* dst_slot = slab_pool_host + SlotBaseOff(mr.slab_slot);
-        if (!slab_direct_io_safe) {
-          std::memcpy(dst_slot, fallback_bounce.SlotPtr(i), mr.slab_bytes);
+        if (!(ready_first_moe && rf_done[i])) {
+          const auto& mr = miss_reqs[i];
+          uint8_t* dst_slot = slab_pool_host + SlotBaseOff(mr.slab_slot);
+          if (!slab_direct_io_safe) {
+            std::memcpy(dst_slot, fallback_bounce.SlotPtr(i), mr.slab_bytes);
+          }
+          nc16_expert_slab_hdr_t sh;
+          std::memcpy(&sh, dst_slot, sizeof(sh));
+          if (sh.magic != NC16_SLAB_MAGIC) {
+            SetDecodeError("corrupt expert slab magic after O_DIRECT read");
+            return -1;
+          }
+          slot_hdrs[static_cast<size_t>(mr.slab_slot)] = sh;
+          SyncGpuSlotEntry(mr.item_id, mr.slab_slot, &sh);
+          miss_slots[i] = {mr.slot_k, mr.slab_slot, mr.item_id, sh};
         }
-        nc16_expert_slab_hdr_t sh;
-        std::memcpy(&sh, dst_slot, sizeof(sh));
-        if (sh.magic != NC16_SLAB_MAGIC) {
-          SetDecodeError("corrupt expert slab magic after O_DIRECT read");
-          return -1;
+        if (!rf_dispatched[i]) {
+          rem_slots[n_rem++] = miss_slots[i];
         }
-        slot_hdrs[static_cast<size_t>(mr.slab_slot)] = sh;
-        SyncGpuSlotEntry(mr.item_id, mr.slab_slot, &sh);
-        miss_slots[i] = {mr.slot_k, mr.slab_slot, mr.item_id, sh};
       }
 
       if (nc16_hal_batch_begin(hal) != 0) {
@@ -1794,36 +2132,41 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
                        nc16_hal_last_error());
         return -1;
       }
-      if (UseK1MoeBatched(miss_slots, n_miss)) {
-        if (n_miss <= 4u) {
-          if (DispatchK1E8m0Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
-                                  1, 3u) != 0)
-            return -1;
-          if (DispatchK1MoeW1Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
-                                   1) != 0)
-            return -1;
-          if (DispatchK1MoeW2Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
-                                   1) != 0)
-            return -1;
+      if (n_rem > 0) {
+        if (UseK1MoeBatched(rem_slots, n_rem)) {
+          const uint64_t e8_off =
+              1024ULL + static_cast<uint64_t>(rf_dispatched_cnt) * 80ULL;
+          const uint64_t w1_off =
+              1024ULL + static_cast<uint64_t>(rf_dispatched_cnt) * 48ULL;
+          const uint64_t w2_off =
+              1024ULL + static_cast<uint64_t>(rf_dispatched_cnt) * 48ULL;
+          if (rf_dispatched_cnt > 0u || n_rem <= 4u) {
+            if (DispatchK1E8m0Batch(rem_slots, n_rem, e8_off, 1, 3u) != 0)
+              return -1;
+            if (DispatchK1MoeW1Batch(rem_slots, n_rem, w1_off, 1) != 0)
+              return -1;
+            if (DispatchK1MoeW2Batch(rem_slots, n_rem, w2_off, 1) != 0)
+              return -1;
+          } else {
+            if (DispatchK1E8m0Batch(rem_slots, n_rem, /*desc_rel_off=*/1024ULL,
+                                    1, 1u) != 0)
+              return -1;
+            if (DispatchK1MoeW1Batch(rem_slots, n_rem, /*desc_rel_off=*/1024ULL,
+                                     0) != 0)
+              return -1;
+            if (DispatchK1E8m0Batch(rem_slots, n_rem, /*desc_rel_off=*/1536ULL,
+                                    1, 2u) != 0)
+              return -1;
+            if (DispatchK1MoeW2Batch(rem_slots, n_rem, /*desc_rel_off=*/1024ULL,
+                                     1) != 0)
+              return -1;
+          }
         } else {
-          if (DispatchK1E8m0Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
-                                  1, 1u) != 0)
+          if (DispatchMoeExpertsW1(rem_slots, n_rem, 1, false, 16u) != 0)
             return -1;
-          if (DispatchK1MoeW1Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
-                                   0) != 0)
-            return -1;
-          if (DispatchK1E8m0Batch(miss_slots, n_miss, /*desc_rel_off=*/1536ULL,
-                                  1, 2u) != 0)
-            return -1;
-          if (DispatchK1MoeW2Batch(miss_slots, n_miss, /*desc_rel_off=*/1024ULL,
-                                   1) != 0)
+          if (DispatchMoeExpertsW2(rem_slots, n_rem, 1, false, 16u) != 0)
             return -1;
         }
-      } else {
-        if (DispatchMoeExpertsW1(miss_slots, n_miss, 1, false, 16u) != 0)
-          return -1;
-        if (DispatchMoeExpertsW2(miss_slots, n_miss, 1, false, 16u) != 0)
-          return -1;
       }
     }
   } else {
@@ -2122,10 +2465,13 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
   }
 
   // 6. Merge routed + shared + write_streams + optional abliterate
-  if (RecordMoeMergeAndWrite(b_idx, b, abliterate) != 0) return -1;
+  if (!merge_already_done) {
+    if (RecordMoeMergeAndWrite(b_idx, b, abliterate) != 0) return -1;
+  }
 
   // 7. Pipeline subsequent non-MoE blocks + next MoE Step A (or lm_head)!
   uint32_t next_i = b_idx + 1;
+  uint32_t n_non_moe = 0;
   if (chain_tail) {
     while (next_i < blocks.size() &&
            (blocks[next_i].ltype == NC16_BLOCK_MLP ||
@@ -2133,6 +2479,7 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
       if (RecordNonMoeBlock(next_i, blocks[next_i], abliterate) != 0)
         return -1;
       next_i++;
+      n_non_moe++;
     }
     if (next_i < blocks.size()) {
       if (RecordMoeStepA(next_i, blocks[next_i]) != 0) return -1;
@@ -2145,6 +2492,18 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
   if (out_next_moe_idx) *out_next_moe_idx = next_i;
   int sub_rc = SubmitAsync(out_sig);
   if (sub_rc != 0) return sub_rc;
+  if (gantt_cur && moe_idx < 28u) {
+    auto& gl = gantt_cur->layers[moe_idx];
+    gl.n_non_moe_after = n_non_moe;
+    gl.t_b2_1 = static_cast<uint32_t>(NowUs() - gantt_cur->t0_us);
+    if (n_miss == 0) {
+      gl.t_b1_1 = gl.t_b2_1;
+      gl.t_obs_1 = gl.t_b2_1;
+      gl.t_io_1 = gl.t_b2_1;
+      gl.t_refill_1 = gl.t_b2_1;
+      gl.inf_after_refill = uring->InFlight();
+    }
+  }
 
   // Immediately pre-launch CB-MS for next MoE block (chained behind out_sig!)
   // so GPU starts Mixer+Shared at t=0 when Step A finishes (ZERO GPU bubble!).
@@ -2154,8 +2513,40 @@ int DecodeContext::RunMoeBodyAndChainTail(uint32_t b_idx, int32_t token_pos,
     if (out_next_ms_prelaunched) *out_next_ms_prelaunched = true;
   }
 
-  // When n_miss == 0, overlap RLS observation right after GPU submit!
+  // When n_miss == 0, overlap lookahead prefetch scoring + submit + RLS observation
+  // right after GPU submit (while GPU runs the entire 0-miss layer + tail + next Step A)!
   if (n_miss == 0) {
+    if (defer_spec_behind_gpu && enable_spec_prefetch && !h1c_window) {
+      uring_reqs_scratch.clear();
+      if (have_spec_logits_copy) {
+        int32_t next_spec_b_idx[kSpecMaxDepth];
+        const uint32_t next_spec_cnt = spec_cand_count;
+        std::memcpy(next_spec_b_idx, spec_cand_b_idx, sizeof(next_spec_b_idx));
+        std::memcpy(spec_cand_b_idx, saved_spec_b_idx, sizeof(saved_spec_b_idx));
+        spec_cand_count = saved_spec_cnt;
+        IssueRouterLookaheadPrefetches(uring_reqs_scratch, 0u,
+                                       /*stage_only=*/false, spec_logits_copy);
+        std::memcpy(spec_cand_b_idx, next_spec_b_idx, sizeof(next_spec_b_idx));
+        spec_cand_count = next_spec_cnt;
+      } else if (!defer_spec) {
+        PumpStagedPrefetches(uring_reqs_scratch, 0u);
+      }
+      if (!uring_reqs_scratch.empty()) {
+        gantt_pf_sub += static_cast<uint32_t>(uring_reqs_scratch.size());
+        uring_comps_scratch.clear();
+        int prc = uring->SubmitAsync(uring_reqs_scratch, &uring_comps_scratch);
+        if (prc != 0) {
+          SetDecodeError("uring->SubmitAsync (0-miss behind-gpu spec) failed rc=" +
+                         std::to_string(prc));
+          return -1;
+        }
+        ProcessCqeCompletions(uring_comps_scratch);
+      }
+      if (gantt_cur && moe_idx < 28u) {
+        gantt_cur->layers[moe_idx].pf_sub = gantt_pf_sub;
+        gantt_cur->layers[moe_idx].inf_after_refill = uring->InFlight();
+      }
+    }
     ObserveLayerOrDefer(moe_idx, h_lat_loc, top10, topk);
   }
   return 0;

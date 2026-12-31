@@ -120,19 +120,24 @@ int UringWeightProvider::InitRing() {
   }
   if (rc < 0 && config_.use_defer_taskrun) {
     // Best on WD PC SN5000S: SINGLE_ISSUER + DEFER_TASKRUN (+2.8% BW, -8.9% p95,
-    // strictly event-driven, zero busy-spin).
+    // strictly event-driven, zero busy-spin). IORING_SETUP_TASKRUN_FLAG makes the
+    // kernel set IORING_SQ_TASKRUN in sq.kflags whenever completed IRQs have
+    // task_work pending so ReapReadyCompletions / io_uring_peek_cqe can harvest
+    // completed prefetches immediately instead of staying blind until wait_cqe!
     std::memset(&params, 0, sizeof(params));
-    params.flags = uring_setup_flags(IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN);
+    params.flags = uring_setup_flags(
+        IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN |
+        IORING_SETUP_TASKRUN_FLAG);
     rc = io_uring_queue_init_params(qd, ring_.get(), &params);
     if (rc == 0) {
-      // reflect the flags actually used: in NC16_URING_MULTI_ISSUER mode the
-      // issuer/taskrun bits are stripped and the plain ring succeeded.
       using_defer_taskrun_ = (params.flags & IORING_SETUP_DEFER_TASKRUN) != 0;
     }
   }
   if (rc < 0) {
     std::memset(&params, 0, sizeof(params));
-    params.flags = uring_setup_flags(IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN);
+    params.flags = uring_setup_flags(
+        IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN |
+        IORING_SETUP_TASKRUN_FLAG);
     rc = io_uring_queue_init_params(qd, ring_.get(), &params);
   }
   if (rc < 0) {
@@ -398,8 +403,19 @@ int UringWeightProvider::SubmitAsync(
     int rc = SubmitOneSqe(req);
     if (rc < 0) return rc;
   }
-  int submitted = io_uring_submit(ring_.get());
-  return (submitted < 0) ? submitted : 0;
+  int submitted = 0;
+  if (in_flight_ > 0 &&
+      (IO_URING_READ_ONCE(*ring_->sq.kflags) &
+       (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW))) {
+    submitted = io_uring_submit_and_get_events(ring_.get());
+  } else {
+    submitted = io_uring_submit(ring_.get());
+  }
+  if (submitted < 0) return submitted;
+  if (out_reaped && in_flight_ > 0) {
+    (void)ReapReadyCompletions(out_reaped);
+  }
+  return 0;
 }
 
 int UringWeightProvider::SubmitAsyncNonBlocking(
@@ -436,6 +452,16 @@ int UringWeightProvider::SubmitAsyncNonBlocking(
 int UringWeightProvider::ReapReadyCompletions(
     std::vector<SlabReadCompletion>* out_completions) {
   if (!IsOpen()) return -EBADF;
+  // Under IORING_SETUP_DEFER_TASKRUN, completed NVMe IRQs queue kernel
+  // task_work and set IORING_SQ_TASKRUN in sq.kflags, but do NOT post CQEs to
+  // the CQ ring until IORING_ENTER_GETEVENTS runs. Checking sq.kflags is a
+  // zero-syscall userspace load when nothing is pending, and flushes all
+  // completed CQEs in one non-blocking enter when task_work is ready.
+  if (in_flight_ > 0 &&
+      (IO_URING_READ_ONCE(*ring_->sq.kflags) &
+       (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW))) {
+    (void)io_uring_get_events(ring_.get());
+  }
   int first_err = 0;
   io_uring_cqe* cqes[64];
   while (in_flight_ > 0) {

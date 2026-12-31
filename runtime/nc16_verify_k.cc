@@ -5047,6 +5047,16 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
   c->cur_step_token_id = token_id;
   c->prev_moe_layer_idx = -1;
   c->prev_moe_topk = 0;
+  c->gantt_cur = nullptr;
+  if (c->gantt_trace && mode != NC16_DECODE_NO_LOGITS) {
+    c->gantt_tokens.emplace_back();
+    c->gantt_cur = &c->gantt_tokens.back();
+    c->gantt_cur->seq = static_cast<uint32_t>(c->gantt_tokens.size() - 1u);
+    c->gantt_cur->token_id = token_id;
+    c->gantt_cur->token_pos = token_pos;
+    c->gantt_cur->mode = mode;
+    c->gantt_cur->t0_us = t_start;
+  }
   if (out_used_full_logits) *out_used_full_logits = 0;
   if (out_surv_cnt) *out_surv_cnt = 0;
 
@@ -5105,7 +5115,9 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
       st1[i] = f;
       st2[i] = f;
     }
-    c->perf.embed_us += (NowUs() - t0);
+    const uint64_t t_e1 = NowUs();
+    c->perf.embed_us += (t_e1 - t0);
+    if (c->gantt_cur) c->gantt_cur->embed_us = static_cast<uint32_t>(t_e1 - t0);
   }
 
   // 2. Zero-Sync 1-CB Chained GPU-Only Fast Path (ZERO GPU spin-waits!)
@@ -5137,7 +5149,13 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
       c->uring_comps_scratch.clear();
       int rc = c->uring->SubmitAsync(c->uring_reqs_scratch,
                                      &c->uring_comps_scratch);
-      c->perf.uring_wait_us += (NowUs() - t_sub0);
+      const uint64_t t_sub1 = NowUs();
+      c->perf.uring_wait_us += (t_sub1 - t_sub0);
+      if (c->gantt_cur) {
+        c->gantt_cur->prolog_pf_sub =
+            static_cast<uint32_t>(c->uring_reqs_scratch.size());
+        c->gantt_cur->prolog_pf_us = static_cast<uint32_t>(t_sub1 - t_sub0);
+      }
       if (rc != 0) {
         SetDecodeError("uring->SubmitAsync (pre-MoE-0) failed rc=" +
                        std::to_string(rc));
@@ -5762,6 +5780,7 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
   }
 
   if (!can_chained_1cb) {
+    const uint64_t t_pg0 = NowUs();
     c->WaitAsyncRlsReplay();
     // 2. Coalesce leading non-MoE blocks (0..4) + first MoE block's Step A into ONE CB!
     if (nc16_hal_batch_begin(c->hal) != 0) {
@@ -5784,8 +5803,11 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
         return -1;
     }
     if (c->SubmitAsync(&pending_sig) != 0) return -1;
+    if (c->gantt_cur) {
+      c->gantt_cur->prolog_gpu_us = static_cast<uint32_t>(NowUs() - t_pg0);
+    }
 
-    // Immediately pre-launch CB-MS (Mixer + Shared) for first MoE block behind Step A!
+    // Immediately pre-launch CB-Mixer (or CB-MS) for first MoE block behind Step A!
     if (cur_idx < c->blocks.size() &&
         c->CanPrelaunchMoeMixerShared(cur_idx, token_pos)) {
       if (c->PrelaunchMoeMixerShared(cur_idx, token_pos) != 0) return -1;
@@ -5817,8 +5839,19 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
   // 3. Pipelined loop over all 28 Shortcut-MoE blocks (skipped if completed_in_1cb!)
   if (!completed_in_1cb) {
     while (cur_idx < c->blocks.size()) {
+      const uint64_t t_ws0 = NowUs();
       if (c->WaitSignal(pending_sig) != 0) return -1;
+      const uint64_t t_ws1 = NowUs();
       c->FlushPendingDsaKv();
+      if (c->gantt_cur && cur_idx < c->blocks.size()) {
+        const int32_t mi = c->blocks[cur_idx].moe_idx;
+        if (mi >= 0 && mi < 28) {
+          c->gantt_cur->layers[mi].t_wait_sig_0 =
+              static_cast<uint32_t>(t_ws0 - c->gantt_cur->t0_us);
+          c->gantt_cur->layers[mi].t_wait_sig_1 =
+              static_cast<uint32_t>(t_ws1 - c->gantt_cur->t0_us);
+        }
+      }
 
       uint32_t next_idx = cur_idx + 1;
       bool next_ms_prelaunched = false;
@@ -5861,7 +5894,15 @@ int nc16_decode_step_token(void* ctx, int32_t token_id, int32_t token_pos,
         c->ProcessCqeCompletions(c->uring_comps_scratch);
       }
     }
+    if (c->gantt_cur) {
+      c->gantt_cur->lmh_wait_0 = static_cast<uint32_t>(NowUs() - c->gantt_cur->t0_us);
+    }
     if (c->WaitSignal(pending_sig) != 0) return -1;
+    if (c->gantt_cur) {
+      c->gantt_cur->lmh_wait_1 = static_cast<uint32_t>(NowUs() - c->gantt_cur->t0_us);
+      c->gantt_cur->lmh_end_inf = c->uring->InFlight();
+      c->gantt_cur->tot_us = c->gantt_cur->lmh_wait_1;
+    }
     c->FlushPendingDsaKv();
   }
   if (c->ProfActive()) {
