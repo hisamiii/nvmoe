@@ -536,6 +536,15 @@ int DecodeContext::PumpCrystalBallPrologue(uint32_t max_layer,
     }
     if (best_i < 0) break;
     auto& pf = active_prefetches[static_cast<size_t>(best_i)];
+    // Re-check residency at submission time: the item may have become
+    // resident via a demand read since activation (entries are deliberately
+    // unmasked until submission now, so classification cannot adopt them).
+    if (cache->IsResident(pf.item_id) ||
+        item_to_slot[static_cast<size_t>(pf.item_id)] >= 0) {
+      active_prefetches[static_cast<size_t>(best_i)] = active_prefetches.back();
+      active_prefetches.pop_back();
+      continue;
+    }
     const uint8_t cls = pf.cls;
     const uint32_t min_res = (use_multiclass_slabs && cls == 2u) ? 4u : 16u;
     if (FreeSlotCount(cls) <= min_res) break;
@@ -547,6 +556,10 @@ int DecodeContext::PumpCrystalBallPrologue(uint32_t max_layer,
     pf.tag = tag;
     pf.submitted = true;
     pf.ready = false;
+    // Mask only now that the read is actually submitted: the mask suppresses
+    // duplicate legacy prefetch candidates and marks the item in residency
+    // bitmaps, which is only correct for in-flight/ready prefetches.
+    SetPrefetchMask(pf.item_id, 1u);
 
     nc16::SlabReadRequest req;
     req.file_offset = ed.file_offset;
@@ -601,9 +614,20 @@ void DecodeContext::ActivatePendingCrystalBall() {
     if (iid < 0 || static_cast<size_t>(iid) >= item_to_slot.size()) continue;
     if (cache->IsResident(iid) || item_to_slot[static_cast<size_t>(iid)] >= 0)
       continue;
-    if (static_cast<size_t>(iid) < prefetch_item_mask.size() &&
-        prefetch_item_mask[static_cast<size_t>(iid)] != 0u)
-      continue;
+    // Dedup against already-active entries by scanning active_prefetches.
+    // The prefetch mask is intentionally NOT set here anymore: it now means
+    // "submitted prefetch in flight/ready" and is set at submission time in
+    // PumpCrystalBallPrologue. Masking at activation time suppressed legacy
+    // router-lookahead candidates for entries that were never submitted,
+    // which starved the proven spec prefetcher.
+    bool already_active = false;
+    for (const auto& ap : active_prefetches) {
+      if (!ap.abandoned && ap.item_id == iid) {
+        already_active = true;
+        break;
+      }
+    }
+    if (already_active) continue;
     PrefetchEntry pe;
     pe.item_id = iid;
     pe.slab_slot = -1;
@@ -619,7 +643,6 @@ void DecodeContext::ActivatePendingCrystalBall() {
     pe.draft_epoch = item.draft_epoch;
     pe.draft_tier = true;
     active_prefetches.push_back(pe);
-    SetPrefetchMask(iid, 1u);
   }
 }
 

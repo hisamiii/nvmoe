@@ -6856,6 +6856,23 @@ int nc16_decode_set_eviction_guidance(void* ctx, const float* scores,
   return c->SetEvictionGuidance(scores, n_scores);
 }
 
+int nc16_decode_read_final_h_f32(void* ctx, float* out_h, uint32_t n_dim) {
+  if (!ctx || !out_h) return -1;
+  auto* c = static_cast<DecodeContext*>(ctx);
+  if (n_dim < c->dim || c->dim == 0u) return -1;
+  // Fully cache-warm path (0 SSD misses): skip CPU prediction overhead.
+  if (c->consec_zero_miss_layers >= 28u) return 1;
+  if (!c->ws_host) return -1;
+  // Exact CrystalBall training-space input: the post-RMSNorm final readout
+  // the GPU already materialized in ws.x_norm (RecordFinalReadoutAndLmHead ->
+  // DispatchReadStreamsRmsNorm(final_read_logit, final_norm_w, ws.x_norm)).
+  // This is the same buffer MaybeCaptureTap(4) copies for #1018 training
+  // data, so no host-side recomputation (and no input-space drift) is needed.
+  std::memcpy(out_h, c->ws_host + c->ws.x_norm.off,
+              static_cast<size_t>(c->dim) * sizeof(float));
+  return 0;
+}
+
 int nc16_decode_set_horizon_tokens(void* ctx, const int32_t* tokens,
                                    uint32_t n) {
   if (!ctx) return -1;

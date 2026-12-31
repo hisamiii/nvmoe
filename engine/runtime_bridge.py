@@ -2048,6 +2048,13 @@ def load_decode_lib(so_path: Path = DECODE_SO) -> ctypes.CDLL:
             ctypes.c_uint32,
         ]
         lib.nc16_decode_set_eviction_guidance.restype = ctypes.c_int
+    if hasattr(lib, "nc16_decode_read_final_h_f32"):
+        lib.nc16_decode_read_final_h_f32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+        ]
+        lib.nc16_decode_read_final_h_f32.restype = ctypes.c_int
     if hasattr(lib, "nc16_decode_set_horizon_tokens"):
         lib.nc16_decode_set_horizon_tokens.argtypes = [
             ctypes.c_void_p,
@@ -2237,6 +2244,8 @@ class DecodeStepBridge:
         self._max_surv = int(max_surv)
         self._surv_ids_buf = np.empty(self._max_surv, dtype=np.int32)
         self._surv_logits_buf = np.empty(self._max_surv, dtype=np.float32)
+        self._final_h_buf: Optional[np.ndarray] = None
+        self.crystalball_hook = None
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
@@ -2400,6 +2409,9 @@ class DecodeStepBridge:
         )
         if rc != 0:
             raise RuntimeError(f"nc16_decode_step_token failed: {self.last_error()}")
+        hook = self.crystalball_hook
+        if hook is not None and int(mode) != NC16_DECODE_NO_LOGITS:
+            hook(int(token_id), int(token_pos), int(mode))
         if want_shortlist and not bool(used_full.value):
             n = int(surv_cnt.value)
             return int(out_tok.value), False, self._surv_ids_buf[:n], self._surv_logits_buf[:n]
@@ -2529,6 +2541,29 @@ class DecodeStepBridge:
         if rc < 0:
             return None
         return out
+
+    def read_final_h_f32(self) -> Optional[np.ndarray]:
+        """Exact post-RMSNorm final readout h_t[dim] for Crystal-Ball.
+
+        Copies the ws.x_norm row the GPU materialized during the last step
+        (the #1018 trace-tap training space). Returns None when the path is
+        fully cache-warm (no SSD pressure) or the C API is unavailable.
+        """
+        fn = getattr(self._lib, "nc16_decode_read_final_h_f32", None)
+        if fn is None:
+            return None
+        if self._final_h_buf is None:
+            self._final_h_buf = np.empty(3072, dtype=np.float32)
+        rc = int(
+            fn(
+                self._handle,
+                self._final_h_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.c_uint32(self._final_h_buf.size),
+            )
+        )
+        if rc != 0:
+            return None
+        return self._final_h_buf.copy()
 
     def cancel_crystalball_epoch(self, min_epoch: int) -> int:
         rc = int(self._lib.nc16_decode_cancel_crystalball_epoch(self._handle, int(min_epoch)))
