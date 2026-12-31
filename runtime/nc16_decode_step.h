@@ -736,6 +736,14 @@ int nc16_decode_commit_crystalball_epoch(void* ctx, uint32_t valid_epoch);
 // in layer-major expert layout (Crystal-Ball p_need). nullptr clears guidance.
 int nc16_decode_set_eviction_guidance(void* ctx, const float* scores,
                                       uint32_t n_scores);
+// Live K=1 Crystal-Ball input: copies the exact post-RMSNorm final readout
+// h_t[dim] that the GPU materialized in ws.x_norm during this step (the same
+// buffer the #1018 trace tap copies for training data, i.e. the exact
+// CrystalBall training input space). Returns 0 on success, 1 when the decode
+// path is fully cache-warm (consec_zero_miss_layers >= 28, no SSD pressure,
+// skip prediction), <0 on error. Only valid after a step run with
+// mode != NC16_DECODE_NO_LOGITS.
+int nc16_decode_read_final_h_f32(void* ctx, float* out_h, uint32_t n_dim);
 int nc16_decode_set_horizon_tokens(void* ctx, const int32_t* tokens,
                                    uint32_t n);
 

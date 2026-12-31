@@ -752,6 +752,12 @@ struct DecodeContext {
   // stalling the whole layer on the slowest tag. See runtime/ready_first_moe.h
   // and results/READY_FIRST_MOE_REPORT.md.
   bool ready_first_moe = false;
+  bool rf_gpu_dispatch = true;      // True Ready-First per-CQE GPU miss dispatch (0.0 ULP exact)
+  bool k1_wave_fuse = true;         // Wave-fuse pipelined K1 MoE (hit w1||gdp_step, w2||gdp_wo, 0-miss 1-CB merge)
+  bool k1_prelaunch_mixer = true;   // Prelaunch CB-Mixer behind Step A to hide cpu_route wakeup bubble
+  bool hide_spec_cpu = true;        // Hide IssueRouterLookaheadPrefetches + prefetch submit behind GPU Batch 1 / 0-miss CB
+  bool early_demand_submit = true;  // Fire O_DIRECT demand misses BEFORE rls->PredictLayer / cache->Access
+  bool runway_qd_cap = true;        // Cap miss-layer prefetch backfill QD to 2 when next block is immediately MoE (nm==0)
   nc16::ReadyFirstMissTracker rf_tracker;
   int32_t spec_cand_b_idx[kSpecMaxDepth] = {-1, -1, -1, -1};
   uint32_t spec_cand_count = 0;
@@ -871,6 +877,61 @@ struct DecodeContext {
   bool profile_k1 = false;
   uint32_t profile_warmup_tokens = 8;
   uint32_t profile_tokens_done = 0;
+
+  // Optional 72-layer NVMe/GPU Gantt timeline tracer (NC16_GANTT_TRACE=1, 0 overhead when off)
+  bool gantt_trace = false;
+  struct GanttLayer {
+    int32_t b_idx = -1;
+    int32_t ltype = 0;
+    uint32_t n_non_moe_after = 0;
+    uint32_t n_hit = 0;
+    uint32_t n_miss = 0;
+    uint32_t miss_bytes = 0;
+    uint32_t pf_rdy_hit = 0;
+    uint32_t pf_inf_hit = 0;
+    uint32_t inf_before_reap = 0;
+    uint32_t reaped_start = 0;
+    uint32_t inf_after_reap = 0;
+    uint32_t dem_sub = 0;
+    uint32_t pf_sub = 0;
+    uint32_t inf_after_sub = 0;
+    uint32_t refill_sub = 0;
+    uint32_t inf_after_refill = 0;
+    uint32_t staged_cnt = 0;
+    uint32_t active_rdy_cnt = 0;
+    uint32_t free_slots_cnt = 0;
+    uint32_t spec_cands = 0;
+    uint32_t t_wait_sig_0 = 0;
+    uint32_t t_wait_sig_1 = 0;
+    uint32_t t_route_1 = 0;
+    uint32_t t_sub_1 = 0;
+    uint32_t t_b1_1 = 0;
+    uint32_t t_obs_1 = 0;
+    uint32_t t_io_1 = 0;
+    uint32_t t_refill_1 = 0;
+    uint32_t t_b2_1 = 0;
+    uint32_t n_cqe = 0;
+    uint32_t cqe_ts[16] = {};
+  };
+  struct GanttToken {
+    uint32_t seq = 0;
+    int32_t token_id = -1;
+    int32_t token_pos = -1;
+    int32_t mode = 0;
+    uint64_t t0_us = 0;
+    uint32_t tot_us = 0;
+    uint32_t embed_us = 0;
+    uint32_t prolog_pf_sub = 0;
+    uint32_t prolog_pf_us = 0;
+    uint32_t prolog_gpu_us = 0;
+    uint32_t lmh_wait_0 = 0;
+    uint32_t lmh_wait_1 = 0;
+    uint32_t lmh_end_inf = 0;
+    GanttLayer layers[28];
+  };
+  std::vector<GanttToken> gantt_tokens;
+  GanttToken* gantt_cur = nullptr;
+  void PrintGanttTrace() const;
   struct StageBuckets {
     uint64_t tokens = 0;
     uint64_t flushes = 0;
@@ -993,7 +1054,11 @@ struct DecodeContext {
   // default path. Returns 0 or -errno.
   int ReadyFirstWaitDemand(const uint64_t* demand_tags, uint32_t n_demand_tags,
                            const MissReqInfo* miss_reqs, uint32_t n_miss,
-                           SlotDispatchInfo* miss_slots, bool* rf_done);
+                           SlotDispatchInfo* miss_slots, bool* rf_done,
+                           bool k1_early_dispatch = false,
+                           bool* rf_dispatched = nullptr,
+                           uint32_t* out_dispatched_cnt = nullptr,
+                           uint32_t backfill_qd = 0u);
 
   // #1018 Crystal-Ball live path: stage candidates into UringPriorityQueue
   // (draft tier, byte-budgeted, epoch-tagged), activate pending entries into
@@ -1056,7 +1121,8 @@ struct DecodeContext {
   // promotes up to spec_hw_qd (QD=4) into NVMe!
   void IssueRouterLookaheadPrefetches(
       std::vector<nc16::SlabReadRequest>& out_reqs,
-      uint32_t pending_demand_reads = 0u, bool stage_only = false);
+      uint32_t pending_demand_reads = 0u, bool stage_only = false,
+      const float* spec_logits_override = nullptr);
 
   // Multi-token verify_k cross-layer speculative router(L+1..L+D) lookahead:
   // deduplicates top-10 cold experts across t=0..k_cur-1, weights by draft

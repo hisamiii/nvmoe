@@ -2829,6 +2829,41 @@ class NemoChonkEngine:
             if self._k1_shk2_buf is not None and self._k1_shk2_path is not None:
                 self.decode_step.init_k1_shk2(self._k1_shk2_buf, self._k1_shk2_path)
 
+        # Optional live K=1 Crystal-Ball hook (default OFF; opt in with
+        # NC16_CB_LIVE=guidance|plan). When enabled and no explicit bin path
+        # was given, auto-detect the turnkey export next to the archive.
+        cb_live = os.environ.get("NC16_CB_LIVE", "").strip().lower()
+        if cb_live in ("guidance", "plan") and self.decode_step is not None:
+            archive_path = (
+                Path(self.archive.path) if getattr(self, "archive", None) is not None else None
+            )
+            if self.crystalball_head is None and self.crystalball_bin_path is None and archive_path is not None:
+                for cand in (
+                    archive_path.parent / "crystalball_r256_int8.bin",
+                    REPO_ROOT / "models" / "crystalball_r256_int8.bin",
+                ):
+                    if cand.is_file():
+                        try:
+                            from .crystalball_head import CrystalBallHead
+                            self.crystalball_head = CrystalBallHead.load_optional(cand)
+                            self.crystalball_bin_path = cand
+                        except Exception as exc:
+                            print(f"[engine] crystalball head load failed: {exc}",
+                                  file=sys.stderr)
+                        break
+            if (
+                self.crystalball_head is not None
+                and getattr(self.crystalball_head, "enabled", False)
+                and hasattr(self.decode_step, "read_final_h_f32")
+                and hasattr(self.decode_step, "set_eviction_guidance")
+            ):
+                self._cb_live_mode = cb_live
+                self._cb_live_stats = {
+                    "calls": 0, "head_us": 0, "plan_items": 0,
+                    "staged": 0, "pumped": 0, "guidance_updates": 0, "errors": 0,
+                }
+                self.decode_step.crystalball_hook = self._live_crystalball_hook
+
     # -----------------------------------------------------------------------
     # State reset & 15.1 MiB GDP prefix checkpoint save / restore
     # -----------------------------------------------------------------------
@@ -4326,6 +4361,101 @@ class NemoChonkEngine:
             acc_p *= max(0.0, min(1.0, float(sp)))
             cum_p.append(acc_p)
         return kept, cum_p
+
+    def _live_crystalball_hook(self, token_id: int, token_pos: int, mode: int) -> None:
+        """Live K=1 Crystal-Ball hook (opt-in via NC16_CB_LIVE=guidance|plan).
+
+        Runs after each decode step. Reads the exact post-RMSNorm final
+        readout h_t (ws.x_norm, the #1018 trace-tap training space), updates
+        UnifiedExpertCache eviction guidance with the raw P_need[28,512], and
+        in "plan" mode stages the next token's predicted cold union, pumping
+        only a small high-confidence early-layer subset. Conservative
+        semantics matching _plan_and_stage_crystalball_raw: calibrated
+        theta_w1 (0.68, not the loose bin default 0.35), full slabs only (the
+        C++ pump reads full slab extents), no epoch commit, and no
+        mask-without-submit. 100% lossless: only affects eviction/prefetch
+        order, never routing or math.
+        """
+        head = self.crystalball_head
+        ds = self.decode_step
+        if head is None or not getattr(head, "enabled", False) or ds is None:
+            return
+        cb_mode = getattr(self, "_cb_live_mode", "")
+        if cb_mode not in ("guidance", "plan"):
+            return
+        t0 = time.perf_counter()
+        h = ds.read_final_h_f32()
+        if h is None:
+            return
+        st = self._cb_live_stats
+        try:
+            if cb_mode == "guidance":
+                # p_need only: thresholds above 1.0 admit no candidates.
+                _, pn = head.plan_prefetch(
+                    h,
+                    path_weights=None,
+                    resident_bitmap=None,
+                    theta_w1=2.0,
+                    theta_full=2.0,
+                    max_candidates=0,
+                    return_p_need=True,
+                )
+                ds.set_eviction_guidance(pn)
+                st["guidance_updates"] += 1
+            else:
+                bm = None
+                if hasattr(ds, "get_resident_bitmap"):
+                    bm = ds.get_resident_bitmap(
+                        int(self.cfg.n_moe_layers), int(self.cfg.n_experts)
+                    )
+                theta_w1 = float(
+                    os.environ.get("NC16_CB_THETA_W1", "0.68")
+                )
+                plan, pn = head.plan_prefetch(
+                    h,
+                    path_weights=None,
+                    resident_bitmap=bm,
+                    theta_w1=theta_w1,
+                    theta_full=float(head.theta_full),
+                    max_candidates=24,
+                    return_p_need=True,
+                )
+                ds.set_eviction_guidance(pn)
+                st["guidance_updates"] += 1
+                st["plan_items"] += len(plan)
+                if plan:
+                    # Full slabs only: the C++ pump reads full slab extents
+                    # (PrefetchEntry carries no slab_mode), so never label a
+                    # full-slab read W1_ONLY.
+                    items = [
+                        (int(it.layer_id), int(it.expert_id), float(it.p_need), 0)
+                        for it in plan
+                    ]
+                    epoch = self._cb_epoch + 1
+                    self._cb_epoch = epoch
+                    staged = int(
+                        ds.stage_crystalball_prefetch(items, epoch=int(epoch))
+                    )
+                    st["staged"] += staged
+                    if staged > 0 and hasattr(ds, "pump_crystalball_prefetch"):
+                        # Conservative prologue pump: earliest-layer
+                        # high-confidence subset only, small submit cap, so CB
+                        # reads never starve next-token demand (QD headroom).
+                        pumped = int(
+                            ds.pump_crystalball_prefetch(
+                                max_layer=int(
+                                    os.environ.get("NC16_CB_PUMP_LAYER", "3")
+                                ),
+                                max_submit=int(
+                                    os.environ.get("NC16_CB_PUMP_SUBMIT", "2")
+                                ),
+                            )
+                        )
+                        st["pumped"] += pumped
+        except Exception:
+            st["errors"] += 1
+        st["calls"] += 1
+        st["head_us"] += int((time.perf_counter() - t0) * 1e6)
 
     def _plan_and_stage_crystalball_raw(
         self,

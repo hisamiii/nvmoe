@@ -103,6 +103,83 @@ void DecodeContext::PrintStageProfile() const {
       stg.mlp_a_tot ? 100.0 * static_cast<double>(stg.mlp_a_nz) / stg.mlp_a_tot : 0.0);
 }
 
+void DecodeContext::PrintGanttTrace() const {
+  if (!gantt_trace || gantt_tokens.empty()) return;
+  const size_t n = gantt_tokens.size();
+  const size_t start = (n > 32u) ? (n - 32u) : 0u;
+  std::fprintf(stderr, "\n=== NC16_GANTT_TRACE (%zu total gen tokens, showing [%zu..%zu)) ===\n", n, start, n);
+  std::fprintf(stderr, "seq pos   tot_ms  w_sig   route   b1_rec  io_wt  b2_rec  lmh_wt  miss  pf_sub rdy inf reap0 prolog\n");
+  std::vector<std::pair<uint32_t, size_t>> order;
+  for (size_t i = start; i < n; ++i) {
+    const auto& t = gantt_tokens[i];
+    uint64_t s_ws = 0, s_rt = 0, s_b1 = 0, s_io = 0, s_b2 = 0;
+    uint32_t s_miss = 0, s_pf = 0, s_rdy = 0, s_inf = 0, s_reap0 = 0;
+    for (int L = 0; L < 28; ++L) {
+      const auto& g = t.layers[L];
+      s_ws += (g.t_wait_sig_1 - g.t_wait_sig_0);
+      s_rt += (g.t_route_1 - g.t_wait_sig_1);
+      if (g.n_miss > 0) {
+        s_b1 += (g.t_b1_1 - g.t_sub_1);
+        s_io += (g.t_io_1 - g.t_obs_1);
+        s_b2 += (g.t_b2_1 - g.t_refill_1);
+      } else {
+        s_b1 += (g.t_b2_1 - g.t_sub_1);
+      }
+      s_miss += g.n_miss;
+      s_pf += g.pf_sub + g.refill_sub;
+      s_rdy += g.pf_rdy_hit;
+      s_inf += g.pf_inf_hit;
+      s_reap0 += g.reaped_start;
+    }
+    const uint32_t lmh_w = t.lmh_wait_1 - t.lmh_wait_0;
+    std::fprintf(stderr, "%3u %3d  %6.2f  %6.2f  %6.2f  %6.2f  %6.2f  %6.2f  %6.2f  %4u  %6u %3u %3u %5u  %u\n",
+                 t.seq, t.token_pos, t.tot_us / 1000.0, s_ws / 1000.0, s_rt / 1000.0,
+                 s_b1 / 1000.0, s_io / 1000.0, s_b2 / 1000.0, lmh_w / 1000.0,
+                 s_miss, s_pf, s_rdy, s_inf, s_reap0, t.prolog_pf_sub);
+    order.push_back({t.tot_us, i});
+  }
+  std::sort(order.begin(), order.end());
+  size_t show_idxs[2] = {order[order.size() / 2].second, order.back().second};
+  const char* labels[2] = {"MEDIAN TOKEN", "SLOWEST TOKEN"};
+  for (int k = 0; k < 2; ++k) {
+    const auto& t = gantt_tokens[show_idxs[k]];
+    std::fprintf(stderr, "\n--- %s: seq=%u pos=%d tok=%d tot=%.2fms embed=%.2fms prolog_pf=%u(%.2fms) prolog_gpu_rec=%.2fms lmh=%.2fms end_inf=%u ---\n",
+                 labels[k], t.seq, t.token_pos, t.token_id, t.tot_us / 1000.0,
+                 t.embed_us / 1000.0, t.prolog_pf_sub, t.prolog_pf_us / 1000.0,
+                 t.prolog_gpu_us / 1000.0, (t.lmh_wait_1 - t.lmh_wait_0) / 1000.0, t.lmh_end_inf);
+    std::fprintf(stderr, " L  blk typ nm  t0_ms  w_sig   rt  sub  b1_r  obs  io_wt  ref  b2_r | hit mis  MiB | pfr pfi | inf0 rp0 inf1 -> dsub psub inf2 ref inf3 | stg rdy free | cqes(ms_from_sub)\n");
+    for (int L = 0; L < 28; ++L) {
+      const auto& g = t.layers[L];
+      const char* typ = (g.ltype == NC16_BLOCK_SHORTCUT_MOE_ATTN) ? "DSA" : "GDP";
+      const uint32_t ws = g.t_wait_sig_1 - g.t_wait_sig_0;
+      const uint32_t rt = g.t_route_1 - g.t_wait_sig_1;
+      const uint32_t sub = g.t_sub_1 - g.t_route_1;
+      const uint32_t b1 = (g.n_miss > 0) ? (g.t_b1_1 - g.t_sub_1) : (g.t_b2_1 - g.t_sub_1);
+      const uint32_t obs = (g.n_miss > 0) ? (g.t_obs_1 - g.t_b1_1) : 0u;
+      const uint32_t iow = (g.n_miss > 0) ? (g.t_io_1 - g.t_obs_1) : 0u;
+      const uint32_t ref = (g.n_miss > 0) ? (g.t_refill_1 - g.t_io_1) : 0u;
+      const uint32_t b2 = (g.n_miss > 0) ? (g.t_b2_1 - g.t_refill_1) : 0u;
+      std::fprintf(stderr, "%2d %4d %s %2u %6.2f %6.2f %4.2f %4.2f %5.2f %4.2f %6.2f %4.2f %5.2f | %3u %3u %4.1f | %3u %3u | %4u %3u %4u -> %4u %4u %4u %3u %4u | %3u %3u %4u |",
+                   L, g.b_idx, typ, g.n_non_moe_after,
+                   g.t_wait_sig_0 / 1000.0, ws / 1000.0, rt / 1000.0, sub / 1000.0,
+                   b1 / 1000.0, obs / 1000.0, iow / 1000.0, ref / 1000.0, b2 / 1000.0,
+                   g.n_hit, g.n_miss, g.miss_bytes / (1024.0 * 1024.0),
+                   g.pf_rdy_hit, g.pf_inf_hit,
+                   g.inf_before_reap, g.reaped_start, g.inf_after_reap,
+                   g.dem_sub, g.pf_sub, g.inf_after_sub, g.refill_sub, g.inf_after_refill,
+                   g.staged_cnt, g.active_rdy_cnt, g.free_slots_cnt);
+      for (uint32_t ci = 0; ci < g.n_cqe; ++ci) {
+        const double dt = (static_cast<double>(g.cqe_ts[ci]) - static_cast<double>(g.t_sub_1)) / 1000.0;
+        std::fprintf(stderr, " %.2f", dt);
+      }
+      std::fprintf(stderr, "\n");
+    }
+    std::fprintf(stderr, "LMH wait: t0=%.2fms -> t1=%.2fms (dur=%.2fms) end_inf=%u\n",
+                 t.lmh_wait_0 / 1000.0, t.lmh_wait_1 / 1000.0,
+                 (t.lmh_wait_1 - t.lmh_wait_0) / 1000.0, t.lmh_end_inf);
+  }
+}
+
 float* DecodeContext::WsF32(const nc16_buf_slice_t& s) {
   return reinterpret_cast<float*>(ws_host + s.off);
 }
@@ -187,13 +264,13 @@ int32_t DecodeContext::AllocFreeSlot(uint8_t cls, uint64_t need_bytes) {
   if (slab_arena_) {
     // #1035 packed mode: bind a free slot id to a variable-size arena span.
     if (need_bytes == 0) return -1;
-    const int64_t off = slab_arena_->Alloc(need_bytes);
+    uint64_t taken_bytes = 0;
+    const int64_t off = slab_arena_->Alloc(need_bytes, &taken_bytes);
     if (off < 0) return -1;  // OOM-safe: caller maps to the eviction path
     int32_t s = fl.back();
     fl.pop_back();
     slot_byte_off[static_cast<size_t>(s)] = static_cast<uint64_t>(off);
-    slot_alloc_bytes_[static_cast<size_t>(s)] =
-        slab_arena_->RoundUpSize(need_bytes);
+    slot_alloc_bytes_[static_cast<size_t>(s)] = taken_bytes;
     return s;
   }
   int32_t s = fl.back();
@@ -233,11 +310,6 @@ int32_t DecodeContext::EvictForArenaSlot(uint8_t cls, uint64_t need_bytes,
                                          uint32_t n_pinned) {
   int32_t ss = AllocFreeSlot(cls, need_bytes);
   if (ss >= 0) return ss;
-  if (enable_spec_prefetch) {
-    (void)ReclaimReadyPrefetches(cls, UINT32_MAX);
-    ss = AllocFreeSlot(cls, need_bytes);
-    if (ss >= 0) return ss;
-  }
   if (h1c_window) {
     while (ss < 0 && H1cEvictOldestWindowLoad(pinned, n_pinned)) {
       ss = AllocFreeSlot(cls, need_bytes);
@@ -246,7 +318,8 @@ int32_t DecodeContext::EvictForArenaSlot(uint8_t cls, uint64_t need_bytes,
   }
   // Relief for PackedSlabArena external fragmentation (free_bytes_ sufficient
   // but largest contiguous span < need_bytes) or free-list pressure: evict the
-  // lowest-score unpinned resident cache item(s) until a contiguous span fits.
+  // lowest-score unpinned resident cache item(s) FIRST so completed ready
+  // prefetches for L+1..L+3 are preserved!
   struct SkipCtx {
     const DecodeContext* self;
     const int32_t* pinned;
@@ -277,6 +350,10 @@ int32_t DecodeContext::EvictForArenaSlot(uint8_t cls, uint64_t need_bytes,
       SyncGpuSlotEntry(ev_id, -1, nullptr);
       ReturnFreeSlot(old_s);
     }
+    ss = AllocFreeSlot(cls, need_bytes);
+  }
+  if (ss < 0 && enable_spec_prefetch) {
+    (void)ReclaimReadyPrefetches(cls, UINT32_MAX);
     ss = AllocFreeSlot(cls, need_bytes);
   }
   return ss;
@@ -332,7 +409,51 @@ int DecodeContext::MaterializeReadyMisses(const MissReqInfo* miss_reqs, uint32_t
 
 int DecodeContext::ReadyFirstWaitDemand(const uint64_t* demand_tags, uint32_t n_demand_tags,
                          const MissReqInfo* miss_reqs, uint32_t n_miss,
-                         SlotDispatchInfo* miss_slots, bool* rf_done) {
+                         SlotDispatchInfo* miss_slots, bool* rf_done,
+                         bool k1_early_dispatch, bool* rf_dispatched,
+                         uint32_t* out_dispatched_cnt, uint32_t backfill_qd) {
+  auto try_early_gpu_dispatch = [&]() -> int {
+    if (!k1_early_dispatch || !rf_gpu_dispatch || !rf_dispatched ||
+        !out_dispatched_cnt || n_miss < 2u || rf_tracker.AllCompleted()) {
+      return 0;
+    }
+    SlotDispatchInfo early[16];
+    uint32_t early_idx[16];
+    uint32_t n_early = 0;
+    for (uint32_t i = 0; i < n_miss; ++i) {
+      if (rf_done[i] && !rf_dispatched[i]) {
+        early[n_early] = miss_slots[i];
+        early_idx[n_early] = i;
+        n_early++;
+      }
+    }
+    const uint32_t base = *out_dispatched_cnt;
+    // Keep at least the final straggler miss(es) for Batch 2 (fused with Merge + Tail).
+    if (n_early == 0 || (base + n_early) >= n_miss) return 0;
+    if (!UseK1MoeBatched(early, n_early)) return 0;
+    const uint64_t e8_off = 1024ULL + static_cast<uint64_t>(base) * 80ULL;
+    const uint64_t w1_off = 1024ULL + static_cast<uint64_t>(base) * 48ULL;
+    const uint64_t w2_off = 1024ULL + static_cast<uint64_t>(base) * 48ULL;
+    if (e8_off + static_cast<uint64_t>(n_early) * 80ULL > ws.k1_e8_desc.len ||
+        w1_off + static_cast<uint64_t>(n_early) * 48ULL > ws.k1_w1_desc.len ||
+        w2_off + static_cast<uint64_t>(n_early) * 48ULL > ws.k1_w2_desc.len) {
+      return 0;
+    }
+    if (nc16_hal_batch_begin(hal) != 0) {
+      SetDecodeError(std::string("batch_begin (RF-Miss) failed: ") +
+                     nc16_hal_last_error());
+      return -1;
+    }
+    if (DispatchK1E8m0Batch(early, n_early, e8_off, 1, 3u) != 0) return -1;
+    if (DispatchK1MoeW1Batch(early, n_early, w1_off, 1) != 0) return -1;
+    if (DispatchK1MoeW2Batch(early, n_early, w2_off, 1) != 0) return -1;
+    uint64_t rf_sig = 0;
+    if (SubmitAsync(&rf_sig, /*device_only=*/true) != 0) return -1;
+    for (uint32_t j = 0; j < n_early; ++j) rf_dispatched[early_idx[j]] = true;
+    *out_dispatched_cnt = base + n_early;
+    return 0;
+  };
+
   uint32_t guard = 0;
   while (!rf_tracker.AllCompleted() && uring->InFlight() > 0 &&
          guard++ < 65536u) {
@@ -346,6 +467,14 @@ int DecodeContext::ReadyFirstWaitDemand(const uint64_t* demand_tags, uint32_t n_
       if (MaterializeReadyMisses(miss_reqs, n_miss, miss_slots, rf_done) != 0) {
         return -1;
       }
+      if (gantt_cur && prev_moe_layer_idx >= 0 && prev_moe_layer_idx < 28) {
+        auto& gl = gantt_cur->layers[prev_moe_layer_idx];
+        const uint32_t now_rel = static_cast<uint32_t>(NowUs() - gantt_cur->t0_us);
+        for (const auto& cqe : uring_comps_scratch) {
+          if (!cqe.is_prefetch && gl.n_cqe < 16u) gl.cqe_ts[gl.n_cqe++] = now_rel;
+        }
+      }
+      if (try_early_gpu_dispatch() != 0) return -1;
     }
     if (rf_tracker.AllCompleted() || uring->InFlight() == 0) break;
     // Wait for exactly one event-driven CQE (io_uring_wait_cqe_nr, no spin).
@@ -356,14 +485,23 @@ int DecodeContext::ReadyFirstWaitDemand(const uint64_t* demand_tags, uint32_t n_
     if (MaterializeReadyMisses(miss_reqs, n_miss, miss_slots, rf_done) != 0) {
       return -1;
     }
+    if (gantt_cur && prev_moe_layer_idx >= 0 && prev_moe_layer_idx < 28) {
+      auto& gl = gantt_cur->layers[prev_moe_layer_idx];
+      const uint32_t now_rel = static_cast<uint32_t>(NowUs() - gantt_cur->t0_us);
+      for (const auto& cqe : uring_comps_scratch) {
+        if (!cqe.is_prefetch && gl.n_cqe < 16u) gl.cqe_ts[gl.n_cqe++] = now_rel;
+      }
+    }
+    if (try_early_gpu_dispatch() != 0) return -1;
     // Backfill freed NVMe queue slots with staged router-lookahead prefetches
     // while demand misses drain, so the drive stays saturated instead of
     // idling at QD < spec_hw_qd between completions.
+    const uint32_t eff_bf_qd = (backfill_qd > 0u) ? backfill_qd : spec_hw_qd;
     if (enable_spec_prefetch && slab_direct_io_safe && !BisectActive() &&
-        uring->InFlight() < spec_hw_qd) {
+        uring->InFlight() < eff_bf_qd) {
       uring_reqs_scratch.clear();
       PumpStagedPrefetches(uring_reqs_scratch, /*pending_demand_reads=*/0u,
-                           spec_hw_qd, spec_max_ready, /*min_res_override=*/0u);
+                           eff_bf_qd, spec_max_ready, /*min_res_override=*/0u);
       if (!uring_reqs_scratch.empty()) {
         uring_comps_scratch.clear();
         int prc = uring->SubmitAsync(uring_reqs_scratch, &uring_comps_scratch);
@@ -536,6 +674,15 @@ int DecodeContext::PumpCrystalBallPrologue(uint32_t max_layer,
     }
     if (best_i < 0) break;
     auto& pf = active_prefetches[static_cast<size_t>(best_i)];
+    // Re-check residency at submission time: the item may have become
+    // resident via a demand read since activation (entries are deliberately
+    // unmasked until submission now, so classification cannot adopt them).
+    if (cache->IsResident(pf.item_id) ||
+        item_to_slot[static_cast<size_t>(pf.item_id)] >= 0) {
+      active_prefetches[static_cast<size_t>(best_i)] = active_prefetches.back();
+      active_prefetches.pop_back();
+      continue;
+    }
     const uint8_t cls = pf.cls;
     const uint32_t min_res = (use_multiclass_slabs && cls == 2u) ? 4u : 16u;
     if (FreeSlotCount(cls) <= min_res) break;
@@ -547,6 +694,10 @@ int DecodeContext::PumpCrystalBallPrologue(uint32_t max_layer,
     pf.tag = tag;
     pf.submitted = true;
     pf.ready = false;
+    // Mask only now that the read is actually submitted: the mask suppresses
+    // duplicate legacy prefetch candidates and marks the item in residency
+    // bitmaps, which is only correct for in-flight/ready prefetches.
+    SetPrefetchMask(pf.item_id, 1u);
 
     nc16::SlabReadRequest req;
     req.file_offset = ed.file_offset;
@@ -601,9 +752,20 @@ void DecodeContext::ActivatePendingCrystalBall() {
     if (iid < 0 || static_cast<size_t>(iid) >= item_to_slot.size()) continue;
     if (cache->IsResident(iid) || item_to_slot[static_cast<size_t>(iid)] >= 0)
       continue;
-    if (static_cast<size_t>(iid) < prefetch_item_mask.size() &&
-        prefetch_item_mask[static_cast<size_t>(iid)] != 0u)
-      continue;
+    // Dedup against already-active entries by scanning active_prefetches.
+    // The prefetch mask is intentionally NOT set here anymore: it now means
+    // "submitted prefetch in flight/ready" and is set at submission time in
+    // PumpCrystalBallPrologue. Masking at activation time suppressed legacy
+    // router-lookahead candidates for entries that were never submitted,
+    // which starved the proven spec prefetcher.
+    bool already_active = false;
+    for (const auto& ap : active_prefetches) {
+      if (!ap.abandoned && ap.item_id == iid) {
+        already_active = true;
+        break;
+      }
+    }
+    if (already_active) continue;
     PrefetchEntry pe;
     pe.item_id = iid;
     pe.slab_slot = -1;
@@ -619,7 +781,6 @@ void DecodeContext::ActivatePendingCrystalBall() {
     pe.draft_epoch = item.draft_epoch;
     pe.draft_tier = true;
     active_prefetches.push_back(pe);
-    SetPrefetchMask(iid, 1u);
   }
 }
 
@@ -845,8 +1006,40 @@ void DecodeContext::PumpStagedPrefetches(
       spec_staged_cancelled_zero_io++;
       continue;
     }
-    const int32_t ss = AllocFreeSlot(
-        cls, expert_toc[static_cast<size_t>(pf.item_id)].slab_bytes);
+    const uint64_t sb = expert_toc[static_cast<size_t>(pf.item_id)].slab_bytes;
+    int32_t ss = AllocFreeSlot(cls, sb);
+    if (ss < 0 && slab_arena_ && cache && slab_arena_->free_bytes() >= sb) {
+      // PackedSlabArena can hold plenty of free_bytes across slightly smaller
+      // holes (e.g. 2.75 MiB free vs 2.95 MiB needed). Evict up to 4 lowest-
+      // score unpinned cold items to open a contiguous span without starving
+      // prefetching or touching any active/protected slots.
+      struct PfSkipCtx {
+        const DecodeContext* self;
+      } sctx{this};
+      auto skip_fn = [](int32_t iid, void* u) -> bool {
+        const auto* sc = static_cast<const PfSkipCtx*>(u);
+        if (iid < 0 || static_cast<size_t>(iid) >= sc->self->item_to_slot.size()) {
+          return true;
+        }
+        if (sc->self->item_to_slot[static_cast<size_t>(iid)] < 0) return true;
+        if (static_cast<size_t>(iid) < sc->self->cache_protect_mask.size() &&
+            sc->self->cache_protect_mask[static_cast<size_t>(iid)] != 0u) {
+          return true;
+        }
+        return false;
+      };
+      for (uint32_t tries = 0; tries < 4u && ss < 0; ++tries) {
+        const int32_t ev_id = cache->EvictOne(skip_fn, &sctx);
+        if (ev_id < 0) break;
+        const int32_t old_s = item_to_slot[static_cast<size_t>(ev_id)];
+        if (old_s >= 0) {
+          item_to_slot[static_cast<size_t>(ev_id)] = -1;
+          SyncGpuSlotEntry(ev_id, -1, nullptr);
+          ReturnFreeSlot(old_s);
+        }
+        ss = AllocFreeSlot(cls, sb);
+      }
+    }
     if (ss < 0) break;
     const auto& ed = expert_toc[static_cast<size_t>(pf.item_id)];
     const uint64_t tag = next_io_tag++;
@@ -1055,11 +1248,12 @@ void DecodeContext::ReleaseStalePrefetches(int32_t max_layer_done) {
 
 void DecodeContext::IssueRouterLookaheadPrefetches(
     std::vector<nc16::SlabReadRequest>& out_reqs,
-    uint32_t pending_demand_reads, bool stage_only) {
+    uint32_t pending_demand_reads, bool stage_only,
+    const float* spec_logits_override) {
   if (!enable_spec_prefetch || !slab_direct_io_safe ||
       consec_zero_miss_layers >= 28u ||
       spec_prefetch_max_per_layer == 0 || spec_cand_count == 0 ||
-      ws.k1_spec_router_logits.len == 0) {
+      (!spec_logits_override && ws.k1_spec_router_logits.len == 0)) {
     return;
   }
   const uint32_t max_ram_total = spec_max_ready + spec_hw_qd;
@@ -1092,9 +1286,11 @@ void DecodeContext::IssueRouterLookaheadPrefetches(
     if (already_L >= depth_cap) continue;
 
     float r_logits_loc[512];
+    const float* src_rl =
+        spec_logits_override ? spec_logits_override
+                             : WsF32(ws.k1_spec_router_logits);
     std::memcpy(r_logits_loc,
-                WsF32(ws.k1_spec_router_logits) +
-                    static_cast<size_t>(d) * n_experts,
+                src_rl + static_cast<size_t>(d) * n_experts,
                 static_cast<size_t>(n_experts) * sizeof(float));
     const float* r_bias =
         (cached_router_biases.size() >=
@@ -1912,6 +2108,14 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
                               : NC16_PAGE_ALIGN;
     ctx->slab_arena_ =
         std::make_unique<nc16::PackedSlabArena>(ctx->slab_pool_bytes, gran);
+    uint64_t min_sb = UINT64_MAX;
+    for (uint32_t i = 0; i < init->n_expert_items; ++i) {
+      const uint64_t sb = init->expert_toc[i].slab_bytes;
+      if (sb > 0 && sb < min_sb) min_sb = sb;
+    }
+    if (min_sb != UINT64_MAX) {
+      ctx->slab_arena_->SetMinSplitBytes(min_sb);
+    }
     ctx->slot_alloc_bytes_.assign(ctx->slab_num_slots, 0ULL);
     // Offsets are assigned dynamically at AllocFreeSlot time; zero the table
     // so a slot that was never allocated can never alias a live span.
@@ -1979,6 +2183,30 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
   ctx->ready_first_moe = true;
   if (const char* ev = std::getenv("NC16_READY_FIRST_MOE")) {
     ctx->ready_first_moe = (std::atoi(ev) != 0);
+  }
+  ctx->rf_gpu_dispatch = true;
+  if (const char* ev = std::getenv("NC16_RF_GPU_DISPATCH")) {
+    ctx->rf_gpu_dispatch = (std::atoi(ev) != 0);
+  }
+  ctx->k1_wave_fuse = true;
+  if (const char* ev = std::getenv("NC16_K1_WAVE_FUSE")) {
+    ctx->k1_wave_fuse = (std::atoi(ev) != 0);
+  }
+  ctx->k1_prelaunch_mixer = true;
+  if (const char* ev = std::getenv("NC16_K1_PRELAUNCH_MIXER")) {
+    ctx->k1_prelaunch_mixer = (std::atoi(ev) != 0);
+  }
+  ctx->hide_spec_cpu = true;
+  if (const char* ev = std::getenv("NC16_HIDE_SPEC_CPU")) {
+    ctx->hide_spec_cpu = (std::atoi(ev) != 0);
+  }
+  ctx->early_demand_submit = true;
+  if (const char* ev = std::getenv("NC16_EARLY_DEMAND")) {
+    ctx->early_demand_submit = (std::atoi(ev) != 0);
+  }
+  ctx->runway_qd_cap = true;
+  if (const char* ev = std::getenv("NC16_RUNWAY_QD")) {
+    ctx->runway_qd_cap = (std::atoi(ev) != 0);
   }
   if (const char* ev = std::getenv("NC16_SPEC_MIN_SCORE")) {
     ctx->spec_prefetch_min_score = static_cast<float>(std::atof(ev));
@@ -2120,6 +2348,10 @@ void* nc16_decode_ctx_create(const nc16_decode_init_t* init) {
     int w = std::atoi(pw);
     if (w >= 0) ctx->profile_warmup_tokens = static_cast<uint32_t>(w);
   }
+  if (const char* gt = std::getenv("NC16_GANTT_TRACE")) {
+    ctx->gantt_trace = (gt[0] != '\0' && gt[0] != '0');
+    if (ctx->gantt_trace) ctx->gantt_tokens.reserve(128);
+  }
   if (ctx->uring) {
     ctx->cb_queue = std::make_unique<nc16::UringPriorityQueue>(
         ctx->uring, ctx->spec_hw_qd);
@@ -2136,6 +2368,7 @@ void nc16_decode_ctx_destroy(void* ctx) {
   if (ctx) {
     static_cast<DecodeContext*>(ctx)->DrainAllPrefetches();
     static_cast<DecodeContext*>(ctx)->PrintStageProfile();
+    static_cast<DecodeContext*>(ctx)->PrintGanttTrace();
   }
   delete static_cast<DecodeContext*>(ctx);
 }

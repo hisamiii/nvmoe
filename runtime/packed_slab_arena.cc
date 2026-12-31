@@ -108,7 +108,7 @@ bool PackedSlabArena::ImportMemfd(int fd) {
 #endif
 }
 
-int64_t PackedSlabArena::Alloc(uint64_t size) {
+int64_t PackedSlabArena::Alloc(uint64_t size, uint64_t* out_alloc_bytes) {
   if (size == 0) return -1;
   const uint64_t need = RoundUp(size);
   if (need > capacity_) {
@@ -130,14 +130,18 @@ int64_t PackedSlabArena::Alloc(uint64_t size) {
   }
   const uint64_t off = free_[static_cast<size_t>(best)].off;
   const uint64_t span = free_[static_cast<size_t>(best)].size;
-  if (span == need) {
+  const uint64_t rem = span - need;
+  const bool absorb_sliver = (rem > 0 && min_split_bytes_ > 0 && rem < min_split_bytes_);
+  const uint64_t taken = absorb_sliver ? span : need;
+  if (taken == span) {
     free_.erase(free_.begin() + best);
   } else {
-    free_[static_cast<size_t>(best)].off += need;
-    free_[static_cast<size_t>(best)].size -= need;
+    free_[static_cast<size_t>(best)].off += taken;
+    free_[static_cast<size_t>(best)].size -= taken;
   }
-  free_bytes_ -= need;
+  free_bytes_ -= taken;
   alloc_count_++;
+  if (out_alloc_bytes) *out_alloc_bytes = taken;
   return static_cast<int64_t>(off);
 }
 

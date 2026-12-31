@@ -35,6 +35,9 @@ inline uint32_t uring_setup_flags(uint32_t flags) {
 #ifdef IORING_SETUP_COOP_TASKRUN
   flags &= ~static_cast<uint32_t>(IORING_SETUP_COOP_TASKRUN);
 #endif
+#ifdef IORING_SETUP_TASKRUN_FLAG
+  flags &= ~static_cast<uint32_t>(IORING_SETUP_TASKRUN_FLAG);
+#endif
   return flags;
 }
 
